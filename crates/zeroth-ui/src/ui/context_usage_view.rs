@@ -638,7 +638,16 @@ fn part_rows(slice: &Slice, color: Color, room: usize, max_rows: usize) -> Vec<V
         .zip(&tokens)
         .map(|(part, tokens)| {
             part_row(
-                part, tokens, color, label_w, tokens_w, bar_room, largest, room,
+                part,
+                tokens,
+                color,
+                &RowFit {
+                    label_w,
+                    tokens_w,
+                    bar_room,
+                    largest,
+                    room,
+                },
             )
         })
         .collect();
@@ -655,18 +664,26 @@ fn part_rows(slice: &Slice, color: Color, room: usize, max_rows: usize) -> Vec<V
     rows
 }
 
-/// 一条组成部分：补白的标签、右对齐的 token 数，以及——放得下时——一条按
-/// 相对长度画的条。
-fn part_row(
-    part: &Part,
-    tokens: &str,
-    color: Color,
+/// 一条组成部分那一行放得下的东西：各列的宽度、条的余量、最宽的一条，以及
+/// 整行能占的列数。收在一起，`part_row` 就不必带八个参数。
+struct RowFit {
     label_w: usize,
     tokens_w: usize,
     bar_room: usize,
     largest: usize,
     room: usize,
-) -> Vec<Span<'static>> {
+}
+
+/// 一条组成部分：补白的标签、右对齐的 token 数，以及——放得下时——一条按
+/// 相对长度画的条。
+fn part_row(part: &Part, tokens: &str, color: Color, fit: &RowFit) -> Vec<Span<'static>> {
+    let RowFit {
+        label_w,
+        tokens_w,
+        bar_room,
+        largest,
+        room,
+    } = *fit;
     let mut spans = vec![
         Span::styled(
             pad_right(&ellipsize(&part.label, label_w), label_w),
@@ -1000,13 +1017,12 @@ fn ledger_values(ledger: &UsageLedger, with_cache: bool) -> Vec<Span<'static>> {
 /// `docs/ui/view-flow.md` 的 *The frame hugs its content*）、底横线。
 fn framed(blocks: Vec<Vec<Line<'static>>>, width: u16) -> Vec<Line<'static>> {
     let mut lines = vec![model_rule(width)];
-    let mut placed = 0usize;
     for block in blocks.into_iter().filter(|block| !block.is_empty()) {
-        if placed > 0 {
+        // 第一块紧贴顶横线，其后每块之间恰一个空行。
+        if lines.len() > 1 {
             lines.push(Line::default());
         }
         lines.extend(block);
-        placed += 1;
     }
     lines.push(model_rule(width));
     lines

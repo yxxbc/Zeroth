@@ -627,10 +627,10 @@ impl Rewriter {
             sink.bytes.extend(format!("\x1b[{width}@").bytes());
         }
         sink.bytes.extend(c.to_string().bytes());
-        if let Some((column, columns)) = pending_wrap {
-            if column + width >= columns {
-                sink.column(columns - 1);
-            }
+        if let Some((column, columns)) = pending_wrap
+            && column + width >= columns
+        {
+            sink.column(columns - 1);
         }
     }
 }

@@ -4,8 +4,8 @@
 #   bash scripts/smoke/selftest.sh
 #
 # The phase readers in `lib.sh` — `smoke_phase_id`, `smoke_phase_slug`,
-# `smoke_phase_title`, `smoke_phase_tags` — and the `smoke_matches` /
-# `smoke_selected` selector built on them are pure text: a file's name and the
+# `smoke_phase_title`, `smoke_phase_tags` — and the `selector_hits` /
+# `phase_chosen` selector built on them are pure text: a file's name and the
 # first lines of its header. They decide WHICH phases a query runs, so a reader
 # that quietly returns nothing does not fail loudly, it runs the wrong suite.
 #
@@ -118,37 +118,37 @@ THEME="$T/phases/111b-theme.sh"
 
 section "a multi-word query ORs its words, and the title is what makes them findable"
 # Through the runner's own implementation, so a regression in either half fails
-# here. `smoke_matches` reads slug AND title, so a word that lives only in the
+# here. `selector_hits` reads slug AND title, so a word that lives only in the
 # prose is answerable — and that is what an unreadable title takes away: with
 # it empty, no phase can be selected by a word that is not already in its file
 # name.
-eval "$(sed -n '/^smoke_matches()/,/^}/p' "$SMOKE_LIB_DIR/../smoke.sh")" 2>/dev/null
-eval "$(sed -n '/^smoke_selected()/,/^}/p' "$SMOKE_LIB_DIR/../smoke.sh")" 2>/dev/null
-if ! declare -F smoke_matches >/dev/null || ! declare -F smoke_selected >/dev/null; then
-	flunk "smoke_matches/smoke_selected could not be loaded from scripts/smoke.sh"
+eval "$(sed -n '/^selector_hits()/,/^}/p' "$SMOKE_LIB_DIR/../smoke.sh")" 2>/dev/null
+eval "$(sed -n '/^phase_chosen()/,/^}/p' "$SMOKE_LIB_DIR/../smoke.sh")" 2>/dev/null
+if ! declare -F selector_hits >/dev/null || ! declare -F phase_chosen >/dev/null; then
+	flunk "selector_hits/phase_chosen could not be loaded from scripts/smoke.sh"
 else
 	# `prompt` is in the title only; the slug is `permission`.
 	expect_eq "a title word selects its phase" "0" \
-		"$(smoke_matches "$PHASE" prompt; echo $?)"
-	expect_eq "an id selects its phase" "0" "$(smoke_matches "$PHASE" 55; echo $?)"
-	expect_eq "a slug word selects its phase" "0" "$(smoke_matches "$THEME" theme; echo $?)"
+		"$(selector_hits "$PHASE" prompt; echo $?)"
+	expect_eq "an id selects its phase" "0" "$(selector_hits "$PHASE" 55; echo $?)"
+	expect_eq "a slug word selects its phase" "0" "$(selector_hits "$THEME" theme; echo $?)"
 	# A word only the title carries: `picker` is in neither slug.
 	expect_eq "a word only the title carries selects its phase" "0" \
-		"$(smoke_matches "$THEME" picker; echo $?)"
+		"$(selector_hits "$THEME" picker; echo $?)"
 	# The selector splits a query into words and keeps a phase any word
 	# answers — an OR, not a phrase match: `picker` answers only through the
 	# theme phase's title, `quit` only through the quit phase's slug, and the
 	# permission phase carries neither. Pinned so nobody turns it into an AND
-	# and silently narrows every developer's selection. `smoke_selected` reads
+	# and silently narrows every developer's selection. `phase_chosen` reads
 	# these two globals; the directive keeps shellcheck from calling them dead.
 	# shellcheck disable=SC2034
-	ONLY=("picker quit") SKIP=()
+	picked=("picker quit") dropped=()
 	expect_eq "a multi-word query keeps a phase its first word answers" "0" \
-		"$(smoke_selected "$THEME"; echo $?)"
+		"$(phase_chosen "$THEME"; echo $?)"
 	expect_eq "a multi-word query keeps a phase its second word answers" "0" \
-		"$(smoke_selected "$OTHER"; echo $?)"
+		"$(phase_chosen "$OTHER"; echo $?)"
 	expect_eq "a multi-word query drops a phase no word answers" "1" \
-		"$(smoke_selected "$PHASE"; echo $?)"
+		"$(phase_chosen "$PHASE"; echo $?)"
 fi
 
 # ---------------------------------------------------------------------------

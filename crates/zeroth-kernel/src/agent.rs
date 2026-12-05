@@ -652,8 +652,7 @@ fn run_agent_inner(
                             report: verdict.report,
                         });
                         // 同上：空回复只有在带着块状 reasoning 时才进历史。
-                        if !text.trim().is_empty()
-                            || keeps_empty_turn(provider_reasoning.as_ref())
+                        if !text.trim().is_empty() || keeps_empty_turn(provider_reasoning.as_ref())
                         {
                             let mut assistant = ChatMessage::new("assistant", &text);
                             assistant.provider_reasoning = provider_reasoning;

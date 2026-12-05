@@ -1785,7 +1785,7 @@ api_base = "https://opencode.ai/inference/go/openai/v1"
 
     #[test]
     fn an_unknown_key_is_reported_without_losing_the_provider() {
-        let (file, issues) = layer(&format!(
+        let (file, issues) = layer(
             r#"
 [providers.groq]
 name = "Groq"
@@ -1793,8 +1793,8 @@ descripton = "typo"
 
 [providers.groq.kwargs]
 api_base = "https://api.groq.com/openai/v1"
-"#
-        ));
+"#,
+        );
         assert!(file.get("groq").is_some());
         assert_eq!(issues, ["providers.groq.descripton is not a known key"]);
     }

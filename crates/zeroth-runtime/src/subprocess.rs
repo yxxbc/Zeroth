@@ -481,6 +481,8 @@ fn group_runs_in(proc_root: &Path, pgid: u32) -> bool {
     let Ok(entries) = std::fs::read_dir(proc_root) else {
         return true;
     };
+    // `ReadDir::any` 要 `&mut self`：它内部有游标。
+    let mut entries = entries;
     entries.any(|entry| member_may_run(entry, pgid))
 }
 

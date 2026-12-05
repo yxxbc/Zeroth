@@ -231,14 +231,8 @@ pub(crate) fn spawn_shell_command(
             // 并继续从我们的管道通道流式收取。单元格判为已转后台；shell 回合
             // 照常无摘要收尾（docs/tools/background.md）。
             if registry.take_background_request() {
-                let task = registry.adopt(
-                    &command,
-                    None,
-                    false,
-                    child,
-                    chunk_rx,
-                    output.into_bytes(),
-                );
+                let task =
+                    registry.adopt(&command, None, false, child, chunk_rx, output.into_bytes());
                 emit(
                     &tx,
                     StreamEvent::ToolBackgrounded {
@@ -314,7 +308,9 @@ pub(crate) fn spawn_shell_command(
         }
         let ok = status.success();
         if !ok {
-            let code = status.code().map_or_else(|| "signal".to_string(), |c| c.to_string());
+            let code = status
+                .code()
+                .map_or_else(|| "signal".to_string(), |c| c.to_string());
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
             }

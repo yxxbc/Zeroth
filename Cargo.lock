@@ -3953,7 +3953,6 @@ version = "0.1.0"
 name = "zeroth-kernel"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "image",
  "serde",
  "serde_json",
@@ -4163,7 +4162,6 @@ dependencies = [
 name = "zeroth-ui"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "ratatui",
  "serde_json",
  "unicode-segmentation",

@@ -834,10 +834,10 @@ pub fn show_record(name: &str, body: &str) -> Result<CatalogRecord> {
 fn modelfile_num_ctx(parameters: &str) -> Option<u64> {
     for line in parameters.lines() {
         let pair: Vec<&str> = line.split_whitespace().collect();
-        if let [name, value, ..] = pair.as_slice() {
-            if *name == "num_ctx" {
-                return value.parse::<u64>().ok().filter(|&n| n > 0);
-            }
+        if let [name, value, ..] = pair.as_slice()
+            && *name == "num_ctx"
+        {
+            return value.parse::<u64>().ok().filter(|&n| n > 0);
         }
     }
     None

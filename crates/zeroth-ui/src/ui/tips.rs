@@ -21,10 +21,7 @@ use super::*;
 #[must_use]
 pub fn tip_rows(app: &App, width: u16) -> u16 {
     let count = status_tip_lines(app, width).len();
-    match u16::try_from(count) {
-        Ok(rows) => rows,
-        Err(_) => u16::MAX,
-    }
+    u16::try_from(count).unwrap_or(u16::MAX)
 }
 
 /// `app` 在 `width` 下要画到状态行下方的内容：有提示时是提示的各行，否则为空。

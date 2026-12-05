@@ -274,7 +274,9 @@ const POLLFD_SIZE: usize = 8;
 #[must_use]
 pub fn poll_inputs(array: &[u8]) -> Vec<u64> {
     array
-        .chunks_exact(POLLFD_SIZE)
+        .as_chunks::<POLLFD_SIZE>()
+        .0
+        .iter()
         .filter_map(|entry| {
             let (fd_bytes, rest) = entry.split_at(4);
             let fd = i32::from_ne_bytes(fd_bytes.try_into().ok()?);
@@ -296,10 +298,10 @@ const FD_SET_WORD: usize = 8;
 #[must_use]
 pub fn select_inputs(set: &[u8], count: u64) -> Vec<u64> {
     let mut fds = Vec::new();
-    for (index, word) in (0u64..).zip(set.chunks_exact(FD_SET_WORD)) {
-        let Ok(word) = word.try_into().map(u64::from_ne_bytes) else {
-            continue;
-        };
+    // `as_chunks` already hands out `[u8; FD_SET_WORD]`, so the conversion is
+    // total — no `try_into` that could fail.
+    for (index, word) in (0u64..).zip(set.as_chunks::<FD_SET_WORD>().0.iter()) {
+        let word = u64::from_ne_bytes(*word);
         fds.extend(
             (0..64)
                 .filter(|bit| word & (1 << bit) != 0)

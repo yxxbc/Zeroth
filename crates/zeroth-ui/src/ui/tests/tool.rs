@@ -2489,7 +2489,11 @@ fn an_edit_of_a_long_line_shows_both_versions_inside_the_peek() {
     .collect();
     let rows = peek_window(&lines);
     assert_eq!(rows.len(), FILE_PEEK_LINES, "{lines:?}");
-    assert_eq!(count_in_line(rows, 'a'), 400, "the old line whole: {lines:?}");
+    assert_eq!(
+        count_in_line(rows, 'a'),
+        400,
+        "the old line whole: {lines:?}"
+    );
     // 70 content columns beside the ` 4 +` gutter, the marker taking one.
     assert_eq!(
         count_in_line(rows, 'b'),
@@ -4613,7 +4617,12 @@ fn a_web_fetch_cell_shows_its_url_alone_and_counts_what_it_hid() {
     // URL，下方一行 `⎿` 说明 Ctrl+O 后面还有多少行/字符 —— 而不是把转录每次
     // 抓取都会重复的段落缩进复制一遍。
     for status in [ToolStatus::Ok, ToolStatus::Failed] {
-        let call = tool("WebFetch", "https://example.com", status, &fetched_body(&fetched_page()));
+        let call = tool(
+            "WebFetch",
+            "https://example.com",
+            status,
+            &fetched_body(&fetched_page()),
+        );
         let lines = tool_lines(&call, 80, &PathDisplay::VERBATIM);
         let rows: Vec<String> = lines.iter().map(plain).collect();
         // The tool is named by its result, not `WebFetch(…)`; the bullet keeps

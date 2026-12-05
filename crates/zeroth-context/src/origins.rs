@@ -25,7 +25,6 @@ pub enum TextOrigin {
     Reminder,
 }
 
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextSegment {
     /// The index of the message it landed in.
@@ -36,7 +35,6 @@ pub struct TextSegment {
     pub origin: TextOrigin,
 }
 
-
 /// 相邻同角色纯文本合并时用的分隔——wire 历史回放里，助手文本块与它的
 /// 工具调用之间就是这个空行（provider 的形状）。
 pub const MERGE_SEPARATOR: &str = "\n\n";
@@ -46,7 +44,6 @@ pub(crate) struct Derived {
     pub(crate) origins: Option<Vec<TextSegment>>,
 }
 
-
 impl std::ops::Deref for Derived {
     type Target = Vec<ContextMessage>;
 
@@ -55,13 +52,11 @@ impl std::ops::Deref for Derived {
     }
 }
 
-
 impl std::ops::DerefMut for Derived {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.messages
     }
 }
-
 
 pub(crate) fn push_text(
     out: &mut Vec<ContextMessage>,
@@ -91,8 +86,12 @@ pub(crate) fn push_text(
     (out.len() - 1, 0..len)
 }
 
-
-pub(crate) fn push_user_text(out: &mut Derived, text: String, images: Vec<PathBuf>, origin: TextOrigin) {
+pub(crate) fn push_user_text(
+    out: &mut Derived,
+    text: String,
+    images: Vec<PathBuf>,
+    origin: TextOrigin,
+) {
     let (message, range) = push_text(out, ContextRole::User, text, images);
     if let Some(origins) = &mut out.origins {
         origins.push(TextSegment {
@@ -106,13 +105,13 @@ pub(crate) fn push_user_text(out: &mut Derived, text: String, images: Vec<PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SUMMARY_PREFIX;
     use crate::derive::context_messages;
     use crate::test_support::*;
-    use crate::SUMMARY_PREFIX;
     use zeroth_model::tools::ToolStatus;
     use zeroth_model::types::{HistoryItem, Message, Role};
 
-#[test]
+    #[test]
     fn a_compactions_texts_are_typed_and_its_bridge_the_summary() {
         // After a `/compact`, the recent user texts the shape keeps are still
         // the user's, and the bridge from the *last* marker is the summary.
@@ -145,7 +144,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn a_user_message_carries_its_image_attachments() {
         let history = vec![HistoryItem::Message(Message {
             role: Role::User,
@@ -164,7 +163,7 @@ mod tests {
         assert_eq!(ctx[0].images, vec![PathBuf::from("/tmp/shot.png")]);
     }
 
-#[test]
+    #[test]
     fn merged_user_entries_concatenate_their_image_attachments() {
         // A batch's messages merge into one user entry; both attachments ride.
         let history = vec![
@@ -194,7 +193,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn origins_name_where_each_user_text_came_from() {
         // What `/context` splits the user's share of the window by
         // (docs/architecture/context-usage.md). The derivation merges adjacent user-role
@@ -226,7 +225,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn user_and_assistant_text_map_verbatim_in_order() {
         let history = vec![
             message(Role::User, "hello there"),
@@ -261,7 +260,13 @@ mod tiling {
         vec![
             message(Role::User, "first question"),
             message(Role::Assistant, "an answer"),
-            tool("bash", "pwd", "/tmp", zeroth_model::tools::ToolStatus::Ok, true),
+            tool(
+                "bash",
+                "pwd",
+                "/tmp",
+                zeroth_model::tools::ToolStatus::Ok,
+                true,
+            ),
             message(Role::User, "second question"),
             HistoryItem::HookNote(zeroth_model::types::HookNote {
                 text: "hook context".to_string(),

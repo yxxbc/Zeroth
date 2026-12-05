@@ -387,7 +387,6 @@ pub struct CheckpointEnv<'a> {
 ///   照常做检查点。）
 /// - **伪文件系统**及其整棵子树，以及**系统根**目录本身；
 /// - **共享暂存/挂载父目录**本身——那里是别的程序的文件。
-#[must_use]
 pub fn cwd_scope(cwd: &Path, env: &CheckpointEnv<'_>) -> Result<(), CheckpointRefusal> {
     fn known(path: Option<&Path>) -> Option<&Path> {
         path.filter(|path| !path.as_os_str().is_empty())

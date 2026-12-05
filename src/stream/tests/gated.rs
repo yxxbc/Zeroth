@@ -68,10 +68,7 @@ fn trace(events: &[StreamEvent]) -> Vec<String> {
 }
 
 /// 按类型把事件挑出来。
-fn only<'a>(
-    events: &'a [StreamEvent],
-    pick: impl Fn(&StreamEvent) -> bool,
-) -> Vec<&'a StreamEvent> {
+fn only(events: &[StreamEvent], pick: impl Fn(&StreamEvent) -> bool) -> Vec<&StreamEvent> {
     events.iter().filter(|e| pick(e)).collect()
 }
 

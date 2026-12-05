@@ -452,9 +452,8 @@ fn parse_update(mut args: impl Iterator<Item = String>) -> Result<Cli, String> {
     } else {
         return Err(format!("unrecognized update argument: {arg}"));
     };
-    let channel = UpdateChannel::from_name(&value).ok_or_else(|| {
-        format!("invalid update channel '{value}': choose latest, rc, or dev")
-    })?;
+    let channel = UpdateChannel::from_name(&value)
+        .ok_or_else(|| format!("invalid update channel '{value}': choose latest, rc, or dev"))?;
     if let Some(extra) = args.next() {
         return Err(format!("unexpected update argument: {extra}"));
     }

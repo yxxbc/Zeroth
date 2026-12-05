@@ -319,7 +319,8 @@ check_sha256() {
 # AppleDouble 条目）上会得到同样的字节。
 tar_reproducible() {
 	local dir="$1" member="$2" out="$3"
-	if tar --version 2>/dev/null | grep -q GNU; then
+	# 同 build.sh：`grep -q` 要读输入，不要接在管道末尾（pipefail 下的竞争）。
+	if grep -q GNU < <(tar --version 2>/dev/null); then
 		COPYFILE_DISABLE=1 tar --owner=0 --group=0 --numeric-owner --sort=name -cf - -C "$dir" "$member" | gzip -n -9 >"$out"
 	else
 		COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --uname '' --gname '' -cf - -C "$dir" "$member" | gzip -n -9 >"$out"

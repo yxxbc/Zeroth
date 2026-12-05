@@ -339,10 +339,8 @@ impl StreamRender {
         if self.settled.is_empty() {
             // 整份回复渲染成零行（只有一个代码围栏）—— 提交一次项目符号的
             // 归属行，与 `assistant_lines` 保持一致。
-            self.settled.push(empty_assistant_row(
-                &self.core.bullet,
-                self.core.color,
-            ));
+            self.settled
+                .push(empty_assistant_row(&self.core.bullet, self.core.color));
         }
         // 裁掉尾部空行（模型在工具调用前，或回复末尾的 `…\n\n`）—— 调用方
         // 会恰好补一个间隔行 —— 除非回复结束于一个仍打开的围栏内（那里的空行
@@ -401,13 +399,15 @@ impl StreamRender {
     /// （`docs/ui/slow-stream.md`）。
     ///
     /// 上限取**最新**的 `max_rows` 行，于是比流式条更高的尾部（大表格、极长
-    /// 的被扣留代码行）会尾随自己的前沿。O(上次调用以来新增的完整行 + 尾行
-    /// + 打开的表格)：未提交范围受 `commit` 扣留内容的约束 —— 一个段落分隔、
-    /// 一条源代码行、打开的表格，或（对超过 `AMORTIZE_TAIL` 的行）摊还求值
-    /// 尚未追上的行 —— 所以每个动画帧重绘它依然便宜。最后那种情形也正是
-    /// 摊还器安全的原因：它推迟的行留在这里显示，而不是消失到下轮求值
+    /// 的被扣留代码行）会尾随自己的前沿。
+    ///
+    /// 代价是 O(上次调用以来新增的完整行 + 尾行 + 打开的表格)：未提交范围受
+    /// `commit` 扣留内容的约束（一个段落分隔、一条源代码行、打开的表格，或
+    /// 对超过 `AMORTIZE_TAIL` 的行是摊还求值尚未追上的行），所以每个动画帧
+    /// 重绘它依然便宜。最后那种情形也正是摊还器安全的原因：它推迟的行留在这
+    /// 里显示，而不是消失到下轮求值
     /// （`the_commit_amortizer_never_hides_rows_from_the_screen`）。没有新
-    /// chunk 的重复调用 —— 最常见的动画帧 —— 由备忘直接作答。
+    /// chunk 的重复调用——最常见的动画帧——由备忘直接作答。
     #[must_use]
     pub fn preview(&mut self, text: &str, width: u16, max_rows: usize) -> Vec<Line<'static>> {
         self.sync_to(text, width);
@@ -475,10 +475,7 @@ impl StreamRender {
         // 批量的 `assistant_lines` 仍会发出项目符号归属行，所以预览必须与它
         // 一致，否则流式条会与重绘结果分歧。
         if rows.is_empty() && self.committed == 0 && self.settled.is_empty() {
-            rows.push(empty_assistant_row(
-                &self.core.bullet,
-                self.core.color,
-            ));
+            rows.push(empty_assistant_row(&self.core.bullet, self.core.color));
         }
         // 尾随：尾部超出上限时保留最新的行（大表格的顶部滚出流式条，待关闭的
         // 块整体提交时再出现）。放在下面的填充之前，于是上限总是先花在内容上。

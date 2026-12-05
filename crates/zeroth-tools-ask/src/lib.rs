@@ -68,7 +68,7 @@ fn check_one(index: usize, question: &AskQuestion) -> Result<(), String> {
         return Err(format!("questions[{index}].question must not be empty"));
     }
     let options = question.options.len();
-    if options < MIN_OPTIONS || options > MAX_OPTIONS {
+    if !(MIN_OPTIONS..=MAX_OPTIONS).contains(&options) {
         return Err(format!(
             "questions[{index}].options must contain {MIN_OPTIONS} to {MAX_OPTIONS} entries, got {options}"
         ));
@@ -350,10 +350,10 @@ impl AskTimer {
         };
 
         let elapsed = now.saturating_duration_since(since);
-        if let Some(left) = wait.checked_sub(elapsed) {
-            if !left.is_zero() {
-                return AskClock::Running(left);
-            }
+        if let Some(left) = wait.checked_sub(elapsed)
+            && !left.is_zero()
+        {
+            return AskClock::Running(left);
         }
         self.rest();
         AskClock::Expired(wait)

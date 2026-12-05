@@ -134,11 +134,8 @@ impl Stage<'_> {
         decision: Option<PermissionDecision>,
         output: impl FnOnce() -> String,
     ) -> Option<Resolution> {
-        let answer = match decision {
-            // 被从脚下取消——通道已经弃用。
-            None => return None,
-            Some(answer) => answer,
-        };
+        // 被从脚下取消——通道已经弃用。
+        let answer = decision?;
         Some(match answer {
             PermissionDecision::Approve | PermissionDecision::ApproveAlways => {
                 if answer == PermissionDecision::ApproveAlways {

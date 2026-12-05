@@ -15,7 +15,6 @@ pub fn context_messages(history: &[HistoryItem]) -> Vec<ContextMessage> {
     context_messages_with(None, history)
 }
 
-
 pub fn derives_conversation(history: &[HistoryItem]) -> bool {
     history.iter().any(|item| match item {
         // A `Role::Shell` header derives either itself (dangling) or through
@@ -38,7 +37,6 @@ pub fn derives_conversation(history: &[HistoryItem]) -> bool {
     })
 }
 
-
 pub fn context_messages_full(
     user_instructions: Option<&str>,
     memory: Option<&str>,
@@ -53,14 +51,12 @@ pub fn context_messages_full(
     context_messages_led_by((!reminder.is_empty()).then_some(reminder), history)
 }
 
-
 pub fn context_messages_behind(
     leading: Option<&str>,
     history: &[HistoryItem],
 ) -> Vec<ContextMessage> {
     context_messages_led_by(leading.map(str::to_string), history)
 }
-
 
 pub(crate) fn context_messages_led_by(
     leading: Option<String>,
@@ -69,14 +65,12 @@ pub(crate) fn context_messages_led_by(
     derive(leading, history, false).messages
 }
 
-
 pub fn context_messages_with_origins(
     history: &[HistoryItem],
 ) -> (Vec<ContextMessage>, Vec<TextSegment>) {
     let derived = derive(None, history, true);
     (derived.messages, derived.origins.unwrap_or_default())
 }
-
 
 pub(crate) fn derive(leading: Option<String>, history: &[HistoryItem], origins: bool) -> Derived {
     let mut out = Derived {
@@ -90,14 +84,12 @@ pub(crate) fn derive(leading: Option<String>, history: &[HistoryItem], origins: 
     out
 }
 
-
 pub fn context_messages_with(
     user_instructions: Option<&str>,
     history: &[HistoryItem],
 ) -> Vec<ContextMessage> {
     context_messages_full(user_instructions, None, None, history)
 }
-
 
 pub(crate) fn derive_history_into(out: &mut Derived, history: &[HistoryItem]) {
     // A `/compact` marker (docs/architecture/compact.md): the *last* one wins, and
@@ -129,7 +121,6 @@ pub(crate) fn derive_history_into(out: &mut Derived, history: &[HistoryItem]) {
     }
 }
 
-
 pub(crate) fn derive_into(out: &mut Derived, history: &[HistoryItem]) {
     let mut ids = CallIds::default();
     let mut position = 0;
@@ -149,13 +140,13 @@ mod tests {
     use super::*;
     use crate::SUMMARY_PREFIX;
     use crate::test_support::*;
-    use zeroth_model::context::{ContextMessage, ContextRole, ContextToolCall};
-    use zeroth_model::tools::ToolStatus;
     use std::path::PathBuf;
+    use zeroth_model::context::{ContextMessage, ContextRole, ContextToolCall};
     use zeroth_model::status::TurnSummary;
+    use zeroth_model::tools::ToolStatus;
     use zeroth_model::types::{HistoryItem, Message, Role};
 
-#[test]
+    #[test]
     fn a_compaction_marker_derives_the_bridge_in_place_of_the_prior_items() {
         // Everything before the marker collapses to the budgeted user texts +
         // the SUMMARY_PREFIX bridge (one merged user entry — our wire shape);
@@ -177,7 +168,7 @@ mod tests {
         assert!(ctx[0].tool_calls.is_empty() && ctx[0].images.is_empty());
     }
 
-#[test]
+    #[test]
     fn a_full_turn_derives_a_valid_native_tool_sequence() {
         // user, assistant segment, tool record, closing segment: the tool splits
         // the assistant into a call-carrying message + its result, then the
@@ -204,7 +195,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn a_marker_first_in_history_derives_just_the_bridge() {
         let history = vec![compaction("from nothing")];
         let ctx = context_messages(&history);
@@ -212,7 +203,7 @@ mod tests {
         assert_eq!(ctx[0].text, format!("{SUMMARY_PREFIX}\nfrom nothing"));
     }
 
-#[test]
+    #[test]
     fn a_message_steered_mid_turn_replays_between_the_rounds_it_landed_between() {
         // Steering makes a history shape nothing else does (`docs/input/queue.md`):
         // a user entry between one round's tool result and the next round's
@@ -259,7 +250,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn a_session_with_neither_fragment_sends_no_reminder_at_all() {
         // No AGENTS.md, no skills, no agent types: nothing to remind the model
         // of, so the context is exactly the derived conversation — no empty
@@ -273,7 +264,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn a_session_with_no_listings_sends_the_instructions_alone() {
         // The listings are optional sections: without them the reminder is
         // the instructions section by itself, and a blank listing is no
@@ -290,7 +281,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn an_already_rendered_reminder_leads_verbatim() {
         // A subagent's briefing is wrapped where its launch is built
         // (`skills::listing_message`), so the agent view's window takes it
@@ -311,7 +302,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn an_empty_summary_bridges_as_no_summary_available() {
         // Codex's fallback when the model streamed nothing.
         let history = vec![message(Role::User, "hi"), compaction("")];
@@ -325,7 +316,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn derives_conversation_agrees_with_the_full_derivation_for_every_item_kind() {
         // The cheap predicate must answer exactly what
         // `context_messages(history).is_empty()` would — the gates that only
@@ -526,12 +517,12 @@ mod tests {
         }
     }
 
-#[test]
+    #[test]
     fn empty_history_derives_an_empty_context() {
         assert!(context_messages(&[]).is_empty());
     }
 
-#[test]
+    #[test]
     fn memory_sits_between_the_instructions_and_the_listings() {
         // The fixed order: AGENTS.md instructions, then agent memory, then the
         // listings. Memory is what the agent learned, so it reads after the
@@ -548,7 +539,7 @@ mod tests {
         assert!(memory < listings, "memory before the listings: {text}");
     }
 
-#[test]
+    #[test]
     fn none_or_blank_instructions_leave_the_derivation_untouched() {
         let history = vec![message(Role::User, "hello")];
         assert_eq!(
@@ -561,7 +552,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn only_the_last_marker_counts_and_prior_marker_summaries_are_excluded() {
         // A second /compact: the first marker (and its summary) sits before the
         // last one and is structurally excluded — only real user texts collect.
@@ -583,7 +574,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn post_marker_items_derive_normally_after_the_bridge() {
         let history = vec![
             message(Role::User, "old question"),
@@ -616,7 +607,7 @@ mod tests {
         assert_eq!(ctx[2], ContextMessage::tool_result("call_0", "files"));
     }
 
-#[test]
+    #[test]
     fn pre_marker_user_images_do_not_ride_the_compacted_context() {
         // Codex re-emits retained user messages as plain text — attachments
         // drop from the model's view (the paths stay owned by history).
@@ -635,7 +626,7 @@ mod tests {
         assert!(ctx[0].text.starts_with("[Image #1] look"));
     }
 
-#[test]
+    #[test]
     fn the_listings_follow_the_instructions_inside_the_one_reminder() {
         // One block, sections in a fixed order — the project instructions,
         // then the skills and agent-type listings: every section is
@@ -665,7 +656,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn the_listings_survive_compaction_at_the_front() {
         // Like the project doc: the reminder leads the post-`/compact` shape
         // too, so a compacted session still knows its skills and agent types.
@@ -684,7 +675,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn user_instructions_alone_are_a_context_of_one() {
         let ctx = context_messages_with(Some("guide"), &[]);
         assert_eq!(
@@ -696,7 +687,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn user_instructions_lead_the_derived_context() {
         // The rendered AGENTS.md section rides the context's first user entry
         // inside the one `<system-reminder>` (`zeroth_state::reminder`); a first user
@@ -719,7 +710,7 @@ mod tests {
         assert_eq!(ctx[1].text, "hi");
     }
 
-#[test]
+    #[test]
     fn user_instructions_survive_compaction_at_the_front() {
         // Codex keeps its initial context (the instructions among it) through
         // a compaction; ours re-derives, so the fragment leads the compacted
@@ -767,10 +758,33 @@ mod invariants {
         let mut history = vec![
             message(Role::User, "fix the parser [Image #1]"),
             message(Role::Assistant, "reading it"),
-            tool("Read", r#"{"path":"a.rs"}"#, "fn a() {}", ToolStatus::Ok, false),
-            tool("Bash", r#"{"command":"cargo test"}"#, "Exit code: 1", ToolStatus::Failed, false),
-            rejected_tool("Write", r#"{"path":"b.rs"}"#, "denied", "The user denied this write."),
-            tool("Bash", r#"{"command":"sleep 9"}"#, "moved", ToolStatus::Backgrounded, false),
+            tool(
+                "Read",
+                r#"{"path":"a.rs"}"#,
+                "fn a() {}",
+                ToolStatus::Ok,
+                false,
+            ),
+            tool(
+                "Bash",
+                r#"{"command":"cargo test"}"#,
+                "Exit code: 1",
+                ToolStatus::Failed,
+                false,
+            ),
+            rejected_tool(
+                "Write",
+                r#"{"path":"b.rs"}"#,
+                "denied",
+                "The user denied this write.",
+            ),
+            tool(
+                "Bash",
+                r#"{"command":"sleep 9"}"#,
+                "moved",
+                ToolStatus::Backgrounded,
+                false,
+            ),
             tool("bash", "pwd", "/tmp", ToolStatus::Ok, true),
             HistoryItem::HookNote(zeroth_model::types::HookNote {
                 text: "a hook said so".to_string(),
@@ -823,7 +837,9 @@ mod invariants {
         let ctx = context_messages(&long_session());
         for message in &ctx {
             assert!(
-                !message.text.is_empty() || !message.tool_calls.is_empty() || !message.images.is_empty(),
+                !message.text.is_empty()
+                    || !message.tool_calls.is_empty()
+                    || !message.images.is_empty(),
                 "an entry that carries nothing would be a 400: {message:#?}"
             );
             assert!(
@@ -863,7 +879,10 @@ mod invariants {
         // 快速判定与完整派生必须给出同一个答案，否则仪表盘的零态与
         // 自动压缩的「有没有可压缩的东西」会互相矛盾。
         let history = long_session();
-        assert_eq!(derives_conversation(&history), !context_messages(&history).is_empty());
+        assert_eq!(
+            derives_conversation(&history),
+            !context_messages(&history).is_empty()
+        );
         for cut in 0..history.len() {
             let prefix = &history[..cut];
             assert_eq!(
@@ -880,11 +899,18 @@ mod invariants {
         // 它被包在 `<system-reminder>` 里，好让模型分清「项目材料」与用户
         // 此刻说的话，并与紧随其后的用户消息合并成同一条。
         let ctx = context_messages_with(Some("be terse"), &[message(Role::User, "hi")]);
-        assert_eq!(ctx.len(), 1, "the instruction merges into the user message: {ctx:#?}");
+        assert_eq!(
+            ctx.len(),
+            1,
+            "the instruction merges into the user message: {ctx:#?}"
+        );
         assert_eq!(ctx[0].role, ContextRole::User);
         assert!(ctx[0].text.starts_with("<system-reminder>"), "{ctx:#?}");
         assert!(ctx[0].text.contains("be terse"), "{ctx:#?}");
-        assert!(ctx[0].text.ends_with("</system-reminder>\n\nhi"), "{ctx:#?}");
+        assert!(
+            ctx[0].text.ends_with("</system-reminder>\n\nhi"),
+            "{ctx:#?}"
+        );
     }
 
     #[test]

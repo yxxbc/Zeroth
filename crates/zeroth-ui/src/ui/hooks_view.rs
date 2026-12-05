@@ -576,10 +576,7 @@ pub fn hooks_view_lines(app: &App, width: u16) -> Vec<Line<'static>> {
 pub fn hooks_menu_height(app: &App, width: u16, term_height: u16) -> Option<u16> {
     app.menus.hooks_menu.as_ref()?;
     let body = hooks_view_lines(app, width).len();
-    let body = match u16::try_from(body) {
-        Ok(rows) => rows,
-        Err(_) => u16::MAX,
-    };
+    let body = u16::try_from(body).unwrap_or(u16::MAX);
     Some(super::layout::view_height(app, width, body, term_height))
 }
 

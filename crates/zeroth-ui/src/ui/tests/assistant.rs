@@ -1328,8 +1328,16 @@ mod blank_rows {
     fn an_empty_reply_keeps_its_bullet_and_trailing_blanks_are_trimmed() {
         // 模型什么都没说时，气泡里仍要有一个归宿行：只有项目符号，没有正文。
         let bullet = empty_assistant_row(AI_BULLET, ai_color());
-        let text: String = bullet.spans.iter().map(|span| span.content.as_ref()).collect();
-        assert_eq!(text.trim_end(), AI_BULLET.trim_end(), "the bullet is the row");
+        let text: String = bullet
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(
+            text.trim_end(),
+            AI_BULLET.trim_end(),
+            "the bullet is the row"
+        );
         assert!(
             !row_is_blank(&bullet),
             "the bullet row is the message's home and must never be trimmed"
@@ -1351,7 +1359,10 @@ mod blank_rows {
         // （`interior_blank_lines_are_kept` 钉的是同一个约定）。
         let rows = reply_rows("first\n\nsecond\n\n\n", 80);
         let last = rows.last().expect("rows");
-        assert!(!last.trim().is_empty(), "no trailing blank row survives: {rows:?}");
+        assert!(
+            !last.trim().is_empty(),
+            "no trailing blank row survives: {rows:?}"
+        );
         assert!(
             rows.iter().any(|row| row.trim().is_empty()),
             "the interior blank between paragraphs stays: {rows:?}"

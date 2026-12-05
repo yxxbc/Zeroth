@@ -451,7 +451,7 @@ pub fn rank_skills(query: &str, skills: &[SkillMetadata]) -> Vec<SkillMatch> {
             })
         })
         .collect();
-    ranked.sort_by(|left, right| right.score.cmp(&left.score));
+    ranked.sort_by_key(|matched| std::cmp::Reverse(matched.score));
     ranked
 }
 

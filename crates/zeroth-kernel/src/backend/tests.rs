@@ -790,7 +790,10 @@ fn render_environment_fills_every_placeholder() {
     // 每个 `{token}` 占位符都被替换——无一残留。
     assert!(!block.contains('{'), "no leftover placeholder: {block}");
     // 行数与模板一致：没有多出来的空行，也没有丢掉的字段。
-    assert_eq!(block.lines().count(), ENVIRONMENT_TEMPLATE.trim().lines().count());
+    assert_eq!(
+        block.lines().count(),
+        ENVIRONMENT_TEMPLATE.trim().lines().count()
+    );
 }
 
 #[test]

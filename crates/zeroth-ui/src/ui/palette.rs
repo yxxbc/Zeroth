@@ -429,7 +429,9 @@ thread_local! {
 /// 否则用活动调色板自带的。
 #[must_use]
 pub(super) fn code_theme() -> CodeTheme {
-    CODE_OVERRIDE.with(Cell::get).unwrap_or_else(|| palette().code)
+    CODE_OVERRIDE
+        .with(Cell::get)
+        .unwrap_or_else(|| palette().code)
 }
 
 /// 设置（或清除）代码主题覆盖。边界层在启动时以及 *Markdown Catppuccin*

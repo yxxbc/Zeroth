@@ -566,7 +566,7 @@ mod tests {
             None,
             "a remote server is waited for"
         );
-        assert_eq!(hint("http://127.0.0.1:1234/v1").is_some(), true);
+        assert!(hint("http://127.0.0.1:1234/v1").is_some());
         assert_eq!(
             refused_advice("LM Studio", "http://127.0.0.1:1234/v1", "timed out"),
             None

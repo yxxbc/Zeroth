@@ -116,14 +116,14 @@ pub(crate) fn derive_item(out: &mut Derived, history: &[HistoryItem], position: 
 mod tests {
     use super::*;
     use crate::derive::context_messages;
+    use crate::derive::derives_conversation;
     use crate::test_support::*;
     use zeroth_model::context::ContextMessage;
     use zeroth_model::status::TurnSummary;
     use zeroth_model::tools::ToolStatus;
-    use crate::derive::derives_conversation;
     use zeroth_model::types::{HistoryItem, Message, Role};
 
-#[test]
+    #[test]
     fn a_background_notice_becomes_a_bracketed_note_with_the_output_tail() {
         // The completion notice reaches the model as a user-role note carrying
         // the outcome and the final output tail — that's how the model can
@@ -152,7 +152,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn a_backgrounded_tool_replays_its_model_facing_launch_text() {
         // A backgrounded bash call is still a native tool-call pair — the
         // stored output IS the model-facing launch text (the interim-output
@@ -174,7 +174,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn a_dangling_shell_header_still_reaches_the_context() {
         // Quitting mid-`!` command records the Role::Shell header with no
         // tool cell behind it (the tool only lands when the command
@@ -188,7 +188,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn a_hook_cell_that_gave_the_model_nothing_changes_nothing_it_reads() {
         // docs/tools/hooks.md *The hook-run cell*: a hook that broke, or said
         // something to the user alone, leaves a cell with no text — and the
@@ -219,7 +219,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn a_hook_note_replays_verbatim_as_a_user_message() {
         // The model read it as a user message mid-turn (docs/tools/hooks.md), so
         // every later turn replays exactly that — no prefix, no wrapper: the
@@ -249,7 +249,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn a_resolved_shell_headers_command_is_not_doubled() {
         // The header before a resolved shell tool stays skipped — only the
         // dangling case emits.
@@ -264,7 +264,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn a_shell_run_becomes_a_natural_transcript_and_its_header_is_skipped() {
         // begin_shell records the Role::Shell header message *and* the shell
         // tool; only the tool reaches the context (it carries the command), as a
@@ -281,14 +281,14 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn a_shell_run_with_no_output_is_just_the_command_line() {
         let history = vec![tool("true", "", "", ToolStatus::Ok, true)];
         let ctx = context_messages(&history);
         assert_eq!(ctx, vec![ContextMessage::new(ContextRole::User, "$ true")]);
     }
 
-#[test]
+    #[test]
     fn notices_become_bracketed_user_role_notes() {
         // User-role, not system-role: some OpenAI-compatible providers reject
         // a non-leading `system` message, and adjacent notes merge into one
@@ -307,7 +307,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn thinking_phases_are_skipped() {
         // Chat Completions has nowhere to put a previous round's raw
         // chain-of-thought, and re-sending it would burn context for nothing —
@@ -332,7 +332,7 @@ mod tests {
         assert_eq!(messages[0].text, "the answer");
     }
 
-#[test]
+    #[test]
     fn turn_summaries_are_skipped() {
         let history = vec![HistoryItem::Summary(TurnSummary {
             verb: "Done",
@@ -347,7 +347,7 @@ mod tests {
         assert!(context_messages(&history).is_empty());
     }
 
-#[test]
+    #[test]
     fn wire_names_match_the_openai_roles() {
         assert_eq!(ContextRole::System.wire_name(), "system");
         assert_eq!(ContextRole::User.wire_name(), "user");

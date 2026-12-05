@@ -84,7 +84,9 @@ fi
 
 # 有 rustup 就确保目标标准库已安装
 if command -v rustup >/dev/null 2>&1; then
-	if ! rustup target list --installed 2>/dev/null | grep -qx "$triple"; then
+	# `grep -q` 接在管道后面时，pipefail 会让它的退出码受上游竞争影响；
+	# 把输出喂进 grep 而不是管进它，判断的才是 grep 自己的结论。
+	if ! grep -qx "$triple" < <(rustup target list --installed 2>/dev/null); then
 		info "rustup target add $triple"
 		rustup target add "$triple"
 	fi

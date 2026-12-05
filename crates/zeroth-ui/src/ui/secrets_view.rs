@@ -434,16 +434,15 @@ fn form_blocks(form: &SecretForm, width: u16) -> Vec<Block> {
 fn framed(blocks: Vec<Block>, width: u16) -> SecretsBuild {
     let mut lines = vec![model_rule(width)];
     let mut cursor = None;
-    let mut placed = 0usize;
     for (block, seat) in blocks.into_iter().filter(|item| !item.0.is_empty()) {
-        if placed > 0 {
+        // 第一块紧贴顶横线，其后每块之间恰一个空行。
+        if lines.len() > 1 {
             lines.push(Line::default());
         }
         if let Some((col, row)) = seat {
             cursor = Some((col, lines.len() + row));
         }
         lines.extend(block);
-        placed += 1;
     }
     lines.push(model_rule(width));
     SecretsBuild { lines, cursor }

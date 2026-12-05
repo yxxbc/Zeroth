@@ -226,9 +226,14 @@ mod carrier_marker {
     fn the_flag_bit_sits_above_any_plausible_link_id() {
         // 两个标记共用一个通道，靠这一个位切开：16 位的 id 字段里能放进 32767 个 id，链接那边
         // 现在用到几千，足够的余量——而且它压在 24 位之内，拖进任何颜色类型都不会被截掉。
+        //
+        // 这些都是编译期常量，所以钉的是**精确值**而不是「小于某数」：一个 id 上限
+        // 挪动、或标记位换了个比特，这里立刻红，而不是等到某张图在真机上被截断。
+        const PACKED: u32 = geometry::IMAGE_CARRIER_FLAG | (IMAGE_ID_MAX << 8) | 0xFF;
         assert_eq!(geometry::IMAGE_CARRIER_FLAG, 0x80_0000);
-        assert!(IMAGE_ID_MAX < 0x8000);
-        assert!(geometry::IMAGE_CARRIER_FLAG | (IMAGE_ID_MAX << 8) | 0xFF <= 0x00FF_FFFF);
+        assert_eq!(IMAGE_ID_MAX, 0x7FFF);
+        // 24 位全满，且一位不越界。
+        assert_eq!(PACKED, 0x00FF_FFFF);
     }
 }
 

@@ -85,7 +85,8 @@ pub(super) fn load(cwd: &Path) -> Result<DiffSnapshot, String> {
     for file in &mut files {
         if budget.spent() {
             file.truncated = true;
-            file.lines.push(notice(zeroth::i18n::tui::preview_omitted()));
+            file.lines
+                .push(notice(zeroth::i18n::tui::preview_omitted()));
             continue;
         }
         preview(&root, file, &filters, &mut budget);
@@ -94,7 +95,11 @@ pub(super) fn load(cwd: &Path) -> Result<DiffSnapshot, String> {
     if status.truncated || beyond_cap > 0 {
         files.push(capped_listing());
     }
-    Ok(DiffSnapshot { root, branch, files })
+    Ok(DiffSnapshot {
+        root,
+        branch,
+        files,
+    })
 }
 
 /// 一次快照的剩余额度。
@@ -351,12 +356,16 @@ fn read_untracked(root: &Path, file: &mut DiffFile, limit: usize) -> Result<usiz
 
     // 字节上限可能正好切在 UTF-8 码点中间；这不会让一个文本文件变成二进制。
     let text = match std::str::from_utf8(&bytes) {
-        Err(error) if file.truncated && error.error_len().is_none() => &bytes[..error.valid_up_to()],
+        Err(error) if file.truncated && error.error_len().is_none() => {
+            &bytes[..error.valid_up_to()]
+        }
         _ => &bytes[..],
     };
     if text.contains(&0) || std::str::from_utf8(text).is_err() {
         file.lines
-            .push(notice(zeroth::i18n::tui::binary_file_notice(metadata.len())));
+            .push(notice(zeroth::i18n::tui::binary_file_notice(
+                metadata.len(),
+            )));
     } else if bytes.is_empty() {
         file.lines.push(notice(zeroth::i18n::tui::new_empty_file()));
     } else {
@@ -493,11 +502,7 @@ fn disabled_filters(root: &Path) -> Result<Vec<std::ffi::OsString>, String> {
         };
         if matches!(suffix, b"clean" | b"smudge" | b"process" | b"required") {
             let mut setting = path_from_bytes(key).into_os_string();
-            setting.push(if suffix == b"required" {
-                "=false"
-            } else {
-                "="
-            });
+            setting.push(if suffix == b"required" { "=false" } else { "=" });
             arguments.push("-c".into());
             arguments.push(setting);
         }

@@ -406,7 +406,10 @@ fn open_master() -> std::io::Result<std::os::fd::OwnedFd> {
     use rustix::pty::OpenptFlags;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
+        // Linux 的 `openpt` 直接接受 CLOEXEC 标志；它的错误是 `rustix::io::Errno`，
+        // 而调用方要的是 `std::io::Error`——两者之间有 `From`，所以显式转一次。
         rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
+            .map_err(std::io::Error::from)
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {

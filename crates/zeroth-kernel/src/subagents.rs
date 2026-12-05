@@ -398,12 +398,10 @@ impl SubagentRegistry {
     #[must_use]
     pub fn find(&self, name: &str) -> Option<AgentDefinition> {
         let wanted = name.trim().to_ascii_lowercase();
-        let found = self
-            .lock()
+        self.lock()
             .iter()
             .find(|agent| agent.name.to_ascii_lowercase() == wanted)
-            .cloned();
-        found
+            .cloned()
     }
 
     /// 每个类型的名字，保持顺序——未知类型错误就列这些。

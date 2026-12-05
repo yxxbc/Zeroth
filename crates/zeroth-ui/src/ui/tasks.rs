@@ -134,7 +134,7 @@ fn task_rows_lines(store: &TaskStore, width: u16, prefix: &'static str) -> Vec<L
 
 /// 按上限把任务分成“保留”与“折叠”两组。未超限时原样返回；超限时按
 /// 优先级**稳定**排序（同优先级保持 id 顺序），截下前 `TASK_MAX_ROWS` 个。
-fn split_by_cap<'a>(store: &'a TaskStore) -> (Vec<&'a Task>, Vec<&'a Task>) {
+fn split_by_cap(store: &TaskStore) -> (Vec<&Task>, Vec<&Task>) {
     let tasks = store.tasks();
     if tasks.len() <= TASK_MAX_ROWS {
         return (tasks.iter().collect(), Vec::new());

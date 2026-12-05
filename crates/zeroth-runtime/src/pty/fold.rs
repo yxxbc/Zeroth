@@ -223,13 +223,13 @@ impl HeadTail {
         if self.dropped > 0 {
             let noun = if self.dropped == 1 { "line" } else { "lines" };
             let _ = match log {
-                Some(path) => write!(
+                Some(path) => writeln!(
                     out,
-                    "[… {} {noun} omitted — the full output is in {}]\n",
+                    "[… {} {noun} omitted — the full output is in {}]",
                     self.dropped,
                     path.display()
                 ),
-                None => write!(out, "[… {} {noun} omitted]\n", self.dropped),
+                None => writeln!(out, "[… {} {noun} omitted]", self.dropped),
             };
         }
         for (line, _) in &self.tail {

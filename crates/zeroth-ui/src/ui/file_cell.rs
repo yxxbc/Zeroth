@@ -481,10 +481,8 @@ fn numbered_row_lines(
             (rows, dropped, false)
         }
     };
-    if cut {
-        if let Some(last) = rows.last_mut() {
-            close_cut_row(last, content_width, bg);
-        }
+    if cut && let Some(last) = rows.last_mut() {
+        close_cut_row(last, content_width, bg);
     }
     let lines = rows
         .into_iter()

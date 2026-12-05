@@ -80,8 +80,9 @@ impl UpdateChannel {
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            Some(value) => Self::from_name(value)
-                .ok_or("ZEROTH_UPDATE_CHANNEL must be latest, rc, or dev"),
+            Some(value) => {
+                Self::from_name(value).ok_or("ZEROTH_UPDATE_CHANNEL must be latest, rc, or dev")
+            }
             None => Ok(parse_version(current)
                 .as_ref()
                 .and_then(release_channel)
@@ -1557,10 +1558,7 @@ mod tests {
     #[test]
     fn channel_parsing_and_github_git_suffix_normalize_cleanly() {
         assert_eq!(UpdateChannel::from_name(" Dev "), Some(UpdateChannel::Dev));
-        assert_eq!(
-            UpdateChannel::from_name("PREVIEW"),
-            Some(UpdateChannel::Rc)
-        );
+        assert_eq!(UpdateChannel::from_name("PREVIEW"), Some(UpdateChannel::Rc));
         assert_eq!(
             UpdateChannel::resolve("0.27.0-DEV.20261203.1", None),
             Ok(UpdateChannel::Dev)

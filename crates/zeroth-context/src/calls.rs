@@ -47,13 +47,11 @@ pub(crate) fn reconstruct_arguments(tool: &ToolCall) -> String {
     serde_json::json!({ key: tool.args }).to_string()
 }
 
-
 #[derive(Default)]
 pub(crate) struct CallIds {
     used: std::collections::HashSet<String>,
     next: usize,
 }
-
 
 impl CallIds {
     fn claim(&mut self, recorded: Option<&str>) -> String {
@@ -71,13 +69,11 @@ impl CallIds {
     }
 }
 
-
 pub(crate) struct Round<'a> {
     calls: Vec<&'a HistoryItem>,
     deferred: Vec<&'a HistoryItem>,
     pub(crate) end: usize,
 }
-
 
 pub(crate) struct RoundEntry {
     position: Option<usize>,
@@ -85,7 +81,6 @@ pub(crate) struct RoundEntry {
     result: ContextMessage,
     attachment: Option<(String, PathBuf)>,
 }
-
 
 pub(crate) fn batch_of(item: &HistoryItem) -> Option<u64> {
     match item {
@@ -96,7 +91,6 @@ pub(crate) fn batch_of(item: &HistoryItem) -> Option<u64> {
     }
 }
 
-
 pub(crate) fn is_call_bearing(item: &HistoryItem) -> bool {
     matches!(
         item,
@@ -104,14 +98,12 @@ pub(crate) fn is_call_bearing(item: &HistoryItem) -> bool {
     ) || matches!(item, HistoryItem::TaskCall(_) | HistoryItem::AgentGroup(_))
 }
 
-
 pub(crate) fn is_deferrable_notice(item: &HistoryItem) -> bool {
     matches!(
         item,
         HistoryItem::Background(_) | HistoryItem::AgentNotice(_)
     )
 }
-
 
 pub(crate) fn round_at(history: &[HistoryItem], position: usize) -> Option<Round<'_>> {
     let first = history.get(position)?;
@@ -141,7 +133,6 @@ pub(crate) fn round_at(history: &[HistoryItem], position: usize) -> Option<Round
         }
     }
 }
-
 
 pub(crate) fn derive_round(out: &mut Derived, round: &Round<'_>, ids: &mut CallIds) {
     let mut entries = Vec::new();
@@ -186,7 +177,6 @@ pub(crate) fn derive_round(out: &mut Derived, round: &Round<'_>, ids: &mut CallI
         }
     }
 }
-
 
 pub(crate) fn record_calls(item: &HistoryItem, ids: &mut CallIds, entries: &mut Vec<RoundEntry>) {
     match item {
@@ -263,7 +253,6 @@ pub(crate) fn record_calls(item: &HistoryItem, ids: &mut CallIds, entries: &mut 
     }
 }
 
-
 pub(crate) fn agent_arguments(
     entry: &zeroth_model::types::AgentGroupEntry,
     group: &zeroth_model::types::AgentGroup,
@@ -290,12 +279,12 @@ pub(crate) fn agent_arguments(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zeroth_model::tools::ToolStatus;
     use crate::derive::context_messages;
     use crate::test_support::*;
+    use zeroth_model::tools::ToolStatus;
     use zeroth_model::types::{HistoryItem, Message, Role};
 
-#[test]
+    #[test]
     fn a_backend_tool_becomes_a_native_call_plus_tool_result() {
         // No preceding assistant text: a fresh empty-content assistant message
         // carries the tool call, and a `tool`-role result follows, paired by id.
@@ -323,7 +312,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn a_bash_echo_of_the_marker_is_not_an_attachment() {
         // Only a `read` cell can carry an image — a bash command whose output
         // merely starts with the marker text must not inject a phantom note.
@@ -338,7 +327,7 @@ mod tests {
         assert_eq!(ctx.len(), 2, "no note for a bash cell: {ctx:?}");
     }
 
-#[test]
+    #[test]
     fn a_bash_tool_reconstructs_a_command_argument() {
         let history = vec![tool(
             "Bash",
@@ -360,7 +349,7 @@ mod tests {
         assert_eq!(ctx[1], ContextMessage::tool_result("call_0", "no matches"));
     }
 
-#[test]
+    #[test]
     fn a_batch_replays_as_one_assistant_message_carrying_its_recorded_ids() {
         // A parallel batch is one assistant message on the wire, its calls
         // under the provider's own ids; the records carry both, so the
@@ -395,7 +384,7 @@ mod tests {
         assert_eq!(ctx[4].text, "Both fine.");
     }
 
-#[test]
+    #[test]
     fn a_call_without_recorded_arguments_falls_back_to_the_old_reconstruction() {
         // Rollouts written before the field, the `!` shell, the offline
         // dummy: the per-tool table still answers, so an old session replays
@@ -411,7 +400,7 @@ mod tests {
         assert_eq!(ctx[0].tool_calls[0].arguments, r#"{"path":"hello.py"}"#);
     }
 
-#[test]
+    #[test]
     fn a_companion_call_replays_under_its_own_wire_name_with_its_arguments() {
         // `BashSend` lowercases to `bashsend`, the name the model called — the
         // task tools' convention, so the replay needs no table for it
@@ -428,7 +417,7 @@ mod tests {
         assert_eq!(ctx[0].tool_calls[0].arguments, arguments);
     }
 
-#[test]
+    #[test]
     fn a_failed_tool_conveys_the_failure_in_the_result_content() {
         // The native shape carries no ok/failed tag — the error rides in the
         // tool result content (as the executor framed it), where the model reads
@@ -445,7 +434,7 @@ mod tests {
         assert_eq!(ctx[1].text, "Exit code: 1\nno matches");
     }
 
-#[test]
+    #[test]
     fn a_legacy_session_call_replays_as_the_tool_that_does_it_now() {
         // `bash_session` is executed but no longer offered: a resumed
         // conversation's request must name only tools it offers, or a
@@ -481,7 +470,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn a_notice_committed_inside_a_batch_replays_after_it() {
         // A completion cell can commit between two cells of one batch (a
         // tool resolution is a safe boundary, docs/tools/background.md), but the
@@ -511,7 +500,7 @@ mod tests {
         assert!(ctx[4].text.contains("19°C"), "{ctx:?}");
     }
 
-#[test]
+    #[test]
     fn a_recorded_id_already_used_is_replaced_by_a_synthetic_one() {
         // Two records claiming one id cannot both keep it — a provider pairs
         // results by id — so the second falls back to a synthesized id that
@@ -530,7 +519,7 @@ mod tests {
         assert_eq!(ctx[4].tool_call_id.as_deref(), Some(second.as_str()));
     }
 
-#[test]
+    #[test]
     fn a_rejected_tool_replays_the_model_facing_result_not_the_cell_text() {
         // A permission rejection resolves with TWO texts (`docs/state/permissions.md`):
         // the short red cell output the user reads, and the longer stop-and-wait
@@ -553,7 +542,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn a_round_replays_its_calls_in_the_models_order_not_the_records() {
         // The wire had [bash, agent, read] in one assistant message. The
         // records land agent-first (a group resolves before the round's
@@ -611,7 +600,7 @@ mod tests {
         assert_eq!(ctx[4], ContextMessage::tool_result("call_read", "source"));
     }
 
-#[test]
+    #[test]
     fn a_skill_call_replays_with_the_skill_it_loaded() {
         // Caught live: the replay carried `skill({})`, so a later round saw
         // the model call the tool with no arguments — and a validating
@@ -638,7 +627,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn a_task_call_in_the_batch_rides_the_same_assistant_message() {
         let arguments = r#"{"taskId":"1","status":"completed"}"#;
         let history = vec![
@@ -673,7 +662,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn a_task_call_replays_as_the_native_pair_the_model_keeps() {
         // A task tool call is invisible inline (docs/tools/task-tools.md) but the
         // model made the call and read the result — the derived context
@@ -714,7 +703,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn a_text_read_replays_without_an_attachment() {
         let history = vec![tool(
             "Read",
@@ -727,7 +716,7 @@ mod tests {
         assert_eq!(ctx.len(), 2, "no injected note for a text read: {ctx:?}");
     }
 
-#[test]
+    #[test]
     fn a_tool_folds_onto_the_preceding_assistant_text() {
         // The assistant text that streamed before the call and the call itself
         // become one assistant message (content + tool_calls) — the canonical
@@ -749,7 +738,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn a_tool_with_no_output_still_pairs_an_empty_result() {
         let history = vec![tool("Read", "a.txt", "", ToolStatus::Ok, false)];
         let ctx = context_messages(&history);
@@ -757,7 +746,7 @@ mod tests {
         assert_eq!(ctx[1], ContextMessage::tool_result("call_0", ""));
     }
 
-#[test]
+    #[test]
     fn a_write_replays_with_the_content_it_actually_sent() {
         // The bug: the stored summary is only the *path*, so the replay was
         // `write({"path": …})` — the model watching itself write a file with
@@ -780,7 +769,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn an_agent_group_in_the_batch_replays_its_verbatim_arguments_and_id() {
         // The launch's own arguments replay as the model sent them (a
         // rebuilt object never matches the wire byte for byte), under the
@@ -827,7 +816,7 @@ mod tests {
         assert_eq!(ctx[3], ContextMessage::tool_result("call_bash", "files"));
     }
 
-#[test]
+    #[test]
     fn an_agent_group_replays_native_agent_calls_and_results() {
         use zeroth_model::types::AgentStatus;
         let entry = |id: &str, desc: &str, output: &str| zeroth_model::types::AgentGroupEntry {
@@ -881,7 +870,7 @@ mod tests {
         assert_eq!(messages[3].text, "28°C");
     }
 
-#[test]
+    #[test]
     fn an_agent_notice_replays_as_a_bracketed_user_note() {
         use zeroth_model::types::AgentStatus;
         let history = vec![HistoryItem::AgentNotice(zeroth_model::types::AgentNotice {
@@ -905,7 +894,7 @@ mod tests {
         assert!(messages[0].text.contains("19°C and sunny"));
     }
 
-#[test]
+    #[test]
     fn an_edit_replays_with_both_strings_and_the_replace_all_flag() {
         let arguments = r#"{"path":"/tmp/n.txt","old_string":"Rivero","new_string":"Rivera","replace_all":true}"#;
         let history = vec![tool_with_arguments("Edit", "/tmp/n.txt", arguments, "ok")];
@@ -913,7 +902,7 @@ mod tests {
         assert_eq!(ctx[0].tool_calls[0].arguments, arguments);
     }
 
-#[test]
+    #[test]
     fn an_image_read_replays_its_attachment_as_a_user_note() {
         // The live turn attached the pixels as a follow-up user message
         // (llm::agent); the replay must reconstruct the same wire shape from
@@ -943,7 +932,7 @@ mod tests {
         assert!(note.tool_calls.is_empty() && note.tool_call_id.is_none());
     }
 
-#[test]
+    #[test]
     fn an_ordinary_tool_replays_its_own_output() {
         // The split only exists for a rejection: every other call's display
         // text *is* what the model read, so `context_output` stays None.
@@ -952,7 +941,7 @@ mod tests {
         assert_eq!(ctx[1], ContextMessage::tool_result("call_0", "L1"));
     }
 
-#[test]
+    #[test]
     fn consecutive_tools_each_get_their_own_call_and_result_with_distinct_ids() {
         // The dummy's Read-then-Bash shape: each tool gets its own assistant
         // message + result, ids synthesized in order.
@@ -995,7 +984,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn records_from_different_batches_stay_separate_rounds() {
         let history = vec![
             message(Role::User, "go"),
@@ -1012,7 +1001,7 @@ mod tests {
         assert_eq!(ctx[4], ContextMessage::tool_result("call_second", "/x"));
     }
 
-#[test]
+    #[test]
     fn records_without_a_position_keep_their_recorded_order() {
         // A batch no round announced (the offline dummy) and every rollout
         // written before the field: the records say nothing about the
@@ -1031,7 +1020,7 @@ mod tests {
         assert_eq!(ids, ["call_first", "call_second"]);
     }
 
-#[test]
+    #[test]
     fn the_users_next_message_merges_into_the_attachment_note() {
         // Alternation safety: the injected note and the user's next typed
         // message collapse into one user entry (like every other adjacent
@@ -1054,7 +1043,7 @@ mod tests {
         assert_eq!(merged.images, vec![PathBuf::from("shot.png")]);
     }
 
-#[test]
+    #[test]
     fn unparseable_recorded_arguments_fall_back_rather_than_break_the_request() {
         // A validating provider rejects a tool call whose arguments are not a
         // JSON object, so a damaged record degrades to the reconstruction.

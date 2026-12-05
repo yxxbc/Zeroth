@@ -41,12 +41,7 @@ impl OutputFormat {
     /// `--output-format` 的值指的是哪种格式；其它任何值都是 `None`。
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        for format in Self::ALL {
-            if format.label() == value {
-                return Some(format);
-            }
-        }
-        None
+        Self::ALL.into_iter().find(|format| format.label() == value)
     }
 }
 
@@ -1153,12 +1148,12 @@ fn left_behind(end: &RunEnd<'_>) -> Vec<Emit> {
     let mut out = Vec::new();
     out.extend(denials_warning(end.denials));
     out.extend(stopped_warning(
-        &end.stopped_shells,
+        end.stopped_shells,
         "background command",
         None,
     ));
     out.extend(stopped_warning(
-        &end.stopped_agents,
+        end.stopped_agents,
         "background agent",
         Some(AGENT_WAIT_ENV),
     ));

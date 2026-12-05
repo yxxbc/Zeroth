@@ -1368,10 +1368,10 @@ mod tests {
 
     #[test]
     fn absolute_or_scrolling_controls_address_a_held_line() {
-        for control in [b'd', b'r', b'S', b'T', b'L', b'M'] {
+        for control in b"drSTLM" {
             let mut t = read(b"> ");
             t.hold_line();
-            t.feed(&[0x1b, b'[', b'1', control]);
+            t.feed(&[0x1b, b'[', b'1', *control]);
             assert!(t.line_held(), "moving alone draws no answer");
             t.feed(b"screen");
             assert!(!t.line_held(), "screen takeover after {control}");

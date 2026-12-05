@@ -1462,9 +1462,7 @@ mod tests {
             }
             let dir = path.split('/').next().unwrap_or_default();
             let text = std::str::from_utf8(contents).expect("a text skill");
-            let body = parse_skill(text, dir)
-                .expect("the built-in parses")
-                .body;
+            let body = parse_skill(text, dir).expect("the built-in parses").body;
             let rendered = render_skill_body(Path::new("/seeded"), &body);
             // The body has to survive the render **verbatim** — a rewrite
             // anywhere inside it breaks this equality.

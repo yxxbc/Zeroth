@@ -20,7 +20,6 @@ pub(crate) const fn approx_token_count(text: &str) -> usize {
     text.len().div_ceil(APPROX_BYTES_PER_TOKEN)
 }
 
-
 pub(crate) fn truncate_middle_to_tokens(text: &str, max_tokens: usize) -> String {
     let max_bytes = max_tokens.saturating_mul(APPROX_BYTES_PER_TOKEN);
     if text.len() <= max_bytes {
@@ -58,7 +57,6 @@ pub(crate) fn truncate_middle_to_tokens(text: &str, max_tokens: usize) -> String
     )
 }
 
-
 pub(crate) fn budgeted_user_texts(items: &[HistoryItem], budget: usize) -> Vec<String> {
     let mut selected = Vec::new();
     let mut remaining = budget;
@@ -85,7 +83,6 @@ pub(crate) fn budgeted_user_texts(items: &[HistoryItem], budget: usize) -> Vec<S
     selected
 }
 
-
 pub(crate) fn summary_bridge(summary: &str) -> String {
     let body = if summary.is_empty() {
         "(no summary available)"
@@ -103,12 +100,12 @@ mod tests {
     use zeroth_model::tools::ToolStatus;
     use zeroth_model::types::Role;
 
-#[test]
+    #[test]
     fn a_text_within_the_budget_is_untouched() {
         assert_eq!(truncate_middle_to_tokens("short", 20_000), "short");
     }
 
-#[test]
+    #[test]
     fn an_overflowing_user_message_is_middle_truncated_to_the_remaining_budget() {
         let big = "x".repeat(400);
         let items = vec![
@@ -122,7 +119,7 @@ mod tests {
         assert_eq!(texts[1], "abcd");
     }
 
-#[test]
+    #[test]
     fn approx_token_count_is_bytes_over_four_rounded_up() {
         // Codex's `approx_token_count` (bytes/4, ceiling) — the budget's unit.
         assert_eq!(approx_token_count(""), 0);
@@ -131,7 +128,7 @@ mod tests {
         assert_eq!(approx_token_count("abcde"), 2);
     }
 
-#[test]
+    #[test]
     fn only_typed_user_messages_enter_the_budget_walk() {
         // Shell transcripts, notices, tool records, and summaries all drop —
         // codex collects only real user messages.
@@ -147,7 +144,7 @@ mod tests {
         assert_eq!(budgeted_user_texts(&items, 20_000), vec!["keep me"]);
     }
 
-#[test]
+    #[test]
     fn the_summarization_prompt_and_prefix_say_what_they_are() {
         // 提示词在脱钩时重写过，所以钉的是它**现在**的开场与结构，不是
         // 上游那句话：压缩提示词要求交出一份交接，摘要前缀则宣告自己
@@ -170,7 +167,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn the_user_message_budget_keeps_the_newest_messages_within_the_cap() {
         // Newest→oldest walk keeping whole messages, re-reversed to
         // chronological order — codex's `build_compacted_history` selection.
@@ -183,7 +180,7 @@ mod tests {
         assert_eq!(budgeted_user_texts(&items, 2), vec!["abcd", "efgh"]);
     }
 
-#[test]
+    #[test]
     fn truncating_to_a_token_budget_keeps_head_and_tail_with_a_marker() {
         // Codex's `truncate_middle_with_token_budget`: half the byte budget from
         // the head, half from the tail, an `…N tokens truncated…` marker between.
@@ -241,9 +238,7 @@ mod boundaries {
         // 从新到旧挑，挑中的正文不得超过预算——压缩后的上下文比原来还长
         // 就是最糟的回归。唯一允许超出的部分是截断标记本身（「…N tokens
         // truncated…」），它有固定成本，所以上限是预算加它。
-        let history: Vec<HistoryItem> = (0..40)
-            .map(|n| user(&"字".repeat(n * 7 + 1)))
-            .collect();
+        let history: Vec<HistoryItem> = (0..40).map(|n| user(&"字".repeat(n * 7 + 1))).collect();
         const MARKER_TOKENS: usize = 8;
         for budget in [16usize, 33, 64, 200] {
             let picked = budgeted_user_texts(&history, budget);
