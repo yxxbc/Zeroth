@@ -107,6 +107,24 @@ git diff origin/main | zeroth -p --output-format json "审查这个改动"
 
 `--output-format` 支持 `text`、`json`、`stream-json`；`--max-turns` 限制轮数，`--verbose` 输出运行日志。完整参数见 `zeroth --help`。
 
+## 更新与版本渠道
+
+```bash
+zeroth update              # 跟随当前构建所在的渠道
+zeroth update --channel rc # 显式切到预览版
+```
+
+版本号只有三种形态，`zeroth update` 认的就是它们：
+
+| 渠道 | 版本形态 | 含义 |
+| --- | --- | --- |
+| `latest` | `0.4.2` | 正式版，默认 |
+| `rc` | `0.4.2-rc.1` | 预览版，候选发布 |
+| `dev` | `0.4.2-dev.20261205.1` | 开发版，两轮之间 |
+
+`latest` 只升正式版，不会跳进预发布；`rc` 与 `dev` 也会收正式版。环境变量
+`ZEROTH_UPDATE_CHANNEL` 可覆盖，`ZEROTH_UPDATE_CHECK=0` 关闭检查。
+
 <details>
 <summary>从源码构建</summary>
 

@@ -62,6 +62,29 @@ is_semver() { [[ "$1" =~ $SEMVER_RE ]]; }
 # 带连字符的版本（如 `0.2.0-rc.1`）是预发布：发布时打上预发布标记，且不设为
 # latest。
 is_prerelease() { [[ "$1" == *-* ]]; }
+
+# 版本属于哪个渠道——项目的版本号只有三种形态：
+#
+#   X.Y.Z                  latest（正式版）
+#   X.Y.Z-rc.N             rc（预览版，候选发布）
+#   X.Y.Z-dev.DATE.N       dev（开发版，两轮之间）
+#
+# 输出渠道名；任何别的预发布前缀都返回非零，`prepare` 据此拒绝它——一个
+# 自造的 `-foo.1` 会被安装器当成未知渠道，谁都不该发出这种 tag。
+channel_of_version() {
+	local version="$1" head
+	is_semver "$version" || return 1
+	if ! is_prerelease "$version"; then
+		printf 'latest\n'
+		return 0
+	fi
+	head="${version#*-}"
+	head="${head%%.*}"
+	case "$head" in
+	rc | dev) printf '%s\n' "$head" ;;
+	*) return 1 ;;
+	esac
+}
 tag_of() { printf 'v%s\n' "$1"; }
 # `v1.2.3` → `1.2.3`；其他形式都不是发布 tag。
 version_of_tag() {

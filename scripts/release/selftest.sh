@@ -248,6 +248,24 @@ expect_fail "version_of_tag refuses a bare version" version_of_tag 0.4.2
 expect_fail "version_of_tag refuses a non-semver tag" version_of_tag v0.4
 if is_prerelease 0.2.0-rc.1; then pass "0.2.0-rc.1 is a pre-release"; else flunk "0.2.0-rc.1 not seen as a pre-release"; fi
 if is_prerelease 0.2.0; then flunk "0.2.0 seen as a pre-release"; else pass "0.2.0 is not a pre-release"; fi
+# 版本号只有三种渠道形态；别的预发布前缀由 prepare 拒绝。
+for pair in "0.2.0:latest" "0.2.0-rc.1:rc" "0.2.0-rc.20261205.2:rc" \
+	"0.2.0-dev.20261205.1:dev" "0.2.0-dev.3:dev"; do
+	version="${pair%%:*}" want="${pair##*:}"
+	got="$(channel_of_version "$version" 2>/dev/null || echo REJECT)"
+	if [ "$got" = "$want" ]; then
+		pass "$version is $want"
+	else
+		flunk "$version should be $want, got $got"
+	fi
+done
+for bad in 0.2.0-foo.1 0.2.0-beta.1 1.2 0.2.0-; do
+	if channel_of_version "$bad" >/dev/null 2>&1; then
+		flunk "$bad should not name a channel"
+	else
+		pass "$bad is refused"
+	fi
+done
 
 # ---------------------------------------------------------------------------
 section "readers"
@@ -441,7 +459,7 @@ EOF
 			"$(LC_ALL=C grep -nE '[$]([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[-?@*#!$])[^[:print:][:space:]]' "$CHECKOUT/install.sh" || true)"
 		if command -v python3 >/dev/null 2>&1; then
 			base="http://127.0.0.1:$(serve_release "$T/dist" v0.4.2)"
-			expect_ok "install.sh installs the latest release from the stand-in server" env ZEROTH_REPO=example/zeroth ZEROTH_INSTALL_BASE_URL="$base" ZEROTH_INSTALL_DIR="$T/home/bin" sh "$CHECKOUT/install.sh"
+			expect_ok "install.sh installs the latest release from the stand-in server" env ZEROTH_LANG=en ZEROTH_REPO=example/zeroth ZEROTH_INSTALL_BASE_URL="$base" ZEROTH_INSTALL_DIR="$T/home/bin" env ZEROTH_LANG=en sh "$CHECKOUT/install.sh"
 			expect_contains "…reading the tag off the /releases/latest redirect" "$OUT" "v0.4.2 · latest"
 			expect_contains "…verifying the checksum" "$OUT" "matches the published value"
 			expect_contains "…and reporting the install" "$OUT" "Installed"
@@ -459,7 +477,7 @@ EOF
 				tool_path=$(command -v "$tool" 2>/dev/null) && ln -s "$tool_path" "$T/nocurl/$tool"
 			done
 			if [ -x "$T/nocurl/wget" ]; then
-				expect_ok "install.sh resolves and downloads with wget where there is no curl" env PATH="$T/nocurl" ZEROTH_REPO=example/zeroth ZEROTH_INSTALL_BASE_URL="$base" ZEROTH_INSTALL_DIR="$T/home/bin-wget" sh "$CHECKOUT/install.sh"
+				expect_ok "install.sh resolves and downloads with wget where there is no curl" env PATH="$T/nocurl" ZEROTH_REPO=example/zeroth ZEROTH_INSTALL_BASE_URL="$base" ZEROTH_INSTALL_DIR="$T/home/bin-wget" ZEROTH_LANG=en sh "$CHECKOUT/install.sh"
 				expect_contains "…reading the tag off the same redirect" "$OUT" "v0.4.2 · latest"
 				expect_contains "…verifying the checksum" "$OUT" "matches the published value"
 				expect_eq "…and installing a binary that runs" "zeroth 0.4.2" "$("$T/home/bin-wget/zeroth" --version 2>&1)"
@@ -472,20 +490,20 @@ EOF
 			write_sha256sums "$T/dist-published" >/dev/null
 			rm -f "$T/dist-published"/*.tar.gz.sha256
 			base="http://127.0.0.1:$(serve_release "$T/dist-published" v0.4.2)"
-			expect_ok "install.sh verifies against SHA256SUMS, with no per-asset file published" env ZEROTH_REPO=example/zeroth ZEROTH_INSTALL_BASE_URL="$base" ZEROTH_INSTALL_DIR="$T/home/bin-pub" sh "$CHECKOUT/install.sh"
+			expect_ok "install.sh verifies against SHA256SUMS, with no per-asset file published" env ZEROTH_LANG=en ZEROTH_REPO=example/zeroth ZEROTH_INSTALL_BASE_URL="$base" ZEROTH_INSTALL_DIR="$T/home/bin-pub" env ZEROTH_LANG=en sh "$CHECKOUT/install.sh"
 			expect_contains "…reporting the match" "$OUT" "matches the published value"
 			if [ -x "$T/home/bin-pub/zeroth" ]; then pass "…and installing the binary"; else flunk "no executable at $T/home/bin-pub/zeroth"; fi
 			stop_release
 			base="http://127.0.0.1:$(serve_release "$T/dist" v0.4.2)"
-			expect_ok "install.sh takes --version and --dir" env ZEROTH_REPO=example/zeroth ZEROTH_INSTALL_BASE_URL="$base" sh "$CHECKOUT/install.sh" --version 0.4.2 --dir "$T/home/bin2"
+			expect_ok "install.sh takes --version and --dir" env ZEROTH_LANG=en ZEROTH_REPO=example/zeroth ZEROTH_INSTALL_BASE_URL="$base" env ZEROTH_LANG=en sh "$CHECKOUT/install.sh" --version 0.4.2 --dir "$T/home/bin2"
 			expect_contains "…as a pinned release" "$OUT" "v0.4.2 · pinned"
-			expect_ok "…installing over itself again" env ZEROTH_REPO=example/zeroth ZEROTH_INSTALL_BASE_URL="$base" ZEROTH_INSTALL_DIR="$T/home/bin2" sh "$CHECKOUT/install.sh"
-			expect_fail "install.sh refuses a release with no asset for the machine" env ZEROTH_REPO=example/zeroth ZEROTH_INSTALL_BASE_URL="$base" ZEROTH_VERSION=v9.9.9 ZEROTH_INSTALL_DIR="$T/home/bin3" sh "$CHECKOUT/install.sh"
+			expect_ok "…installing over itself again" env ZEROTH_LANG=en ZEROTH_REPO=example/zeroth ZEROTH_INSTALL_BASE_URL="$base" ZEROTH_INSTALL_DIR="$T/home/bin2" env ZEROTH_LANG=en sh "$CHECKOUT/install.sh"
+			expect_fail "install.sh refuses a release with no asset for the machine" env ZEROTH_LANG=en ZEROTH_REPO=example/zeroth ZEROTH_INSTALL_BASE_URL="$base" ZEROTH_VERSION=v9.9.9 ZEROTH_INSTALL_DIR="$T/home/bin3" env ZEROTH_LANG=en sh "$CHECKOUT/install.sh"
 			expect_contains "…saying so" "$OUT" "no release asset"
 			if [ ! -e "$T/home/bin3/zeroth" ]; then pass "…and installing nothing"; else flunk "…but left a binary behind"; fi
 			stop_release
 			base="http://127.0.0.1:$(serve_release "$T/dist-badsum" v0.4.2)"
-			expect_fail "install.sh refuses a download whose checksum does not match" env ZEROTH_REPO=example/zeroth ZEROTH_INSTALL_BASE_URL="$base" ZEROTH_INSTALL_DIR="$T/home/bin4" sh "$CHECKOUT/install.sh"
+			expect_fail "install.sh refuses a download whose checksum does not match" env ZEROTH_LANG=en ZEROTH_REPO=example/zeroth ZEROTH_INSTALL_BASE_URL="$base" ZEROTH_INSTALL_DIR="$T/home/bin4" env ZEROTH_LANG=en sh "$CHECKOUT/install.sh"
 			expect_contains "…naming the mismatch" "$OUT" "checksum mismatch"
 			expect_contains "…and that nothing was installed" "$OUT" "Nothing was installed"
 			if [ ! -e "$T/home/bin4/zeroth" ]; then pass "…truly"; else flunk "…but left a binary behind"; fi
@@ -539,17 +557,17 @@ EOF
 			expect_contains "…saying so" "$OUT" "lists no assets"
 			stop_release
 
-			expect_ok "install.sh --help prints the usage" sh "$CHECKOUT/install.sh" --help
+			expect_ok "install.sh --help prints the usage" env ZEROTH_LANG=en sh "$CHECKOUT/install.sh" --help
 			expect_contains "…naming the one-liner" "$OUT" "curl -fsSL"
-			expect_fail "install.sh refuses an unknown option" sh "$CHECKOUT/install.sh" --bogus
+			expect_fail "install.sh refuses an unknown option" env ZEROTH_LANG=en sh "$CHECKOUT/install.sh" --bogus
 			# --preview: the mascot alone. It is not a terminal here, so the
 			# art is drawn once, still — the run must still exit 0, install
 			# nothing, and touch no network (no ZEROTH_INSTALL_BASE_URL).
-			expect_ok "install.sh --preview draws the mascot and exits" sh "$CHECKOUT/install.sh" --preview 1
+			expect_ok "install.sh --preview draws the mascot and exits" env ZEROTH_LANG=en sh "$CHECKOUT/install.sh" --preview 1
 			expect_contains "…drawing the mascot" "$OUT" "Zeroth"
 			expect_lacks "…and never prompting for a release" "$OUT" "Release"
-			expect_ok "…with a count, as --preview N and --preview=N" sh "$CHECKOUT/install.sh" --preview=1
-			expect_ok "…and the --proview spelling" sh "$CHECKOUT/install.sh" --proview 1
+			expect_ok "…with a count, as --preview N and --preview=N" env ZEROTH_LANG=en sh "$CHECKOUT/install.sh" --preview=1
+			expect_ok "…and the --proview spelling" env ZEROTH_LANG=en sh "$CHECKOUT/install.sh" --proview 1
 			expect_lacks "…with the banner an install draws, not the old one-liner caption" "$OUT" "the one-line installer"
 			# --preview promises what an install shows. On a terminal that
 			# advertises the Kitty graphics protocol that is the image
@@ -562,7 +580,7 @@ EOF
 			cp "$CHECKOUT/assets/logo.png" "$T/art/logo.png"
 			art_base="http://127.0.0.1:$(serve_release "$T/art" v0.4.2 "$T/art")/art"
 			run_on_tty env TERM=xterm-kitty ZEROTH_INSTALL_ASSET_DIR="$T/no-assets" \
-				ZEROTH_INSTALL_ART_BASE_URL="$art_base" sh "$CHECKOUT/install.sh" --preview 1
+				ZEROTH_INSTALL_ART_BASE_URL="$art_base" env ZEROTH_LANG=en sh "$CHECKOUT/install.sh" --preview 1
 			expect_contains "…--preview draws the image banner on a graphics terminal" "$OUT" "_Ga=T,f=100"
 			expect_eq "…sending one whole PNG, terminator and all" "ok" \
 				"$(kitty_image_state "$OUT" "$CHECKOUT/assets/banner-v2.png")"
@@ -582,7 +600,7 @@ EOF
 			# seconds asked for and shows them passing.
 			started=$(date +%s)
 			run_on_tty env TERM=xterm-kitty ZEROTH_INSTALL_ASSET_DIR="$T/no-assets" \
-				ZEROTH_INSTALL_ART_BASE_URL="$art_base" sh "$CHECKOUT/install.sh" --preview 2
+				ZEROTH_INSTALL_ART_BASE_URL="$art_base" env ZEROTH_LANG=en sh "$CHECKOUT/install.sh" --preview 2
 			elapsed=$(($(date +%s) - started))
 			if [ "$elapsed" -ge 2 ]; then pass "…--preview 2 lasts two seconds"; else flunk "…--preview 2 lasted ${elapsed}s"; fi
 			expect_contains "…showing the wait as a bar" "$OUT" "Preview"
@@ -591,7 +609,7 @@ EOF
 			# the text mascot rather than failing the preview, and the run
 			# still installs nothing.
 			run_on_tty env TERM=xterm-kitty ZEROTH_INSTALL_ASSET_DIR="$T/no-assets" \
-				ZEROTH_INSTALL_ART_BASE_URL="http://127.0.0.1:1/art" sh "$CHECKOUT/install.sh" --preview 1
+				ZEROTH_INSTALL_ART_BASE_URL="http://127.0.0.1:1/art" env ZEROTH_LANG=en sh "$CHECKOUT/install.sh" --preview 1
 			expect_contains "…falling back to the text mascot when the artwork is unreachable" "$OUT" "Zeroth"
 			expect_lacks "…drawing no image it never got" "$OUT" "_Ga=T"
 			expect_contains "…with the banner an install draws, caption and all" "$OUT" "Open-source coding agent"
@@ -604,7 +622,7 @@ EOF
 			checkout_version="$(RELEASE_ROOT="$CHECKOUT" manifest_version)"
 			expect_contains "…naming the version from the checkout's Cargo.toml" "$OUT" "Zeroth (v$checkout_version)"
 			run_on_tty env TERM=xterm-kitty ZEROTH_VERSION=v0.4.2 ZEROTH_INSTALL_ASSET_DIR="$T/no-assets" \
-				ZEROTH_INSTALL_ART_BASE_URL="http://127.0.0.1:1/art" sh "$CHECKOUT/install.sh" --preview 1
+				ZEROTH_INSTALL_ART_BASE_URL="http://127.0.0.1:1/art" env ZEROTH_LANG=en sh "$CHECKOUT/install.sh" --preview 1
 			expect_contains "…and the pinned version, without the v the tag carries" "$OUT" "Zeroth (v0.4.2)"
 			# Nowhere to learn one — piped in where no Cargo.toml sits beside
 			# the script — the name stands alone rather than inventing a
@@ -615,11 +633,11 @@ EOF
 			expect_contains "…and standing alone with no version to name" "$OUT" "Zeroth"
 			expect_lacks "…never inventing one" "$OUT" "Zeroth ("
 			stop_release
-			expect_fail "install.sh refuses --preview with no seconds left" sh "$CHECKOUT/install.sh" --preview 0
+			expect_fail "install.sh refuses --preview with no seconds left" env ZEROTH_LANG=en sh "$CHECKOUT/install.sh" --preview 0
 			expect_contains "…saying so" "$OUT" "at least one second"
-			expect_fail "install.sh refuses a negative preview" sh "$CHECKOUT/install.sh" --preview=abc
+			expect_fail "install.sh refuses a negative preview" env ZEROTH_LANG=en sh "$CHECKOUT/install.sh" --preview=abc
 			expect_contains "…naming what it wants" "$OUT" "whole number of seconds"
-			expect_contains "…and the usage names --preview" "$(sh "$CHECKOUT/install.sh" --help)" "--preview"
+			expect_contains "…and the usage names --preview" "$(env ZEROTH_LANG=en sh "$CHECKOUT/install.sh" --help)" "--preview"
 			expect_ok "release_server.py parses" python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])' "$STEPS/release_server.py"
 		else
 			warn "no python3 — skipping the install.sh cases"

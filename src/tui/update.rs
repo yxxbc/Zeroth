@@ -34,12 +34,12 @@ use super::{Session, config, host};
 fn notice_channel() -> Option<UpdateChannel> {
     let channel = config::update_channel().ok()?;
     // Package-managed installs must stay on their package manager's channel.
-    if channel != UpdateChannel::Stable
+    if channel != UpdateChannel::Latest
         && std::env::current_exe()
             .ok()
             .is_some_and(|exe| update::package_manager(&exe).is_some())
     {
-        return Some(UpdateChannel::Stable);
+        return Some(UpdateChannel::Latest);
     }
     Some(channel)
 }
@@ -183,7 +183,7 @@ impl Session<'_> {
         // Keep an explicit opt-in even when the user copies the command to
         // another terminal, where this process's environment is absent.
         let inferred = UpdateChannel::resolve(env!("CARGO_PKG_VERSION"), None).ok();
-        if manager.is_none() && (channel != UpdateChannel::Stable || inferred != Some(channel)) {
+        if manager.is_none() && (channel != UpdateChannel::Latest || inferred != Some(channel)) {
             command = format!("{}={} {command}", update::CHANNEL_ENV, channel.name());
         }
         self.screen.insert_before(ui::update_notice_lines(

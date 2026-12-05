@@ -113,12 +113,12 @@ fn cli_pins_the_version_from_each_channel_without_touching_a_real_install() {
     let mut outputs = Vec::new();
     for (extra, channel) in [
         (&[][..], ""),
-        (&["--channel", "preview"][..], "invalid-env"),
-        (&["--channel=dev"][..], "stable"),
-        (&["--channel", "stable"][..], "dev"),
-        (&[][..], "preview"),
+        (&["--channel", "rc"][..], "invalid-env"),
+        (&["--channel=dev"][..], "latest"),
+        (&["--channel", "latest"][..], "dev"),
+        (&[][..], "rc"),
         (&[][..], "invalid"),
-        (&["--channel=invalid"][..], "stable"),
+        (&["--channel=invalid"][..], "latest"),
     ] {
         outputs.push(
             Command::new(&exe)
@@ -136,21 +136,21 @@ fn cli_pins_the_version_from_each_channel_without_touching_a_real_install() {
     stop_tx.send(()).unwrap();
     let paths = server.join().expect("fixture stopped");
     // An unflagged run follows the channel the *installed* version names, so
-    // the expectation is derived rather than pinned to stable: this binary is
-    // an rc during a preview cycle and a dev build between them.
+    // the expectation is derived rather than pinned to latest: this binary is
+    // an rc during a cycle and a dev build between them.
     let own_channel = zeroth_host::update::UpdateChannel::resolve(zeroth_model::APP_VERSION, None)
         .expect("the build's own version names a channel");
     let unflagged = match own_channel {
-        zeroth_host::update::UpdateChannel::Stable => "v77.0.0",
-        zeroth_host::update::UpdateChannel::Preview => "v78.0.0-rc.20261203.10",
+        zeroth_host::update::UpdateChannel::Latest => "v77.0.0",
+        zeroth_host::update::UpdateChannel::Rc => "v78.0.0-rc.20261203.10",
         zeroth_host::update::UpdateChannel::Dev => "v79.0.0-dev.20261204.1",
     };
     for (out, expected) in outputs.iter().zip([
         unflagged,                // no flag: the build's own channel
-        "v78.0.0-rc.20261203.10", // --channel preview beats the env
+        "v78.0.0-rc.20261203.10", // --channel rc beats the env
         "v79.0.0-dev.20261204.1", // --channel=dev beats the env
-        "v77.0.0",                // --channel stable
-        "v78.0.0-rc.20261203.10", // no flag: ZEROTH_UPDATE_CHANNEL=preview
+        "v77.0.0",                // --channel latest
+        "v78.0.0-rc.20261203.10", // no flag: ZEROTH_UPDATE_CHANNEL=rc
     ]) {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
@@ -161,13 +161,13 @@ fn cli_pins_the_version_from_each_channel_without_touching_a_real_install() {
     }
     assert_eq!(outputs[5].status.code(), Some(1));
     assert_eq!(outputs[6].status.code(), Some(2));
-    // Stable rides the one HEAD to /releases/latest; preview and dev read the
+    // Latest rides the one HEAD to /releases/latest; rc and dev read the
     // release list. Both unflagged runs follow the build, so the split moves
-    // with it: the checkout is an rc during a preview cycle.
+    // with it: the checkout is an rc between cycles.
     let stable_checks = [false, false, false, true, false]
         .iter()
-        .filter(|explicit_stable| {
-            **explicit_stable || own_channel == zeroth_host::update::UpdateChannel::Stable
+        .filter(|explicit_latest| {
+            **explicit_latest || own_channel == zeroth_host::update::UpdateChannel::Latest
         })
         .count();
     assert_eq!(

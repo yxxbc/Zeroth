@@ -27,6 +27,8 @@ set -euo pipefail
 version="${1:-}"
 [ -n "$version" ] || die "usage: scripts/release.sh prepare VERSION"
 is_semver "$version" || die "prepare: '$version' is not a semver version (X.Y.Z, optionally -pre)"
+channel_of_version "$version" >/dev/null \
+	|| die "prepare: '$version' is not one of the three channels: X.Y.Z (latest), X.Y.Z-rc.N (rc), X.Y.Z-dev.DATE.N (dev)"
 current="$(manifest_version)"
 name="$(manifest_name)"
 repo="$(manifest_repository)"

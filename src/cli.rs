@@ -219,7 +219,7 @@ const MAIN_DOC: HelpDoc = HelpDoc {
     usage: &[
         ("zeroth", " [OPTIONS] [PROMPT]"),
         ("zeroth -p", " [OPTIONS] [PROMPT]"),
-        ("zeroth update", " [--channel <stable|preview|dev>]"),
+        ("zeroth update", " [--channel <latest|rc|dev>]"),
     ],
     sections: &[
         Section {
@@ -446,14 +446,14 @@ fn parse_update(mut args: impl Iterator<Item = String>) -> Result<Cli, String> {
     }
     let value = if arg == "--channel" {
         args.next()
-            .ok_or("update --channel requires stable, preview, or dev")?
+            .ok_or("update --channel requires latest, rc, or dev")?
     } else if let Some(value) = arg.strip_prefix("--channel=") {
         value.to_owned()
     } else {
         return Err(format!("unrecognized update argument: {arg}"));
     };
     let channel = UpdateChannel::from_name(&value).ok_or_else(|| {
-        format!("invalid update channel '{value}': choose stable, preview, or dev")
+        format!("invalid update channel '{value}': choose latest, rc, or dev")
     })?;
     if let Some(extra) = args.next() {
         return Err(format!("unexpected update argument: {extra}"));
@@ -1467,7 +1467,7 @@ Starts an interactive session by default; with -p, answers once and exits.
 
 Usage: zeroth [OPTIONS] [PROMPT]
        zeroth -p [OPTIONS] [PROMPT]
-       zeroth update [--channel <stable|preview|dev>]
+       zeroth update [--channel <latest|rc|dev>]
 
 Commands:
   update                         Install the newest release over this binary,
@@ -1603,7 +1603,7 @@ Print mode:
             text,
             "error: unrecognized argument: --frob\n\n\
              Usage: zeroth [OPTIONS] [PROMPT]\n       zeroth -p [OPTIONS] [PROMPT]\n       \
-             zeroth update [--channel <stable|preview|dev>]\n\n\
+             zeroth update [--channel <latest|rc|dev>]\n\n\
              For more information, try '--help'."
         );
         let styled = usage_error(HelpPage::Main, "x", HelpStyle::Ansi);
@@ -1633,11 +1633,7 @@ Print mode:
     fn update_routes_as_the_first_argument_and_accepts_only_one_channel() {
         assert_eq!(parsed(&["update"]), Ok(Cli::Update(None)));
         assert_eq!(parsed(&["update", "--help"]), Ok(Cli::Help));
-        for channel in [
-            UpdateChannel::Stable,
-            UpdateChannel::Preview,
-            UpdateChannel::Dev,
-        ] {
+        for channel in [UpdateChannel::Latest, UpdateChannel::Rc, UpdateChannel::Dev] {
             let name = channel.name();
             assert_eq!(
                 parsed(&["update", "--channel", name]),
@@ -1653,7 +1649,7 @@ Print mode:
             &["update", "--channel"],
             &["update", "--channel="],
             &["update", "--channel=typo"],
-            &["update", "--channel=preview", "--channel=dev"],
+            &["update", "--channel=rc", "--channel=dev"],
         ] {
             assert!(parsed(args).is_err(), "{args:?}");
         }

@@ -17,15 +17,15 @@ S116="${S}_update"
 UP_TMP="$(mktemp -d "$SMOKE_TMP/update.XXXXXX")"
 UP_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 # The check follows the channel the installed version names (an rc build is on
-# preview), so the stub release the checks serve must be an rc too — a plain
-# `v9.9.9` is a stable tag and a preview check correctly refuses it.
+# the rc channel), so the stub release the checks serve must be an rc too — a
+# plain `v9.9.9` is a latest tag and an rc check correctly refuses it.
 UP_FAKE="9.9.9-rc.1"
 UP_FAKE_TAG="v$UP_FAKE"
 # The status file the build's own channel writes: an rc/dev build keeps its
 # early-access check out of update.json, so the checks read that file instead.
 case "$UP_VERSION" in
 *-dev.* | *-nightly.* | *-canary.*) UP_FILE="update-dev.json" ;;
-*-rc.* | *-preview.* | *-alpha.* | *-beta.*) UP_FILE="update-preview.json" ;;
+*-rc.* | *-preview.* | *-alpha.* | *-beta.*) UP_FILE="update-rc.json" ;;
 *) UP_FILE="update.json" ;;
 esac
 UP_DIST="$UP_TMP/dist"
@@ -172,7 +172,7 @@ up_off="$(tmux capture-pane -t "$S116" -p -S -40)"
 if printf '%s' "$up_off" | grep -qF "$UP_CARD"; then
 	fail "ZEROTH_UPDATE_CHECK=0 still showed the card"
 fi
-if [ -e "$UP_TMP/off/update.json" ] || [ -e "$UP_TMP/off/update-preview.json" ] || [ -e "$UP_TMP/off/update-dev.json" ]; then
+if [ -e "$UP_TMP/off/update.json" ] || [ -e "$UP_TMP/off/update-rc.json" ] || [ -e "$UP_TMP/off/update-dev.json" ]; then
 	fail "ZEROTH_UPDATE_CHECK=0 still wrote a status file"
 fi
 up_open_row

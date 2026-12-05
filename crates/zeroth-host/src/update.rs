@@ -40,22 +40,32 @@ pub const CHANNEL_ENV: &str = "ZEROTH_UPDATE_CHANNEL";
 /// Optional release-list API base, independent of provider authentication.
 pub const API_BASE_ENV: &str = "ZEROTH_UPDATE_API_BASE";
 
-/// The releases a build is willing to install. All channels can graduate
-/// to newer stable releases; stable never opts into a pre-release.
+/// The three release channels a build can ride, named for the version shape
+/// each one installs:
+///
+/// - [`Latest`](Self::Latest) — a plain `X.Y.Z`: the 正式版.
+/// - [`Rc`](Self::Rc) — `X.Y.Z-rc.N`: the 预览版, a release candidate.
+/// - [`Dev`](Self::Dev) — `X.Y.Z-dev.DATE.N`: the 开发版, built between cycles.
+///
+/// Every channel accepts newer latest releases; `Latest` never opts into a
+/// pre-release, and `Rc` never drops back to a dev build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateChannel {
-    Stable,
-    Preview,
+    Latest,
+    Rc,
     Dev,
 }
 
 impl UpdateChannel {
-    /// Parse one of the public channel names (case-insensitive, trimmed).
+    /// Parse one of the public channel names (case-insensitive, trimmed):
+    /// `latest`, `rc`, `dev`. `stable` and `preview` are accepted as the
+    /// names an earlier build printed, so an old `ZEROTH_UPDATE_CHANNEL`
+    /// keeps working instead of failing the run.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
-            "stable" => Some(Self::Stable),
-            "preview" => Some(Self::Preview),
+            "latest" | "stable" => Some(Self::Latest),
+            "rc" | "preview" => Some(Self::Rc),
             "dev" => Some(Self::Dev),
             _ => None,
         }
@@ -64,18 +74,18 @@ impl UpdateChannel {
     /// An explicit channel wins; otherwise infer from the running version.
     ///
     /// # Errors
-    /// The override is not one of `stable`, `preview`, or `dev`.
+    /// The override is not one of `latest`, `rc`, or `dev`.
     pub fn resolve(current: &str, override_value: Option<&str>) -> Result<Self, &'static str> {
         match override_value
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
             Some(value) => Self::from_name(value)
-                .ok_or("ZEROTH_UPDATE_CHANNEL must be stable, preview, or dev"),
+                .ok_or("ZEROTH_UPDATE_CHANNEL must be latest, rc, or dev"),
             None => Ok(parse_version(current)
                 .as_ref()
                 .and_then(release_channel)
-                .unwrap_or(Self::Stable)),
+                .unwrap_or(Self::Latest)),
         }
     }
 
@@ -84,8 +94,8 @@ impl UpdateChannel {
     #[must_use]
     pub const fn cache_filename(self) -> &'static str {
         match self {
-            Self::Stable => UPDATE_FILE_NAME,
-            Self::Preview => "update-preview.json",
+            Self::Latest => UPDATE_FILE_NAME,
+            Self::Rc => "update-rc.json",
             Self::Dev => "update-dev.json",
         }
     }
@@ -94,8 +104,8 @@ impl UpdateChannel {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Stable => "stable",
-            Self::Preview => "preview",
+            Self::Latest => "latest",
+            Self::Rc => "rc",
             Self::Dev => "dev",
         }
     }
@@ -103,8 +113,8 @@ impl UpdateChannel {
     fn accepts(self, version: &Version) -> bool {
         matches!(
             (self, release_channel(version)),
-            (_, Some(Self::Stable))
-                | (Self::Preview | Self::Dev, Some(Self::Preview))
+            (_, Some(Self::Latest))
+                | (Self::Rc | Self::Dev, Some(Self::Rc))
                 | (Self::Dev, Some(Self::Dev))
         )
     }
@@ -122,8 +132,8 @@ fn release_channel(version: &Version) -> Option<UpdateChannel> {
         .as_deref()
         .map(|pre| pre.split('.').next().unwrap_or(pre).to_ascii_lowercase());
     match head.as_deref() {
-        None => Some(UpdateChannel::Stable),
-        Some("alpha" | "beta" | "preview" | "rc") => Some(UpdateChannel::Preview),
+        None => Some(UpdateChannel::Latest),
+        Some("rc" | "alpha" | "beta" | "preview") => Some(UpdateChannel::Rc),
         Some("dev" | "nightly" | "canary") => Some(UpdateChannel::Dev),
         _ => None,
     }
@@ -535,7 +545,7 @@ pub fn tags_from_feed(feed: &str) -> Vec<String> {
 
 /// The tags a channel would climb to, **oldest first**: newer than `current`,
 /// accepted by `channel`, and ordered so a caller walking the list upward
-/// reaches the newest accepted release last. Stable never reaches here — it
+/// reaches the newest accepted release last. Latest never reaches here — it
 /// reads its one-page redirect instead ([`fetch_latest`]).
 fn preview_candidates(tags: &[&str], current: &str, channel: UpdateChannel) -> Vec<String> {
     let Some(current) = parse_version(current) else {
@@ -713,7 +723,7 @@ pub fn fetch_latest(repo: &str, current_version: &str) -> Result<String, String>
     }
     let landed = response.url().as_str();
     version_from_release_url(landed)
-        .filter(|version| UpdateChannel::Stable.accepts_version(version))
+        .filter(|version| UpdateChannel::Latest.accepts_version(version))
         .ok_or_else(|| format!("no stable release tag in {landed}"))
 }
 
@@ -795,7 +805,7 @@ fn current_asset_target() -> Option<&'static str> {
     }
 }
 
-/// Resolve a release for the selected channel. Stable keeps its cheap HEAD
+/// Resolve a release for the selected channel. Latest keeps its cheap HEAD
 /// request; early-access channels read GitHub's published release list.
 /// Neither path installs anything.
 ///
@@ -807,7 +817,7 @@ pub fn fetch_channel(
     channel: UpdateChannel,
     api_base: Option<&str>,
 ) -> Result<String, String> {
-    if channel == UpdateChannel::Stable {
+    if channel == UpdateChannel::Latest {
         return fetch_latest(repo, current);
     }
     let target = current_asset_target().ok_or("no release archive for this platform")?;
@@ -918,11 +928,11 @@ mod tests {
     fn update_channel_follows_the_build_unless_explicitly_overridden() {
         assert_eq!(
             UpdateChannel::resolve("0.26.0", None),
-            Ok(UpdateChannel::Stable)
+            Ok(UpdateChannel::Latest)
         );
         assert_eq!(
             UpdateChannel::resolve("0.26.0-rc.2", None),
-            Ok(UpdateChannel::Preview)
+            Ok(UpdateChannel::Rc)
         );
         assert_eq!(
             UpdateChannel::resolve("0.26.0-nightly.3", None),
@@ -930,19 +940,31 @@ mod tests {
         );
         assert_eq!(
             UpdateChannel::resolve("0.26.0-unknown", None),
-            Ok(UpdateChannel::Stable)
+            Ok(UpdateChannel::Latest)
+        );
+        // 公开名是 latest / rc / dev；旧构建打印过的 stable / preview 仍被接受，
+        // 免得一个过期的 ZEROTH_UPDATE_CHANNEL 直接把运行弄失败。
+        assert_eq!(
+            UpdateChannel::resolve("0.26.0-dev.3", Some("latest")),
+            Ok(UpdateChannel::Latest)
         );
         assert_eq!(
             UpdateChannel::resolve("0.26.0-dev.3", Some("stable")),
-            Ok(UpdateChannel::Stable)
+            Ok(UpdateChannel::Latest)
+        );
+        assert_eq!(
+            UpdateChannel::resolve("0.26.0", Some("rc")),
+            Ok(UpdateChannel::Rc)
         );
         assert_eq!(
             UpdateChannel::resolve("0.26.0", Some("preview")),
-            Ok(UpdateChannel::Preview)
+            Ok(UpdateChannel::Rc)
         );
         assert!(UpdateChannel::resolve("0.26.0", Some("typo")).is_err());
+        assert_eq!(UpdateChannel::Latest.name(), "latest");
+        assert_eq!(UpdateChannel::Rc.name(), "rc");
         assert_ne!(
-            UpdateChannel::Preview.cache_filename(),
+            UpdateChannel::Rc.cache_filename(),
             UpdateChannel::Dev.cache_filename()
         );
     }
@@ -996,11 +1018,11 @@ mod tests {
         ];
         let pick = |channel, target| select_release(&releases, channel, target);
         assert_eq!(
-            pick(UpdateChannel::Stable, TARGET).as_deref(),
+            pick(UpdateChannel::Latest, TARGET).as_deref(),
             Some("0.25.9")
         );
         assert_eq!(
-            pick(UpdateChannel::Preview, TARGET).as_deref(),
+            pick(UpdateChannel::Rc, TARGET).as_deref(),
             Some("0.26.0-rc.10")
         );
         assert_eq!(
@@ -1498,7 +1520,7 @@ mod tests {
             "v0.31.0-rc.01",
         ];
         assert_eq!(
-            preview_candidates(&tags, "0.27.1", UpdateChannel::Preview),
+            preview_candidates(&tags, "0.27.1", UpdateChannel::Rc),
             vec![
                 "0.28.0-rc.9".to_string(),
                 "0.28.0".to_string(),
@@ -1516,7 +1538,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            preview_candidates(&tags, "0.30.0-evolving.2", UpdateChannel::Preview),
+            preview_candidates(&tags, "0.30.0-evolving.2", UpdateChannel::Rc),
             Vec::<String>::new(),
             "nothing newer is a candidate"
         );
@@ -1537,7 +1559,7 @@ mod tests {
         assert_eq!(UpdateChannel::from_name(" Dev "), Some(UpdateChannel::Dev));
         assert_eq!(
             UpdateChannel::from_name("PREVIEW"),
-            Some(UpdateChannel::Preview)
+            Some(UpdateChannel::Rc)
         );
         assert_eq!(
             UpdateChannel::resolve("0.27.0-DEV.20261203.1", None),
@@ -1545,7 +1567,7 @@ mod tests {
         );
         assert_eq!(
             UpdateChannel::resolve("0.27.0-RC.1", None),
-            Ok(UpdateChannel::Preview)
+            Ok(UpdateChannel::Rc)
         );
         assert_eq!(
             releases_api_url("https://github.com/yxxbc/zeroth.git/", None),
