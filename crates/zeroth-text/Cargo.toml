@@ -1,0 +1,17 @@
+[package]
+name = "zeroth-text"
+version = "0.1.0"
+edition = "2024"
+description = "Pure text, wrapping, markdown and link rendering primitives for Zeroth"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+devicons = "0.6"
+ratatui = { version = "0.30.1", default-features = false, features = ["crossterm", "underline-color", "layout-cache"] }
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "signal"] }
+unicode-segmentation = "1"
+unicode-width = "0.2"
+
+[lints]
+workspace = true

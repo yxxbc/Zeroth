@@ -1,0 +1,19 @@
+[package]
+name = "zeroth-web"
+version = "0.1.0"
+edition = "2024"
+description = "Web search and page reading primitives for Zeroth"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+zeroth-model = { path = "../zeroth-model" }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "gzip"] }
+regex = { version = "1", default-features = false, features = ["std", "unicode"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
+tempfile = "3"
+toml = { version = "0.8", default-features = false, features = ["parse"] }
+
+[lints]
+workspace = true

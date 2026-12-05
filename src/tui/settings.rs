@@ -1,0 +1,454 @@
+//! The `/settings` menu at the boundary: opening it, and **applying** each
+//! knob the pure core moved (`docs/state/settings.md`).
+//!
+//! The pure side ([`zeroth::app::App::settings`]) only ever holds the
+//! value; everything that has to *happen* when one changes lives here — the
+//! backend rebuild, the checkpoint store's flip, the project-doc reload, the
+//! file write, the confirming toast. `App` stays free of I/O, and every knob
+//! has exactly one place its effect is spelled out.
+//!
+//! Two settings deliberately need nothing here: **Hide thinking** and **Auto
+//! compact** are read straight off `App` where they are used
+//! (`tui::stream`'s `ThinkingStart` arm and `App::should_auto_compact`), so
+//! there is no second copy to keep in step.
+
+use std::io;
+
+use zeroth::app::ToastKind;
+use zeroth::highlight::CodeTheme;
+use zeroth::images::{self, DEFAULT_FONT_SIZE, ImagePolicy};
+use zeroth::project_doc;
+use zeroth::settings::{SettingAvailability, SettingKey};
+
+use super::{Session, config};
+
+/// 物化欢迎页壁纸（`assets/banner-v2.png`）：图形终端才需要文件，和品牌
+/// tile 共用同一个缓存目录。只写一次；尺寸登记给 `place_in` 的拟合计算。
+fn materialize_welcome_image() -> Option<String> {
+    let dir = config::config_home()?.join("cache/brands");
+    if !dir.is_dir() {
+        std::fs::create_dir_all(&dir).ok()?;
+    }
+    let path = dir.join("welcome-v2.png");
+    if !path.is_file() {
+        std::fs::write(&path, zeroth::brand::WELCOME_IMAGE_PNG).ok()?;
+    }
+    let path = path.to_str()?.to_string();
+    images::remember_size(&path, zeroth::brand::WELCOME_IMAGE_PX);
+    Some(path)
+}
+
+impl Session<'_> {
+    /// `/settings`: open the inline menu. Nothing to fetch — the rows derive
+    /// from state the loop already has — so this is only the open plus the
+    /// availability the pure core can't know (whether this host can snapshot
+    /// at all).
+    pub(crate) fn open_settings(&mut self) {
+        self.sync_setting_availability();
+        self.conversation.app.open_settings();
+    }
+
+    /// `/hooks`: open the hooks browser (`docs/tools/hooks-menu.md`). The pure
+    /// command returned the intent; this derives the data — every configured
+    /// hook, the user's file and the project's, each with its trust
+    /// (`docs/state/config-review.md`), the `Source:` path display, and whether
+    /// the session runs hooks at all — and hands all three to `App`, the
+    /// `/resume` picker's injection seam.
+    pub(crate) fn open_hooks_menu(&mut self) {
+        let overview = zeroth::hooks::HooksOverview::from_file(&self.trust.configured_hooks())
+            .with_trust(&|source, identity| self.trust.is_hook_trusted(source, identity));
+        let enabled = self.conversation.models.hooks_enabled();
+        let home = zeroth_model::paths::home_dir();
+        let mut source = zeroth::llm::hooks::hooks_file_path(config::config_home().as_deref())
+            .map(|path| zeroth::ui::display_cwd(&path, home.as_deref()));
+        // A project's file is part of what the browser shows, so the
+        // `Source:` row names it too (`docs/state/project-config.md`).
+        if let Some(file) = self
+            .trust
+            .project
+            .as_ref()
+            .and_then(|project| project.hooks.as_ref())
+            .filter(|file| file.parsed.is_ok())
+        {
+            let project = zeroth::ui::display_cwd(&file.path, home.as_deref());
+            source = Some(match source {
+                Some(user) => format!("{user} + {project}"),
+                None => project,
+            });
+        }
+        self.conversation
+            .app
+            .open_hooks_menu(overview, source, enabled);
+    }
+
+    /// `/skills`: open the inline skills browser (`docs/tools/skills.md`). The same
+    /// injection seam as `/hooks`: the loop takes the registry's snapshot —
+    /// **every** discovered skill plus the currently-off set, since a skill
+    /// you turned off is the one you need to see to turn back on — along with
+    /// whether the session-wide switch is on and where skills are looked for
+    /// (the answer an empty list needs), and hands all four to `App`.
+    pub(crate) fn open_skills_menu(&mut self) {
+        // Re-walk first (`docs/tools/skills.md`). This is the surface where "why is
+        // my skill not here?" gets asked, so it must not be able to answer
+        // with what the session booted with — a menu that lied for one turn
+        // is worse than no menu.
+        self.rescan_skills();
+        let home = zeroth_model::paths::home_dir();
+        // The same resolver the startup walk used, so the menu can only ever
+        // name directories that were actually read.
+        let roots = zeroth::llm::skill::resolved_skill_roots(
+            &self.conversation.cwd,
+            config::config_home().as_deref(),
+        )
+        .iter()
+        .map(|root| zeroth::ui::display_cwd(root, home.as_deref()))
+        .collect();
+        self.conversation.app.open_skills_menu(
+            self.conversation.skill_registry.snapshot(),
+            self.conversation.skill_registry.disabled(),
+            self.conversation.app.settings().skills_active(),
+            roots,
+        );
+    }
+
+    /// Re-walk the skill roots and adopt what is there now — run at every turn
+    /// start (`docs/tools/skills.md`).
+    ///
+    /// The startup walk alone left a session frozen at the skills it booted
+    /// with: adding one meant restarting, and a skill the *agent* had just
+    /// written for you was invisible to the very next turn. The walk is four
+    /// to six `read_dir`s and one small read per skill, against a turn that is
+    /// about to make a network request.
+    ///
+    /// Four things follow from the new set, and they are spelled out here for
+    /// the reason `apply_skill_toggle` spells out its four: the shared
+    /// registry (the executor's and the listing's source — the disabled names
+    /// survive, `SkillRegistry::replace`), the `/settings` **Skills** row's
+    /// availability (which is "did anything load", and can now flip
+    /// mid-session), the re-rendered listing (this turn's context), and the
+    /// backend (only when the *tool set* changes — the first skill appearing,
+    /// or the last one going away).
+    ///
+    /// **Availability before the listing**, and that order is load-bearing:
+    /// `skills_offered` reads it, so re-rendering first meant the very turn a
+    /// skill appeared still carried no `<system-reminder>` — the listing
+    /// arrived a turn late, which reads exactly like the rescan not working.
+    pub(crate) fn rescan_skills(&mut self) {
+        self.rescan_skills_only();
+        self.sync_listings();
+    }
+
+    fn rescan_skills_only(&mut self) {
+        let (skills, errors) = zeroth::llm::skill::load_skills(
+            &self.conversation.cwd,
+            config::config_home().as_deref(),
+        );
+        self.conversation.skill_registry.replace(skills);
+        self.sync_setting_availability();
+        self.conversation.models.refresh_skills();
+        // A `SKILL.md` that stopped parsing says so — once. Silence here is
+        // what makes "the model ignores my skill" and "I typo'd the
+        // frontmatter" read as two unrelated problems.
+        let fresh =
+            zeroth::skills::unreported_errors(&self.conversation.reported_skill_errors, &errors);
+        self.conversation.reported_skill_errors =
+            errors.iter().map(|error| error.path.clone()).collect();
+        self.report_skill_errors(&fresh);
+    }
+
+    /// Re-walk the agent-definition roots (`docs/agents/subagents.md`), beside the
+    /// `SKILL.md` rescan and for the same reason: a startup-only discovery
+    /// froze the session at what it booted with, so a type you added — or one
+    /// the agent had just written *for* you — was unlaunchable until a
+    /// restart. The cost is three `read_dir`s against a turn about to hit the
+    /// network.
+    ///
+    /// The registry is the shared handle every backend holds, so replacing
+    /// its contents is all a launch needs; only the listing has to be
+    /// re-rendered. No backend rebuild: the `agent` spec's shape doesn't
+    /// depend on which types exist (the tool set does not name them — the
+    /// reminder does).
+    fn rescan_agents_only(&mut self) {
+        let home = zeroth_model::paths::home_dir();
+        let (agents, errors) = zeroth::llm::subagent::load_agents(
+            &self.conversation.cwd,
+            config::config_home().as_deref(),
+            home.as_deref(),
+        );
+        self.conversation.subagents.replace(agents);
+        let fresh =
+            zeroth::subagents::unreported_errors(&self.conversation.reported_agent_errors, &errors);
+        self.conversation.reported_agent_errors =
+            errors.iter().map(|error| error.path.clone()).collect();
+        self.report_agent_errors(&fresh);
+    }
+
+    /// Rescan both skills and subagent definitions, rendering `listings` once.
+    pub(crate) fn rescan_skills_and_agents(&mut self) {
+        self.rescan_skills_only();
+        self.rescan_agents_only();
+        self.sync_listings();
+    }
+
+    /// Apply the `/skills` menu's toggle: make it true of the running session
+    /// and persist it for this project (`docs/tools/skills.md`).
+    ///
+    /// Four things have to move together, which is why they are spelled out in
+    /// one place: the shared registry (what the executor and the listing read),
+    /// the re-rendered listing (what the next request carries), the backend
+    /// (whether the `skill` tool is offered at all — turning the *last* skill
+    /// off must withdraw it, not leave a tool that can only fail), and the
+    /// file. The confirming toast is the `/settings` row's.
+    pub(crate) fn apply_skill_toggle(&mut self, name: &str, enabled: bool) {
+        // Set rather than flip: the menu already decided, and re-deriving the
+        // state here is how the two copies would come to disagree.
+        let mut disabled = self.conversation.skill_registry.disabled();
+        if enabled {
+            disabled.remove(name);
+        } else {
+            disabled.insert(name.to_string());
+        }
+        self.conversation
+            .skill_registry
+            .set_disabled(disabled.clone());
+        self.sync_listings();
+        // The tool set is decided at attach time, so the rebuild is what
+        // withdraws (or restores) the spec when the last skill goes off/on.
+        self.conversation.models.refresh_skills();
+        config::save_skills_file(
+            config::skills_json_path().as_deref(),
+            &self.conversation.cwd.display().to_string(),
+            &disabled,
+        );
+        let state = if enabled {
+            zeroth::i18n::tui::setting_enabled()
+        } else {
+            zeroth::i18n::tui::setting_disabled()
+        };
+        self.toast(
+            zeroth::i18n::tui::skill_toggled(name, state),
+            ToastKind::Info,
+        );
+    }
+
+    /// Push what this host can actually run into `App` (the `set_clock`
+    /// pattern), so an unavailable row says so instead of offering a toggle
+    /// that does nothing.
+    pub(crate) fn sync_setting_availability(&mut self) {
+        self.conversation
+            .app
+            .set_setting_availability(SettingAvailability {
+                checkpoints: self.conversation.checkpoints.is_capable(),
+                // Anything configured, trusted or not: the row is what lets the
+                // trusted ones run and the untrusted ones be asked about
+                // (`docs/state/config-review.md`).
+                hooks: !self.trust.configured_hooks().is_empty(),
+                // Nothing to toggle when no `SKILL.md` loaded (`docs/tools/skills.md`).
+                skills: !self.conversation.skill_registry.is_empty(),
+                // Whether this terminal can draw a picture (`docs/ui/images.md`).
+                images: self.screen.image_capability().0,
+                // Nowhere to remember the day without a config home — and
+                // nothing to turn on when the environment forbade it
+                // (`docs/ops/update.md`).
+                update_check: config::update_json_path().is_some()
+                    && !config::update_check_forbidden_by_env(),
+            });
+    }
+
+    /// Publish the session's image policy — the three `/settings` rows over
+    /// the two facts only the terminal knows (whether it can draw at all, and
+    /// how big a cell is).
+    ///
+    /// The policy is process-global rather than an argument on every line
+    /// builder ([`crate::images::registry`] explains why), so this is the one
+    /// place it is written: bootstrap calls it once, and every cycle of an
+    /// image row calls it again. Pure `ui` reads it to reserve a picture's
+    /// rows; the `read` executor reads its `auto_resize` to decide whether to
+    /// downscale before uploading.
+    pub(crate) fn sync_image_policy(&mut self) {
+        let (available, font, protocol) = self.screen.image_capability();
+        let settings = self.conversation.app.settings();
+        images::set_policy(ImagePolicy {
+            show: settings.show_images,
+            max_cols: settings.image_width,
+            auto_resize: settings.auto_resize_images,
+            font: font.unwrap_or(DEFAULT_FONT_SIZE),
+            available,
+            graphics: protocol.is_some_and(|protocol| protocol != "halfblocks"),
+        });
+        // 欢迎页壁纸走图形协议的门：没有原生图形协议就回退到 ASCII 字标，
+        // 不物化、不占内存（docs/ui/redesign.md P1b）。
+        let graphics = available && protocol.is_some_and(|protocol| protocol != "halfblocks");
+        let welcome = if graphics {
+            materialize_welcome_image()
+        } else {
+            None
+        };
+        images::set_welcome_image_path(welcome);
+    }
+
+    /// Apply a setting the menu just cycled: do whatever it takes to make the
+    /// new value true of the running session, persist the file, and confirm
+    /// with a transient toast.
+    ///
+    /// A rebuild here rebinds the **next** turn's backend — the running one
+    /// streams on its own thread, untouched (the `/model` switch's rule).
+    pub(crate) fn apply_setting(&mut self, key: SettingKey) -> io::Result<()> {
+        let settings = *self.conversation.app.settings();
+        // The two display rows change how many rows every committed picture
+        // occupies, so the conversation has to be rebuilt from history for
+        // the change to be visible at all — the `/mascot` switch's rule, and
+        // the same purge a resize runs. The encoded pictures go with it: the
+        // new width is a different placement (`docs/ui/images.md`).
+        let mut rebuild = false;
+        match key {
+            // Offering (or withholding) the tools changes the request's shape,
+            // so the backend is rebuilt around the new tool set — and the
+            // skill listing rides that same gate, so it is re-rendered here
+            // too: withdrawing the `skill` tool without withdrawing the
+            // `<system-reminder>` that names it leaves the model hunting for
+            // a tool it was told it had (`docs/tools/skills.md`).
+            SettingKey::Tools => {
+                self.conversation.models.set_tools(settings.tools);
+                self.sync_listings();
+            }
+            // The retry budget rides every round of every turn — the main
+            // one's and a subagent's.
+            SettingKey::ErrorRetry => self
+                .conversation
+                .models
+                .set_max_retries(settings.error_retry),
+            SettingKey::Temperature => self
+                .conversation
+                .models
+                .set_temperature(settings.temperature),
+            // The tool-round ceiling a turn runs under (0 = none).
+            SettingKey::MaxToolCalls => self
+                .conversation
+                .models
+                .set_max_tool_calls(settings.max_tool_calls),
+            // The store keeps its own enabled flag (it can only ever turn a
+            // *capable* store on or off — docs/state/checkpoint.md).
+            SettingKey::Checkpoints => {
+                self.conversation
+                    .checkpoints
+                    .set_enabled(settings.checkpoints_active());
+            }
+            // Reload (or drop) the project's AGENTS.md right away, so Ctrl+D
+            // shows the change before the next turn re-reads it.
+            SettingKey::ProjectDocs => {
+                let instructions = settings
+                    .project_docs
+                    .then(|| project_doc::load_user_instructions_on_demand(&self.conversation.cwd))
+                    .flatten();
+                self.conversation.app.set_user_instructions(instructions);
+            }
+            // The `remember` tool is registered per backend build, and the
+            // memory section is what the model reads — reload it either way so
+            // Ctrl+D and the next turn agree (docs/state/agent-memory.md).
+            SettingKey::ProjectMemory => {
+                self.conversation.models.set_memory(settings.project_memory);
+                let memory = settings
+                    .project_memory
+                    .then(|| super::config::load_memory_on_demand(&self.conversation.cwd))
+                    .flatten();
+                self.conversation.app.set_memory(memory);
+            }
+            // The hook sink is attached per backend build, so flipping the
+            // row rebuilds — the next turn genuinely stops (or starts)
+            // consulting them (docs/tools/hooks.md).
+            SettingKey::Hooks => {
+                self.conversation.models.set_hooks(settings.hooks_active());
+                // Turned on over hooks that wait for trust: ask now, rather
+                // than leaving them silent until the next launch
+                // (`docs/state/config-review.md`).
+                if settings.hooks_active() {
+                    self.open_hooks_review();
+                }
+            }
+            // The tool rides the backend build and the listing rides the
+            // context, so flipping the row does both — the next turn genuinely
+            // stops (or starts) knowing about skills (`docs/tools/skills.md`).
+            SettingKey::Skills => {
+                self.conversation
+                    .models
+                    .set_skills(settings.skills_active());
+                self.sync_listings();
+            }
+            // The picture geometry: republish the policy, drop the encoded
+            // pictures, and rebuild so the committed ones change with it.
+            SettingKey::ShowImages | SettingKey::ImageWidth => {
+                self.sync_image_policy();
+                self.screen.invalidate_images();
+                // The Ctrl+O transcript's frozen prefix is pinned on the
+                // history generation, and this changes what those rows *are*
+                // without changing history — so a warm cache would keep
+                // serving rows that still reserve a picture the inline view
+                // just dropped (`docs/ui/images.md`).
+                self.conversation.app.invalidate_rendered_history();
+                rebuild = true;
+            }
+            // Read by the `read` executor per call — nothing to redraw, since
+            // this row is about the request and not the screen.
+            SettingKey::AutoResizeImages => self.sync_image_policy(),
+            // Every committed read and search changes shape — one collapsed
+            // line, or a cell per call — so the conversation is rebuilt from
+            // history at once, the Show images rule (docs/ui/tool-groups.md).
+            SettingKey::Verbose => rebuild = true,
+            // Fenced code is syntax-coloured when the row is built, so every
+            // committed code block is baked in the old theme: switch the
+            // override and rebuild, the /theme rule.
+            SettingKey::MarkdownCatppuccin => {
+                zeroth::ui::set_code_theme(
+                    settings
+                        .markdown_catppuccin
+                        .then_some(CodeTheme::CatppuccinMocha),
+                );
+                self.conversation.app.invalidate_rendered_history();
+                rebuild = true;
+            }
+            // Read where they are used — nothing to rebuild. The ask timeout
+            // is read by the draw tick on every reading of the idle clock, so
+            // `never` stops a running wait at once (docs/tools/ask.md).
+            SettingKey::HideThinking | SettingKey::AutoCompact | SettingKey::AskTimeout => {}
+            // Shift+Tab's path owns this one; the menu never routes it here.
+            SettingKey::PermissionMode => {}
+            // The one per-user row: its file is update.json, and turning it
+            // on runs today's check if none has (docs/ops/update.md).
+            SettingKey::UpdateCheck => self.apply_update_setting(),
+            // Per user too: tips.json, beside the walk's position. Nothing to
+            // redraw by hand — the next frame reads the row (docs/ui/tips.md).
+            SettingKey::Tips => {
+                config::update_tips_file(config::tips_json_path().as_deref(), |file| {
+                    file.enabled = settings.tips;
+                });
+            }
+        }
+        // Persist this directory's entry as a read-modify-write over the file
+        // itself, moving across only the key the user cycled — so an
+        // `ZEROTH_*` override merged in at startup never sticks, and two
+        // sessions in two directories never clobber each other
+        // (`docs/state/settings.md`, `docs/state/per-directory-state.md`). The
+        // Show tips row was written above, to its own file: a user's choice,
+        // not a directory's.
+        if !matches!(key, SettingKey::Tips) {
+            config::save_setting(
+                self.settings_path.as_deref(),
+                &self.conversation.cwd.display().to_string(),
+                key,
+                &settings,
+            );
+        }
+        let value = settings.value_text(key, self.conversation.app.permission_mode());
+        self.toast(
+            zeroth::i18n::tui::setting_changed(key.label(), &value),
+            ToastKind::Info,
+        );
+        // After the toast, so the rebuilt frame already carries it (the
+        // `/mascot` switch's ordering).
+        if rebuild {
+            self.repaint_active_view()?;
+        }
+        Ok(())
+    }
+}

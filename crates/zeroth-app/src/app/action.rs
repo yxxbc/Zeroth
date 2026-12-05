@@ -1,0 +1,463 @@
+//! [`Action`] — what a key press asks the loop to do.
+//!
+//! [`App::on_key`](super::App::on_key) is pure: it mutates state and returns one
+//! of these for `main.rs` to carry out (spawn a turn, quit, copy, …). The
+//! boundary each variant crosses is documented with the feature that owns it —
+//! `docs/input/interrupt.md`, `docs/input/queue.md`, `docs/ui/copy.md`, `docs/state/resume.md`; the
+//! seam itself is `docs/design.md`.
+
+use super::*;
+
+/// The result of handling a key press, interpreted by the event loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Load the repository's changes and open the full-screen review.
+    OpenDiffReview,
+    /// Reload the open review without changing Git's index or working tree.
+    RefreshDiffReview,
+    /// Return from the Git review to the conversation.
+    CloseDiffReview,
+    /// Nothing to do.
+    None,
+    /// The **screen-owning** mode's conversation scroll: PageUp/PageDown by a
+    /// viewport-sized page, Ctrl+Home/Ctrl+End to the top/tail. The loop owns
+    /// the scroll offset and clamps it to what it painted; the inline viewport
+    /// ignores all four (its history is the terminal's scrollback).
+    /// `docs/ui/full-screen.md`.
+    ScrollPageUp,
+    ScrollPageDown,
+    ScrollTop,
+    ScrollBottom,
+    /// The user submitted a (non-empty) message; start a reply for it. Any
+    /// Ctrl+V-attached images travel separately — the loop drains
+    /// [`App::take_submission_images`] for their paths. See `docs/input/image-paste.md`.
+    Submit(String),
+    /// The user pressed Ctrl+V (or Ctrl+Alt+V) to paste an image. The decision is
+    /// pure; the loop does the clipboard I/O (`zeroth_media::clipboard`) and calls
+    /// [`App::attach_image`] on success (or commits a red notice on failure). See
+    /// `docs/input/image-paste.md`.
+    PasteImage,
+    /// The user toggled the tool-output view (Ctrl+O, or Esc to leave it). The
+    /// loop syncs the full-screen overlay to the now-updated [`App::nav`].
+    ToggleToolView,
+    /// Enter confirmed an Esc-Esc backtrack: [`App::conversation`] is already
+    /// truncated to the chosen message and the composer prefilled. The loop
+    /// resets the code to that point's checkpoint (`docs/state/checkpoint.md`), then
+    /// leaves the overlay and repaints — the same return path as
+    /// [`Action::ToggleToolView`]'s exit branch. Distinguished from a plain
+    /// overlay toggle so the loop knows a rewind (not just a view change)
+    /// happened. See `docs/input/backtrack.md`.
+    ConfirmBacktrack,
+    /// The user toggled the Ctrl+D context-debug view (or closed it with
+    /// q/Esc). The loop syncs the overlay to the now-updated [`App::nav`],
+    /// exactly like [`Action::ToggleToolView`]. See `docs/architecture/context.md`.
+    ToggleContextDebug,
+    /// A one-off system notice (e.g. the hint an empty `!` shell posts). The
+    /// loop records it as a [`Role::System`] message and commits it to
+    /// scrollback, like a normal message.
+    Notice(String),
+    /// A slash command cleared the conversation (`/clear`). [`App::conversation`] is
+    /// already empty; the loop repaints the now-blank inline view.
+    Clear,
+    /// `/cd <path>` — move the session's working directory. The loop resolves
+    /// the path, checks it is a directory, retargets the shared
+    /// [`WorkDir`](zeroth_fs::workdir::WorkDir) (tools, the `!` shell, the footer
+    /// and the path display), and raises a toast; a path that is not a
+    /// directory is a red toast and changes nothing. The conversation, its
+    /// model, its permissions and its rollout stay where they are. See
+    /// `docs/state/change-directory.md`.
+    ChangeDirectory(String),
+    /// `/remember [--global] <fact>` — append one fact to **agent memory**.
+    /// The fact already passed `agent_memory::check_entry` (the pure command
+    /// path refuses a URL, a heading, a multi-line blob). The carried scope is
+    /// `Some(User)` for `--global`; `None` lets the boundary pick the project
+    /// file when the session is in a repo, else the user file. The loop
+    /// writes the file and toasts the path. See `docs/state/agent-memory.md`.
+    Remember(Option<zeroth_kernel::agent_memory::Scope>, String),
+    /// `/copy` — write the last assistant response ([`App::last_assistant_text`])
+    /// to the system clipboard. The decision is pure — with no response to copy
+    /// the command returns [`Action::Toast`] instead — and the loop does the
+    /// clipboard I/O (`zeroth_media::clipboard::copy_to_clipboard`) and raises the
+    /// success/failure toast — codex's `/copy`. See `docs/ui/copy.md`.
+    Copy(String),
+    /// The user pressed Enter on a `!`-prefixed line from an idle composer: run
+    /// the carried command (the text after the `!`, trimmed) locally. The loop
+    /// echoes `❯ !command`, calls [`App::begin_shell`], and spawns it. See
+    /// `docs/input/shell-command.md`.
+    RunShell(String),
+    /// Enter while a **model turn is running**: hand this text to that turn
+    /// (`docs/input/queue.md`). `App::steer_draft` has already consumed the
+    /// composer and parked the text in [`App::steered`]; the boundary pushes
+    /// it onto the shared [`SteerQueue`](zeroth_state::steer::SteerQueue) the
+    /// backend drains at its next round boundary, so the model reads it
+    /// **within** the turn instead of after it.
+    Steer(String),
+    /// Alt+Up with no follow-up turn left to edit, over a message handed to
+    /// the turn already running: ask the boundary for it back. Only the shared
+    /// queue knows whether the turn has read it yet — if it has not, the
+    /// boundary hands the text to [`App::recall_steered`]; if it has, there is
+    /// nothing to edit and the press does nothing. See `docs/input/queue.md`.
+    ReclaimSteered,
+    /// [`ReclaimSteered`](Action::ReclaimSteered) inside an **agent session
+    /// view**, with no follow-up turn of that agent's left to edit: ask the
+    /// boundary for the message its loop has not read yet. Only the agent
+    /// registry knows whether the round boundary has taken it — if it has
+    /// not, the boundary hands the text to [`App::recall_agent_chat`]; if it
+    /// has, there is nothing to edit and the press does nothing. See
+    /// `docs/input/queue.md`.
+    ReclaimAgentChat {
+        /// The agent whose session is on screen.
+        id: String,
+    },
+    /// The user pressed Esc while a turn was in flight: stop the generation
+    /// (cancel + reap the backend, then [`App::interrupt_turn`]) — codex-style.
+    Interrupt,
+    /// `/compact` from an idle composer with a non-empty context: run the
+    /// summarization turn. The loop calls [`App::begin_compact`], derives the
+    /// context, pushes codex's summarization prompt as its final user entry,
+    /// and spawns the request on a one-off **tools-free** backend — the
+    /// summary streams into the compact buffer (never rendered) and
+    /// [`App::finish_compact`] appends the marker at `StreamDone`. See
+    /// `docs/architecture/compact.md`.
+    Compact,
+    /// `/resume` from an idle composer: open the session picker. The *loop*
+    /// scans the sessions dir (the fs I/O stays at the boundary) and hands the
+    /// result to [`App::open_resume_picker`]. See `docs/state/resume.md`.
+    OpenResumePicker,
+    /// The `/resume` picker was dismissed (Esc on an empty query, or Ctrl+C —
+    /// codex's from-a-session picker closes rather than quits): [`App::nav`]
+    /// is already back on the conversation; the loop leaves the alternate
+    /// screen and repaints, the Ctrl+O return.
+    CloseResumePicker,
+    /// Enter in the `/resume` picker: swap the conversation to the rollout
+    /// file at this path. The loop reads + parses it (the I/O), calls
+    /// [`App::load_session`], and adopts the file for further recording —
+    /// or commits a red notice if the read fails, the current conversation
+    /// unharmed (codex). See `docs/state/resume.md`.
+    ResumeSession(PathBuf),
+    /// Raise a transient info [`Toast`](crate::app::Toast) above the box — a
+    /// confirmation or soft rejection that self-clears (e.g. `/resume` or
+    /// `/compact` run while a turn is active). The loop calls
+    /// [`App::show_toast`] and arms the boundary's expiry timer; nothing is
+    /// committed to scrollback. Error toasts (a `/copy` failure, a bad model
+    /// switch) are raised by the boundary directly, so this carries only the
+    /// info text. See `docs/ui/toast.md`.
+    Toast(String),
+    /// `/model` from an idle composer: open the inline model picker. The *loop*
+    /// spawns a worker to fetch the provider's model list (the HTTP stays at the
+    /// boundary) and feeds it back via [`App::set_models`]. Unlike `/resume`,
+    /// the picker is **inline** (it grows the bottom region in place), not an
+    /// alternate-screen overlay. See `docs/providers/llm.md`.
+    OpenModelPicker,
+    /// The inline model picker was dismissed (Esc on an empty query, or Ctrl+C):
+    /// `App::overlays.model_picker` is already cleared; the loop just repaints the
+    /// collapsed region.
+    CloseModelPicker,
+    /// Enter in the model picker: switch the active backend to this
+    /// provider/model. The loop rebuilds the backend, updates the footer
+    /// ([`App::set_session_info`]), and collapses the picker. See `docs/providers/llm.md`.
+    /// `reasoning` is the picked entry's parsed thinking capability (from the
+    /// same `/v1/models` fetch that listed it), so a successful switch seeds
+    /// the Ctrl+T cycle without refetching — `None` for a model with no
+    /// reasoning. See `docs/providers/reasoning.md`. `vision` is the entry's parsed
+    /// image-input support, gating attachments on the rebuilt backend —
+    /// `None` when the record didn't say. See `docs/tools/tools.md`.
+    SelectModel {
+        provider: String,
+        id: String,
+        reasoning: Option<ReasoningSupport>,
+        vision: Option<bool>,
+        /// The picked entry's context window (`/v1/models` `context_length`),
+        /// seeding the footer gauge + auto-compact without a refetch — `None`
+        /// when the record didn't report one. See `docs/architecture/compact.md`.
+        context: Option<u64>,
+        /// 该条目的输出上限（`limit.output` / Anthropic `max_tokens` 等），
+        /// 随选择带入请求计划；`None` 表示未知。
+        max_output: Option<u64>,
+        /// The picked entry's listed **speed tiers** (the ChatGPT backend's
+        /// `service_tiers`), seeding `/fast` without a refetch — empty for a
+        /// model that lists none. See `docs/providers/fast-mode.md`.
+        service_tiers: Vec<ServiceTier>,
+    },
+    /// Ctrl+T cycled the thinking mode ([`App::thinking`] already advanced
+    /// to the carried mode). The loop rebinds the *next* turn's backend to it,
+    /// persists the choice, and presents the `Thinking: {mode}` toast (arming
+    /// its expiry — why this isn't a direct `show_toast`). See
+    /// `docs/providers/reasoning.md`.
+    SetThinking(ThinkingMode),
+    /// A tier's palette command (`/fast`, `/ultrafast`, …) toggled the speed
+    /// tier ([`App::speed`] already moved to the carried selection — `None`
+    /// is standard). The loop rebinds the *next* turn's backend to it,
+    /// persists the choice beside the model selection, and presents the
+    /// `Speed: {tier}` toast (arming its expiry — why this isn't a direct
+    /// `show_toast`). See `docs/providers/fast-mode.md`.
+    SetSpeed(Option<ServiceTier>),
+    /// `/settings`: open the inline settings menu. Like `/model` it works
+    /// mid-turn — it only replaces the composer. The loop has nothing to fetch;
+    /// it just repaints (the rows derive from state it already has). See
+    /// `docs/state/settings.md`.
+    OpenSettings,
+    /// The settings menu was dismissed (Esc on an empty query, or Ctrl+C):
+    /// `App::menus.settings_picker` is already cleared; the loop repaints the
+    /// collapsed region.
+    CloseSettings,
+    /// Enter/Space cycled a setting — [`App::settings`] already holds the new
+    /// value. The loop **applies** it (`tui::settings`): rebuild the backend
+    /// for `Tools`/`ErrorRetry`/`Temperature`, flip the checkpoint store,
+    /// reload the project doc, then persist `settings.json` and toast the new
+    /// value. The two knobs that need nothing — `HideThinking` and
+    /// `AutoCompact` — are read straight off `App` where they are used. See
+    /// `docs/state/settings.md`.
+    SettingChanged(crate::settings::SettingKey),
+    /// `/hooks`: open the read-only hooks browser. Like `/model` it works
+    /// mid-turn — it only replaces the composer. The *loop* digests the
+    /// runner's own parsed `hooks.json` into the overview and hands it to
+    /// [`App::open_hooks_menu`] (the `/resume` picker's injection seam), so
+    /// the browser and the dispatcher can never disagree. See
+    /// `docs/tools/hooks-menu.md`.
+    OpenHooksMenu,
+    /// The `/hooks` menu was dismissed (Esc from the events level, or
+    /// Ctrl+C): `App::menus.hooks_menu` is already cleared; the loop just
+    /// repaints the collapsed region.
+    CloseHooksMenu,
+    /// Enter on a `/hooks` detail page: trust the hook (`trusted`), or stop
+    /// trusting it (`docs/state/config-review.md`). The menu already shows the new
+    /// state; the loop records it in `trust.json` and rebinds the hooks the
+    /// session runs.
+    SetHookTrust {
+        /// The `hooks.json` the hook is configured in (absolute path).
+        source: String,
+        identity: zeroth_model::trust::HookIdentity,
+        trusted: bool,
+    },
+    /// A page of the startup review was answered (`docs/state/config-review.md`):
+    /// the page is already off screen (and the review closed after its last
+    /// page); the loop records what the answer means in `trust.json` and
+    /// applies it live — trusted hooks rebound into the backend, servers
+    /// connected or held — then, once the review is closed, fires the held
+    /// `SessionStart` and submits a held `[PROMPT]`.
+    ReviewAnswered(super::ReviewAnswer),
+    /// `/skills`: open the inline skills browser. Like `/hooks` it works
+    /// mid-turn — it only replaces the composer. The *loop* takes the
+    /// registry's snapshot and hands it to [`App::open_skills_menu`] (the
+    /// same injection seam), so the menu and the set the model is offered can
+    /// never disagree. See `docs/tools/skills.md`.
+    OpenSkillsMenu,
+    /// The `/skills` menu was dismissed (Esc on an empty query, or Ctrl+C):
+    /// `App::menus.skills_menu` is already cleared; the loop just repaints the
+    /// collapsed region.
+    CloseSkillsMenu,
+    /// One skill was turned on or off in the `/skills` menu. The menu's own
+    /// copy already moved (so the row updates in the same frame); the loop
+    /// makes it true of the session — the shared registry, the re-rendered
+    /// listing, the backend rebuild, this project's `skills.json` entry — and
+    /// confirms with a toast. See `docs/tools/skills.md`.
+    SkillToggled {
+        name: String,
+        enabled: bool,
+    },
+    /// `/spinner`: open the inline spinner-style picker. Like `/mascot` it
+    /// works mid-turn — it only replaces the composer, and the running turn's
+    /// status line is exactly what a switch changes, on the next frame. The
+    /// loop has nothing to fetch (the catalog is a const); it just repaints.
+    /// See `docs/ui/spinner.md`.
+    OpenSpinnerPicker,
+    /// The spinner picker was dismissed (Esc on an empty query, or Ctrl+C):
+    /// `App::menus.spinner_picker` is already cleared; the loop repaints the
+    /// collapsed region.
+    CloseSpinnerPicker,
+    /// Enter/Space in the spinner picker: [`App::spinner`] already moved. The
+    /// loop persists `spinner.json` and confirms with a toast — no rebuild,
+    /// the status line being live-region-only. See `docs/ui/spinner.md`.
+    SelectSpinner(Spinner),
+    /// `/theme`: open the inline colour-theme picker. Like `/spinner` it
+    /// works mid-turn — it only replaces the composer. The loop has nothing
+    /// to fetch (the catalog is a const); it just repaints. See
+    /// `docs/ui/theme.md`.
+    OpenThemePicker,
+    /// The theme picker was dismissed (Esc on an empty query, or Ctrl+C):
+    /// `App::menus.theme_picker` is already cleared; the loop repaints the
+    /// collapsed region.
+    CloseThemePicker,
+    /// Enter/Space in the theme picker: [`App::theme`] already moved. The
+    /// loop activates the palette, persists `theme.json`, purge-rebuilds so
+    /// every committed row wears the new colours at once, and confirms with
+    /// a toast. See `docs/ui/theme.md`.
+    SelectTheme(Theme),
+    /// `/donate`: open the read-only donation-address page. Like `/hooks` it
+    /// works mid-turn — it only replaces the composer. The loop has nothing
+    /// to fetch (the catalog is a const); it just repaints. See
+    /// `docs/ui/donate.md`.
+    OpenDonatePicker,
+    /// The donation page was dismissed (Esc, or Ctrl+C):
+    /// `App::menus.donate_picker` is already cleared; the loop repaints the
+    /// collapsed region.
+    CloseDonatePicker,
+    /// Enter, `c`, or a digit on the donation page: copy this address to the
+    /// system clipboard. The loop does the I/O and raises the toast, like
+    /// [`Action::CopyDeviceCode`]; the page stays open. See `docs/ui/donate.md`.
+    CopyDonationAddress(DonationAddress),
+    /// `/secrets`: the page is already open ([`App::secrets_page`]). Like
+    /// `/skills` it works mid-turn — it only replaces the composer. The loop
+    /// reloads `secrets.json`, so a secret another session added is listed,
+    /// and injects what the page may know. See `docs/state/secrets.md`.
+    OpenSecretsPage,
+    /// The page was dismissed (Esc from the list, or Ctrl+C):
+    /// [`App::secrets_page`] is already cleared; the loop repaints the
+    /// collapsed region.
+    CloseSecretsPage,
+    /// Enter on the form's last field with a valid draft: the loop applies
+    /// it to `secrets.json` as one read-modify-write, then answers with
+    /// [`App::secret_saved`] (the list, the reminder and the toast follow)
+    /// or [`App::secret_save_failed`]. The draft's value `Debug`-prints as
+    /// `<redacted>`. See `docs/state/secrets.md`.
+    SaveSecret(zeroth_model::secrets::SecretDraft),
+    /// A confirmed `d` on the list: remove this secret from `secrets.json`.
+    DeleteSecret(String),
+    /// `c` on the list: copy this secret's placeholder — never its value —
+    /// to the clipboard, through `/copy`'s path.
+    CopySecretPlaceholder(String),
+    /// `/context`: open the read-only context page — the window broken into
+    /// what fills it, and what the provider said about the cache. Like
+    /// `/donate` it works mid-turn — it only replaces the composer. The pure
+    /// open already counted the window; the loop pulls the backend's tool
+    /// set at the loop bottom (`docs/architecture/context-usage.md`).
+    OpenContextUsage,
+    /// The context page was dismissed (Esc, or Ctrl+C):
+    /// `App::menus.context_usage` is already cleared; the loop repaints the
+    /// collapsed region.
+    CloseContextUsage,
+    /// `/export`: open the read-only export page — the conversation as
+    /// plain text, to the clipboard or a file. Like `/donate` it works
+    /// mid-turn — it only replaces the composer. The loop has nothing to
+    /// fetch (the rows are a const); it just repaints. See `docs/ui/export.md`.
+    OpenExportPicker,
+    /// The export page was dismissed (Esc, or Ctrl+C):
+    /// `App::menus.export_picker` is already cleared; the loop repaints the
+    /// collapsed region.
+    CloseExportPicker,
+    /// Enter or a digit on the export page picked a target: the page is
+    /// already closed, and the loop renders the transcript on screen as
+    /// plain text at the terminal's width and writes it where the target
+    /// says — the clipboard through `/copy`'s path, or a
+    /// `conversation-YYYY-MM-DD-HHMMSS.txt` in the cwd — then raises the
+    /// toast. See `docs/ui/export.md`.
+    Export(ExportTarget),
+    /// `/login` from an idle composer: open the inline API-key onboarding flow.
+    /// The *loop* builds the provider choices (which need boundary key
+    /// resolution to mark the already-configured ones) and hands them to
+    /// [`App::open_key_onboarding`]. See `docs/providers/llm.md`.
+    OpenKeyOnboarding,
+    /// Open the connection list shared by `/logout` and `/login`.
+    OpenLogout,
+    /// Remove a confirmed connection's local credential and cached auth.
+    LogoutProvider(String),
+    /// The onboarding flow was dismissed (Esc/Ctrl+C): `App::overlays.key_onboarding`
+    /// is already cleared; the loop just repaints the collapsed region.
+    CloseKeyOnboarding,
+    /// Enter on the key-entry step: persist `key` to `env_var` in the `.env`
+    /// file. The loop writes the file, updates its in-memory secrets, and
+    /// commits a system notice. See `docs/providers/llm.md`.
+    SaveApiKey {
+        /// The provider id the key belongs to (for the confirmation notice).
+        provider: String,
+        /// The environment variable to store it under (e.g. `OPENROUTER_API_KEY`).
+        env_var: String,
+        /// The API key the user entered.
+        key: String,
+    },
+    /// Enter on a local server's page: test the connection — list the
+    /// server's models at `test`'s address, with its token — before anything
+    /// is saved. The pure core already shows the page waiting; the loop runs
+    /// the test on a worker thread and hands the verdict back through
+    /// [`App::finish_server_test`]. See `docs/providers/local-models.md`.
+    TestLocalServer {
+        /// The provider id whose server is tested (e.g. `lmstudio`).
+        provider: String,
+        /// The address and token tried.
+        test: ServerTest,
+    },
+    /// Esc (or Ctrl+C) while a connection test runs: stop it. The pure core
+    /// already stopped waiting; the loop cancels the worker.
+    CancelServerTest,
+    /// `x` on a shell in the ↓ background manager: stop the background task
+    /// with this registry id. The decision is pure; the loop kills the
+    /// process group via the `background::BackgroundRegistry`, and the
+    /// resulting `Exited` event removes the row / commits the stopped notice.
+    /// See `docs/tools/background.md`.
+    KillBackground(String),
+    /// `x` on an agent in the footer roster: stop the subagent with this id —
+    /// or, on a row that has already settled, clear it.
+    /// [`App::stop_agent`] has decided which (a stop leaves the red row on
+    /// the roster for its longer linger; the clear takes it off); the loop
+    /// cancels the subagent thread via the `agents::AgentRegistry`, arms the
+    /// sweep, and commits/settles whatever the resolution produced. See
+    /// `docs/agents/agent-tool.md`.
+    StopAgent(String),
+    /// Enter on an agent in the footer roster: open that agent's own inline
+    /// session view (`App::overlays.agent_view` is already set). The loop
+    /// purge-rebuilds the screen with the agent's transcript (banner + its
+    /// history + live tail). See `docs/agents/agent-tool.md`.
+    ViewAgent(String),
+    /// Leave the agent session view back to the main conversation
+    /// (`App::overlays.agent_view` is already cleared): the loop purge-rebuilds the
+    /// main transcript, mid-stream partial included. See `docs/agents/agent-tool.md`.
+    LeaveAgentView,
+    /// Enter inside an agent session view: send `text` to that agent —
+    /// queued into its running loop at the next round boundary, or spawning
+    /// a chat continuation over its stored conversation when idle (the
+    /// registry decides). The transcript already shows the message
+    /// ([`App::agent_chat`] recorded it). See `docs/agents/agent-tool.md`.
+    AgentChat {
+        id: String,
+        text: String,
+    },
+    /// Ctrl+B while a command is running (a model `bash` call or a `!` shell
+    /// turn): move it to the background. The loop raises the registry's
+    /// background request; the runner's poll loop consumes it, hands the
+    /// child off, and resolves the cell as
+    /// [`ToolStatus::Backgrounded`]. See `docs/tools/background.md`.
+    MoveToBackground,
+    /// Shift+Tab toggled the permission mode (manual → edit → auto → master) — from the
+    /// composer, or from an open `bash` prompt (whose own question the
+    /// toggle doesn't answer). [`App::permission_mode`] already advanced; the
+    /// loop mirrors the mode onto the gate's rules, persists this project's
+    /// entry in `permissions.json`, sweeps any queued requests the new mode
+    /// now covers, and presents the confirming toast. (Option 2 on a
+    /// `write`/`edit` prompt switches the mode through
+    /// [`ResolvePermission`](Self::ResolvePermission) instead.) See
+    /// `docs/state/permissions.md`.
+    SetPermissionMode(PermissionMode),
+    /// The user answered the inline tool-permission prompt. The prompt is
+    /// already closed (and the composer draft restored); the loop applies
+    /// `decision` on the [`zeroth_kernel::permission::PermissionGate`] — remembering
+    /// the scope first for an
+    /// [`ApproveAlways`](PermissionDecision::ApproveAlways), so the standing
+    /// rule can then sweep the requests already queued behind this one — and
+    /// posts it under the request's id, waking the tool thread blocked on it.
+    /// The whole `request` rides along because the rules live at the boundary
+    /// and need it, not just the id. Esc is *not* one of these — it abandons
+    /// the request and returns [`Action::Interrupt`] instead. See
+    /// `docs/state/permissions.md`.
+    ResolvePermission {
+        request: PermissionRequest,
+        decision: PermissionDecision,
+    },
+    /// The user resolved the `AskUserQuestion` modal — submitted answers,
+    /// declined, or asked to chat. The modal is already closed (and the
+    /// composer draft restored); the loop posts `decision` on the
+    /// [`zeroth_kernel::ask::AskGate`] under `id`, waking the tool thread blocked on
+    /// it. Unlike a permission Esc this never interrupts the turn: a decline
+    /// resolves the call and the model reads the stop-and-wait result. See
+    /// `docs/tools/ask.md`.
+    ResolveAsk {
+        id: String,
+        decision: zeroth_kernel::ask::AskDecision,
+    },
+    /// The user asked to quit.
+    Quit,
+    /// Start, update, or stop `/loop`.
+    Loop(crate::app::LoopCommand),
+    /// Start, stop, or show help for `/goal`.
+    Goal(crate::app::GoalCommand),
+}

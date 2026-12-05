@@ -1,0 +1,1239 @@
+//! Conversation state and the pure update logic that drives it.
+//!
+//! Everything here is free of I/O so it can be unit-tested directly: the event
+//! loop in `main.rs` feeds key presses in and reacts to the returned
+//! [`Action`]s, and pushes streamed chunks in via [`App::push_chunk`].
+//!
+//! One module per area — see `docs/architecture/module-layout.md` for the map and
+//! `docs/design.md` for how this sits in the loop. The [`App`] struct stays here
+//! so every submodule and the test tree keeps its private-field access.
+
+use std::collections::{HashSet, VecDeque};
+use std::ops::Range;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use zeroth_model::input::{KeyCode, KeyEvent, KeyModifiers};
+
+use zeroth_context::agents::AgentRun;
+use zeroth_kernel::ask::AskRequest;
+use zeroth_kernel::permission::{
+    PermissionDecision, PermissionKind, PermissionMode, PermissionRequest,
+};
+use zeroth_kernel::session::SessionSummary;
+use zeroth_kernel::stream::{AgentCallDone, AgentSpec, StreamEvent, ToolCallSummary};
+use zeroth_model::catalog::{ModelEntry, ReasoningSupport, ServiceTier, SpeedState, ThinkingMode};
+use zeroth_model::types::AgentStatus;
+use zeroth_text::file_search::{FileMatch, at_token};
+use zeroth_text::textarea::TextArea;
+
+mod action;
+mod agent;
+mod ask;
+mod background;
+mod backtrack;
+mod commands;
+mod compact;
+mod composer;
+mod composer_state;
+mod config_review;
+mod context_state;
+mod context_usage;
+mod conversation_state;
+mod diff;
+mod donate;
+mod drafts;
+mod export;
+mod file_picker;
+mod hooks_menu;
+mod host_state;
+mod input_history;
+mod input_state;
+mod interactions;
+mod keys;
+mod login;
+mod look;
+pub mod looping;
+mod menus;
+mod overlays;
+mod pager_state;
+mod panels_state;
+pub use looping::{
+    AUTONOMOUS_LOOP_PROMPT, GoalCommand, GoalState, LoopCommand, LoopMode, LoopState,
+    MAX_GOAL_ROUNDS, MAX_LOOP_ROUNDS, WAKEUP_MIN_SECS, parse_goal_command, parse_loop_command,
+};
+mod model_picker;
+mod permission;
+pub mod pressure;
+mod queue;
+mod reasoning;
+mod resume;
+mod roster_state;
+mod secrets;
+mod sessions;
+mod settings;
+mod skill_picker;
+mod skills_menu;
+mod spinner;
+mod status;
+mod tasks;
+mod theme;
+mod tips;
+mod tool_group;
+mod tools;
+mod turn;
+mod turn_state;
+mod view_state;
+mod views;
+
+pub use self::action::Action;
+pub use self::agent::AGENT_STOPPED_OUTPUT;
+pub use self::ask::{AskAnswerState, AskInput, AskPrompt, AskRow, ask_row_number, ask_rows};
+pub use self::background::{BackgroundShell, BackgroundView, BgCompletion, Held};
+pub use self::backtrack::{Backtrack, CHECKPOINT_RESTORED_NOTICE, CHECKPOINT_REWOUND_NOTICE};
+pub use self::commands::{
+    BUG_BUSY_NOTICE, BUG_PROMPT, BUG_REPORT_PLACEHOLDER, BUG_USAGE_NOTICE, CD_BUSY_NOTICE,
+    CD_USAGE_NOTICE, COMMANDS, COMPACT_BUSY_NOTICE, COMPACT_EMPTY_NOTICE, COPY_EMPTY_NOTICE,
+    COPY_OK_NOTICE, CommandEffect, CommandMenu, CommandTab, INIT_BUSY_NOTICE, INIT_PROMPT,
+    PaletteItem, RESUME_BUSY_NOTICE, SlashCommand, bug_prompt, command_query, matching_commands,
+};
+pub use self::compact::COMPACT_VERB;
+pub use self::composer::{SHELL_EMPTY_NOTICE, shell_query};
+pub use self::composer_state::ComposerState;
+pub use self::context_state::ContextState;
+pub use self::context_usage::{ContextUsagePage, ContextUsageRow};
+pub use self::conversation_state::ConversationState;
+pub use self::diff::{DiffFilter, DiffFocus, DiffReview};
+pub use self::donate::{
+    DONATION_ADDRESSES, DonatePicker, DonationAddress, SUPPORT_LINKS, SupportLink,
+};
+pub use self::drafts::{ArgField, ArgsScanner, ToolDraft, ToolDrafts, previewed_display};
+pub use self::export::{EXPORT_EMPTY_NOTICE, ExportPicker, ExportTarget, export_file_name};
+pub use self::file_picker::FileSearch;
+pub use self::hooks_menu::{HooksLevel, HooksMenu};
+pub use self::host_state::HostState;
+pub use self::input_history::{HistorySearch, InputHistory, SearchState};
+pub use self::input_state::InputState;
+pub use self::interactions::Interactions;
+pub use self::keys::edits_composer;
+pub use self::login::{
+    ConnectionChoice, KeyOnboarding, KeyStep, LocalChoice, LoginMethod, ProviderChoice, ServerPage,
+    ServerSave, ServerTest, TokenAsk,
+};
+pub use self::look::{Look, LookFile, SpinnerFile};
+pub use self::menus::Menus;
+pub use self::model_picker::{ModelFetchError, ModelListRow, ModelLoad, ModelPicker};
+pub use self::overlays::Overlays;
+pub use self::pager_state::PagerState;
+pub use self::panels_state::PanelsState;
+pub use self::permission::PermissionPrompt;
+pub use self::queue::QueuedTurn;
+pub use zeroth_model::types::BackgroundNotice;
+pub use zeroth_model::types::Compaction;
+pub use zeroth_model::types::Reasoning;
+pub use zeroth_model::types::file_tool_header;
+pub use zeroth_model::types::tool_header_text;
+pub use zeroth_model::types::{
+    AgentGroup, AgentGroupEntry, AgentGroupLive, AgentNotice, AgentStop, IMAGE_INPUT_TOKENS,
+    count_tokens,
+};
+pub use zeroth_model::types::{append_thinking, cap_reasoning_text};
+pub use zeroth_model::types::{estimate_messages_tokens, message_tokens};
+// Crate-internal: `agents::AgentRun` runs the same reasoning-token snap over
+// its own transcript (`docs/agents/agent-view-streaming.md`).
+pub use self::config_review::{
+    ConfigReview, ItemChange, ReviewAnswer, ReviewChoice, ReviewItem, ReviewKey, ReviewKind,
+    ReviewPage, ReviewSection,
+};
+pub use self::resume::{ResumeControl, ResumeFilter, ResumePicker, ResumeSort};
+pub use self::roster_state::RosterState;
+pub use self::secrets::{SecretField, SecretForm, SecretsPage};
+pub use self::settings::{SettingRow, SettingsPicker};
+pub use self::skill_picker::SkillPicker;
+pub use self::skills_menu::{SkillMenuRow, SkillsMenu};
+pub use self::spinner::{Spinner, SpinnerPicker, SpinnerRow};
+pub use self::status::ThinkingState;
+pub use self::theme::{Theme, ThemePicker, ThemeRow, parse_theme_file, theme_file_json};
+pub use self::tips::ShownTip;
+pub use self::tool_group::{
+    EditLines, GROUP_HINT_HOLD, GroupCounts, GroupHintItem, GroupKind, ToolPlacement, edit_lines,
+    group_counts, group_kind, group_run, is_group_member, leading_group_calls, pending_edit_lines,
+};
+pub use self::tools::{
+    ERROR_TOOL_OUTPUT, INTERRUPT_TOOL_OUTPUT, LIVE_ACTIVE_SPAN, LiveTail, PathDisplay, ToolCall,
+    ToolStatus, apply_tool_screen,
+};
+pub use self::turn::{
+    CONNECTION_LOST_NOTICE, INTERRUPT_NOTICE, InterruptedTurn, SHELL_VERB, StreamError,
+};
+pub use self::turn_state::TurnState;
+pub use self::view_state::ViewState;
+pub use zeroth_model::status::{OfflineInfo, RetryInfo, TokenArrow, TurnStatus, TurnSummary};
+pub use zeroth_model::tasks::TaskCallRecord;
+pub use zeroth_model::types::snap_reasoning_tokens;
+pub use zeroth_model::types::{
+    STATUS_VERBS, StatusVerb, VERB_ROTATION, Withdrawn, format_elapsed, format_timeout,
+};
+
+pub use zeroth_model::types::{
+    DebugPage, EntryJump, HistoryItem, HookNote, Message, Role, SessionInfo, Toast, ToastKind, View,
+};
+
+/// All mutable conversation state: the editable input line, the reply currently
+/// being streamed, the tool (if any) currently executing, and the finished
+/// history of messages and tool calls.
+///
+/// Finished items are shown via the terminal's scrollback, but [`history`] keeps
+/// them so they can be repainted when a resize clears the screen, or when
+/// returning from the tool-output view.
+///
+/// [`history`]: App::conversation
+#[derive(Debug, Default)]
+pub struct App {
+    /// The composer's non-text state (history, queue, backtrack).
+    pub composer: ComposerState,
+    /// Whether the composer is in `!` shell mode — codex's absorbed-prefix
+    /// `is_bash_mode`: the leading `!` is held here, *not* in the textarea, so
+    /// the box renders `! pwd` (the bang as the prompt) instead of `❯ !pwd`.
+    /// Entered by typing `!` first (`sync_shell_mode` absorbs it), exited by
+    /// Backspace/Esc on an empty composer or by submitting; the footer slot
+    /// shows a red `Shell mode` hint while it's on. See `docs/input/shell-command.md`.
+    ///
+    pub shell_mode: bool,
+    /// The messages handed to the turn **already running** — codex's steering,
+    /// what Enter does mid-turn (`docs/input/queue.md`). They wait here, shown above
+    /// the box exactly like `App::composer.queued`, only until the model's
+    /// next round boundary takes them: [`StreamEvent::Steered`] then turns
+    /// each into a real user message in the conversation
+    /// ([`deliver_steered`]). A turn that ends without taking them —
+    /// the model simply answered — hands them back as the next turn
+    /// ([`reclaim_steered`]), so nothing the user typed is ever dropped.
+    ///
+    /// The app's mirror of the boundary's [`SteerQueue`](zeroth_state::steer::SteerQueue),
+    /// which is the half that crosses the thread boundary. Only ever non-empty
+    /// while a turn is active.
+    ///
+    /// [`deliver_steered`]: App::deliver_steered
+    /// [`reclaim_steered`]: App::reclaim_steered
+    /// [`StreamEvent::Steered`]: zeroth_kernel::stream::StreamEvent::Steered
+    pub steered: VecDeque<String>,
+    /// Has a steered message been **delivered** into this turn
+    /// (`docs/input/queue.md`)? Reset by [`begin_stream`](App::begin_stream).
+    ///
+    /// The Esc-interrupt **undo** decides from the history *tail*: a trailing
+    /// user message means the turn is still the untouched submission. A
+    /// delivered message breaks that reading — it leaves a user message there
+    /// even after the turn has committed a reply and tool cells — so this is
+    /// one more thing that opts the turn out. Without it, Esc in the gap
+    /// between a delivery and the next round's first token pulls a message
+    /// the model has already read back into the composer, drops it from
+    /// history, and commits no notice over the output already on screen.
+    steered_this_turn: bool,
+    /// Whether the `?` shortcuts band (the keyboard-shortcuts overview below
+    /// the input box — codex's footer shortcut overlay) is showing. Toggled by
+    /// `?` from an empty composer; any other key closes it. See
+    /// `docs/ui/shortcuts.md`.
+    pub shortcuts_open: bool,
+    /// `Some(buffer)` while a **thinking phase** is open, accumulating the
+    /// model's streamed chain-of-thought: the strip previews its tail live and
+    /// [`finish_reasoning`](App::finish_reasoning) collapses it into the
+    /// committed `Thought for …` cell. `None` between phases — and always,
+    /// when the display is off (`ZEROTH_SHOW_THINKING=0`), because the
+    /// boundary then never opens one. See `docs/ui/thinking-stream.md`.
+    reasoning: Option<String>,
+    /// The token estimate of the whole streamed thought in the open phase,
+    /// counted chunk by chunk before the display buffer's byte cap can cut it.
+    /// `finish_reasoning` copies this into the cell's `tokens`.
+    reasoning_tokens: usize,
+    /// Where this round's settled [`HistoryItem::Reasoning`] items landed in
+    /// [`history`](Self::conversation) — the snap targets for the round's usage
+    /// frame, which reports the *real* `reasoning_tokens` the cells were built
+    /// without. Cleared by every [`apply_usage`](App::apply_usage) (one frame
+    /// ends one round) and by every turn start.
+    round_reasoning: Vec<usize>,
+    /// Where the reply attempt now streaming began: the [`history`](Self::conversation)
+    /// length at its first piece of output — the mark a
+    /// [`StreamEvent::Retrying`] withdraws back to
+    /// ([`withdraw_attempt`](App::withdraw_attempt), `docs/providers/offline.md` *A
+    /// connection lost mid-reply*). Set by [`track_attempt`](App::track_attempt)
+    /// at the first piece of [attempt output] since an event of any other kind,
+    /// and closed by the next such event — every round boundary is one, so a
+    /// mark never reaches back into an earlier round.
+    ///
+    /// [`StreamEvent::Retrying`]: zeroth_kernel::stream::StreamEvent::Retrying
+    /// [attempt output]: zeroth_kernel::stream::StreamEvent::is_attempt_output
+    attempt_floor: Option<usize>,
+    /// Whether the in-flight `/compact` turn was **auto-triggered** (the gauge
+    /// crossed the threshold) vs the manual command — recorded onto the marker
+    /// so its cell can say `· auto`. Meaningful only while
+    /// [`compact_buffer`](Self::compact_buffer) is `Some`.
+    compact_auto: bool,
+    /// The context gauge when the in-flight compaction began — the marker's
+    /// `before` count.
+    compact_before: u64,
+    /// Each text's estimate, remembered from the last whole-context estimate
+    /// so the next one — a usage report's — counts only what is new.
+    context_memo: zeroth_model::context_usage::CountMemo,
+    /// One auto-compact attempt per user turn (codex's per-turn semantics):
+    /// set when a compact turn ends **any** way — landed, interrupted, or
+    /// failed — and cleared when the next real turn begins, so a compaction
+    /// that didn't (or couldn't) shrink the context never re-triggers in a
+    /// tight loop, and an Esc'd one isn't immediately restarted against the
+    /// user's wishes. See `docs/architecture/compact.md`.
+    auto_compact_blocked: bool,
+    /// The streaming strip preview's row count, injected by the boundary before
+    /// each draw ([`set_stream_preview_rows`], the [`set_status_times`]
+    /// pattern): 1 for a normal reply's single-row preview, the forming block's
+    /// height while a table streams — so `ui::preview_rows` reserves exactly
+    /// the rows `ui::StreamRender::preview` renders. See
+    /// `docs/ui/table-streaming.md`.
+    ///
+    /// [`set_stream_preview_rows`]: App::set_stream_preview_rows
+    /// [`set_status_times`]: App::set_status_times
+    stream_preview_rows: u16,
+    /// The **running** calls' **live** rows, keyed by the call's routing id
+    /// ([`ToolCall::call_id`]; the empty key is a queue-front call no id
+    /// announced — the `!` shell, a scripted test). Each entry is the tail of
+    /// that call's `output` the next
+    /// [`push_tool_screen`](App::push_tool_screen) replaces
+    /// (`docs/tools/interactive-shell.md`), and when each row last changed, so
+    /// the running cell's window can follow the rows still moving
+    /// (`docs/ui/tool-streaming.md`). An entry is dropped whenever its call
+    /// starts or resolves.
+    tool_live: std::collections::HashMap<String, LiveTail>,
+    /// Bumped by every change to the running call's output or header, so the
+    /// transcript cache sees a same-length redraw (`45%` → `46%`).
+    tool_revision: u64,
+    /// Where the **open collapsed group** starts in [`history`](App::conversation)
+    /// — the reads and searches recorded since, held out of scrollback while
+    /// the strip shows them as one live cell, until something that is not
+    /// part of the group arrives and the boundary commits them as one line
+    /// (`docs/ui/tool-groups.md`). `None` with no group open, and always with
+    /// **Verbose output** on.
+    tool_group: Option<usize>,
+    /// Which of the open group's calls its `⎿` row is showing, and since when
+    /// — stepped on the boundary's frame clock so every call's value gets the
+    /// row in turn ([`App::advance_group_hint`], `docs/ui/tool-groups.md` *The
+    /// hint row*).
+    group_hint: tool_group::GroupHint,
+    /// The id [`start_tool_batch`](App::start_tool_batch) stamps the next
+    /// announced batch with ([`ToolCall::batch`]) — a plain counter, so two
+    /// rounds' calls can never be mistaken for one parallel batch by the
+    /// renderer that collapses a run of MCP cells. See `docs/tools/mcp.md`.
+    next_batch: u64,
+    /// The tool round the backend announced last
+    /// ([`StreamEvent::RoundCalls`] → [`open_round`](App::open_round)): its
+    /// batch id and its calls in the model's order, which is what stamps
+    /// the round's records with the provider's own ids
+    /// (`docs/providers/prompt-caching.md`). Cleared by [`begin_stream`](App::begin_stream).
+    round: Option<tools::OpenRound>,
+    /// The live task list — the model's `taskcreate`/`taskupdate` state,
+    /// rendered as the checklist under the status line while a turn runs and
+    /// re-derived from history on every rewind
+    /// ([`reset_tasks_from_history`](Self::reset_tasks_from_history)). See
+    /// `docs/tools/task-tools.md`.
+    tasks: zeroth_state::tasks::TaskStore,
+    /// Whether the **screen-owning** viewport is in use
+    /// (`--fullscreen`, `docs/ui/full-screen.md`): the boundary sets it once at
+    /// bootstrap. The pure key routing reads it only to claim
+    /// PageUp/PageDown/Ctrl+Home/Ctrl+End for the conversation's scroll — the
+    /// inline viewport leaves those keys where they were.
+    fullscreen: bool,
+    /// A ←/→ step between the showing Ctrl+D page's entries, waiting for the
+    /// draw to resolve it against the page as built
+    /// ([`resolve_debug_jump`](Self::resolve_debug_jump), `docs/architecture/context.md`).
+    /// Tab and a close drop it, so a step never lands on a page it was not
+    /// pressed on.
+    pub debug_jump: Option<EntryJump>,
+    /// The auto mode classifier's **rendered task context** — the block the
+    /// next verdict will read, injected per draw at the boundary from the
+    /// live backend log (`ReplySource::classifier_context`), the
+    /// system-prompt pattern. `None` when the backend keeps no log (the
+    /// dummy) or nothing has been recorded yet. See `docs/state/permissions.md`.
+    pub(crate) classifier_context: Option<String>,
+    /// The auto mode classifier's **system prompt** — the fixed rubric every
+    /// verdict is judged by (`prompts/classifier.md`), injected at the
+    /// boundary beside [`system_prompt`](Self::system_prompt) (from
+    /// `ReplySource::classifier_system_prompt`) so the Ctrl+D classifier
+    /// page can show it, abridged to its structure, above the task context.
+    /// `None` for a backend with no classifier (the dummy). See
+    /// `docs/state/permissions.md`.
+    pub(crate) classifier_system_prompt: Option<String>,
+    /// The active backend's system prompt, injected at the boundary
+    /// ([`App::set_system_prompt`], from `ReplySource::system_prompt`) so the
+    /// Ctrl+D view can show the *whole* context window. `None` for the dummy.
+    pub system_prompt: Option<String>,
+    /// The system prompt a launched **subagent** is sent — the main prompt
+    /// with the subagent note appended — injected beside
+    /// [`system_prompt`](Self::system_prompt)
+    /// ([`App::set_agent_system_prompt`], from
+    /// `ReplySource::agent_system_prompt`) so the *agent session view's*
+    /// Ctrl+D shows what that agent actually gets. See `docs/agents/agent-tool.md`.
+    pub agent_system_prompt: Option<String>,
+    /// The `<system-reminder>` a launched **subagent** opens on, ahead of its
+    /// task — the session's skills roster ([`App::set_agent_system_reminder`],
+    /// from `ReplySource::agent_system_reminder`), wrapped whole as the
+    /// launch sent it. The agent session view's Ctrl+D leads its derived
+    /// context with it verbatim (`context::context_messages_behind`), exactly
+    /// as the main view leads with the block composed from
+    /// [`user_instructions`](Self::user_instructions) and
+    /// [`listings`](Self::listings), because that is the order the agent read
+    /// them in. `None` when the session has no skills or the type's `tools:`
+    /// withholds `Skill`. See `docs/agents/subagents.md`.
+    pub agent_system_reminder: Option<String>,
+    /// The model the **viewed** subagent's type is pinned to (`model:` in its
+    /// definition, `docs/agents/subagents.md`), `None` when it inherits the
+    /// session's — what its session view's footer names in place of the
+    /// session's model. Injected beside the window ([`App::set_agent_model`]).
+    agent_model: Option<String>,
+    /// The project's AGENTS.md instructions, rendered as the
+    /// `<system-reminder>`'s **instructions section** — one `Contents of
+    /// {path}` block per discovered file under the reference's override
+    /// paragraph (`project_doc::instructions_section`) — and injected at the
+    /// boundary ([`App::set_user_instructions`], from
+    /// `project_doc::load_user_instructions` — loaded at startup and
+    /// refreshed at every turn start, so a `/init`-generated guide rides the
+    /// very next turn). The context derivation opens the one reminder with
+    /// it (`context::context_messages_full`), the Ctrl+D view shows it there,
+    /// and the offline token estimate counts it. See `docs/state/project-doc.md`.
+    pub user_instructions: Option<String>,
+    /// **Agent memory** — the project file and the user file, rendered as the
+    /// `<system-reminder>`'s memory section (`agent_memory::memory_sections`)
+    /// and injected at the boundary ([`App::set_memory`], from
+    /// `tui::config::load_memory` — loaded at startup and refreshed at every
+    /// turn start, so a `/remember` rides the very next turn). It sits right
+    /// behind the AGENTS.md instructions and in front of the listings in
+    /// `context::context_messages_full`. Memory is *not* instructions: it is
+    /// what the agent learned, not how to work, and the reminder's preamble
+    /// binds it the same way (`docs/state/agent-memory.md`). `None` when
+    /// neither file says anything.
+    pub memory: Option<String>,
+    /// The `<system-reminder>`'s **listing sections** — what this session can
+    /// reach that the tool schemas don't name: the discovered skills
+    /// (`docs/tools/skills.md`) and the subagent types the `agent` tool can launch
+    /// (`docs/agents/subagents.md`). Rendered at the boundary
+    /// ([`App::set_listings`], from `subagents::listing_sections`) and
+    /// wrapped by the derivation into the same block as
+    /// [`user_instructions`](Self::user_instructions), right behind it
+    /// (`context::context_messages_full`) — so the Ctrl+D view shows it and
+    /// the offline token estimate counts it. `None` when neither section has
+    /// anything to say.
+    pub listings: Option<String>,
+    /// The open slash-command palette (when the input is a bare command token);
+    /// `None` when closed. Esc dismisses it (and it stays dismissed within the
+    /// same token); see `App::refresh_command_menu`.
+    pub command_menu: Option<CommandMenu>,
+    /// The skills the composer may `$`-mention — the registry's **enabled**
+    /// snapshot, injected at the boundary ([`set_skills`](Self::set_skills),
+    /// beside every skill-listing render) so the picker, the listing, and
+    /// the `skill` tool always agree. Empty when none are offered.
+    skills: Vec<zeroth_kernel::skills::SkillMetadata>,
+    /// Composer-replacing menus and read-only pages (`docs/ui/menus.md`).
+    pub menus: Menus,
+    /// The remaining overlays: resume/model pickers, login onboarding and the
+    /// agent session view (`docs/architecture/multi-client.md`).
+    pub overlays: Overlays,
+    /// The status line's spinner style ([`Spinner::Gravity`] by default) —
+    /// chosen in the `/spinner` picker, seeded at the boundary from
+    /// `spinner.json` before the first frame. See `docs/ui/spinner.md`.
+    spinner: Spinner,
+    /// The colour theme ([`Theme::Zeroth`] by default) — chosen in the
+    /// `/theme` picker, seeded at the boundary from `theme.json` before the
+    /// first frame, and mirrored into the ambient palette the renderers read
+    /// (`ui::activate_theme`). See `docs/ui/theme.md`.
+    theme: Theme,
+    /// Every usage frame since launch — the main session's and every
+    /// subagent's — the `/context` page's **Since launch** row.
+    usage_since_launch: zeroth_model::context_usage::UsageLedger,
+    /// The open `/secrets` page; `None` when closed — the list of the user's
+    /// secrets and the form that adds or edits one, values masked
+    /// throughout. See `docs/state/secrets.md`.
+    pub secrets_page: Option<SecretsPage>,
+    /// The user's secrets as the page may know them — names and context,
+    /// never a value — injected by the boundary at startup and after every
+    /// change ([`App::set_secret_metas`]). See `docs/state/secrets.md`.
+    secret_metas: Vec<zeroth_model::secrets::SecretMeta>,
+    /// The redacting half of the session's secrets, handed over by the
+    /// boundary at startup ([`App::set_secret_redactor`]): a stored value the
+    /// user types is replaced by its placeholder before anything keeps the
+    /// text ([`App::redact_typed`]). It can take a value out and do nothing
+    /// else, so the pure core still holds none. The default redacts nothing.
+    /// See `docs/state/secrets.md` *What the user types*.
+    secret_redactor: zeroth_model::secrets::SecretRedactor,
+    /// The secrets whose values the user's sends masked since the boundary
+    /// last looked — what its toast names ([`App::take_masked_secrets`]).
+    masked_secrets: Vec<String>,
+    /// The session's togglable knobs — what `/settings` shows and what the
+    /// boundary reads before it streams thinking, offers tools, snapshots the
+    /// tree, or auto-compacts. Seeded at bootstrap from `settings.json` + the
+    /// `ZEROTH_*` overrides; read through [`settings`](App::settings). See
+    /// `docs/state/settings.md`.
+    settings: crate::settings::SessionSettings,
+    /// The [`STATUS_VERBS`] index the next turn's status line opens on — one
+    /// past the last verb a line wore, so the walk never repeats the verb the
+    /// previous summary just named. Advanced by [`begin_stream`] and by every
+    /// verb rotation ([`set_status_times`]); a fixed-verb turn (`!` shell,
+    /// `/compact`) leaves it alone.
+    ///
+    /// [`begin_stream`]: App::begin_stream
+    /// [`set_status_times`]: App::set_status_times
+    verb_cursor: usize,
+    /// The spinner tip walk's position — the [`crate::tips::TIPS`] index the
+    /// next tip shown opens on — or `None` while the boundary has not seeded
+    /// one ([`seed_tips`](App::seed_tips), from `tips.json`), which is the
+    /// unit-test default and shows no tip at all. Moved on by each tip a turn
+    /// draws in [`set_status_times`](App::set_status_times) and read back by
+    /// the boundary to persist. See `docs/ui/tips.md`.
+    tip_cursor: Option<usize>,
+    /// The turn's accumulated **real** usage — billed tokens summed over the
+    /// provider's per-round usage frames ([`App::apply_usage`]), which the
+    /// live tally snaps to (replacing the estimate ticked so far) and the
+    /// turn summary records. Reset by [`begin_stream`]/[`begin_shell`]. See
+    /// `docs/providers/prompt-caching.md`.
+    ///
+    /// [`begin_stream`]: App::begin_stream
+    /// [`begin_shell`]: App::begin_shell
+    turn_usage_tokens: usize,
+    /// The cached-read share of [`turn_usage_tokens`](Self::turn_usage_tokens).
+    turn_usage_cached: usize,
+    /// The cache-write share of [`turn_usage_tokens`](Self::turn_usage_tokens).
+    turn_usage_cache_write: usize,
+    /// Whether the active backend is the offline demo (no provider, model and
+    /// key resolved). The startup banner's hint reads it: the demo names
+    /// `/login`, a configured session teaches the command/file/shortcut keys.
+    /// Injected at the I/O boundary ([`App::set_offline_demo`]) beside the
+    /// session info. See `docs/header.md`.
+    pub offline_demo: bool,
+    /// How a file tool's path reads on screen — the cwd-relative /
+    /// `~`-relative / absolute rule of [`PathDisplay`], injected once at the
+    /// I/O boundary ([`App::set_path_display`]) beside the session info. The
+    /// verbatim default is what every unit test, and a session whose cwd is
+    /// unreadable, renders with (`docs/tools/tools.md` *Path display*).
+    path_display: PathDisplay,
+    /// The active model's reasoning capability and chosen thinking mode —
+    /// `None` when the model doesn't support reasoning (or support is
+    /// unknown, e.g. the dummy backend). Injected at the boundary
+    /// ([`App::set_thinking`], the [`set_session_info`] pattern), cycled by
+    /// Ctrl+T, and shown beside the model name in the footer. See
+    /// `docs/providers/reasoning.md`.
+    ///
+    /// [`set_session_info`]: App::set_session_info
+    pub thinking: Option<ThinkingState>,
+    /// The active model's **speed tiers** and the one selected — `None`
+    /// when the model lists no tier (every provider but the ChatGPT backend
+    /// today, and the dummy). Injected at the boundary ([`App::set_speed`],
+    /// the [`set_thinking`] pattern), each tier toggled by its own palette
+    /// command (`/fast`, `/ultrafast`, … — [`App::commands`]), and the
+    /// selection shown beside the model name in the footer. See
+    /// `docs/providers/fast-mode.md`.
+    ///
+    /// [`set_thinking`]: App::set_thinking
+    pub speed: Option<SpeedState>,
+    /// Real text behind each large-paste placeholder currently in the composer,
+    /// as `(placeholder, real_text)` pairs in insertion order (codex's
+    /// `pending_pastes`). A paste over [`zeroth_text::paste::LARGE_PASTE_CHAR_THRESHOLD`]
+    /// shows a compact `[Pasted Content N chars]` placeholder
+    /// ([`on_paste`]) while its text waits here; `take_input` splices it back in
+    /// when the draft is sent. Cleared whenever the composer empties (every
+    /// `take`), but **not** by `/clear` (the draft survives `/clear`, so its
+    /// pastes do too). See `docs/input/paste.md`.
+    ///
+    /// [`on_paste`]: App::on_paste
+    pub pasted: Vec<(String, String)>,
+    /// Ctrl+V-pasted images currently in the composer, as `(placeholder, path)`
+    /// pairs in insertion order — the image analogue of [`pasted`] (codex's
+    /// `AttachedImage`). [`attach_image`] inserts an `[Image #N]` placeholder and
+    /// records the temp-PNG path here; unlike a text paste the placeholder is
+    /// **not** expanded on send (it stays in the message text), and the path is
+    /// surfaced separately via [`take_submission_images`]. Cleared by
+    /// `take_input` (any draft-take drops attachments), so the idle submit path
+    /// stages them into `submission_images` first. See `docs/input/image-paste.md`.
+    ///
+    /// [`pasted`]: App::pasted
+    /// [`attach_image`]: App::attach_image
+    /// [`take_submission_images`]: App::take_submission_images
+    pub images: Vec<(String, PathBuf)>,
+    /// The just-submitted turn's image attachments — the whole
+    /// `(placeholder, path)` pairs, staged by the idle submit path (moved out
+    /// of [`images`] before [`take_input`] clears the composer) for the loop
+    /// to drain via [`take_submission_images`] — codex's
+    /// `recent_submission_images`. The names ride along so recording can
+    /// match each path to the message text that carries its placeholder
+    /// (`paste::distribute_images`). See `docs/input/image-paste.md`.
+    ///
+    /// [`images`]: App::images
+    /// [`take_input`]: App::take_input
+    /// [`take_submission_images`]: App::take_submission_images
+    submission_images: Vec<(String, PathBuf)>,
+    /// The problem last filed with `/bug`, so an interrupted or hook-blocked
+    /// bug turn recalls `/bug <problem>` rather than the whole canned prompt
+    /// (the `/init` recall rule, `docs/state/bug.md`).
+    last_bug_report: Option<String>,
+    /// Temp-PNG paths of attachments that were **dropped without being
+    /// submitted** — an atomic placeholder delete, a Ctrl+C-cleared draft, a
+    /// `/clear`'d queue. The pure core only records the drops; the boundary
+    /// drains [`take_discarded_images`] and removes the files (the file I/O
+    /// stays out of the library). Submitted images are *not* recorded here —
+    /// their files outlive the send. See `docs/input/image-paste.md`.
+    ///
+    /// [`take_discarded_images`]: App::take_discarded_images
+    discarded_images: Vec<PathBuf>,
+    /// The transient status line shown just above the box, if one is live —
+    /// a confirmation or soft rejection that self-clears after a few seconds
+    /// ([`show_toast`]/[`clear_toast`]). Never recorded in [`history`]: a toast
+    /// is UI, not conversation. Its expiry is timed at the I/O boundary
+    /// (`main.rs`'s `toast_deadline`), the timestamp pattern. See
+    /// `docs/ui/toast.md`.
+    ///
+    /// [`show_toast`]: App::show_toast
+    /// [`clear_toast`]: App::clear_toast
+    /// [`history`]: App::conversation
+    toast: Option<Toast>,
+    /// The [`history`] index below which the interrupt-undo may never pop.
+    /// Usually 0 — a previous turn's tail (summary/notice/tool) already stops
+    /// [`take_trailing_user_messages`] — but a `/resume` can install a history
+    /// *ending* with a user message (a rollout cut short mid-turn), and a
+    /// backtrack rewind can leave an older batch-sibling user message as the
+    /// tail; the floor keeps the undo from swallowing those into the composer.
+    ///
+    /// [`history`]: App::conversation
+    /// [`take_trailing_user_messages`]: App::take_trailing_user_messages
+    undo_floor: usize,
+    /// The **running** background shells, oldest first — fed by the
+    /// boundary's `BgEvent`s ([`bg_started`]/[`bg_output`]/[`bg_exited`]).
+    /// Drives the footer's `· {n} shells` count, the `Done for Ns · {n}
+    /// shells still running` summary suffix, and the ↓ manager band. See
+    /// `docs/tools/background.md`.
+    ///
+    /// [`bg_started`]: App::bg_started
+    /// [`bg_output`]: App::bg_output
+    /// [`bg_exited`]: App::bg_exited
+    background: Vec<BackgroundShell>,
+    /// Is the footer's `{n} shell(s)` indicator **focused** — lit on cyan,
+    /// waiting for the Enter that opens the manager band? ↓ from an idle
+    /// composer sets it (Claude-Code-style: step onto the indicator first,
+    /// don't jump straight into the band), any other key clears it, and the
+    /// last shell exiting clears it with the indicator. See
+    /// `docs/tools/background.md`.
+    background_focus: bool,
+    /// How long the **current running command** (a model `bash` call or a `!`
+    /// shell run) has been executing — boundary-injected each frame
+    /// ([`set_command_elapsed`](App::set_command_elapsed), the
+    /// [`set_status_times`](App::set_status_times) pattern; the clock lives in
+    /// `tui::StatusClocks`, started at the call's `ToolStart`). `None` when no
+    /// command is running. The `(Ns)` the running cell displays
+    /// ([`command_elapsed`](App::command_elapsed), `docs/ui/tool-streaming.md`)
+    /// — the command's own clock, never the turn's — and, masked wherever
+    /// Ctrl+B is swallowed, the gate of the delayed `(ctrl+b to run in
+    /// background)` preview hint, so a fast command never flashes it
+    /// ([`background_hint_elapsed`](App::background_hint_elapsed),
+    /// `docs/tools/background.md`).
+    command_elapsed: Option<Duration>,
+    /// The **animation frame clock** — time since the loop started, injected
+    /// before every draw ([`set_pulse`](App::set_pulse)). Purely a phase: the
+    /// live region's running bullets blink against it, in unison, and nothing
+    /// ever displays it. See `docs/ui/tool-pulse.md`.
+    pulse: Duration,
+    /// Hook notes from an agent the roster does not list yet, oldest first:
+    /// a launch's `SubagentStart` note, which its thread sends before the
+    /// lead's [`StreamEvent::AgentBatch`] announcing it may have reached the
+    /// roster — the two arrive on different channels. Each waits for that
+    /// announcement ([`start_agent_group`](App::start_agent_group)), at most
+    /// `EARLY_AGENT_NOTES_MAX` of them (`docs/tools/hooks.md` *The hook-run
+    /// cell*).
+    early_agent_notes: VecDeque<(String, StreamEvent)>,
+    /// The full-screen bar's focused identity (`None` = composer).
+    session_bar: Option<sessions::TabFocus>,
+    workspace_drafts: std::collections::HashMap<Option<String>, sessions::WorkspaceDraft>,
+    /// The ↓ roster navigation: `Some(0)` highlights the `● main` row,
+    /// `Some(i+1)` the i-th **visible** roster entry. The footer line swaps
+    /// to the selection hints while it is `Some`. See `docs/agents/agent-tool.md`.
+    agent_selection: Option<usize>,
+    /// Open permission/ask prompts and their queues.
+    pub interactions: Interactions,
+    /// The in-flight turn and its live cells.
+    pub turn: TurnState,
+    /// The context gauge and the tool schemas it counts.
+    pub context: ContextState,
+    /// Scroll/follow positions of the transcript and debug pagers.
+    pub pager: PagerState,
+    /// The subagent roster, its retained runs and held notices.
+    pub roster: RosterState,
+    /// Host-injected session info and clocks.
+    pub host: HostState,
+    /// Side panels and automation state: diff manager, background view,
+    /// `/loop` and `/goal`.
+    pub panels: PanelsState,
+    /// The recorded conversation and its change counter.
+    pub conversation: ConversationState,
+    /// Which page/overlay the app is showing.
+    pub nav: ViewState,
+    /// The composer text and its cursor.
+    pub editor: InputState,
+}
+
+impl App {
+    /// A fresh app: empty input, not streaming.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Is an AI reply currently being streamed?
+    #[must_use]
+    pub const fn is_streaming(&self) -> bool {
+        self.turn.streaming.is_some()
+    }
+
+    /// Is an **inline modal** open — a tool-permission prompt
+    /// ([`permission`](Self::permission)) or an `AskUserQuestion` call
+    /// ([`ask`](Self::ask))? The two queue behind each other, so at most one
+    /// ever is.
+    ///
+    /// One definition of "a thread is parked on the user", because three
+    /// places have to agree on it: [`on_key`](Self::on_key) routes the modal
+    /// ahead of everything but the two read-only overlays,
+    /// `crate::ui::region_is_modal` paints and re-pins its region (and
+    /// notes the one-way scrolls its close must purge), and
+    /// [`overlay_esc_backtracks`](Self::overlay_esc_backtracks) refuses to
+    /// rewind a conversation that parked thread is still holding. A second
+    /// hand-rolled copy of the predicate is exactly the drift the shared one
+    /// exists to prevent.
+    #[must_use]
+    pub const fn modal_open(&self) -> bool {
+        self.interactions.permission.is_some() || self.interactions.ask.is_some()
+    }
+
+    /// The [`history`](Self::conversation) mutation generation: unchanged by
+    /// appends, bumped by every clear/replace/truncate/pop — see the field
+    /// docs. `(generation, history.len())` pins a rendered prefix exactly.
+    #[must_use]
+    pub const fn history_generation(&self) -> u64 {
+        self.conversation.history_generation
+    }
+
+    /// Tell the key routing that the screen-owning viewport is painting
+    /// (`docs/ui/full-screen.md`) — the boundary's call at bootstrap, like
+    /// [`set_path_display`](Self::set_path_display). The conversation-scroll
+    /// keys read it, and so does the session bar (`docs/ui/workspace.md`): ↓
+    /// from an empty composer steps onto the bar only here, and the inline
+    /// viewport leaves PageUp/PageDown/Ctrl+Home/End to the composer.
+    pub const fn set_fullscreen(&mut self, on: bool) {
+        self.fullscreen = on;
+    }
+
+    /// Is the screen-owning viewport in use? The frame composition reads it
+    /// for the session bar (`docs/ui/workspace.md`) and the inline path for
+    /// nothing at all.
+    #[must_use]
+    pub const fn fullscreen(&self) -> bool {
+        self.fullscreen
+    }
+
+    /// Bump [`history_generation`](Self::conversation) without touching
+    /// history: what a change to the way history is *rendered* needs.
+    ///
+    /// The Ctrl+O transcript's cache freezes a prefix of rendered rows pinned
+    /// on `(generation, width, cwd)`, which is exactly right for a history
+    /// that only grows — but a `/settings` row can change what those rows
+    /// **are** without changing what is in them. Turning **Show images** off
+    /// is the case that needs it: the inline view purge-rebuilds and drops
+    /// the pictures, while a warm transcript cache would keep serving the
+    /// rows that still reserve them (`docs/ui/images.md`).
+    pub const fn invalidate_rendered_history(&mut self) {
+        self.conversation.history_generation += 1;
+    }
+
+    /// Inject the wall-clock used to stamp recorded items (called once at the I/O
+    /// boundary in `main.rs`). Each recorded message/tool then stores `clock()`'s
+    /// value, which is shown **only** in the Ctrl+O transcript.
+    pub fn set_clock(&mut self, clock: fn() -> String) {
+        self.host.clock = Some(clock);
+    }
+
+    /// Seed the input history from the persistent file at startup (called once
+    /// at the I/O boundary, the [`set_clock`] pattern): both ↑/↓ recall and
+    /// Ctrl+R search then span past sessions. See `docs/input/history-persistence.md`.
+    ///
+    /// [`set_clock`]: App::set_clock
+    pub fn seed_input_history(&mut self, entries: Vec<String>) {
+        self.composer.input_history.seed(entries);
+    }
+
+    /// Drain the inputs recorded this session that are not yet on disk, for the
+    /// boundary to append to the persistent history file (called once per loop
+    /// iteration beside `recorder.sync`). See `docs/input/history-persistence.md`.
+    pub fn take_unpersisted_inputs(&mut self) -> Vec<String> {
+        self.composer.input_history.take_unpersisted()
+    }
+
+    /// Inject the session context shown in the footer under the input box
+    /// (called once at the I/O boundary in `main.rs`, like [`set_clock`]):
+    /// the backend's model name and the display-ready working directory.
+    ///
+    /// [`set_clock`]: App::set_clock
+    /// The project directory the footer names — what a permission rule's
+    /// "don't ask again … in {dir}" clause points at, since the allowlist is
+    /// per project (`docs/state/permissions.md`, `docs/tools/mcp.md`). `None` until the
+    /// boundary injects the session info.
+    #[must_use]
+    pub fn project_dir(&self) -> Option<&str> {
+        self.host.session.as_ref().map(|info| info.cwd.as_str())
+    }
+
+    pub fn set_session_info(&mut self, model: impl Into<String>, cwd: impl Into<String>) {
+        let model = model.into();
+        // Another model counts in another tokenizer: what the reports taught
+        // about the last one's no longer holds (docs/architecture/token-estimate.md).
+        if self
+            .host
+            .session
+            .as_ref()
+            .is_some_and(|session| session.model != model)
+        {
+            self.context.context_meter.model_changed();
+        }
+        let (provider, git_branch, git_dirty) = self
+            .host
+            .session
+            .as_ref()
+            .map(|session| {
+                (
+                    session.provider.clone(),
+                    session.git_branch.clone(),
+                    session.git_dirty,
+                )
+            })
+            .unwrap_or_default();
+        self.host.session = Some(SessionInfo {
+            model,
+            provider,
+            cwd: cwd.into(),
+            git_branch,
+            git_dirty,
+        });
+    }
+
+    /// 更新底部状态栏显示的 Git 分支与工作区脏状态。
+    pub fn set_git_status(&mut self, branch: Option<String>, dirty: bool) {
+        if let Some(session) = self.host.session.as_mut() {
+            session.git_branch = branch;
+            session.git_dirty = dirty;
+        }
+    }
+
+    /// Record the active provider's id for the footer's `[provider]` bracket
+    /// (the `set_session_info` pattern: the boundary knows the id, the pure
+    /// core only displays it). No-op before session info exists.
+    pub fn set_session_provider(&mut self, provider: impl Into<String>) {
+        if let Some(session) = self.host.session.as_mut() {
+            session.provider = provider.into();
+        }
+    }
+
+    /// Move the working directory the footer names — `/cd`'s display half
+    /// (`docs/state/change-directory.md`). The boundary resolves and checks
+    /// the path and formats it `~`-relative, like [`set_session_info`]
+    /// (the pure core never reads the filesystem); the project facts a
+    /// session keeps — permissions, checkpoints, the rollout — stay keyed to
+    /// the directory it launched in, which is why this touches only the
+    /// footer's path. No-op before session info exists.
+    ///
+    /// [`set_session_info`]: App::set_session_info
+    pub fn set_working_dir(&mut self, cwd: impl Into<String>) {
+        if let Some(session) = self.host.session.as_mut() {
+            session.cwd = cwd.into();
+        }
+    }
+
+    /// Record whether the active backend is the offline demo — the banner
+    /// hint's one state bit (the `set_session_info` pattern). See
+    /// `docs/header.md`.
+    pub fn set_offline_demo(&mut self, offline: bool) {
+        self.offline_demo = offline;
+    }
+
+    /// Whether the active backend is the offline demo (no provider resolved).
+    #[must_use]
+    pub fn offline_demo(&self) -> bool {
+        self.offline_demo
+    }
+
+    /// Inject the active model's reasoning capability + mode (a `/model`
+    /// switch, the startup seed, or the boundary's support probe) — `None`
+    /// for a model with no reasoning, which also blanks the footer's mode and
+    /// makes Ctrl+T explain instead of cycle. See `docs/providers/reasoning.md`.
+    pub fn set_thinking(&mut self, thinking: Option<(ReasoningSupport, ThinkingMode)>) {
+        self.set_thinking_selection(thinking.map(|(support, mode)| (support, Some(mode))));
+    }
+
+    /// Update the backend's available modes and any explicit selection. A
+    /// stale selection is cleared without adding a replacement to the cycle.
+    pub fn set_thinking_selection(
+        &mut self,
+        thinking: Option<(ReasoningSupport, Option<ThinkingMode>)>,
+    ) {
+        self.thinking = thinking.map(|(support, mode)| {
+            let mode = mode.filter(|&mode| support.supports(mode));
+            ThinkingState { support, mode }
+        });
+    }
+
+    /// Inject the active model's speed tiers + selection (a `/model` switch,
+    /// the startup seed, or the boundary's capability probe) — `None` for a
+    /// model listing no tier, which also blanks the footer's tier word and
+    /// takes the tier rows out of the palette. See `docs/providers/fast-mode.md`.
+    pub fn set_speed(&mut self, speed: Option<SpeedState>) {
+        self.speed = speed;
+    }
+
+    /// Ctrl+T: advance the thinking mode through the model's cycle and
+    /// hand the loop the new mode ([`Action::SetThinking`]) — or, on a model
+    /// with no reasoning, an explanatory transient toast.
+    fn cycle_thinking(&mut self) -> Action {
+        match self.thinking.as_mut() {
+            Some(state) => {
+                let mode = state.mode.map_or_else(
+                    || state.support.default_mode(),
+                    |mode| state.support.next_mode(mode),
+                );
+                state.mode = Some(mode);
+                Action::SetThinking(mode)
+            }
+            None => {
+                let model = self
+                    .host
+                    .session
+                    .as_ref()
+                    .map_or("This model", |s| s.model.as_str());
+                Action::Toast(zeroth_state::i18n::app::thinking_controls_unverified(model))
+            }
+        }
+    }
+
+    /// A tier's palette command (`/fast`, `/ultrafast`, …): toggle it
+    /// through the model's speed state ([`SpeedState::toggle`]) and hand the
+    /// loop the new selection ([`Action::SetSpeed`]). The row exists only
+    /// while [`App::speed`] lists the tier — nothing clears the state
+    /// between one keystroke's row build and its dispatch — so a state that
+    /// is gone is a no-op rather than a toast about a row that was just
+    /// shown. See `docs/providers/fast-mode.md`.
+    fn toggle_speed_tier(&mut self, tier: &ServiceTier) -> Action {
+        match self.speed.as_mut() {
+            Some(state) => Action::SetSpeed(state.toggle(&tier.id)),
+            None => Action::None,
+        }
+    }
+
+    /// Raise a transient [`Toast`] above the box (replacing any current one). The
+    /// message self-clears after a few seconds — the *when* is timed at the I/O
+    /// boundary (`main.rs`'s `toast_deadline`), so this only records *what* to
+    /// show. Deliberately **not** pushed to [`history`](Self::conversation): a toast is
+    /// UI, never conversation. See `docs/ui/toast.md`.
+    pub fn show_toast(&mut self, text: impl Into<String>, kind: ToastKind) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            kind,
+        });
+    }
+
+    /// Drop the live toast (the boundary's expiry, and `/clear`).
+    pub fn clear_toast(&mut self) {
+        self.toast = None;
+    }
+
+    /// The transient toast currently shown above the box, if any — read by the
+    /// renderer (`ui::toast_rows`/`toast_line`).
+    #[must_use]
+    pub const fn toast(&self) -> Option<&Toast> {
+        self.toast.as_ref()
+    }
+
+    /// The current timestamp from the injected clock, or empty when none is set
+    /// (the unit-test default — so equality tests on recorded items still hold).
+    fn now_stamp(&self) -> String {
+        self.host.clock.map_or_else(String::new, |clock| clock())
+    }
+
+    /// Record a message of `role` in the history, stamped with the injected
+    /// clock — the one place a [`HistoryItem::Message`] is built, so every
+    /// recording path (user echo, assistant text, notices, shell headers)
+    /// stays in one shape.
+    fn record_message(&mut self, role: Role, text: impl Into<String>) {
+        self.record_message_with_images(role, text, Vec::new());
+    }
+
+    /// [`record_message`](Self::record_message) with image attachments — the
+    /// submit path threads the turn's Ctrl+V temp-file paths onto the user
+    /// message so later turns' context can re-send them (`docs/architecture/context.md`).
+    fn record_message_with_images(
+        &mut self,
+        role: Role,
+        text: impl Into<String>,
+        images: Vec<PathBuf>,
+    ) {
+        let timestamp = self.now_stamp();
+        self.conversation
+            .history
+            .push(HistoryItem::Message(Message {
+                role,
+                text: text.into(),
+                timestamp,
+                images,
+            }));
+    }
+
+    /// The text of the last assistant message on **the conversation the screen
+    /// is showing**, if any non-empty one exists — what `/copy` writes to the
+    /// clipboard. Our turn model splits assistant prose around tool calls, so
+    /// this is the last recorded assistant *segment*, mirroring codex's
+    /// `last_agent_markdown` (likewise the latest agent message). The
+    /// in-progress streaming buffer is not considered — only finished history.
+    /// `None` (the nothing-to-copy path) when there's no assistant message, or
+    /// the latest one is empty. See `docs/ui/copy.md`.
+    ///
+    /// Inside an **agent session view** that conversation is the viewed
+    /// agent's own transcript, not [`history`](Self::conversation) — the
+    /// [`viewed_agent`](Self::viewed_agent) branch `ui::context_lines` and
+    /// `ui::agent_transcript_lines` already take. Copying the lead's last
+    /// answer while the screen shows a subagent's was the reported bug
+    /// (`docs/agents/agent-view-streaming.md`).
+    #[must_use]
+    pub fn last_assistant_text(&self) -> Option<String> {
+        let history = self
+            .viewed_agent()
+            .map_or(self.conversation.history.as_slice(), |run| {
+                run.history.as_slice()
+            });
+        let latest = history.iter().rev().find_map(|item| match item {
+            HistoryItem::Message(m) if m.role == Role::Assistant => Some(&m.text),
+            _ => None,
+        })?;
+        (!latest.is_empty()).then(|| latest.clone())
+    }
+
+    /// Inject the active backend's system prompt (from
+    /// `ReplySource::system_prompt`, at startup and on a `/model` switch) so
+    /// the Ctrl+D view shows the whole context window. See `docs/architecture/context.md`.
+    pub fn set_system_prompt(&mut self, prompt: Option<String>) {
+        self.system_prompt = prompt;
+    }
+
+    /// Inject the auto mode classifier's rendered task context (from
+    /// `ReplySource::classifier_context`, pulled per draw while the Ctrl+D
+    /// view's classifier page is open) so the pure view can show what the
+    /// next verdict reads.
+    /// See `docs/state/permissions.md`.
+    pub fn set_classifier_context(&mut self, context: Option<String>) {
+        self.classifier_context = context;
+    }
+
+    /// The injected classifier task context, if any
+    /// ([`set_classifier_context`](Self::set_classifier_context)).
+    #[must_use]
+    pub fn classifier_context(&self) -> Option<&str> {
+        self.classifier_context.as_deref()
+    }
+
+    /// Inject the auto mode classifier's system prompt (from
+    /// `ReplySource::classifier_system_prompt`, beside every
+    /// [`set_system_prompt`](Self::set_system_prompt)) so the Ctrl+D
+    /// classifier page can show the rubric above the block.
+    /// See `docs/state/permissions.md`.
+    pub fn set_classifier_system_prompt(&mut self, prompt: Option<String>) {
+        self.classifier_system_prompt = prompt;
+    }
+
+    /// The injected classifier system prompt, if any
+    /// ([`set_classifier_system_prompt`](Self::set_classifier_system_prompt)).
+    #[must_use]
+    pub fn classifier_system_prompt(&self) -> Option<&str> {
+        self.classifier_system_prompt.as_deref()
+    }
+
+    /// Inject the prompt a launched subagent is sent (from
+    /// `ReplySource::agent_system_prompt`, beside every
+    /// [`set_system_prompt`](Self::set_system_prompt)) so the agent session
+    /// view's Ctrl+D shows it — the main prompt plus the subagent note. See
+    /// `docs/agents/agent-tool.md`.
+    pub fn set_agent_system_prompt(&mut self, prompt: Option<String>) {
+        self.agent_system_prompt = prompt;
+    }
+
+    /// Inject the briefing a launched subagent opens on (from
+    /// `ReplySource::agent_system_reminder`, beside every
+    /// [`set_agent_system_prompt`](Self::set_agent_system_prompt)) so the
+    /// agent session view's Ctrl+D leads with it. See `docs/agents/subagents.md`.
+    pub fn set_agent_system_reminder(&mut self, reminder: Option<String>) {
+        self.agent_system_reminder = reminder;
+    }
+
+    /// Inject the project's rendered AGENTS.md instructions (from
+    /// `project_doc::load_user_instructions`, at startup and refreshed at
+    /// every turn start) so the context derivation, the Ctrl+D view, and the
+    /// token estimate all carry them. See `docs/state/project-doc.md`.
+    pub fn set_user_instructions(&mut self, instructions: Option<String>) {
+        self.user_instructions = instructions;
+    }
+
+    /// Inject the rendered **agent memory** section (from
+    /// `tui::config::load_memory`, at startup and refreshed at every turn
+    /// start) so the context derivation, the Ctrl+D view and the token
+    /// estimate all carry it. Memory is what the agent learned, not how to
+    /// work — the AGENTS.md instructions stay a separate section
+    /// (`docs/state/agent-memory.md`).
+    pub fn set_memory(&mut self, memory: Option<String>) {
+        self.memory = memory;
+    }
+
+    /// Inject the `<system-reminder>`'s listing sections (from
+    /// `subagents::listing_sections` — the skills listing and the agent-type
+    /// listing, rendered at the boundary at startup, at every turn's rescan,
+    /// and whenever a setting changes what is offered) so the context
+    /// derivation, the Ctrl+D view, and the token estimate all carry them.
+    /// See `docs/tools/skills.md`, `docs/agents/subagents.md`.
+    pub fn set_listings(&mut self, listings: Option<String>) {
+        self.listings = listings;
+    }
+
+    /// Record a finished user message in the history.
+    pub fn record_user_message(&mut self, text: &str) {
+        self.record_message(Role::User, text);
+    }
+
+    /// Record a finished user message together with its Ctrl+V image
+    /// attachments — the submit path, so the message keeps its images for the
+    /// conversation context and the session file (`docs/architecture/context.md`).
+    pub fn record_user_message_with_images(&mut self, text: &str, images: Vec<PathBuf>) {
+        self.record_message_with_images(Role::User, text, images);
+    }
+
+    /// Record a system notice (from a slash command) in the history, so it
+    /// repaints on resize like any other message. The loop also commits it to
+    /// scrollback. Mirrors [`record_user_message`](App::record_user_message) for
+    /// [`Action::Notice`].
+    pub fn record_system_message(&mut self, text: &str) {
+        self.record_message(Role::System, text);
+    }
+
+    /// Record a red error notice in the history (so a resize repaints it), like
+    /// [`record_system_message`](App::record_system_message) but [`Role::Error`]. Used
+    /// for a Ctrl+V clipboard
+    /// failure — codex's `new_error_event`. See `docs/input/image-paste.md`.
+    pub fn record_error_message(&mut self, text: &str) {
+        self.record_message(Role::Error, text);
+    }
+
+    /// Wipe the conversation to a fresh slate — the `/clear` effect. History,
+    /// any in-flight turn state (the streaming buffer, a running tool, the
+    /// live status), and the queued backlog all go, and *nothing* is recorded
+    /// — no partial, no interrupt notice, no summary: the user asked for a
+    /// blank screen, not a finished turn. Mid-turn the loop also kills the
+    /// backend and drains its channel before repainting (`main.rs`), so a
+    /// stale chunk can't repopulate the cleared state. (Codex instead
+    /// *disables* `/new`/`/clear` while a task runs — `available_during_task`
+    /// — killing is our deliberate divergence.) The ↑-recall input history
+    /// survives: drafts aren't part of the conversation
+    /// (`clear_command_keeps_the_recall_history`).
+    fn clear_conversation(&mut self) {
+        self.conversation.history.clear();
+        self.conversation.history_generation += 1;
+        // The group's calls went with the history they were held in.
+        self.drop_tool_group();
+        // A cleared slate holds no tasks — the boundary resets the shared
+        // registry beside this (docs/tools/task-tools.md).
+        self.tasks = zeroth_state::tasks::TaskStore::default();
+        self.turn.streaming = None;
+        self.turn.compact_buffer = None;
+        self.panels.active_loop = None;
+        self.panels.active_goal = None;
+        // An open thinking phase goes with the rest of the in-flight turn —
+        // the user asked for a blank screen (docs/ui/thinking-stream.md).
+        self.drop_reasoning();
+        // A fresh slate — but the system prompt and the standing AGENTS.md
+        // instructions still ride the next request, so the gauge re-seats on
+        // the estimate rather than hard-zeroing (a bare session still reads
+        // 0). Auto-compact re-arms.
+        self.refresh_context_used();
+        self.auto_compact_blocked = false;
+        // The last request described the conversation that just went; what
+        // the session spent stays in the ledger (`docs/architecture/context-usage.md`).
+        self.context.last_usage = None;
+        self.turn.tool_queue.clear();
+        // Every running call was wiped with the conversation: its live rows go
+        // too, and the next transcript rebuild sees the empty queue.
+        self.tool_live.clear();
+        self.tool_revision += 1;
+        self.turn.tool_drafts.clear();
+        self.turn.status = None;
+        // A message the running turn never got to read goes with it: the user
+        // asked for a blank screen (docs/input/queue.md).
+        self.steered.clear();
+        // The wiped batches' image attachments will never dispatch — record
+        // their temp files as discarded so the boundary removes them.
+        for entry in self.composer.queued.drain(..) {
+            if let QueuedTurn::Messages { images, .. } = entry {
+                self.discarded_images
+                    .extend(images.into_iter().map(|(_, path)| path));
+            }
+        }
+        self.overlays.file_search = None;
+        self.overlays.skill_picker = None;
+        self.undo_floor = 0;
+        // A cleared slate shows nothing lingering above the box.
+        self.toast = None;
+        // The background shells go too — the loop's Clear arm kills their
+        // processes; wiping the state here means the late Exited events find
+        // nothing and owe no notice (docs/tools/background.md).
+        self.background.clear();
+        self.panels.background_view = None;
+        self.background_focus = false;
+        self.roster.pending_bg.clear();
+        // And the subagents — the loop's Clear arm kills their threads via
+        // the registry; the wiped roster drops the late events
+        // (docs/agents/agent-tool.md).
+        self.roster.agents.clear();
+        // …and the retired ones: the conversation that knew their ids is
+        // gone, so nothing may bring them back (docs/agents/agent-tools.md).
+        self.roster.retired_agents.clear();
+        self.early_agent_notes.clear();
+        self.roster.agents_generation += 1;
+        self.turn.agent_group = None;
+        self.agent_selection = None;
+        self.roster.agent_selection_memory = None;
+        self.overlays.agent_view = None;
+        self.session_bar = None;
+        for (_, draft) in self.workspace_drafts.drain() {
+            self.discarded_images
+                .extend(draft.images.into_iter().map(|(_, path)| path));
+        }
+        self.roster.pending_agents.clear();
+        // The blocked tool threads are reaped by the loop's Clear arm (their
+        // cancel token trips); the prompt they were waiting on goes with them
+        // (docs/state/permissions.md). The composer keeps its draft, as `/clear`
+        // always has — the discards restore it first. The ask modal and its
+        // queue go the same way (docs/tools/ask.md).
+        self.discard_permissions();
+        self.discard_asks();
+    }
+}
+
+/// One ↑/↓ step of a selection over `len` rows, **wrapping at the ends**:
+/// down from the last row lands on the first, up from the first on the last —
+/// the shared grammar of every selection list (the palette, the `@`/`$`
+/// pickers, the inline menus, the `/resume` picker, the permission/ask
+/// modals, the ↓ shell manager). An empty list pins 0, and a stale index past
+/// the end re-enters from the last real row. Only single steps wrap — the
+/// jump keys (PageUp/PageDown/Home/End) still clamp, and the history-style
+/// walks (↑ recall, Ctrl+R, the Esc-Esc backtrack, the footer's roster walk)
+/// keep their own saturating grammar.
+fn wrap_step(selected: usize, len: usize, delta: isize) -> usize {
+    let Some(last) = len.checked_sub(1) else {
+        return 0;
+    };
+    let current = selected.min(last) as isize;
+    (current + delta).rem_euclid(len as isize) as usize
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,2876 @@
+/* Zeroth — a contact sheet. One subject, several lenses: every plate shows
+   the same facts through a different encoding. No inline styles or scripts
+   anywhere: dynamic values go through the CSSOM or a data-* attribute, which
+   is all `style-src 'self'` allows. */
+
+@font-face {
+  font-family: "Fraunces";
+  src: url("../fonts/fraunces-roman.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Fraunces";
+  src: url("../fonts/fraunces-italic.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: italic;
+  font-display: swap;
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("../fonts/jetbrains-mono.woff2") format("woff2");
+  font-weight: 100 800;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Silkscreen";
+  src: url("../fonts/silkscreen-400.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Silkscreen";
+  src: url("../fonts/silkscreen-700.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* Registering the colour roles lets a theme change interpolate instead of
+   cut: the whole page cross-fades over one duration, and every element that
+   reads a role repaints in step. */
+@property --bg {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #f5f2eb;
+}
+@property --deep {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #ebe6db;
+}
+@property --panel {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #ffffff;
+}
+@property --star {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #171614;
+}
+@property --fg {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #171614;
+}
+@property --muted {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #524f49;
+}
+@property --dim {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #7b766e;
+}
+@property --line {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #d9d3c5;
+}
+@property --accent {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #0b7a8c;
+}
+@property --accent-2 {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #1d4ed8;
+}
+@property --purple {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #6d28d9;
+}
+@property --ok {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #15803d;
+}
+@property --err {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #be123c;
+}
+@property --warn {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #b45309;
+}
+@property --add {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #dcfce7;
+}
+@property --del {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #ffe4e6;
+}
+@property --add-mark {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #86efac;
+}
+@property --del-mark {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #fda4af;
+}
+
+/* ── tokens ────────────────────────────────────────────────────────
+   The colour roles are the ones `themes.css` overrides, so a theme is a
+   drop-in filter rather than a second stylesheet. */
+
+:root {
+  color-scheme: light;
+  --bg: #f5f2eb;
+  --deep: #ebe6db;
+  --panel: #ffffff;
+  --star: #171614;
+  --fg: #171614;
+  --muted: #524f49;
+  --dim: #6a655d;
+  --line: #d9d3c5;
+  --accent: #0b7a8c;
+  --accent-2: #1d4ed8;
+  --purple: #6d28d9;
+  --ok: #14793a;
+  --err: #be123c;
+  --warn: #b45309;
+  --add: #dcfce7;
+  --del: #ffe4e6;
+  --add-mark: #86efac;
+  --del-mark: #fda4af;
+
+  /* The site's own paper palette has no ink block of its own (it predates the
+     generated `-ink` roles); these are the same values the generator would
+     pick, so every `var(--*-ink)` resolves before a theme is chosen. */
+  --dim-ink: #66625b;
+  --muted-ink: #524f49;
+  --accent-ink: #0a6d7d;
+  --link-ink: #1d4ed8;
+  --success-ink: #137236;
+  --warning-ink: #a04a08;
+  --purple-ink: #6d28d9;
+  --error-ink: #be123c;
+  /* The diff rows' own grounds (pale green / rose here, dark in the palettes). */
+  --diff-add-ink: #726e66;
+  --diff-del-ink: #6c6861;
+
+  --font-display: "Fraunces", "Songti SC", "Noto Serif CJK SC",
+    "Source Han Serif SC", "STSong", "SimSun", serif;
+  --font-body: ui-sans-serif, system-ui, -apple-system, "PingFang SC",
+    "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas,
+    monospace;
+  /* A fourth voice for the edge codes: Silkscreen carries Latin and digits
+     only, so CJK falls through to the mono stack behind it. */
+  --font-pixel: "Silkscreen", "JetBrains Mono", ui-monospace, "SF Mono", Menlo,
+    Consolas, monospace;
+
+  --gutter: clamp(1.25rem, 4.5vw, 4.5rem);
+  --max: 86rem;
+  --rule: 1px;
+
+  /* Motion. Durations come from the distance a thing travels and the size
+     of the thing that travels; the easing set is four curves, each with one
+     job. See docs/website.md *Motion*. */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-inout: cubic-bezier(0.65, 0, 0.35, 1);
+  --ease-emph: cubic-bezier(0.2, 0, 0, 1);
+  --ease-detent: cubic-bezier(0.3, 1.32, 0.5, 1);
+  --d1: 120ms;
+  --d2: 180ms;
+  --d3: 240ms;
+  --d4: 320ms;
+  --d5: 480ms;
+  --d6: 720ms;
+  --step: 26ms;
+
+  color-scheme: dark light;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  background: var(--bg);
+  scroll-behavior: smooth;
+  -webkit-text-size-adjust: 100%;
+  transition: --bg var(--d5) var(--ease-inout),
+    --deep var(--d5) var(--ease-inout),
+    --panel var(--d5) var(--ease-inout),
+    --star var(--d5) var(--ease-inout),
+    --fg var(--d5) var(--ease-inout),
+    --muted var(--d5) var(--ease-inout),
+    --dim var(--d5) var(--ease-inout),
+    --line var(--d5) var(--ease-inout),
+    --accent var(--d5) var(--ease-inout),
+    --accent-2 var(--d5) var(--ease-inout),
+    --purple var(--d5) var(--ease-inout),
+    --ok var(--d5) var(--ease-inout),
+    --err var(--d5) var(--ease-inout),
+    --warn var(--d5) var(--ease-inout),
+    --add var(--d5) var(--ease-inout),
+    --del var(--d5) var(--ease-inout),
+    --add-mark var(--d5) var(--ease-inout),
+    --del-mark var(--d5) var(--ease-inout);
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-body);
+  font-size: clamp(0.95rem, 0.9rem + 0.22vw, 1.0625rem);
+  line-height: 1.6;
+  overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+a {
+  color: inherit;
+}
+
+code,
+kbd,
+samp {
+  font-family: var(--font-mono);
+}
+
+::selection {
+  background: var(--accent);
+  color: var(--bg);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.skip {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 90;
+  padding: 0.75rem 1.25rem;
+  background: var(--fg);
+  color: var(--bg);
+  font: 600 0.8rem var(--font-mono);
+  translate: 0 -120%;
+}
+.skip:focus {
+  translate: 0 0;
+}
+
+.noscript {
+  margin: 0;
+  padding: 1rem var(--gutter);
+  border-top: var(--rule) solid var(--line);
+  font: 400 0.85rem/1.6 var(--font-mono);
+  color: var(--muted-ink);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ── the HUD ─────────────────────────────────────────────────────── */
+
+.hud {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: clamp(0.7rem, 1.8vh, 1.1rem) var(--gutter);
+  background: color-mix(in srgb, var(--bg) 82%, transparent);
+  backdrop-filter: blur(10px);
+  border-bottom: var(--rule) solid transparent;
+  transition: border-color var(--d3) var(--ease-out),
+    background-color var(--d3) var(--ease-out);
+}
+.hud[data-scrolled="true"] {
+  border-bottom-color: var(--line);
+}
+/* Reading progress: one hairline, scaled from the left, so it costs the
+   compositor a transform and nothing else. */
+.hud-progress {
+  position: absolute;
+  left: 0;
+  bottom: -1px;
+  width: 100%;
+  height: 1px;
+  background: var(--accent);
+  transform-origin: 0 50%;
+  scale: var(--p, 0) 1;
+}
+
+.brand {
+  display: inline-flex;
+  align-items: baseline;
+  text-decoration: none;
+}
+.wordmark {
+  font-family: var(--font-display);
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1;
+}
+.brand .wordmark {
+  font-size: 1.15rem;
+}
+
+.ticks {
+  display: flex;
+  align-items: center;
+  gap: 0.2rem;
+}
+.ticks button {
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fg);
+  display: grid;
+  place-items: center;
+}
+.ticks i {
+  display: block;
+  width: 1.1rem;
+  height: 2px;
+  background: currentColor;
+  opacity: 0.32;
+  transition: opacity var(--d2) var(--ease-out),
+    scale var(--d3) var(--ease-detent);
+}
+.ticks button:hover i {
+  opacity: 0.8;
+}
+.ticks button[aria-current="true"] i {
+  opacity: 1;
+  scale: 1.7 1.5;
+  background: var(--accent);
+}
+
+.hud-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.key {
+  display: inline-flex;
+  align-items: center;
+  height: 2rem;
+  padding: 0 0.7rem;
+  border: var(--rule) solid var(--line);
+  background: transparent;
+  color: var(--muted-ink);
+  font: 500 0.72rem/1 var(--font-mono);
+  letter-spacing: 0.04em;
+  text-decoration: none;
+  cursor: pointer;
+  transition: color var(--d1) var(--ease-out),
+    border-color var(--d1) var(--ease-out),
+    background-color var(--d1) var(--ease-out);
+}
+.key:hover,
+.key[aria-pressed="true"] {
+  color: var(--fg);
+  border-color: var(--fg);
+}
+.key[aria-pressed="true"] {
+  background: var(--fg);
+  color: var(--bg);
+}
+
+.counter {
+  position: fixed;
+  right: var(--gutter);
+  bottom: clamp(0.9rem, 2.4vh, 1.6rem);
+  z-index: 30;
+  margin: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  font-family: var(--font-mono);
+  color: var(--dim-ink);
+  pointer-events: none;
+}
+.counter b {
+  font-family: var(--font-pixel);
+  font-size: clamp(1.2rem, 2.2vw, 1.8rem);
+  font-weight: 400;
+  line-height: 0.9;
+  letter-spacing: 0;
+  color: var(--fg);
+  font-variant-numeric: tabular-nums;
+}
+.counter em {
+  font-style: normal;
+  font-family: var(--font-display);
+  font-size: 0.95rem;
+  color: var(--muted-ink);
+}
+
+/* ── plates ──────────────────────────────────────────────────────── */
+
+main {
+  position: relative;
+  z-index: 2;
+}
+
+.plate {
+  position: relative;
+  padding: clamp(5.5rem, 13vh, 8.5rem) var(--gutter) clamp(3rem, 7vh, 5rem);
+  border-top: var(--rule) solid var(--line);
+  background: var(--bg);
+  color: var(--fg);
+  scroll-margin-top: 3.25rem;
+  transition: background-color var(--d4) var(--ease-out),
+    box-shadow var(--d4) var(--ease-out);
+}
+.plate:nth-of-type(even) {
+  background: color-mix(in srgb, var(--deep) 36%, var(--bg));
+}
+.plate[data-active="true"] {
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.plate > * {
+  width: 100%;
+  max-width: var(--max);
+  margin-inline: auto;
+}
+
+/* Registration crosses: the sheet is a print, and prints carry marks. */
+.plate::before,
+.plate::after {
+  content: "";
+  position: absolute;
+  width: 13px;
+  height: 13px;
+  opacity: 0.55;
+  background: linear-gradient(var(--dim), var(--dim)) 50% 0 / 1px 100%
+      no-repeat,
+    linear-gradient(var(--dim), var(--dim)) 0 50% / 100% 1px no-repeat;
+  pointer-events: none;
+  transition: transform var(--d5) var(--ease-emph),
+    opacity var(--d4) var(--ease-out);
+}
+.plate[data-active="true"]::before,
+.plate[data-active="true"]::after {
+  opacity: 0.95;
+  transform: rotate(90deg);
+  background: linear-gradient(var(--accent), var(--accent)) 50% 0 / 1px 100%
+      no-repeat,
+    linear-gradient(var(--accent), var(--accent)) 0 50% / 100% 1px no-repeat;
+}
+.plate::before {
+  top: 1.1rem;
+  left: var(--gutter);
+}
+.plate::after {
+  top: 1.1rem;
+  right: var(--gutter);
+}
+
+.plate-head {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: clamp(0.7rem, 1.6vh, 1.2rem);
+  margin-bottom: clamp(2rem, 5vh, 3.5rem);
+  will-change: transform;
+}
+html:not([data-motion="reduce"]) .plate:not(.plate--hero) .plate-head {
+  transform: translate3d(0, calc(var(--plate-p, 0) * 14px), 0);
+}
+.plate[data-active="true"] .edge span:first-child {
+  color: var(--accent-ink);
+}
+.edge span:nth-child(2) {
+  color: var(--fg);
+}
+.edge span:nth-child(3) {
+  color: var(--purple-ink);
+}
+
+.edge {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.7rem;
+  font: 400 0.625rem/1.2 var(--font-pixel);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--dim-ink);
+}
+.edge span + span::before {
+  content: "·";
+  margin-inline-end: 0.7rem;
+  color: var(--line);
+}
+.edge span:first-child {
+  color: var(--accent-ink);
+}
+.edge span:nth-child(2) {
+  color: var(--fg);
+}
+.edge span:nth-child(3) {
+  color: var(--purple-ink);
+}
+
+.plate-title {
+  margin: 0;
+  max-width: 15em;
+  font-family: var(--font-display);
+  font-weight: 600;
+  font-size: clamp(2.1rem, 1.1rem + 4.2vw, 4.8rem);
+  line-height: 1.04;
+  letter-spacing: -0.022em;
+  text-wrap: balance;
+}
+/* Quiet emphasis: the word drops to the light cut instead of leaning. A
+   synthetic oblique on CJK glyphs is a typographic sin, so the emphasis is
+   weight, not slant. */
+.plate-title em {
+  font-style: normal;
+  font-weight: 300;
+  color: var(--accent-ink);
+}
+
+.plate-lead {
+  margin: 0;
+  max-width: 36em;
+  font-size: clamp(1rem, 0.92rem + 0.5vw, 1.25rem);
+  line-height: 1.55;
+  color: var(--muted-ink);
+  text-wrap: pretty;
+}
+.plate-lead code {
+  font-size: 0.86em;
+  /* Halfway to `--fg`: pure accent-2 dips under 4.5:1 on the darker grounds
+     (Solarized, Frappé). */
+  color: color-mix(in srgb, var(--accent-2) 50%, var(--fg) 50%);
+}
+
+.plate-foot {
+  margin-top: clamp(2rem, 5vh, 3.5rem);
+}
+.cap {
+  margin: 0;
+  padding-top: 0.7rem;
+  border-top: var(--rule) solid var(--line);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.15rem 0.9rem;
+  font: 400 0.72rem/1.6 var(--font-mono);
+  letter-spacing: 0.01em;
+  color: var(--dim-ink);
+}
+.cap b {
+  font-family: var(--font-pixel);
+  font-weight: 400;
+  font-size: 0.68rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--accent-ink);
+}
+.cap code {
+  font: inherit;
+  color: var(--purple-ink);
+}
+
+.fine {
+  margin: 0;
+  font: 400 0.78rem/1.6 var(--font-mono);
+  color: var(--dim-ink);
+}
+.fine code {
+  font: inherit;
+  color: var(--muted-ink);
+}
+
+/* Split type: each glyph is its own beat. The heading keeps its text for
+   assistive tech through aria-label, set when the split happens. */
+.ch {
+  display: inline-block;
+  will-change: translate, opacity;
+}
+
+/* ── buttons ─────────────────────────────────────────────────────── */
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.7rem;
+  max-width: 100%;
+  padding: 0.7rem 0.95rem;
+  border: var(--rule) solid var(--fg);
+  background: var(--fg);
+  color: var(--bg);
+  font: 600 0.82rem/1.2 var(--font-mono);
+  cursor: pointer;
+  transition: translate var(--d1) var(--ease-out),
+    box-shadow var(--d1) var(--ease-out),
+    background-color var(--d1) var(--ease-out),
+    color var(--d1) var(--ease-out);
+  box-shadow: 4px 4px 0 var(--accent);
+}
+.pill:hover {
+  translate: -2px -2px;
+  box-shadow: 7px 7px 0 var(--accent);
+}
+.pill:active {
+  translate: 2px 2px;
+  box-shadow: 0 0 0 var(--accent);
+}
+.pill code {
+  font: inherit;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pill .sig {
+  /* The same `--bg`-on-`--fg` pair as the copy button: the accent-2 blue on a
+     dark pill is 1.9:1 in some palettes. */
+  color: var(--bg);
+  font-weight: 700;
+}
+.pill-act {
+  padding: 0.22rem 0.45rem;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 0.68rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.pill--ghost {
+  background: transparent;
+  color: var(--fg);
+  box-shadow: none;
+  text-decoration: none;
+}
+.pill--ghost:hover {
+  background: var(--fg);
+  color: var(--bg);
+  box-shadow: none;
+  translate: none;
+}
+
+.cta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.8rem 1rem;
+  max-width: 100%;
+}
+
+/* ── the lens control ────────────────────────────────────────────── */
+
+.lens {
+  position: relative;
+  display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
+  padding: 3px;
+  border: var(--rule) solid var(--line);
+  background: var(--deep);
+}
+.lens button {
+  position: relative;
+  z-index: 1;
+  padding: 0.5rem 0.85rem;
+  border: 0;
+  background: none;
+  color: var(--muted-ink);
+  font: 500 0.78rem/1 var(--font-mono);
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  transition: color var(--d2) var(--ease-out);
+}
+.lens button:hover {
+  color: var(--fg);
+}
+.lens button[aria-checked="true"] {
+  color: var(--bg);
+}
+/* The detent is the one element that travels: it keeps its identity across
+   every switch, so the eye follows the move instead of a cross-fade. It is
+   placed in both axes, so a lens that wraps to two rows still carries it. */
+.lens-detent {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: var(--w, 0px);
+  height: var(--h, 0px);
+  translate: var(--x, 0) var(--y, 0);
+  /* The chip's label is painted in `--bg`. The raw accent leaves it at 2.4:1
+     in Latte, so the fill is `--accent-ink` — the same hue, lifted until the
+     label clears 4.5:1 on every palette (`themes.css` has the computed set). */
+  background: var(--accent-ink);
+  pointer-events: none;
+  transition: translate var(--d3) var(--ease-detent),
+    width var(--d3) var(--ease-out), height var(--d3) var(--ease-out);
+}
+.lens[data-off="true"] {
+  opacity: 0.4;
+}
+.lens[data-off="true"] button {
+  cursor: not-allowed;
+}
+
+/* A lens swap: the incoming view's blocks arrive in order, so the eye reads
+   the new encoding top to bottom instead of taking one flat flash. */
+.view.is-swap > * {
+  animation: rise var(--d4) var(--ease-out) calc(var(--i, 0) * 34ms) both;
+}
+
+/* ── 00 序 ───────────────────────────────────────────────────────── */
+
+.plate--hero {
+  padding-top: clamp(6.5rem, 15vh, 9.5rem);
+  border-top: 0;
+}
+.hero {
+  display: flex;
+  flex-direction: column;
+  gap: clamp(1.5rem, 3.5vh, 2.75rem);
+}
+.mega {
+  margin: 0;
+  font-family: var(--font-display);
+  font-weight: 800;
+  font-size: clamp(4rem, 17vw, 16rem);
+  line-height: 0.84;
+  letter-spacing: -0.045em;
+  text-wrap: nowrap;
+}
+.hero-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+  gap: clamp(1.75rem, 4vw, 4rem);
+  align-items: start;
+}
+.hero-copy {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: clamp(1rem, 2.2vh, 1.6rem);
+}
+.hero-line {
+  margin: 0;
+  font-family: var(--font-display);
+  font-weight: 600;
+  font-size: clamp(1.7rem, 1rem + 2.6vw, 3rem);
+  color: var(--fg);
+}
+.figures li b {
+  color: var(--accent-ink);
+}
+.delta .rk {
+  color: var(--ok-ink);
+}
+.findings li b {
+  color: var(--accent-ink);
+}
+.todo li b {
+  color: var(--warn-ink);
+}
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+}
+.hero-lede {
+  margin: 0;
+  max-width: 30em;
+  color: var(--muted-ink);
+  text-wrap: pretty;
+}
+
+.figures {
+  list-style: none;
+  margin: 0.4rem 0 0;
+  padding: 0;
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border-top: var(--rule) solid var(--line);
+}
+.figures li {
+  border-right: var(--rule) solid var(--line);
+}
+.figures li:last-child {
+  border-right: 0;
+}
+.figures button {
+  width: 100%;
+  padding: 0.85rem 0.9rem 0.8rem 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: color var(--d1) var(--ease-out);
+}
+.figures li:not(:first-child) button {
+  padding-left: 0.9rem;
+}
+.figures b {
+  display: block;
+  font-family: var(--font-display);
+  font-weight: 600;
+  font-size: clamp(1.5rem, 1rem + 1.6vw, 2.3rem);
+  line-height: 1;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+}
+.figures span {
+  display: block;
+  margin-top: 0.35rem;
+  font: 400 0.72rem/1.3 var(--font-mono);
+  color: var(--dim-ink);
+  transition: color var(--d1) var(--ease-out);
+}
+.figures button:hover b,
+.figures button:hover span {
+  color: var(--accent-ink);
+}
+
+/* The contact strip: four frames of one subject. */
+.strip {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+.frames {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.5rem;
+}
+.frame {
+  position: relative;
+  aspect-ratio: 3 / 2;
+  border: var(--rule) solid var(--line);
+  /* A soft key behind the subject: the frame reads as a lit stage, so the
+     unlit side of the ball still has something to be darker than. */
+  background: radial-gradient(
+    circle at 50% 46%,
+    color-mix(in srgb, var(--fg) 12%, var(--deep)) 0%,
+    var(--deep) 70%
+  );
+  overflow: hidden;
+  cursor: crosshair;
+  transition: border-color var(--d2) var(--ease-out),
+    opacity var(--d3) var(--ease-out);
+}
+.frame canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.frame-edge {
+  position: absolute;
+  left: 0.5rem;
+  bottom: 0.4rem;
+  margin: 0;
+  display: flex;
+  gap: 0.4rem;
+  font: 400 0.6rem/1 var(--font-pixel);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--dim-ink);
+  transition: color var(--d2) var(--ease-out);
+}
+.frame-edge span:first-child {
+  color: var(--accent-ink);
+}
+.frames[data-focus] .frame {
+  opacity: 0.45;
+}
+.frames[data-focus] .frame[data-focus="true"] {
+  opacity: 1;
+  border-color: var(--accent-ink);
+}
+.frames[data-focus] .frame[data-focus="true"] .frame-edge {
+  color: var(--fg);
+}
+.strip figcaption {
+  font: 400 0.75rem/1.6 var(--font-mono);
+  color: var(--dim-ink);
+}
+.strip figcaption b {
+  font-weight: 500;
+  color: var(--accent-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── 01 量 ───────────────────────────────────────────────────────── */
+
+.measure {
+  display: flex;
+  flex-direction: column;
+  gap: clamp(1.25rem, 3vh, 2rem);
+}
+.measure-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1rem;
+}
+.measure-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(15rem, 21rem);
+  gap: clamp(1rem, 2.5vw, 2rem);
+  align-items: start;
+}
+.stage {
+  min-width: 0;
+}
+.view {
+  min-width: 0;
+}
+.view[hidden] {
+  display: none;
+}
+
+/* Sheet: eleven rows, five columns, one dot per fact. */
+.sheet {
+  display: grid;
+  grid-template-columns: minmax(8.5rem, 13rem) repeat(5, minmax(5.5rem, 1fr));
+  column-gap: 1.1rem;
+  border-top: var(--rule) solid var(--line);
+}
+.sheet-head,
+.sheet-row {
+  display: contents;
+}
+.sheet-corner,
+.sheet-mhead,
+.sheet-name,
+.cell {
+  border-bottom: var(--rule) solid var(--line);
+}
+.sheet-corner {
+  padding: 0.6rem 0.8rem 0.6rem 0;
+  font: 500 0.625rem/1 var(--font-mono);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--dim-ink);
+  align-self: end;
+}
+.sheet-mhead {
+  padding: 0.6rem 0 0.5rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  min-width: 0;
+}
+.sheet-mhead b {
+  font: 600 0.78rem/1.2 var(--font-mono);
+  color: var(--fg);
+}
+.sheet-mhead span {
+  font: 400 0.68rem/1.2 var(--font-mono);
+  color: var(--dim-ink);
+}
+.sheet-unit i {
+  font-style: normal;
+}
+.sheet-unit i::before {
+  content: " · ";
+}
+.sheet-axis {
+  position: relative;
+  height: 0.9rem;
+  margin-top: 0.25rem;
+}
+.sheet-axis i {
+  position: absolute;
+  top: 0;
+  left: calc(var(--p, 0) * 100%);
+  translate: -50% 0;
+  font: 400 0.6rem/1 var(--font-mono);
+  font-style: normal;
+  color: var(--dim-ink);
+  white-space: nowrap;
+}
+.sheet-axis i::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: -0.3rem;
+  width: 1px;
+  height: 0.25rem;
+  background: var(--line);
+}
+/* The end labels sit inside their own column, so two neighbouring columns
+   never collide at the boundary. The quarter-rem inset keeps the label off
+   the boundary itself; the tick is moved back by the same amount so it stays
+   on the value. */
+.sheet-axis i:first-child {
+  translate: 0 0;
+}
+.sheet-axis i:first-child::before {
+  left: 0;
+}
+.sheet-axis i:last-child {
+  translate: -100% 0;
+}
+.sheet-axis i:last-child::before {
+  left: 100%;
+}
+.sheet-row {
+  cursor: pointer;
+  color: inherit;
+  text-align: left;
+  transition: background-color var(--d2) var(--ease-out);
+}
+.sheet-name {
+  padding: 0 0.8rem 0 0;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  border: 0;
+  background: none;
+  font: 500 0.82rem/1.2 var(--font-mono);
+  text-align: left;
+  color: var(--muted-ink);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  transition: color var(--d2) var(--ease-out);
+}
+.cell {
+  position: relative;
+  height: 2.35rem;
+  min-width: 0;
+}
+.cell .rail {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 1px;
+  background: var(--line);
+}
+.cell .mark {
+  position: absolute;
+  inset: 0;
+  translate: calc(var(--p, 0) * 100%) 0;
+  transition: translate var(--d4) var(--ease-out);
+}
+.cell .mark::before {
+  content: "";
+  position: absolute;
+  left: -3.5px;
+  top: 50%;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--fg);
+  translate: 0 -50%;
+  transition: scale var(--d2) var(--ease-detent),
+    background-color var(--d2) var(--ease-out);
+}
+.cell .mark--hollow::before {
+  background: var(--bg);
+  box-shadow: inset 0 0 0 1.5px var(--fg);
+}
+.cell .link {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 100%;
+  height: 1px;
+  background: var(--dim);
+  transform-origin: 0 50%;
+  translate: calc(var(--p, 0) * 100%) 0;
+  scale: calc(var(--q, 0) - var(--p, 0)) 1;
+  transition: translate var(--d4) var(--ease-out),
+    scale var(--d4) var(--ease-out);
+}
+.cell[data-empty="true"]::after {
+  content: "—";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  translate: 0 -50%;
+  font: 400 0.7rem/1 var(--font-mono);
+  color: var(--dim-ink);
+}
+.sheet-row:hover .sheet-name,
+.sheet-row[data-hover="true"] .sheet-name {
+  color: var(--fg);
+}
+.sheet-row[data-selected="true"] .sheet-name {
+  color: var(--accent-ink);
+}
+.sheet-row[data-selected="true"] .cell .mark::before,
+.sheet-row[data-hover="true"] .cell .mark::before {
+  background: var(--accent);
+  scale: 1.5;
+}
+.sheet-row[data-selected="true"] .cell .mark--hollow::before {
+  background: var(--bg);
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+.sheet-row[data-dimmed="true"] {
+  opacity: 0.38;
+}
+
+/* Rank: one metric, sorted, with the ratio that matters. */
+.metric-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-bottom: 1rem;
+}
+.metric-picker button {
+  padding: 0.35rem 0.65rem;
+  border: var(--rule) solid var(--line);
+  background: none;
+  color: var(--muted-ink);
+  font: 500 0.72rem/1 var(--font-mono);
+  cursor: pointer;
+  transition: color var(--d1) var(--ease-out),
+    border-color var(--d1) var(--ease-out),
+    background-color var(--d1) var(--ease-out);
+}
+.metric-picker button:hover {
+  color: var(--fg);
+  border-color: var(--muted-ink);
+}
+.metric-picker button[aria-checked="true"] {
+  background: var(--accent);
+  border-color: var(--accent-ink);
+  color: var(--bg);
+}
+.rank-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: var(--rule) solid var(--line);
+}
+.rank-row {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 2rem minmax(6rem, 11rem) minmax(0, 1fr) 6.5rem 5.5rem;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.55rem 0;
+  border: 0;
+  border-bottom: var(--rule) solid var(--line);
+  background: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: opacity var(--d2) var(--ease-out);
+}
+.rank-no {
+  font: 500 0.72rem/1 var(--font-mono);
+  color: var(--dim-ink);
+  font-variant-numeric: tabular-nums;
+}
+.rank-name {
+  font: 500 0.82rem/1.2 var(--font-mono);
+  color: var(--muted-ink);
+  overflow-wrap: anywhere;
+}
+.rank-track {
+  position: relative;
+  height: 1.6rem;
+  min-width: 0;
+}
+.rank-track .rail {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 1px;
+  background: var(--line);
+}
+.rank-track .fill {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 100%;
+  height: 6px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--fg) 16%, transparent);
+  transform-origin: 0 50%;
+  scale: var(--p, 0) 1;
+  translate: 0 -50%;
+  transition: scale var(--d4) var(--ease-out),
+    background-color var(--d2) var(--ease-out);
+}
+.rank-row[data-id="zeroth"] .rank-track .fill,
+.rank-row[data-selected="true"] .rank-track .fill {
+  background: color-mix(in srgb, var(--accent) 34%, transparent);
+}
+.rank-row[data-id="zeroth"] .rank-name {
+  color: var(--fg);
+  font-weight: 600;
+}
+.rank-track .mark {
+  position: absolute;
+  inset: 0;
+  translate: calc(var(--p, 0) * 100%) 0;
+  transition: translate var(--d4) var(--ease-out);
+}
+.rank-track .mark::before {
+  content: "";
+  position: absolute;
+  left: -4px;
+  top: 50%;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--fg);
+  translate: 0 -50%;
+  transition: scale var(--d2) var(--ease-detent),
+    background-color var(--d2) var(--ease-out);
+}
+.rank-track .link {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 100%;
+  height: 1px;
+  background: var(--dim);
+  transform-origin: 0 50%;
+  translate: calc(var(--p, 0) * 100%) 0;
+  scale: calc(var(--q, 0) - var(--p, 0)) 1;
+  transition: translate var(--d4) var(--ease-out),
+    scale var(--d4) var(--ease-out);
+}
+.rank-value {
+  font: 500 0.82rem/1 var(--font-mono);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.rank-ratio {
+  font: 400 0.72rem/1 var(--font-mono);
+  text-align: right;
+  color: var(--dim-ink);
+  font-variant-numeric: tabular-nums;
+}
+.rank-row:hover .rank-name,
+.rank-row[data-hover="true"] .rank-name {
+  color: var(--fg);
+}
+.rank-row[data-selected="true"] .rank-name,
+.rank-row[data-selected="true"] .rank-value {
+  color: var(--accent-ink);
+}
+.rank-row[data-selected="true"] .rank-track .mark::before,
+.rank-row[data-hover="true"] .rank-track .mark::before {
+  background: var(--accent);
+  scale: 1.5;
+}
+.rank-row[data-dimmed="true"] {
+  opacity: 0.38;
+}
+
+/* Field: two axes, one bubble area. */
+.field {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+.field .axis line,
+.field .axis path {
+  stroke: var(--line);
+  stroke-width: 1;
+}
+.field .axis text {
+  font: 400 0.6rem var(--font-mono);
+  fill: var(--dim);
+}
+.field .grid line {
+  stroke: var(--line);
+  stroke-width: 1;
+  stroke-dasharray: 2 4;
+}
+.field .bubble {
+  fill: var(--fg);
+  fill-opacity: 0.16;
+  stroke: var(--fg);
+  stroke-width: 1;
+  cursor: pointer;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: pop var(--d5) var(--ease-detent) calc(var(--i, 0) * 30ms) both;
+  transition: fill-opacity var(--d2) var(--ease-out),
+    stroke var(--d2) var(--ease-out), scale var(--d3) var(--ease-detent);
+}
+.field .bubble[data-selected="true"],
+.field .bubble[data-hover="true"] {
+  fill: var(--accent);
+  fill-opacity: 0.3;
+  stroke: var(--accent);
+  scale: 1.12;
+}
+.field .bubble[data-dimmed="true"] {
+  opacity: 0.35;
+}
+.field .label {
+  font: 400 0.62rem var(--font-mono);
+  fill: var(--muted);
+  pointer-events: none;
+}
+.field .label[data-selected="true"],
+.field .label[data-hover="true"] {
+  fill: var(--accent);
+}
+.field .axlabel {
+  font: 500 0.62rem var(--font-mono);
+  fill: var(--muted);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+/* Parallel: five axes, one polyline per harness. A harness is a shape. */
+.par {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+.par-axis {
+  stroke: var(--line);
+  stroke-width: 1;
+}
+.par-tick {
+  stroke: var(--dim);
+  stroke-width: 1;
+}
+.par-ticklabel {
+  font: 400 0.58rem var(--font-mono);
+  fill: var(--dim);
+}
+.par-name {
+  font: 600 0.72rem var(--font-mono);
+  fill: var(--fg);
+}
+.par-unit {
+  font: 400 0.58rem var(--font-mono);
+  fill: var(--dim);
+}
+.par-line {
+  fill: none;
+  stroke: var(--dim);
+  stroke-width: 1.25;
+  stroke-linejoin: round;
+  stroke-dasharray: 1;
+  stroke-dashoffset: var(--draw, 0);
+  cursor: pointer;
+  transition: stroke-dashoffset var(--d6) var(--ease-inout)
+      calc(var(--i, 0) * 40ms),
+    stroke var(--d2) var(--ease-out), stroke-width var(--d2) var(--ease-out),
+    opacity var(--d2) var(--ease-out);
+}
+.par-line[data-selected="true"],
+.par-line[data-hover="true"] {
+  stroke: var(--accent);
+  stroke-width: 2.25;
+}
+.par-line[data-dimmed="true"] {
+  opacity: 0.25;
+}
+.par-dot {
+  fill: var(--bg);
+  stroke: var(--dim);
+  stroke-width: 1;
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: fill var(--d2) var(--ease-out),
+    stroke var(--d2) var(--ease-out), scale var(--d3) var(--ease-detent),
+    opacity var(--d2) var(--ease-out);
+}
+.par-dot[data-selected="true"],
+.par-dot[data-hover="true"] {
+  fill: var(--accent);
+  stroke: var(--accent);
+  scale: 1.7;
+}
+.par-dot[data-dimmed="true"] {
+  opacity: 0.25;
+}
+
+/* Heatmap: the table as tone. A cell's colour is where its mark would sit on
+   that metric's axis, so the sheet and the heatmap encode the same quantity
+   the same way — only the channel changes. */
+.heat {
+  display: grid;
+  grid-template-columns: minmax(8.5rem, 13rem) repeat(5, minmax(4.5rem, 1fr));
+  border-top: var(--rule) solid var(--line);
+}
+.heat-head,
+.heat-row {
+  display: contents;
+}
+.heat-corner,
+.heat-mhead,
+.heat-name,
+.heat-cell {
+  border-bottom: var(--rule) solid var(--line);
+}
+.heat-corner {
+  padding: 0.6rem 0.8rem 0.6rem 0;
+  font: 500 0.625rem/1 var(--font-mono);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--dim-ink);
+  align-self: end;
+}
+.heat-mhead {
+  padding: 0.6rem 0.5rem 0.5rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  min-width: 0;
+}
+.heat-mhead b {
+  font: 600 0.78rem/1.2 var(--font-mono);
+  color: var(--fg);
+}
+.heat-mhead span {
+  font: 400 0.68rem/1.2 var(--font-mono);
+  color: var(--dim-ink);
+}
+.heat-unit i {
+  font-style: normal;
+}
+.heat-unit i::before {
+  content: " · ";
+}
+.heat-name {
+  padding: 0 0.8rem 0 0;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  border: 0;
+  background: none;
+  font: 500 0.82rem/1.2 var(--font-mono);
+  text-align: left;
+  color: var(--muted-ink);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  transition: color var(--d2) var(--ease-out);
+}
+.heat-cell {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-height: 2.35rem;
+  padding: 0 0.55rem;
+  background: color-mix(
+    in oklab,
+    var(--accent) calc(var(--v, 0) * 82%),
+    var(--deep)
+  );
+  color: var(--fg);
+  font: 500 0.74rem/1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  animation: heat-in var(--d4) var(--ease-out) calc(var(--i, 0) * 22ms) both;
+  transition: opacity var(--d2) var(--ease-out);
+}
+.heat-cell[data-ink="dark"] {
+  color: var(--bg);
+}
+.heat-cell i {
+  font-style: normal;
+}
+.heat-cell[data-empty="true"] {
+  background: repeating-linear-gradient(
+    135deg,
+    var(--line) 0 1px,
+    transparent 1px 6px
+  );
+  color: var(--dim-ink);
+  animation: none;
+}
+.heat-cell[data-best="true"]::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  border: 0.4rem solid transparent;
+  border-top-color: var(--fg);
+  border-right-color: var(--fg);
+}
+.heat-row {
+  cursor: pointer;
+  transition: opacity var(--d2) var(--ease-out);
+}
+.heat-row:hover .heat-name,
+.heat-row[data-hover="true"] .heat-name {
+  color: var(--fg);
+}
+.heat-row[data-selected="true"] .heat-name {
+  color: var(--accent-ink);
+}
+.heat-row[data-dimmed="true"] {
+  opacity: 0.38;
+}
+.heat-legend {
+  grid-column: 1 / -1;
+  margin: 0;
+  padding-top: 0.7rem;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  font: 400 0.68rem/1 var(--font-mono);
+  color: var(--dim-ink);
+}
+.heat-ramp {
+  flex: none;
+  width: 5rem;
+  height: 0.5rem;
+  background: linear-gradient(
+    90deg,
+    var(--deep),
+    color-mix(in oklab, var(--accent) 82%, var(--deep))
+  );
+}
+
+/* Table: the exact figures, sortable. */
+.table-wrap {
+  overflow-x: auto;
+  border-top: var(--rule) solid var(--line);
+}
+table.data {
+  width: 100%;
+  border-collapse: collapse;
+  font: 400 0.8rem/1.3 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.data th,
+.data td {
+  padding: 0.55rem 0.6rem;
+  border-bottom: var(--rule) solid var(--line);
+  text-align: right;
+  white-space: nowrap;
+}
+.data th:first-child,
+.data td:first-child {
+  text-align: left;
+  padding-left: 0;
+}
+.data thead th {
+  padding-top: 0.7rem;
+  font-weight: 500;
+  color: var(--dim-ink);
+  vertical-align: bottom;
+}
+.data thead th button {
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  padding: 0;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.3rem;
+}
+.data thead th button:hover {
+  color: var(--fg);
+}
+.data thead th[aria-sort="ascending"] button,
+.data thead th[aria-sort="descending"] button {
+  color: var(--accent-ink);
+}
+.data thead th small {
+  display: block;
+  font-size: 0.62rem;
+  font-weight: 400;
+  color: var(--dim-ink);
+  letter-spacing: 0.06em;
+}
+.data tbody tr {
+  cursor: pointer;
+  transition: background-color var(--d2) var(--ease-out);
+}
+.data tbody th {
+  font-weight: 500;
+  color: var(--muted-ink);
+}
+.data .row-btn {
+  border: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.data tbody tr:hover th,
+.data tbody tr[data-hover="true"] th {
+  color: var(--fg);
+}
+.data tbody tr[data-selected="true"] th,
+.data tbody tr[data-selected="true"] td {
+  color: var(--accent-ink);
+}
+/* "Best" is a typographic mark, not a colour: the accent already means
+   "selected", so the column minimum gets a rule under it instead. */
+.data td[data-best="true"] {
+  color: var(--fg);
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.28em;
+  text-decoration-color: var(--muted-ink);
+}
+.data td[data-empty="true"] {
+  color: var(--dim-ink);
+}
+
+/* Detail: the one harness the four lenses agree on. */
+.detail {
+  position: sticky;
+  top: 5rem;
+  padding: 1rem;
+  border: var(--rule) solid var(--line);
+  background: var(--panel);
+}
+.detail-name {
+  margin: 0;
+  font-family: var(--font-display);
+  font-weight: 600;
+  font-size: 1.4rem;
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+}
+.detail-sub {
+  margin: 0.35rem 0 0.9rem;
+  font: 400 0.72rem/1.4 var(--font-mono);
+  color: var(--dim-ink);
+}
+.detail-list {
+  margin: 0;
+  display: grid;
+  gap: 0;
+}
+.detail-list > div {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  gap: 0.6rem;
+  align-items: baseline;
+  padding: 0.45rem 0;
+  border-top: var(--rule) solid var(--line);
+}
+.detail-list dt {
+  font: 400 0.75rem/1.2 var(--font-mono);
+  color: var(--muted-ink);
+}
+.detail-list dd {
+  margin: 0;
+  font: 500 0.8rem/1.2 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.detail-list .rk {
+  font-weight: 400;
+  font-size: 0.7rem;
+  color: var(--dim-ink);
+  min-width: 4.5rem;
+  text-align: right;
+}
+.detail-note {
+  margin: 0.9rem 0 0;
+  padding-top: 0.7rem;
+  border-top: var(--rule) solid var(--line);
+  font: 400 0.72rem/1.6 var(--font-mono);
+  color: var(--dim-ink);
+}
+
+.measure-notes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: clamp(1rem, 2.5vw, 2rem);
+  padding-top: clamp(1rem, 2.5vh, 1.5rem);
+  border-top: var(--rule) solid var(--line);
+}
+.note-block h3 {
+  margin: 0 0 0.6rem;
+  font: 500 0.6875rem/1 var(--font-mono);
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--dim-ink);
+}
+.note-block p {
+  margin: 0 0 0.6rem;
+  font-size: 0.9rem;
+  line-height: 1.65;
+  color: var(--muted-ink);
+  max-width: 40em;
+}
+.note-block--wide {
+  grid-column: 1 / -1;
+}
+.findings,
+.caveats {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.delta {
+  margin: 0 0 0.6rem;
+  display: grid;
+}
+.delta > div {
+  display: grid;
+  grid-template-columns: 3.4rem 1fr auto;
+  gap: 0.75rem;
+  align-items: baseline;
+  padding: 0.4rem 0;
+  border-top: var(--rule) solid var(--line);
+}
+.delta dt {
+  font: 400 0.75rem/1.2 var(--font-mono);
+  color: var(--muted-ink);
+}
+.delta dd {
+  margin: 0;
+  font: 500 0.8rem/1.2 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.delta .rk {
+  font-weight: 400;
+  font-size: 0.72rem;
+  color: var(--fg);
+}
+.findings li {
+  display: grid;
+  grid-template-columns: 3.4rem 2.4rem 1fr;
+  gap: 0.75rem;
+  padding: 0.4rem 0;
+  border-top: var(--rule) solid var(--line);
+  font-size: 0.86rem;
+  line-height: 1.55;
+  color: var(--muted-ink);
+}
+.findings li:first-child {
+  border-top: 0;
+  padding-top: 0;
+}
+.findings b {
+  font: 500 0.72rem/1.6 var(--font-mono);
+  color: var(--fg);
+}
+.findings .rk {
+  font: 400 0.72rem/1.6 var(--font-mono);
+  font-style: normal;
+  color: var(--dim-ink);
+  font-variant-numeric: tabular-nums;
+}
+.caveats {
+  columns: 2;
+  column-gap: clamp(1rem, 3vw, 2.5rem);
+}
+.caveats li {
+  break-inside: avoid;
+  padding: 0.35rem 0 0.35rem 1rem;
+  position: relative;
+  font-size: 0.82rem;
+  line-height: 1.6;
+  color: var(--dim-ink);
+}
+.caveats li::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0.95rem;
+  width: 0.4rem;
+  height: 1px;
+  background: var(--dim);
+}
+
+/* ── 02 候 ───────────────────────────────────────────────────────── */
+
+.spinners {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-top: var(--rule) solid var(--line);
+  border-left: var(--rule) solid var(--line);
+}
+.spinners li {
+  display: grid;
+  grid-template-columns: 7.5rem minmax(0, 1fr);
+  align-content: center;
+  gap: 0.15rem 0.9rem;
+  padding: 0.9rem 1rem;
+  border-right: var(--rule) solid var(--line);
+  border-bottom: var(--rule) solid var(--line);
+}
+.sp {
+  grid-row: 1 / span 2;
+  align-self: center;
+  font: 600 1.05rem/1.2 var(--font-mono);
+  white-space: pre;
+  color: var(--fg);
+  min-height: 1.3rem;
+}
+.sp .hi {
+  color: var(--accent-ink);
+}
+.sp .mid {
+  color: var(--muted-ink);
+}
+.sp .lo {
+  color: var(--dim-ink);
+}
+.sp-name {
+  font: 500 0.68rem/1 var(--font-mono);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--fg);
+}
+.sp-desc {
+  margin: 0;
+  font-size: 0.78rem;
+  line-height: 1.5;
+  color: var(--dim-ink);
+}
+
+/* ── 03 记 ───────────────────────────────────────────────────────── */
+
+.record {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  align-items: flex-start;
+}
+.record-stage {
+  width: 100%;
+  max-width: 58rem;
+}
+.term,
+.ledger,
+.diff {
+  border: var(--rule) solid var(--line);
+  background: var(--panel);
+  font: 400 0.82rem/1.75 var(--font-mono);
+}
+.term {
+  padding: 1.1rem 1.2rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+.term-line {
+  margin: 0;
+  display: flex;
+  gap: 0.7rem;
+  align-items: baseline;
+}
+.term-who {
+  flex: 0 0 3.2rem;
+  font-size: 0.68rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--dim-ink);
+}
+.term-body {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.term-body em {
+  font-style: normal;
+  color: var(--dim-ink);
+}
+.term-body b {
+  font-weight: 600;
+  color: var(--accent-ink);
+}
+.term-prompt .term-body::before {
+  content: "❯ ";
+  color: var(--accent-ink);
+}
+.ledger {
+  border: 0;
+  background: none;
+}
+.ledger th,
+.ledger td {
+  text-align: left;
+}
+.ledger td:last-child,
+.ledger th:last-child {
+  text-align: right;
+}
+.ledger .no {
+  width: 2.5rem;
+  color: var(--dim-ink);
+}
+.ledger .kind {
+  color: var(--fg);
+  font-weight: 500;
+}
+.ledger .target {
+  color: var(--muted-ink);
+  overflow-wrap: anywhere;
+}
+.diff {
+  padding: 0.9rem 0 0.6rem;
+  overflow-x: auto;
+}
+.diff-head {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0 1rem 0.6rem;
+  margin-bottom: 0.4rem;
+  border-bottom: var(--rule) solid var(--line);
+  font-weight: 500;
+}
+.diff-head .path {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.plus,
+.minus {
+  padding: 0.1rem 0.35rem;
+  font-size: 0.7rem;
+  color: var(--bg);
+}
+.plus {
+  /* `--ok`/`--err` are the *shape* colours; the label on them needs the ink
+     computed against them, which is the same lift the theme table applies. */
+  background: var(--success-ink);
+}
+.minus {
+  background: var(--error-ink);
+}
+.diff-line {
+  display: grid;
+  grid-template-columns: 1.4rem 2.6rem 1fr;
+  padding: 0 1rem;
+  white-space: pre;
+}
+/* The gutter sits on the row's own ground (`--add`/`--del`), so it uses the
+   ink computed against that ground — not the page's. */
+.diff-line.is-add .sign,
+.diff-line.is-add .gutter {
+  color: var(--diff-add-ink);
+}
+.diff-line.is-del .sign,
+.diff-line.is-del .gutter {
+  color: var(--diff-del-ink);
+}
+.diff-line .sign,
+.diff-line .gutter {
+  color: var(--dim-ink);
+}
+.diff-line .gutter {
+  text-align: right;
+  padding-right: 0.9rem;
+}
+.diff-line.is-add {
+  background: var(--add);
+}
+.diff-line.is-add .sign {
+  color: var(--ok-ink);
+}
+.diff-line.is-del {
+  background: var(--del);
+}
+.diff-line.is-del .sign {
+  color: var(--err-ink);
+}
+
+/* ── 04 控 ───────────────────────────────────────────────────────── */
+
+.gate {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  gap: clamp(1rem, 3vw, 2.5rem);
+  align-items: start;
+}
+.matrix {
+  width: 100%;
+  border-collapse: collapse;
+  font: 400 0.82rem/1.3 var(--font-mono);
+}
+.gate-matrix {
+  overflow-x: auto;
+}
+.matrix th,
+.matrix td {
+  padding: 0;
+  border: var(--rule) solid var(--line);
+  text-align: center;
+}
+.matrix thead th {
+  border-top: 0;
+}
+.matrix thead th:first-child {
+  border-left: 0;
+}
+.matrix tbody th {
+  padding: 0.7rem 0.8rem;
+  text-align: left;
+  font-weight: 500;
+  border-left: 0;
+}
+.matrix tbody th em {
+  display: block;
+  margin-top: 0.2rem;
+  font-style: normal;
+  font-weight: 400;
+  font-size: 0.7rem;
+  color: var(--dim-ink);
+}
+.matrix thead button {
+  width: 100%;
+  padding: 0.7rem 0.4rem;
+  border: 0;
+  background: none;
+  color: var(--muted-ink);
+  font: 500 0.78rem/1 var(--font-mono);
+  letter-spacing: 0.06em;
+  cursor: pointer;
+  transition: color var(--d1) var(--ease-out),
+    background-color var(--d1) var(--ease-out);
+}
+.matrix thead button:hover {
+  color: var(--fg);
+}
+.matrix thead th[data-mode-on="true"] button {
+  background: var(--fg);
+  color: var(--bg);
+}
+.matrix td {
+  padding: 0.7rem 0.4rem;
+  color: var(--dim-ink);
+  transition: background-color var(--d2) var(--ease-out),
+    color var(--d2) var(--ease-out);
+}
+.matrix td[data-verdict="ask"] {
+  color: var(--warning-ink);
+}
+.matrix td[data-verdict="run"] {
+  color: var(--success-ink);
+}
+.matrix td[data-verdict="review"] {
+  color: var(--purple-ink);
+}
+.matrix td[data-mode-on="true"] {
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+  font-weight: 600;
+}
+.gate-side {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+.gate-mode {
+  padding: 1rem;
+  border: var(--rule) solid var(--line);
+  background: var(--panel);
+}
+.gate-mode h3 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-style: italic;
+  font-size: 1.3rem;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+}
+.gate-mode p {
+  margin: 0.5rem 0 0;
+  font-size: 0.86rem;
+  line-height: 1.6;
+  color: var(--muted-ink);
+}
+.gate-mode .fine {
+  margin-top: 0.7rem;
+}
+.gate-ask {
+  border: var(--rule) solid var(--line);
+  background: var(--panel);
+  padding: 1rem;
+}
+.ask-q {
+  margin: 0 0 0.7rem;
+  font: 500 0.84rem/1.5 var(--font-mono);
+}
+.ask-options {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+.ask-options button {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  padding: 0.5rem 0.6rem;
+  border: var(--rule) solid var(--line);
+  background: none;
+  color: var(--muted-ink);
+  font: 400 0.78rem/1.4 var(--font-mono);
+  text-align: left;
+  cursor: pointer;
+  transition: color var(--d1) var(--ease-out),
+    border-color var(--d1) var(--ease-out),
+    background-color var(--d1) var(--ease-out);
+}
+.ask-options button:hover {
+  color: var(--bg);
+  background: var(--fg);
+  border-color: var(--fg);
+}
+kbd {
+  font-size: 0.68rem;
+  padding: 0.12rem 0.32rem;
+  border: var(--rule) solid currentColor;
+}
+.ask-note {
+  margin: 0;
+  font: 400 0.78rem/1.6 var(--font-mono);
+  color: var(--dim-ink);
+}
+.ask-note b {
+  font-weight: 500;
+  color: var(--fg);
+}
+.ask-flow {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  font: 500 0.8rem/1.4 var(--font-mono);
+  color: var(--fg);
+}
+.ask-flow i {
+  font-style: normal;
+  color: var(--dim-ink);
+}
+
+/* ── 05 连 ───────────────────────────────────────────────────────── */
+
+.nodes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: clamp(1rem, 3vw, 2.5rem);
+}
+.node-group h3 {
+  margin: 0;
+  padding-bottom: 0.6rem;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  border-bottom: var(--rule) solid var(--line);
+  font: 500 0.6875rem/1 var(--font-mono);
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--dim-ink);
+}
+.node-group h3 b {
+  font-family: var(--font-display);
+  font-size: 1.6rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--fg);
+}
+.node-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.node-list li {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  padding: 0.6rem 0;
+  border-bottom: var(--rule) solid var(--line);
+  font: 400 0.84rem/1.3 var(--font-mono);
+  color: var(--muted-ink);
+  transition: color var(--d2) var(--ease-out);
+}
+.node-list li:hover {
+  color: var(--fg);
+}
+.node-list img {
+  width: 1.25rem;
+  height: 1.25rem;
+  object-fit: contain;
+  border-radius: 3px;
+  background: var(--star);
+  padding: 2px;
+  flex: none;
+}
+
+/* ── 06 色 ───────────────────────────────────────────────────────── */
+
+.themes {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1rem;
+}
+.theme-name {
+  margin: 0;
+  font: 500 0.78rem/1 var(--font-mono);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--accent-ink);
+}
+.swatches {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.5rem;
+  width: 100%;
+  max-width: 52rem;
+}
+.swatch {
+  position: relative;
+  height: 5rem;
+  padding: 0;
+  border: var(--rule) solid var(--line);
+  background: var(--sw-bg);
+  overflow: hidden;
+  cursor: pointer;
+  transition: translate var(--d2) var(--ease-out),
+    box-shadow var(--d2) var(--ease-out);
+}
+.swatch-name {
+  position: absolute;
+  left: 0.55rem;
+  right: 0.4rem;
+  bottom: calc(34% + 0.35rem);
+  font: 400 0.6rem/1.2 var(--font-mono);
+  letter-spacing: 0.04em;
+  text-align: left;
+  /* The accent, pulled toward the swatch's own ground: Latte's cyan on
+     #EFF1F5 is 2.5:1, and this label is 9.6 px. */
+  color: var(--sw-txt);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.swatch i {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 34%;
+  background: linear-gradient(
+    90deg,
+    var(--sw-1) 0 33.33%,
+    var(--sw-2) 33.33% 66.66%,
+    var(--sw-3) 66.66% 100%
+  );
+}
+.swatch::before {
+  content: "";
+  position: absolute;
+  left: 0.55rem;
+  top: 0.55rem;
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: var(--sw-1);
+}
+.swatch:hover {
+  translate: -2px -2px;
+  box-shadow: 5px 5px 0 var(--fg);
+}
+.swatch[aria-pressed="true"] {
+  box-shadow: 5px 5px 0 var(--accent);
+  border-color: var(--accent-ink);
+}
+
+/* ── 07 未做 ─────────────────────────────────────────────────────── */
+
+.todo {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: var(--rule) solid var(--line);
+}
+.todo li {
+  display: grid;
+  grid-template-columns: minmax(9rem, 15rem) 1fr;
+  gap: 0.4rem 1.5rem;
+  padding: 0.9rem 0;
+  border-bottom: var(--rule) solid var(--line);
+}
+.todo b {
+  position: relative;
+  padding-left: 1.6rem;
+  font-family: var(--font-display);
+  font-size: 1.1rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+/* An unticked box, not a strike: the item is open, not cancelled. */
+.todo b::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0.32em;
+  width: 0.85rem;
+  height: 0.85rem;
+  border: var(--rule) solid var(--accent);
+}
+.todo span {
+  font-size: 0.9rem;
+  color: var(--muted-ink);
+  max-width: 46em;
+}
+.todo code {
+  font-size: 0.86em;
+  color: var(--fg);
+}
+
+/* ── 08 装 ───────────────────────────────────────────────────────── */
+
+.install {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1rem;
+}
+.tabs {
+  display: inline-flex;
+  border: var(--rule) solid var(--line);
+}
+.tabs button {
+  padding: 0.55rem 0.95rem;
+  border: 0;
+  border-left: var(--rule) solid var(--line);
+  background: none;
+  color: var(--muted-ink);
+  font: 500 0.74rem/1 var(--font-mono);
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  transition: background-color var(--d2) var(--ease-out),
+    color var(--d2) var(--ease-out);
+}
+.tabs button:first-child {
+  border-left: 0;
+}
+.tabs button[aria-selected="true"] {
+  background: var(--fg);
+  color: var(--bg);
+}
+.prompt {
+  width: 100%;
+  max-width: 52rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.7rem;
+  padding: 1rem 1.15rem;
+  border: var(--rule) solid var(--line);
+  background: var(--panel);
+  font: 500 clamp(0.8rem, 1.4vw, 1rem)/1.5 var(--font-mono);
+}
+.prompt[hidden] {
+  display: none;
+}
+.prompt .sig {
+  color: var(--accent-ink);
+}
+.prompt code {
+  font: inherit;
+  overflow-wrap: anywhere;
+}
+.prompt .fine {
+  flex-basis: 100%;
+}
+.caret {
+  display: inline-block;
+  width: 0.55em;
+  height: 1.1em;
+  background: var(--accent);
+  animation: blink 1.06s steps(1) infinite;
+}
+
+/* ── footer ──────────────────────────────────────────────────────── */
+
+.foot {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem 2rem;
+  padding: 2.5rem var(--gutter) 3.5rem;
+  background: var(--bg);
+  color: var(--fg);
+  border-top: var(--rule) solid var(--line);
+}
+.foot .wordmark {
+  font-size: 1.5rem;
+}
+.foot nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 1.5rem;
+}
+.foot a {
+  font: 400 0.78rem/1 var(--font-mono);
+  text-decoration: none;
+  color: var(--muted-ink);
+  border-bottom: var(--rule) solid transparent;
+  transition: color var(--d1) var(--ease-out),
+    border-color var(--d1) var(--ease-out);
+}
+.foot a:hover {
+  color: var(--fg);
+  border-bottom-color: var(--accent-ink);
+}
+.foot .fine {
+  flex-basis: 100%;
+}
+
+/* ── command palette ─────────────────────────────────────────────── */
+
+.palette {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: grid;
+  place-items: start center;
+  padding: 12vh 1rem 1rem;
+  background: color-mix(in srgb, var(--bg) 78%, transparent);
+  backdrop-filter: blur(6px);
+}
+.palette[hidden] {
+  display: none;
+}
+.palette-box {
+  width: min(100%, 36rem);
+  background: var(--panel);
+  color: var(--fg);
+  border: var(--rule) solid var(--line);
+  box-shadow: 10px 10px 0 color-mix(in srgb, var(--accent) 40%, transparent);
+}
+.palette-input {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.85rem 1rem;
+  border-bottom: var(--rule) solid var(--line);
+  font: 500 0.9rem/1 var(--font-mono);
+}
+.palette-input span {
+  color: var(--accent-ink);
+}
+.palette-input input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+}
+.palette-input input:focus {
+  outline: none;
+}
+.palette-list {
+  max-height: 45vh;
+  overflow-y: auto;
+  padding: 0.35rem;
+}
+.palette-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  width: 100%;
+  padding: 0.5rem 0.7rem;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: 400 0.84rem/1.3 var(--font-mono);
+  text-align: left;
+  cursor: pointer;
+}
+.palette-item span {
+  color: var(--dim-ink);
+  font-size: 0.72rem;
+}
+.palette-item[aria-selected="true"],
+.palette-item:hover {
+  background: var(--fg);
+  color: var(--bg);
+}
+.palette-item[aria-selected="true"] span,
+.palette-item:hover span {
+  color: var(--bg);
+}
+.palette-foot {
+  display: flex;
+  gap: 1rem;
+  padding: 0.6rem 1rem;
+  border-top: var(--rule) solid var(--line);
+  font: 400 0.68rem/1 var(--font-mono);
+  letter-spacing: 0.06em;
+  color: var(--dim-ink);
+}
+
+/* ── the reticle ─────────────────────────────────────────────────── */
+
+.reticle {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 70;
+  pointer-events: none;
+  display: block;
+}
+
+/* ── motion ──────────────────────────────────────────────────────── */
+
+@keyframes focus-in {
+  from {
+    opacity: 0;
+    filter: blur(10px);
+    translate: 0 0.25em;
+  }
+  to {
+    opacity: 1;
+    filter: blur(0);
+    translate: 0 0;
+  }
+}
+@keyframes rise {
+  from {
+    opacity: 0;
+    translate: 0 16px;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+@keyframes blink {
+  0%,
+  49% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0;
+  }
+}
+@keyframes heat-in {
+  from {
+    opacity: 0;
+    scale: 0.6;
+  }
+  to {
+    opacity: 1;
+    scale: 1;
+  }
+}
+@keyframes pop {
+  from {
+    scale: 0;
+  }
+  to {
+    scale: 1;
+  }
+}
+@keyframes roll {
+  from {
+    opacity: 0;
+    translate: 0 45%;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+.counter b.is-roll {
+  animation: roll var(--d4) var(--ease-out) both;
+}
+
+.js [data-reveal] {
+  opacity: 0;
+  transform: translate3d(0, 16px, 0) scale(0.988);
+}
+.js [data-reveal].is-in {
+  animation: rise var(--d5) var(--ease-out) calc(var(--i, 0) * var(--step))
+    both;
+}
+/* Titles do not rise: their glyphs focus in, one beat apart, and the heading
+   itself stays put so the words do not travel while they sharpen. */
+.js .plate-title.is-in,
+.js .mega.is-in,
+.js .hero-line.is-in {
+  animation: none;
+  opacity: 1;
+}
+.js .plate-title.is-in .ch {
+  animation: focus-in var(--d5) var(--ease-out) calc(var(--i, 0) * 34ms) both;
+}
+.js .mega.is-in .ch {
+  animation: focus-in var(--d6) var(--ease-out) calc(var(--i, 0) * 46ms) both;
+}
+.js .hero-line.is-in .ch {
+  animation: focus-in var(--d5) var(--ease-out)
+    calc(var(--i, 0) * 30ms + 220ms) both;
+}
+
+/* site.js never reported back (boot.js's timer set data-boot="failed", or the
+   browser never ran it): show everything the reveal would have uncovered.
+   Without this, one failed script leaves the hero and every plate blank. */
+html[data-boot="failed"] [data-reveal] {
+  opacity: 1;
+  transform: none;
+}
+html[data-boot="failed"] .ch {
+  animation: none;
+  opacity: 1;
+}
+
+/* ── narrow ──────────────────────────────────────────────────────── */
+
+@media (max-width: 1080px) {
+  .measure-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .detail {
+    position: static;
+  }
+  .hero-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .gate {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 820px) {
+  .ticks {
+    display: none;
+  }
+  .counter {
+    display: none;
+  }
+  .nodes {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .measure-notes {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .caveats {
+    columns: 1;
+  }
+  .figures {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .figures li:nth-child(2) {
+    border-right: 0;
+  }
+  .figures li:nth-child(n + 3) {
+    border-top: var(--rule) solid var(--line);
+  }
+  .figures li:nth-child(3) button {
+    padding-left: 0;
+  }
+  .todo li {
+    grid-template-columns: 1fr;
+  }
+  .sheet {
+    grid-template-columns: 8.5rem repeat(5, minmax(5rem, 1fr));
+    overflow-x: auto;
+  }
+  /* Two labels per column is all a 5rem track can carry. */
+  .sheet-axis i:not(:first-child):not(:last-child) {
+    display: none;
+  }
+  .heat {
+    grid-template-columns: 8.5rem repeat(5, minmax(4.5rem, 1fr));
+    overflow-x: auto;
+  }
+  .rank-row {
+    grid-template-columns: 1.6rem minmax(5rem, 8rem) minmax(0, 1fr) 5.5rem;
+  }
+  .rank-ratio {
+    display: none;
+  }
+  .spinners {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .swatches {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .measure-bar {
+    justify-content: flex-start;
+  }
+  /* Touch targets: 44 px is the smallest a thumb hits reliably. */
+  .lens button {
+    min-height: 2.75rem;
+    padding: 0.5rem 0.7rem;
+  }
+  .key {
+    height: 2.75rem;
+  }
+  .metric-picker button {
+    min-height: 2.75rem;
+  }
+  .ask-options button {
+    min-height: 2.75rem;
+  }
+}
+
+@media (max-width: 520px) {
+  /* The install command is the page's one call to action; on a phone the
+     nowrap pill cut it to `…/install`, so it wraps and stays readable. The
+     copy button reads the data attribute, not the visible text. */
+  .hero .pill {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: baseline;
+    column-gap: 0.7rem;
+    row-gap: 0.5rem;
+    width: 100%;
+  }
+  .hero .pill code {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-overflow: clip;
+    text-align: left;
+  }
+  .hero .pill .pill-act {
+    grid-column: 2;
+    justify-self: start;
+  }
+  .spinners {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .swatches {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .lens button {
+    padding: 0.5rem 0.6rem;
+  }
+  .detail {
+    padding: 0.8rem;
+  }
+  .sheet,
+  .heat {
+    grid-template-columns: 7rem repeat(5, minmax(4.2rem, 1fr));
+  }
+  /* The scale word is already stated by the lens beside it. */
+  .sheet-unit i,
+  .heat-unit i {
+    display: none;
+  }
+  /* One label per column: at this width two would touch at the boundary. */
+  .sheet-axis i:not(:first-child) {
+    display: none;
+  }
+  /* The example call is illustration; the mode names carry the meaning. */
+  .matrix tbody th em {
+    display: none;
+  }
+  .matrix tbody th {
+    padding: 0.7rem 0.5rem;
+  }
+  .spinners li {
+    grid-template-columns: 6.5rem minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 380px) {
+  .frames {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ── still: the designed alternative to motion ───────────────────── */
+
+@media (prefers-reduced-motion: reduce) {
+  html:not(.js) {
+    scroll-behavior: auto;
+  }
+  html:not(.js) *,
+  html:not(.js) *::before,
+  html:not(.js) *::after {
+    animation-duration: 0.001ms !important;
+    animation-delay: 0s !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    transition-delay: 0s !important;
+  }
+  html:not(.js) [data-reveal] {
+    opacity: 1 !important;
+  }
+}
+
+html[data-motion="reduce"] {
+  scroll-behavior: auto;
+}
+html[data-motion="reduce"] *,
+html[data-motion="reduce"] *::before,
+html[data-motion="reduce"] *::after {
+  animation-duration: 0.001ms !important;
+  animation-delay: 0s !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+  transition-delay: 0s !important;
+}
+html[data-motion="reduce"] .js [data-reveal],
+html[data-motion="reduce"] [data-reveal] {
+  opacity: 1 !important;
+}
+html[data-motion="reduce"] .caret {
+  animation: none !important;
+  opacity: 1;
+}
+html[data-motion="reduce"] .lens-detent {
+  transition: none;
+}

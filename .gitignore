@@ -1,0 +1,44 @@
+# Rust build artifacts — every crate, including the nested iOS one.
+# `/target` is a symlink to the shared build cache here, and a trailing
+# slash never matches a symlink.
+/target
+target/
+**/target/
+**/*.rs.bk
+
+# Release & packaging output
+/dist
+/ios/Generated/
+
+# Local environment & secrets
+.env
+.env.*
+.zeroth/
+
+# Internal notes — never publish
+/experiments/
+docs/research/
+docs/ops/
+scripts/decoupling_audit.py
+CLAUDE.local.md
+
+# Web / Wrangler / Node
+.wrangler/
+node_modules/
+
+# Logs & temporary files
+*.log
+*.tmp
+
+# macOS & editors
+.DS_Store
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+.zed/
+
+# Python bytecode
+__pycache__/
+*.pyc

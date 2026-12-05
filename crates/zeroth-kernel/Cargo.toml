@@ -1,0 +1,48 @@
+[package]
+name = "zeroth-kernel"
+version = "0.1.0"
+edition = "2024"
+description = "The sealed reply protocol of Zeroth"
+license = "Apache-2.0"
+publish = false
+
+[features]
+default = ["web-tools", "images"]
+# The search/fetch tools and their rules. A slim/embedded build turns this
+# off and gets no web specs, no executor and no `zeroth_web` link.
+web-tools = ["dep:zeroth-tools-web", "dep:zeroth-web"]
+# Inline pictures and pasted attachments. Off in a slim/embedded build: no
+# attachment encoding, no `zeroth-media` link.
+images = ["dep:zeroth-media"]
+
+[dependencies]
+zeroth-fs = { path = "../zeroth-fs" }
+zeroth-context = { path = "../zeroth-context" }
+zeroth-model = { path = "../zeroth-model" }
+zeroth-media = { path = "../zeroth-media", optional = true }
+zeroth-providers = { path = "../zeroth-providers" }
+zeroth-runtime = { path = "../zeroth-runtime" }
+zeroth-state = { path = "../zeroth-state" }
+zeroth-text = { path = "../zeroth-text" }
+zeroth-web = { path = "../zeroth-web", optional = true }
+zeroth-tools = { path = "../zeroth-tools" }
+zeroth-tools-bash = { path = "../zeroth-tools-bash" }
+zeroth-tools-file = { path = "../zeroth-tools-file" }
+zeroth-tools-memory = { path = "../zeroth-tools-memory" }
+zeroth-tools-skill = { path = "../zeroth-tools-skill" }
+zeroth-tools-ask = { path = "../zeroth-tools-ask" }
+zeroth-tools-tasks = { path = "../zeroth-tools-tasks" }
+zeroth-tools-search = { path = "../zeroth-tools-search" }
+zeroth-tools-web = { path = "../zeroth-tools-web", optional = true }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "signal"] }
+unicode-width = "0.2"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+tempfile = "3"
+
+[lints]
+workspace = true

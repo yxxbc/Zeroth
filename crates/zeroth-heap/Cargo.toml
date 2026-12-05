@@ -1,0 +1,20 @@
+[package]
+name = "zeroth-heap"
+version = "0.1.0"
+edition = "2024"
+description = "Return free heap pages to the OS after a large transient"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+
+# The only `unsafe` in the workspace, and it is three libc calls with every
+# precondition written beside them (the rival's `lm-heap` makes the same
+# exception). Every other crate keeps `unsafe_code = "forbid"`.
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+let_underscore_must_use = "deny"
+unused_result_ok = "deny"

@@ -1,0 +1,15 @@
+[package]
+name = "zeroth-tools-search"
+version = "0.1.0"
+edition = "2024"
+description = "The glob and grep tools: native search over the working directory"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+zeroth-model = { path = "../zeroth-model" }
+zeroth-tools = { path = "../zeroth-tools" }
+regex = { version = "1", default-features = false, features = ["std", "unicode"] }
+
+[lints]
+workspace = true

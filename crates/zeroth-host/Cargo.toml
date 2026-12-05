@@ -1,0 +1,25 @@
+[package]
+name = "zeroth-host"
+version = "0.1.0"
+edition = "2024"
+description = "Host-side boundaries of Zeroth: update checks."
+license = "Apache-2.0"
+repository = "https://github.com/yxxbc/zeroth"
+
+[dependencies]
+zeroth-model = { path = "../zeroth-model" }
+zeroth-app = { path = "../zeroth-app" }
+zeroth-context = { path = "../zeroth-context" }
+zeroth-kernel = { path = "../zeroth-kernel" }
+zeroth-state = { path = "../zeroth-state" }
+zeroth-providers = { path = "../zeroth-providers" }
+serde = { workspace = true, features = ["derive"] }
+rustix = { version = "1", features = ["process"] }
+serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
+url = "2"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile = "3"

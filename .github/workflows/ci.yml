@@ -1,0 +1,223 @@
+# .github/workflows/ci.yml — 项目闸门：每次推送到 main、每个 pull request 都跑
+#（docs/ops/release.md）。每个 job 对应贡献者提交前会做的一件事：工作区闸门
+#（格式化、Clippy、测试与文档，其中除格式化外，macOS 上也要跑）、针对真实
+# 二进制的 tmux smoke 套件、文档的双语结构检查、发布工具自身的 fixture 测试
+# 以及版本号/changelog 一致性检查。
+# release workflow 不会重复跑这些：`scripts/release.sh gate` 直接读取本提交在
+# 这里的运行结果，因此一次推送只产生一次 CI（docs/ops/release.md）。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # CI 的 checkout 编辑后不会重建，增量产物只会把缓存撑大。
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  gate:
+    name: fmt · clippy · test · doc
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned toolchain
+        # rustup 会读 rust-toolchain.toml——包括 channel 以及 rustfmt、clippy
+        # 组件——版本因此只存在一个文件里。（旧版 rustup 通过 `show` 安装，
+        # 新版则需要显式 install。）
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: debug
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo doc --workspace --no-deps --lib
+
+  windows-base:
+    # 已经跨平台的下层：model、state、text、fs、media，以及 runtime 中非 pty
+    # 的那一半（arboard/image 和进程抽象层都支持 Windows；在 ConPTY 之前，
+    # pty 会话仅限 Unix）。TLS 栈仍不在其中——`ring` 需要 MSVC 的 C 头文件，
+    # 而 Windows 上的 provider 构建需要真正的 Windows runner。
+    name: check base layers (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: debug
+      - run: cargo check -p zeroth-model -p zeroth-state -p zeroth-text -p zeroth-fs -p zeroth-media -p zeroth-runtime
+
+  test-macos:
+    # 除 `fmt` 外，整套闸门也在 macOS 上跑——README 承诺支持它，与 Linux 并列。
+    # 若只在 Linux 上跑，依赖 GNU `ps`/`od`、procps 的 `pkill -s` 或 `/proc`
+    # 的测试和代码路径会因平台巧合而通过：`bashkill` 在 Mac 上从未发出
+    # SIGTERM，而这里没有任何东西能发现。macOS 没有 `setsid` 可执行文件，
+    # 应用通过自身二进制的辅助 re-exec 给命令分配终端；库的测试也以同样方式
+    # 启动终端会话，用的就是 `cargo test` 在旁边构建出的 `zeroth` 二进制
+    #（docs/tools/tty-detach.md 的 *Testing*）——这正是 Mac 所处的层级，而
+    # 测试运行的每个工具都是 macOS 自带的。
+    name: clippy · test · doc (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: No setsid on PATH
+        # 若某个镜像真的带了 setsid，就直接失败，而不是在另一层级上假通过：
+        # 终端测试必须通过辅助程序启动会话。
+        run: |
+          if command -v setsid; then
+            echo "::error::setsid is on PATH; this job tests the helper tier macOS runs on"
+            exit 1
+          fi
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: debug
+      # `cfg(not(target_os = "linux"))` 与 `cfg(target_os = "macos")` 背后的
+      # 代码没有别的地方会 lint。
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo doc --workspace --no-deps --lib
+
+  smoke:
+    name: smoke suite (tmux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: debug
+      - run: sudo apt-get update && sudo apt-get install -y tmux
+      # 放在各 phase 之前：决定“一次查询跑哪些 phase”的读取器都是纯文本处理，
+      # 它们回归时不会大声报错——只会选错阶段。macOS 的 BSD `sed` 曾拒绝旧写法
+      # `{s/…/p}`（`}` 前没有 `;`），于是 `smoke_phase_title` 返回空，每次查询
+      # 都退化成只按文件名 slug 匹配，`121-slowstream` 也丢了把它挡在并行池外的
+      # `serial` 标签。GNU sed 两种写法都接受，所以这一次运行用来守住选择器；
+      # 下面的 `smoke-readers-bsd` 会在 BSD sed 下跑同一批测试。
+      - name: The phase readers and the selector
+        run: bash scripts/smoke/selftest.sh
+      - run: cargo build
+      - name: Run every phase, one worker per core
+        # 套件默认取核数的两倍，是为开发者的机器设计的；在负载较高的四核
+        # 机器上，它会把对时序敏感的权限阶段拖过等待上限。
+        id: parallel
+        continue-on-error: true
+        run: scripts/smoke.sh -j "$(nproc)"
+      - name: Re-run the failed phases alone before calling the job red
+        if: steps.parallel.outcome == 'failure'
+        run: |
+          cp -r target/smoke/logs target/smoke/logs-parallel
+          scripts/smoke.sh --failed --serial
+      - name: Keep the logs
+        if: failure() || steps.parallel.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: smoke-logs
+          path: |
+            target/smoke/logs
+            target/smoke/logs-parallel
+          if-no-files-found: ignore
+          retention-days: 7
+
+  smoke-readers-bsd:
+    # 在 macOS 的 BSD `sed` 下运行 smoke 套件的 phase 读取器与选择器
+    #（scripts/smoke/selftest.sh）；BSD sed 会拒绝 GNU sed 接受的脚本——包括
+    # 读取器旧的 `{s/…/p}` 写法。smoke job 在 GNU sed 下跑同样的测试，那个回归
+    # 在那里能通过，因此只有这一次运行能发现它。本 job 不需要工具链：bash、
+    # sed、grep 直接读取 fixture 头部。
+    name: smoke readers (BSD sed)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: The phase readers and the selector, under BSD sed
+        # 若某个镜像把 GNU sed 放到 PATH 前面，直接失败，而不是空转通过。
+        run: |
+          if sed --version >/dev/null 2>&1; then
+            echo "::error::GNU sed is first on PATH; this job needs the system's BSD sed"
+            exit 1
+          fi
+          bash -c 'echo "bash $BASH_VERSION"'
+          bash scripts/smoke/selftest.sh
+
+  clipboard-linux:
+    # 针对**真实** X server 验证 Linux 剪贴板读取（docs/input/image-paste.md）。
+    # `tests/clipboard_linux.rs` 标了 `#[ignore]`，因为它需要 X server；Xvfb
+    # 正是编写测试时使用的无头服务端（`tests/support/x11_owner.rs` 扮演截图
+    # 工具）。没有这个 job，流式 `image/png` 读取——`clipboard/linux.rs` 存在
+    # 的全部理由——就只能靠开发者的记忆来保证。
+    name: clipboard (X11)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: debug
+      - run: sudo apt-get update && sudo apt-get install -y xvfb
+      - name: Start a virtual X server
+        run: |
+          Xvfb :99 -screen 0 1280x800x24 &
+          # 等 socket 而不是 sleep：不用 xvfb-run 的启动很快但并非瞬间完成，
+          # 抢跑的 `DISPLAY=:99` 测试会以难以理解的方式失败。
+          for _ in $(seq 50); do [ -e /tmp/.X11-unix/X99 ] && break; sleep 0.1; done
+      - run: cargo test --test clipboard_linux -- --ignored --test-threads=1
+        env:
+          DISPLAY: ":99"
+
+  clipboard-macos:
+    # 针对**真实**剪贴板验证 macOS pasteboard 读取
+    #（docs/input/image-paste.md）：⌃⇧⌘4 截图写入的 16 位浮点 TIFF、AppKit
+    # 类型转换本会复制进来的元数据，以及文本剪贴板应得的拒绝。
+    # `tests/clipboard_macos.rs` 在设置了 `CI` 时失败而非跳过，因此这里通过
+    # 就意味着每次粘贴都真的执行了。先跑 `clipboard::` 单元测试：
+    # `clipboard/macos.rs` 自带的测试仅限 macOS，Linux 闸门根本不会编译它们。
+    name: clipboard (macOS pasteboard)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: debug
+      - run: "cargo test --lib clipboard::"
+      - run: cargo test --test clipboard_macos -- --ignored --test-threads=1
+
+  docs:
+    # 文档按约定保持双语：英文页面与其 `.zh.md` 孪生页必须在“翻译不得改动”
+    # 的内容上一致——围栏、行内代码、链接目标与标题层级
+    #（docs/README.zh.md）。正文会各自漂移，而一个页面的*结构*漂移则是同一个
+    # bug 却没人看得见：译文的读者读不了原文。本检查离线、快速，也是唯一能
+    # 强制执行这条规则的地方——贡献者可以手工运行同一脚本
+    #（`python3 scripts/docs/zh_parity.py <page>`）。
+    name: docs · zh parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 scripts/docs/zh_parity.py
+
+  release-tooling:
+    name: release tooling
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: shellcheck -x install.sh scripts/release.sh scripts/release/*.sh
+      - run: scripts/release.sh selftest
+      - name: Cargo.toml, Cargo.lock, the README badge and CHANGELOG.md agree
+        run: scripts/release.sh check

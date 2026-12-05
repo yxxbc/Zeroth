@@ -1,0 +1,816 @@
+//! The turn lifecycle: begin/stream/interrupt/finish, the status-line tally,
+//! and the committed `Done for Ns` summary.
+//! See `docs/ui/status-indicator.md` and `docs/input/interrupt.md`.
+
+use super::*;
+
+/// The live-status verb for a `!` shell command (fixed, not cycled like the AI
+/// [`STATUS_VERBS`]): the status line reads `Running…`. It doubles as the
+/// status's (never rendered) done verb — a shell turn ends **without** a
+/// summary, [`App::end_turn`] returning `None` for it. See
+/// `docs/input/shell-command.md`.
+pub const SHELL_VERB: &str = "Running";
+
+/// The notice committed when the user interrupts a turn (Esc mid-generation) —
+/// codex's wording, minus its `/feedback` plug. Recorded as a [`Role::Error`]
+/// message: like a backend failure, the notice is the turn's terminal state,
+/// with the turn's receipt (`Worked for 8s · ≈24.3k tokens`) committed under
+/// it. See `docs/input/interrupt.md`.
+pub const INTERRUPT_NOTICE: &str =
+    "Conversation interrupted - tell the model what to do differently.";
+
+/// The toast raised when a retry withdraws a reply the user had begun to see —
+/// its connection was lost under it, and the request is being sent again
+/// ([`App::withdraw_attempt`], `docs/providers/offline.md` *A connection lost
+/// mid-reply*). It says why the text went; the status line's amber
+/// `retrying {n}/{max}` says what is happening. A toast, never a committed
+/// line: once the reply streams again it is nothing worth keeping.
+pub const CONNECTION_LOST_NOTICE: &str = "Connection lost mid-reply — starting it over";
+
+impl App {
+    /// Finalise the current run of assistant text as a history message so a
+    /// following tool call slots after it in order, then start a fresh empty
+    /// buffer for the text that follows. Returns the finalised segment text (for
+    /// the loop to flush to scrollback) or `None` if there was nothing buffered.
+    /// The stream stays open.
+    pub fn flush_streaming_segment(&mut self) -> Option<String> {
+        let buf = self.turn.streaming.as_mut()?;
+        // A whitespace-only run (a model emitting `\n\n` before a tool call)
+        // records no message: it renders to zero rows once trailing blanks are
+        // trimmed (`ui::assistant_lines`), so recording it would leave a stray
+        // `● ` bullet on a repaint that the live view never showed.
+        if buf.trim().is_empty() {
+            buf.clear(); // leaves Some("") — the stream stays open
+            return None;
+        }
+        let text = std::mem::take(buf); // leaves Some("") — the stream stays open
+        self.record_message(Role::Assistant, text.clone());
+        Some(text)
+    }
+
+    /// Record a hook-injected conversation entry (`docs/tools/hooks.md`): the
+    /// [`HistoryItem::HookNote`] whose `report` is the hooks' cell and whose
+    /// `text` the derived context replays verbatim. The caller flushes the
+    /// streaming segment first (the loop's ToolBatch dance), so the note
+    /// slots between the finalised text and whatever streams next. Appended,
+    /// never a rewrite — no `history_generation` bump.
+    pub fn record_hook_note(
+        &mut self,
+        label: &str,
+        text: &str,
+        report: Option<zeroth_model::hooks::HookReport>,
+    ) {
+        let timestamp = self.now_stamp();
+        self.conversation
+            .history
+            .push(HistoryItem::HookNote(crate::app::HookNote {
+                label: label.to_string(),
+                text: text.to_string(),
+                report,
+                timestamp,
+            }));
+    }
+
+    /// Begin a reply: open an empty streaming buffer so the live region can
+    /// show the assistant is responding even before the first chunk arrives, and
+    /// start the live turn status (open on the next status verb, reset the
+    /// tally).
+    pub fn begin_stream(&mut self) {
+        self.turn.streaming = Some(String::new());
+        // A fresh turn has been handed nothing yet (docs/input/queue.md).
+        self.steered_this_turn = false;
+        // A round announced in the previous turn stamps nothing in this one.
+        self.round = None;
+        // A new real turn re-arms the auto-compact trigger (one attempt per
+        // user turn — docs/architecture/compact.md).
+        self.auto_compact_blocked = false;
+        // A fresh turn starts with the single-row preview; the boundary
+        // re-injects the real count each frame (a forming table grows it).
+        self.stream_preview_rows = 1;
+        // The usage accumulators are per-turn (docs/providers/prompt-caching.md).
+        self.turn_usage_tokens = 0;
+        self.turn_usage_cached = 0;
+        self.turn_usage_cache_write = 0;
+        // No phase of a previous turn survives into this one — an abandoned
+        // buffer would otherwise preview under the new turn's status
+        // (docs/ui/thinking-stream.md) — and no call it was still generating
+        // (docs/ui/write-streaming.md).
+        self.drop_reasoning();
+        self.turn.tool_drafts.clear();
+        // The walk picks up one past the last verb a line wore, and
+        // `set_status_times` moves it on from here (docs/ui/status-indicator.md).
+        let start = self.verb_cursor;
+        let verb = StatusVerb::at(start);
+        self.verb_cursor = start.wrapping_add(1);
+        self.turn.status = Some(TurnStatus {
+            verb: verb.working,
+            done_verb: verb.done,
+            rotates_from: Some(start),
+            tokens: 0,
+            arrow: TokenArrow::Down,
+            elapsed: Duration::ZERO,
+            thinking: None,
+            shell: false,
+            retry: None,
+            offline: None,
+            tip: None,
+        });
+    }
+
+    /// Begin a `!` shell command as a turn, reusing the AI turn machinery so the
+    /// command gets the live status strip, the spinner/timer, `esc to
+    /// interrupt`, and the resize repaint for free (see `docs/input/shell-command.md`):
+    ///
+    /// - the command itself is recorded **up front** as a [`Role::Shell`]
+    ///   header message (`! pwd` on the dark user-style line) — the top of the
+    ///   codex-style exec cell, in history so a mid-run resize repaints it;
+    /// - an **empty** streaming buffer (a shell turn has no assistant text) — so
+    ///   [`is_streaming`] is true (the strip shows, a mid-run Enter queues) but
+    ///   [`finish_stream`] records no phantom message;
+    /// - a fixed-verb, `shell`-flagged status ([`SHELL_VERB`] → `Running…`; the
+    ///   flag makes [`end_turn`] skip the summary — the cell is its own record);
+    /// - the command as the running **shell** tool: headerless, so its
+    ///   `⎿ Running…` peek previews flush under the header, resolving into the
+    ///   `⎿ output` lines on completion.
+    ///
+    /// The boundary's runner then streams a `ToolEnd`/`StreamDone` pair back,
+    /// committing the cell through the existing paths.
+    ///
+    /// [`is_streaming`]: App::is_streaming
+    /// [`finish_stream`]: App::finish_stream
+    /// [`end_turn`]: App::end_turn
+    pub fn begin_shell(&mut self, command: &str) {
+        self.record_message(Role::Shell, command);
+        self.turn.streaming = Some(String::new());
+        // A shell turn never receives usage (nor thinks), but the per-turn
+        // accumulators reset with every turn machinery start all the same.
+        self.turn_usage_tokens = 0;
+        self.turn_usage_cached = 0;
+        self.turn_usage_cache_write = 0;
+        self.drop_reasoning();
+        self.turn.tool_drafts.clear();
+        self.turn.status = Some(TurnStatus {
+            verb: SHELL_VERB,
+            // Never rendered: a shell turn ends without a summary (end_turn
+            // returns None for it), so no dedicated done verb exists.
+            done_verb: SHELL_VERB,
+            // It names the operation, so the clock never moves it on.
+            rotates_from: None,
+            tokens: 0,
+            arrow: TokenArrow::Down,
+            elapsed: Duration::ZERO,
+            thinking: None,
+            shell: true,
+            retry: None,
+            offline: None,
+            tip: None,
+        });
+        self.start_tool(command, "", None);
+        if let Some(tool) = self.turn.tool_queue.front_mut() {
+            tool.shell = true;
+        }
+    }
+
+    /// Append a streamed chunk to the in-progress reply (and grow the live token
+    /// tally, arrow pointing down — output streaming). No-op if not streaming.
+    /// A `/compact` turn diverts the chunk into the summary buffer instead —
+    /// the visible reply stays empty (the summary is never rendered) while the
+    /// tally still ticks. See `docs/architecture/compact.md`.
+    pub fn push_chunk(&mut self, chunk: &str) {
+        if let Some(buf) = self.turn.compact_buffer.as_mut() {
+            buf.push_str(chunk);
+        } else if let Some(buf) = self.turn.streaming.as_mut() {
+            buf.push_str(chunk);
+        }
+        if let Some(status) = self.turn.status.as_mut() {
+            status.tokens += count_tokens(chunk);
+            status.arrow = TokenArrow::Down;
+            // Content arrived, so the retrying (or waiting) request just
+            // succeeded — drop the live indicator.
+            status.recovered();
+        }
+    }
+
+    /// The reply text accumulated so far, or `None` when idle.
+    #[must_use]
+    pub fn streaming_text(&self) -> Option<&str> {
+        self.turn.streaming.as_deref()
+    }
+
+    /// Finish streaming, returning the completed final-segment text (if any),
+    /// recording it in the history, and clearing the streaming state. Returns
+    /// `None` — recording nothing — when the final segment is empty (a turn that
+    /// ended right after a tool call) or nothing was streaming.
+    pub fn finish_stream(&mut self) -> Option<String> {
+        // A call the round never finished making is never recorded
+        // (docs/ui/write-streaming.md).
+        self.turn.tool_drafts.clear();
+        let text = self.turn.streaming.take()?;
+        // A turn can end right after a tool call with no trailing text; don't
+        // record (or later commit) a phantom empty assistant message for it. A
+        // whitespace-only tail counts as empty too — it renders to zero rows once
+        // trailing blanks are trimmed (`ui::assistant_lines`), so recording it
+        // would leave a stray `● ` bullet on a repaint.
+        if text.trim().is_empty() {
+            return None;
+        }
+        self.record_message(Role::Assistant, text.clone());
+        Some(text)
+    }
+
+    /// End the turn: record its `"{done verb} for {elapsed_secs}s"` summary in the
+    /// history (so it persists across a resize and lists in the transcript) and
+    /// clear the live status. Returns the recorded [`TurnSummary`] for the loop to
+    /// commit to scrollback, or `None` if no turn was active. The boundary calls
+    /// this on `StreamDone`, just after [`finish_stream`] flushes any final text.
+    ///
+    /// [`finish_stream`]: App::finish_stream
+    pub fn end_turn(&mut self, elapsed_secs: u64) -> Option<TurnSummary> {
+        let summary = self.take_turn_summary(elapsed_secs)?;
+        self.record_turn_summary(summary.clone());
+        Some(summary)
+    }
+
+    /// Clear the live status and **build** (but do not record) the turn's
+    /// `"{done verb} for {n}s"` summary. Split out of [`end_turn`](App::end_turn) so
+    /// the
+    /// boundary can settle a background completion that was still pending at
+    /// turn end **between** clearing the status and recording the summary —
+    /// landing that notice above the `Done for Ns` summary in both history
+    /// and scrollback (invariant 3), the same placement a mid-turn tool
+    /// boundary gives it (`docs/tools/background.md`). Returns `None` (still
+    /// clearing the status) for an idle composer or a `!` shell turn, whose
+    /// committed cell is its own record (`docs/input/shell-command.md`).
+    pub fn take_turn_summary(&mut self, elapsed_secs: u64) -> Option<TurnSummary> {
+        let status = self.turn.status.take()?;
+        // The gauge folds in what joined after the turn's last usage frame —
+        // the reply above all — or, when none arrived (the dummy, a provider
+        // that omits them), stands on the estimate, so it and the
+        // auto-compact trigger work either way (docs/architecture/token-estimate.md).
+        self.refresh_context_used();
+        if status.shell {
+            return None;
+        }
+        // A finished turn's tokens are its frames' alone: the receipt is
+        // never a guess (docs/providers/prompt-caching.md).
+        Some(self.turn_summary(&status, elapsed_secs, 0))
+    }
+
+    /// The summary closing a turn whose line was `status`, `elapsed_secs`
+    /// long — the one builder both turn ends share,
+    /// [`take_turn_summary`](App::take_turn_summary) for a finished turn and
+    /// [`interrupt_turn`](App::interrupt_turn) for a kept interrupt, so the
+    /// two differ only in the `estimated` share each hands it: nothing for a
+    /// finished turn, the estimate of the round the Esc cut short
+    /// for an interrupted one (`docs/input/interrupt.md`).
+    fn turn_summary(
+        &self,
+        status: &TurnStatus,
+        elapsed_secs: u64,
+        estimated: usize,
+    ) -> TurnSummary {
+        TurnSummary {
+            verb: status.done_verb,
+            secs: elapsed_secs,
+            timestamp: self.now_stamp(),
+            // Snapshot the running background shells for the `· {n} shells
+            // still running` suffix (docs/tools/background.md). A shell that just
+            // finished has already left `self.background` (at `bg_exited`),
+            // so settling its notice next doesn't change this count.
+            shells: self.background.len(),
+            // The turn's real billed usage (`apply_usage`) — 0 (hidden) when
+            // the backend reported none. See docs/providers/prompt-caching.md.
+            tokens: self.turn_usage_tokens,
+            estimated,
+            cached: self.turn_usage_cached,
+            cache_write: self.turn_usage_cache_write,
+        }
+    }
+
+    /// Record a summary built by [`take_turn_summary`](App::take_turn_summary)
+    /// or handed back by [`interrupt_turn`](App::interrupt_turn) into history
+    /// (so it survives a resize and lists in the transcript).
+    pub fn record_turn_summary(&mut self, summary: TurnSummary) {
+        self.conversation
+            .history
+            .push(HistoryItem::Summary(summary));
+    }
+
+    /// End the in-progress stream because the backend reported an error.
+    ///
+    /// Records any non-empty partial reply as an assistant message, resolves
+    /// every live tool call — the running one and each batch sibling still
+    /// waiting behind it — as [`ToolStatus::Failed`] with
+    /// [`ERROR_TOOL_OUTPUT`] (the contract allows `Error` in place of
+    /// `StreamDone` with a `ToolEnd` still owed — leaving one live would wedge
+    /// a phantom in the preview strip, the transcript, and a later turn's
+    /// interrupt record, and dropping a sibling would lose a call the model
+    /// made), then records the error as a [`Role::Error`] message and clears
+    /// the streaming state. Returns the [`StreamError`] for the event loop to
+    /// flush to scrollback, or `None` if no reply was in progress. The
+    /// stream-order mirror of [`App::interrupt_turn`].
+    pub fn fail_stream(&mut self, error: &str) -> Option<StreamError> {
+        self.turn.tool_drafts.clear();
+        let streamed = self.turn.streaming.take()?;
+        // A /compact turn's half summary dies with the request — the marker
+        // lands only at StreamDone, so the old context stands (docs/architecture/compact.md).
+        // A failed compaction also blocks the auto re-trigger until the next
+        // real turn (it would fail the same way in a tight loop).
+        if self.turn.compact_buffer.take().is_some() {
+            self.auto_compact_blocked = true;
+        }
+        let partial = if streamed.is_empty() {
+            None
+        } else {
+            self.record_message(Role::Assistant, streamed.clone());
+            Some(streamed)
+        };
+        // The running call and every `⎿ Waiting…` sibling behind it: none of
+        // them will ever get its ToolEnd now (docs/input/interrupt.md).
+        let tools = self.fail_live_queue(
+            ERROR_TOOL_OUTPUT,
+            zeroth_kernel::stream::ToolErrorKind::BackendError,
+        );
+        // A live agent group dies with the turn — resolve it locally (the
+        // channel swap drops the backend's own AgentGroupDone); the loop
+        // kills its subagents and commits the tree cell. See
+        // `docs/agents/agent-tool.md`.
+        let agents = self.resolve_live_agent_group();
+        self.record_message(Role::Error, error);
+        // An error is the turn's terminal state — clear the live status without a
+        // "Done" summary; the red error notice is the summary.
+        self.turn.status = None;
+        Some(StreamError {
+            partial,
+            tools,
+            agents,
+            error: error.to_string(),
+        })
+    }
+
+    /// Note where the reply attempt now streaming began — the boundary calls
+    /// this with **every** reply event, before folding it. The first piece of
+    /// [attempt output] since an event of any other kind marks the history's
+    /// length there; any other event closes the mark, because each one is a
+    /// boundary an attempt cannot span — a usage frame, the round's calls, a
+    /// tool resolving, a steered message, the turn's end. A
+    /// [`Retrying`](zeroth_kernel::stream::StreamEvent::Retrying) leaves it for
+    /// [`withdraw_attempt`](App::withdraw_attempt) to take
+    /// (`docs/providers/offline.md` *A connection lost mid-reply*).
+    ///
+    /// [attempt output]: zeroth_kernel::stream::StreamEvent::is_attempt_output
+    pub fn track_attempt(&mut self, event: &zeroth_kernel::stream::StreamEvent) {
+        if event.is_attempt_output() {
+            self.attempt_floor
+                .get_or_insert(self.conversation.history.len());
+        } else if !matches!(event, zeroth_kernel::stream::StreamEvent::Retrying { .. }) {
+            self.attempt_floor = None;
+        }
+    }
+
+    /// How much of the history no retry can take back: everything but what
+    /// the reply attempt now streaming recorded
+    /// ([`withdraw_attempt`](App::withdraw_attempt)'s floor) — what a
+    /// headless run may print as settled (`docs/cli/headless.md`).
+    #[must_use]
+    pub fn settled_history_len(&self) -> usize {
+        self.attempt_floor
+            .unwrap_or(self.conversation.history.len())
+            .min(self.conversation.history.len())
+    }
+
+    /// The failed reply attempt is void — its request is being sent again
+    /// ([`zeroth_kernel::stream::StreamEvent::Retrying`]) — so take back everything it
+    /// streamed before the next attempt's first byte arrives: re-sent after
+    /// content, a request would otherwise **duplicate** it
+    /// (`docs/providers/offline.md` *A connection lost mid-reply*).
+    ///
+    /// Withdrawn: the reply text it streamed (the stream itself stays open for
+    /// the next attempt), a thinking phase it opened — dropped, never settled
+    /// into a cell — the calls it was still generating, the `/compact` summary
+    /// so far, and the history items it recorded since
+    /// [`track_attempt`](App::track_attempt)'s mark: a run of its text
+    /// finalised when a phase or a `write` preview opened, and a thought it
+    /// settled. An attempt records nothing else, and the withdrawal never pops
+    /// an item of any other kind — a stale mark can only take back too little.
+    /// A retry before any content finds nothing and returns the default.
+    pub fn withdraw_attempt(&mut self) -> Withdrawn {
+        let live = self
+            .turn
+            .streaming
+            .as_deref()
+            .is_some_and(|text| !text.is_empty())
+            || self.reasoning.is_some()
+            || self.turn.tool_drafts.previews().next().is_some();
+        if let Some(text) = self.turn.streaming.as_mut() {
+            text.clear();
+        }
+        if let Some(summary) = self.turn.compact_buffer.as_mut() {
+            summary.clear();
+        }
+        self.reasoning = None;
+        self.turn.tool_drafts.clear();
+        let mut records = 0;
+        if let Some(floor) = self.attempt_floor.take() {
+            while self.conversation.history.len() > floor
+                && self
+                    .conversation
+                    .history
+                    .last()
+                    .is_some_and(|item| match item {
+                        HistoryItem::Reasoning(_) => true,
+                        HistoryItem::Message(message) => message.role == Role::Assistant,
+                        _ => false,
+                    })
+            {
+                self.conversation.history.pop();
+                records += 1;
+            }
+        }
+        if records > 0 {
+            // A non-append mutation: the Ctrl+O cache's frozen prefix and the
+            // rollout's watermark both read the generation
+            // (docs/ui/tool-view-performance.md).
+            self.conversation.history_generation += 1;
+            // A withdrawn thought is no snap target for the round's usage
+            // frame — that count belongs to the attempt that gets through.
+            let len = self.conversation.history.len();
+            self.round_reasoning.retain(|&index| index < len);
+        }
+        Withdrawn { records, live }
+    }
+
+    /// End the in-progress turn because the user interrupted it (Esc), which
+    /// had run `elapsed_secs` by the boundary's clock. Returns the
+    /// [`InterruptedTurn`] telling the loop how to settle the screen, or
+    /// `None` if no turn was in flight. Two outcomes (see `docs/input/interrupt.md`):
+    ///
+    /// - **No output yet** — nothing streamed (no non-empty partial reply, no
+    ///   tool call, running or waiting) and nothing is queued behind this turn:
+    ///   the submission is **undone** rather than interrupted. The turn's
+    ///   just-submitted user message(s) are pulled back into the composer
+    ///   (`take_trailing_user_messages` + `recall_input`) and dropped from
+    ///   history, the status clears, and **no** `Conversation interrupted`
+    ///   notice is recorded — there is nothing to keep, so we roll back to the
+    ///   pre-submit state (the user's "move it back to the textarea" case). A
+    ///   non-empty queue opts out: the user wants their follow-ups sent, so the
+    ///   keep path runs instead.
+    /// - **Something streamed** — keep any non-empty partial reply as an
+    ///   assistant message (codex never retracts streamed text), resolve every
+    ///   live tool call as [`ToolStatus::Failed`] with
+    ///   [`INTERRUPT_TOOL_OUTPUT`] — the running one **and** each parallel
+    ///   batch sibling still `Waiting` behind it, since a call that never
+    ///   started is still one the model made (`docs/input/interrupt.md`) — and
+    ///   record the [`INTERRUPT_NOTICE`] as a [`Role::Error`] message —
+    ///   **except for a `!` shell turn**, whose `⎿ Interrupted by user` cell
+    ///   already says it, so no redundant notice is committed. History gains
+    ///   them in that order: the partial, the calls in the model's order, the
+    ///   interrupted agent group, the notice. The live status clears after
+    ///   handing over the turn's **receipt** — `Worked for 8s · ≈24.3k
+    ///   tokens`, the summary a finished turn ends on, over the tally the line
+    ///   was showing — which the boundary records under the notice
+    ///   ([`InterruptedTurn::Kept`]).
+    pub fn interrupt_turn(&mut self, elapsed_secs: u64) -> Option<InterruptedTurn> {
+        self.interrupt_turn_inner(elapsed_secs, true)
+    }
+
+    /// End a turn on process shutdown, retaining the submitted prompt even
+    /// before output arrives. Unlike interactive Esc, a headless shutdown has
+    /// no composer in which to restore an undone submission.
+    pub fn interrupt_for_shutdown(&mut self, elapsed_secs: u64) -> Option<InterruptedTurn> {
+        self.interrupt_turn_inner(elapsed_secs, false)
+    }
+
+    fn interrupt_turn_inner(
+        &mut self,
+        elapsed_secs: u64,
+        allow_undo: bool,
+    ) -> Option<InterruptedTurn> {
+        if !self.is_streaming() && !self.turn_active() {
+            return None;
+        }
+        // A /compact turn: drop the half-streamed summary — the swap happens
+        // only at StreamDone (codex replaces history at the very end), so an
+        // interrupt leaves the old context standing. Taking the buffer also
+        // keeps the undo branch below from firing: the history tail may be an
+        // unrelated user message (the marker was never appended), and pulling
+        // it into the composer would undo a submission this turn never made.
+        // See docs/architecture/compact.md.
+        let compacting = self.turn.compact_buffer.take().is_some();
+        if compacting {
+            // The user said no — don't restart it at this same turn end
+            // (docs/architecture/compact.md's one-attempt-per-turn rule).
+            self.auto_compact_blocked = true;
+        }
+        // Take the partial first (empties the streaming buffer either way).
+        let partial = self.turn.streaming.take().filter(|text| !text.is_empty());
+        // A file that was streaming into its cell is output the user saw —
+        // the undo below is for a turn that showed nothing — but the call
+        // itself was never finished, so nothing of it is recorded
+        // (docs/ui/write-streaming.md).
+        let previewed = self.turn.tool_drafts.previews().next().is_some();
+        self.turn.tool_drafts.clear();
+
+        // No output produced (no partial, no running or waiting tool) and
+        // nothing queued behind it → undo the submission wholesale: roll the
+        // user's message(s) back into the composer and drop them from history,
+        // recording no notice. The tool queue is peeked (not resolved) so the
+        // undo path never touches history or the token tally. A shell turn
+        // always has a running tool, so it can never land here — it takes the
+        // keep path below (and skips the notice there); likewise any tool of a
+        // parallel batch (running *or* still `Waiting`) keeps the queue
+        // non-empty, so the undo can't fire mid-batch.
+        //
+        // The trailing-user-message guard is what makes this safe under the
+        // real backend's **multi-round tool loop**: after an earlier round
+        // committed an assistant segment + a tool, the streaming buffer is
+        // `Some("")` and the tool queue is empty again, so the three empties
+        // alone would wrongly fire the undo mid-turn — dropping the notice,
+        // orphaning the committed output, and (via `recall_input("")`) wiping a
+        // typed draft. When the just-submitted user message(s) are still the
+        // history tail, nothing has been committed since, so the undo is the
+        // right call; otherwise this turn already produced output and the Kept
+        // path below records the notice. See `docs/tools/tools.md` / `docs/input/interrupt.md`.
+        let submission_is_intact = matches!(self.conversation.history.last(), Some(HistoryItem::Message(m)) if m.role == Role::User);
+        if allow_undo
+            && !compacting
+            && submission_is_intact
+            && partial.is_none()
+            && !previewed
+            && self.turn.tool_queue.is_empty()
+            && self.turn.agent_group.is_none()
+            && self.composer.queued.is_empty()
+            // …and nothing handed to this turn that it never read: the
+            // interrupt is what sends those (docs/input/queue.md), so pulling the
+            // submission back into the composer while they dispatch as the
+            // next turn would read as the undo having done nothing.
+            && self.steered.is_empty()
+            // …nor one it already read, which leaves a user message as the
+            // tail even though the turn has committed a reply and tool cells.
+            && !self.steered_this_turn
+        {
+            self.turn.status = None;
+            let (text, pairs) = self.take_trailing_user_messages();
+            // An /init turn's recorded message is the canned prompt, but the
+            // user typed "/init" — restoring 1.8KB of text the composer never
+            // held would flood it (and a follow-up Ctrl+C would record the
+            // prompt into ↑ recall, breaking docs/state/init.md's no-recall
+            // guarantee). Recall the command instead; refresh_command_menu
+            // reopens the palette on it — the exact pre-submit state. (A
+            // hand-typed submission of the identical text lands here too;
+            // "/init" resubmits the same prompt, so nothing is lost.)
+            let text = self.recall_label(&text);
+            self.recall_input(&text);
+            // recall_input replaced the draft, unanchoring any pairs that
+            // backed it — discard those (the boundary deletes the orphaned
+            // temp files) and restore the undone submission's own pairs so
+            // the placeholders back in the composer are backed again.
+            let stale = std::mem::take(&mut self.images);
+            self.discarded_images
+                .extend(stale.into_iter().map(|(_, path)| path));
+            self.images = pairs;
+            return Some(InterruptedTurn::Undone);
+        }
+
+        // The receipt reads the live status before anything below charges the
+        // tally: the `Interrupted by user` answers the calls resolve with are
+        // the next request's upload, not this turn's (docs/input/interrupt.md).
+        let summary = self.interrupted_turn_summary(elapsed_secs, compacting);
+        // Keep what streamed, in stream order: the partial (Assistant) before
+        // the calls the interrupt resolves (a ToolStart flushes the buffer, so
+        // the two are never both non-empty — but the order holds regardless).
+        if let Some(text) = &partial {
+            self.record_message(Role::Assistant, text.clone());
+        }
+        // Every call of the batch in flight — the running (or asked-about)
+        // one and each `⎿ Waiting…` sibling — resolves `Interrupted by user`
+        // and is recorded: the cells stay on screen, and the next request
+        // replays the whole round, so the model keeps every call it made
+        // (docs/input/interrupt.md).
+        let tools = self.fail_live_queue(
+            INTERRUPT_TOOL_OUTPUT,
+            zeroth_kernel::stream::ToolErrorKind::Interrupted,
+        );
+        // A live agent group is stopped with the turn: settle its members as
+        // interrupted and record the tree cell — the loop kills the
+        // subagent threads via the registry (docs/agents/agent-tool.md).
+        let agents = self.resolve_live_agent_group();
+        // A `!` shell turn's `⎿ Interrupted by user` cell is its own record —
+        // committing a second `Conversation interrupted` line would be
+        // redundant, so skip the notice for it.
+        let notice = if self.turn.status.as_ref().is_some_and(|s| s.shell) {
+            None
+        } else {
+            self.record_message(Role::Error, INTERRUPT_NOTICE);
+            Some(INTERRUPT_NOTICE)
+        };
+        self.turn.status = None;
+        Some(InterruptedTurn::Kept {
+            partial,
+            tools,
+            notice,
+            agents,
+            summary,
+        })
+    }
+
+    /// The receipt an interrupted turn keeps under its notice — the summary a
+    /// finished turn ends on, from the same builder
+    /// ([`turn_summary`](App::turn_summary)), over the tally the status line
+    /// shows as the Esc lands. The usage frames' share stays
+    /// [`TurnSummary::tokens`]; the rest, the round the Esc cut short, never
+    /// reports, so it is the app's estimate, [`TurnSummary::estimated`].
+    /// `None` for a `!` shell or a `/compact` turn, whose cells are their own
+    /// records. Built, never recorded: the boundary records it once the
+    /// completions held during the turn have settled above it
+    /// (`docs/input/interrupt.md`).
+    fn interrupted_turn_summary(&self, elapsed_secs: u64, compacting: bool) -> Option<TurnSummary> {
+        let status = self.turn.status.as_ref()?;
+        if status.shell || compacting {
+            return None;
+        }
+        let estimated = status.tokens.saturating_sub(self.turn_usage_tokens);
+        Some(self.turn_summary(status, elapsed_secs, estimated))
+    }
+
+    /// Remove and return the turn's just-submitted user message(s) — the
+    /// maximal run of trailing [`Role::User`] messages in [`history`] — joined
+    /// with newlines (a batch flushed as one turn records several; codex's
+    /// Alt+Up joins them the same way), plus their image attachments rebuilt
+    /// as `(placeholder, path)` pairs: each message's paths are recorded in
+    /// its text's placeholder-occurrence order (`paste::distribute_images`),
+    /// so zipping the occurrences back over them per message is exact — a
+    /// duplicate `[Image #1]` across a merged batch re-keys to each message's
+    /// own path. The undo path of [`interrupt_turn`] hands the text to
+    /// [`recall_input`] and the pairs to the composer. Empty when there is no
+    /// trailing user message (a bare `begin_stream` with no submission). A
+    /// previous turn always ends with a summary, notice, or tool — never a
+    /// user message — so this only ever reclaims the current turn's own input.
+    ///
+    /// [`history`]: App::conversation
+    /// [`interrupt_turn`]: App::interrupt_turn
+    /// [`recall_input`]: App::recall_input
+    fn take_trailing_user_messages(&mut self) -> (String, Vec<(String, PathBuf)>) {
+        let mut messages = Vec::new();
+        while self.conversation.history.len() > self.undo_floor
+            && matches!(self.conversation.history.last(), Some(HistoryItem::Message(m)) if m.role == Role::User)
+        {
+            if let Some(HistoryItem::Message(m)) = self.conversation.history.pop() {
+                messages.push(m);
+            }
+        }
+        if !messages.is_empty() {
+            self.conversation.history_generation += 1;
+        }
+        messages.reverse();
+        let mut pairs = Vec::new();
+        let mut texts = Vec::with_capacity(messages.len());
+        for message in messages {
+            pairs.extend(
+                zeroth_text::paste::image_placeholder_occurrences(&message.text)
+                    .into_iter()
+                    .zip(message.images),
+            );
+            texts.push(message.text);
+        }
+        (texts.join("\n"), pairs)
+    }
+}
+
+impl App {
+    /// A `UserPromptSubmit` hook refused the prompt before the first request
+    /// (`docs/tools/hooks.md`): end the turn and roll the submission back —
+    /// Claude Code's "erased from context". The just-recorded user
+    /// message(s) leave history (the recorder's shrink-rewrite erases them
+    /// from the rollout too), the text returns to the composer exactly like
+    /// the interrupt-undo (so nothing typed is lost, and nothing the hook
+    /// censored ever reaches a later turn's context), and a red notice
+    /// carrying only the *reason* is the visible record. Trailing
+    /// `HookNote`s survive the pop — a SessionStart hook's context persists
+    /// even when the prompt is refused, both references' rule. Returns
+    /// whether a submission was rolled back (a stale event rolls nothing).
+    pub fn block_prompt(&mut self, reason: &str) -> bool {
+        self.turn.tool_drafts.clear();
+        if self.turn.streaming.take().is_none() {
+            return false;
+        }
+        self.turn.status = None;
+        // The session-start notes recorded after the submission stay: lift
+        // them off, take the user messages beneath, put them back.
+        let mut kept: Vec<HistoryItem> = Vec::new();
+        while matches!(
+            self.conversation.history.last(),
+            Some(HistoryItem::HookNote(_))
+        ) {
+            kept.extend(self.conversation.history.pop());
+        }
+        let rolled = matches!(self.conversation.history.last(), Some(HistoryItem::Message(m)) if m.role == Role::User);
+        let restored = rolled.then(|| self.take_trailing_user_messages());
+        kept.reverse();
+        self.conversation.history.append(&mut kept);
+        if let Some((text, pairs)) = restored {
+            // The /init special case, the interrupt-undo's rule: the user
+            // typed "/init", not the canned prompt (docs/state/init.md).
+            let text = self.recall_label(&text);
+            self.recall_input(&text);
+            let stale = std::mem::take(&mut self.images);
+            self.discarded_images
+                .extend(stale.into_iter().map(|(_, path)| path));
+            self.images = pairs;
+        }
+        self.record_message(
+            Role::Error,
+            format!("Prompt blocked by UserPromptSubmit hook: {reason}"),
+        );
+        // The pop was a non-append mutation even when the take bumped
+        // already — cheap insurance for the transcript cache's frozen
+        // prefix (docs/ui/tool-view-performance.md).
+        self.conversation.history_generation += 1;
+        rolled
+    }
+}
+
+/// What a backend error leaves behind, handed to the event loop to flush to
+/// scrollback. The partial reply (if any), the tool calls the error cut short
+/// (if any were live), and the error are also recorded in [`App::conversation`] so
+/// a later resize repaints them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamError {
+    /// The reply text streamed before the error, if any non-empty text arrived.
+    pub partial: Option<String>,
+    /// Every tool call that was live when the backend died — the one mid-run
+    /// and each parallel batch sibling still waiting behind it, in the
+    /// model's order — now resolved as [`ToolStatus::Failed`] with
+    /// [`ERROR_TOOL_OUTPUT`]; empty when none was. The stream contract allows
+    /// `Error` in place of `StreamDone` at any point, `ToolEnd` still owed
+    /// (the interrupt's [`InterruptedTurn::Kept`] twin).
+    pub tools: Vec<ToolCall>,
+    /// The live agent group the error resolved (its foreground agents marked
+    /// interrupted, the [`AgentGroup`] recorded in history) — the loop
+    /// commits its tree cell like the interrupt path. `None` when no group
+    /// was live. See `docs/agents/agent-tool.md`.
+    pub agents: Option<AgentGroup>,
+    /// The error message to show the user.
+    pub error: String,
+}
+
+/// What interrupting a turn leaves behind ([`App::interrupt_turn`]), handed to
+/// the event loop to decide how to settle the screen.
+///
+/// Two outcomes, mirroring codex's "keep what streamed" versus this codebase's
+/// "nothing streamed yet, so undo it" divergence (see `docs/input/interrupt.md`):
+#[derive(Debug, Clone, PartialEq, Eq)]
+// `Kept` is far larger than the empty `Undone`, by design: it carries the
+// whole settled turn. One of these is built per Esc press and consumed
+// immediately — never stored, never collected — so the size difference the
+// lint guards against costs nothing here.
+#[allow(clippy::large_enum_variant)]
+pub enum InterruptedTurn {
+    /// The turn had produced **no output** (no partial reply, no tool call —
+    /// running or waiting) and nothing was queued behind it, so the whole
+    /// submission is rolled back rather than interrupted:
+    /// [`App::interrupt_turn`] has already pulled the
+    /// turn's user message(s) back into the composer and dropped them from
+    /// [`App::conversation`], recording **no** `Conversation interrupted` notice
+    /// (there was nothing to keep). The loop repaints scrollback without the
+    /// undone message. The user's "there's no output yet, move it back to the
+    /// textarea" case.
+    Undone,
+    /// Some output had streamed — a partial reply and/or tool calls — so it
+    /// is **kept** in the transcript (codex never retracts what streamed).
+    /// All of it but the receipt is also recorded in [`App::conversation`] so a
+    /// later resize repaints it; the boundary records the receipt itself.
+    Kept {
+        /// The reply text streamed before the interrupt, if any non-empty text
+        /// arrived since the last flush.
+        partial: Option<String>,
+        /// Every tool call that was live — the one mid-run and each parallel
+        /// batch sibling still waiting behind it, in the model's order — now
+        /// resolved as failed with [`INTERRUPT_TOOL_OUTPUT`]; empty when none
+        /// was (`docs/input/interrupt.md`).
+        tools: Vec<ToolCall>,
+        /// The red terminal notice to commit to scrollback — [`INTERRUPT_NOTICE`]
+        /// for a normal turn, or **`None`** for a `!` shell turn, whose
+        /// `⎿ Interrupted by user` cell already says it (so a second
+        /// `Conversation interrupted` line would be redundant). Whatever this
+        /// holds, [`App::interrupt_turn`] has already recorded it in
+        /// [`App::conversation`] to match.
+        notice: Option<&'static str>,
+        /// The live agent group the interrupt resolved (its foreground agents
+        /// marked interrupted, the [`AgentGroup`] recorded in history) — the
+        /// loop commits its tree cell before the notice, and kills the
+        /// group's subagents via the registry. `None` when no group was live.
+        /// See `docs/agents/agent-tool.md`.
+        agents: Option<AgentGroup>,
+        /// The turn's receipt, to commit under the notice: the summary a
+        /// finished turn ends on, its tokens the tally the line was showing
+        /// (`≈`-marked for the share no usage frame reported). **Built, not
+        /// recorded** — [`App::take_turn_summary`]'s split: the boundary
+        /// settles the background completions held during the turn first, so
+        /// they land above the receipt as they do above a finished turn's,
+        /// then records it with [`App::record_turn_summary`]. `None` for a
+        /// `!` shell or a `/compact` turn, whose cells are their own records
+        /// (`docs/input/interrupt.md`).
+        summary: Option<TurnSummary>,
+    },
+}

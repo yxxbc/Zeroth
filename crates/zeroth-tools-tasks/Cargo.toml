@@ -1,0 +1,15 @@
+[package]
+name = "zeroth-tools-tasks"
+version = "0.1.0"
+edition = "2024"
+description = "The task tools' one-lock executor over the shared task list"
+license = "Apache-2.0"
+repository = "https://github.com/yxxbc/zeroth"
+publish = false
+
+[dependencies]
+zeroth-state = { path = "../zeroth-state" }
+zeroth-tools = { path = "../zeroth-tools" }
+
+[lints]
+workspace = true

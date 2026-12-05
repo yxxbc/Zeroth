@@ -1,0 +1,396 @@
+//! The rows a picture reserves in the conversation (`docs/ui/images.md`).
+//!
+//! The policy is process-global — the module's own doc says why — so every
+//! test here holds [`policy_lock`] and puts the default back on the way out.
+
+use std::sync::MutexGuard;
+
+use super::*;
+use zeroth_media::images::{self, ImagePolicy};
+use zeroth_model::tools::{ToolCall, ToolStatus};
+use zeroth_model::types::{HistoryItem, Message, Role};
+
+fn policy_lock() -> MutexGuard<'static, ()> {
+    images::policy_lock()
+}
+
+/// A session whose terminal can draw, at a 10x20 cell.
+fn drawing(max_cols: u16) -> MutexGuard<'static, ()> {
+    let guard = policy_lock();
+    images::set_policy(ImagePolicy {
+        show: true,
+        available: true,
+        max_cols,
+        auto_resize: true,
+        font: (10, 20),
+        graphics: false,
+    });
+    guard
+}
+
+fn restore() {
+    images::set_policy(ImagePolicy::default());
+}
+
+/// A resolved image `read` of `path`, exactly as the executor records one.
+fn image_read(path: &str, px: (u32, u32)) -> HistoryItem {
+    HistoryItem::Tool(ToolCall {
+        name: "read".to_string(),
+        args: path.to_string(),
+        status: ToolStatus::Ok,
+        output: zeroth_tools::format_read_image("PNG", px.0, px.1, 4096),
+        timestamp: String::new(),
+        shell: false,
+        truncated: false,
+        context_output: None,
+        approval_note: None,
+        arguments: Some(format!("{{\"path\":\"{path}\"}}")),
+        batch: None,
+        call_id: None,
+        position: None,
+        run: zeroth_model::events::ToolRun::default(),
+    })
+}
+
+/// A resolved `show_image` call of `path`, exactly as the executor records one.
+fn image_shown(path: &str, px: (u32, u32)) -> HistoryItem {
+    HistoryItem::Tool(ToolCall {
+        name: zeroth_tools::SHOW_IMAGE_DISPLAY.to_string(),
+        args: path.to_string(),
+        status: ToolStatus::Ok,
+        output: zeroth_model::types::format_show_image("PNG", px.0, px.1, 4096),
+        timestamp: String::new(),
+        shell: false,
+        truncated: false,
+        context_output: None,
+        approval_note: None,
+        arguments: Some(format!("{{\"path\":\"{path}\"}}")),
+        batch: None,
+        call_id: None,
+        position: None,
+        run: zeroth_model::events::ToolRun::default(),
+    })
+}
+
+fn marked_rows(lines: &[Line<'static>]) -> Vec<(u32, u16)> {
+    lines
+        .iter()
+        .filter_map(|line| {
+            let span = line.spans.first()?;
+            images::carrier_parts(span.style.underline_color?)
+        })
+        .collect()
+}
+
+#[test]
+fn an_image_read_reserves_a_blank_row_then_the_block() {
+    let _guard = drawing(120);
+    let item = image_read("/tmp/cat.png", (700, 689));
+    let lines = image_block_lines(&item, 100);
+    // Blank spacer first — the picture never butts against the `⎿` row.
+    assert!(lines[0].spans.is_empty(), "a blank row leads");
+    let marks = marked_rows(&lines);
+    assert_eq!(lines.len(), marks.len() + 1, "every other row is reserved");
+    // One id, rows numbered from 0 — which is how the paint boundary finds
+    // the block's top-left corner.
+    let id = marks[0].0;
+    assert!(marks.iter().all(|&(other, _)| other == id));
+    assert_eq!(
+        marks.iter().map(|&(_, row)| row).collect::<Vec<_>>(),
+        (0..u16::try_from(marks.len()).unwrap()).collect::<Vec<_>>()
+    );
+    // …and the block is exactly the footprint the geometry computed.
+    let (cols, rows) = images::image_cells((700, 689), (10, 20), 120, 100).unwrap();
+    assert_eq!(marks.len(), usize::from(rows));
+    assert_eq!(lines[1].spans[0].content.chars().count(), usize::from(cols));
+    restore();
+}
+
+#[test]
+fn the_block_is_flush_left_not_indented_into_the_tool_gutter() {
+    let _guard = drawing(120);
+    let lines = image_block_lines(&image_read("/tmp/cat.png", (700, 689)), 100);
+    // The very first span of the row is already the marked block: no leading
+    // unmarked indent, so the picture starts at column 0 and gets the whole
+    // width rather than hanging off the cell's `⎿` gutter.
+    let first = &lines[1].spans[0];
+    assert_eq!(lines[1].spans.len(), 1, "one span, the block itself");
+    assert!(
+        first
+            .style
+            .underline_color
+            .and_then(images::carrier_parts)
+            .is_some(),
+        "column 0 is reserved, not indent"
+    );
+    restore();
+}
+
+#[test]
+fn a_narrower_terminal_reserves_a_smaller_block() {
+    let _guard = drawing(120);
+    let item = image_read("/tmp/cat.png", (700, 689));
+    let wide = image_block_lines(&item, 100);
+    let narrow = image_block_lines(&item, 40);
+    assert!(
+        narrow.len() < wide.len(),
+        "the same picture is fewer rows on a narrow terminal: {} vs {}",
+        narrow.len(),
+        wide.len()
+    );
+    restore();
+}
+
+#[test]
+fn nothing_is_reserved_when_the_row_is_off_or_the_terminal_cannot_draw() {
+    let _guard = policy_lock();
+    let item = image_read("/tmp/cat.png", (700, 689));
+    images::set_policy(ImagePolicy {
+        show: false,
+        available: true,
+        ..ImagePolicy::default()
+    });
+    assert!(image_block_lines(&item, 100).is_empty(), "row off");
+    images::set_policy(ImagePolicy {
+        show: true,
+        available: false,
+        ..ImagePolicy::default()
+    });
+    assert!(image_block_lines(&item, 100).is_empty(), "no terminal");
+    restore();
+}
+
+#[test]
+fn a_scrolling_frame_reserves_no_picture_rows() {
+    // The screen-owning frame's rows scroll under any graphic (the reported
+    // noise after a scroll, `docs/ui/full-screen.md`), so the builder is asked
+    // the ordinary question and the policy answers "no rows" for it. The
+    // `read` cell keeps its fact line, which is the text stand-in.
+    let _guard = drawing(120);
+    let item = image_read("/tmp/cat.png", (700, 689));
+    let outside = image_block_lines(&item, 100);
+    assert!(!outside.is_empty(), "inline keeps its picture");
+    {
+        let _frame = images::scrolling_frame();
+        assert!(
+            image_block_lines(&item, 100).is_empty(),
+            "the scrolling frame reserves no picture rows"
+        );
+    }
+    assert_eq!(image_block_lines(&item, 100), outside, "and gets them back");
+    restore();
+}
+
+#[test]
+fn a_read_that_was_not_an_image_reserves_nothing() {
+    let _guard = drawing(120);
+    let mut tool = match image_read("/tmp/notes.txt", (700, 689)) {
+        HistoryItem::Tool(tool) => tool,
+        _ => unreachable!(),
+    };
+    tool.output = "     1 alpha\n     2 beta".to_string();
+    assert!(image_block_lines(&HistoryItem::Tool(tool), 100).is_empty());
+    restore();
+}
+
+#[test]
+fn the_path_comes_from_the_models_verbatim_arguments() {
+    let _guard = drawing(120);
+    // The header's one-line summary can be truncated; the recorded arguments
+    // are the file the picture is actually read from.
+    let mut tool = match image_read("/tmp/real.png", (64, 64)) {
+        HistoryItem::Tool(tool) => tool,
+        _ => unreachable!(),
+    };
+    tool.args = "…truncated…".to_string();
+    let item = HistoryItem::Tool(tool);
+    assert_eq!(
+        item_images(&item),
+        vec![("/tmp/real.png".to_string(), (64, 64))]
+    );
+    restore();
+}
+
+#[test]
+fn a_pasted_attachment_is_sent_but_not_drawn_under_its_own_bubble() {
+    let _guard = drawing(120);
+    // The user picked that picture off their own screen and pasted it, so a
+    // second copy under their own words tells them nothing — the placeholder
+    // in the composer was the confirmation
+    // (`docs/input/image-paste.md`). The wire still carries the file.
+    let message = |path: &str| {
+        HistoryItem::Message(Message {
+            role: Role::User,
+            text: "[Image #1] look".to_string(),
+            timestamp: String::new(),
+            images: vec![std::path::PathBuf::from(path)],
+        })
+    };
+    images::remember_size("/tmp/pasted.png", (800, 600));
+    assert!(
+        image_block_lines(&message("/tmp/pasted.png"), 100).is_empty(),
+        "a paste reserves no conversation rows"
+    );
+    restore();
+}
+
+#[test]
+fn every_file_a_picture_is_drawn_from_is_listed_for_the_recheck() {
+    // What the boundary looks for again when a conversation is loaded or
+    // rebuilt: an image read's file. A Ctrl+V attachment is not listed — it
+    // reserves no rows, so there is nothing for the recheck to spare.
+    let read = image_read("/zeroth-tests/paths/read.png", (64, 64));
+    assert_eq!(
+        item_image_paths(&read),
+        vec!["/zeroth-tests/paths/read.png".to_string()]
+    );
+    let message = |role: Role| {
+        HistoryItem::Message(Message {
+            role,
+            text: "[Image #1] [Image #2] compare".to_string(),
+            timestamp: String::new(),
+            images: vec![
+                std::path::PathBuf::from("/zeroth-tests/paths/1.png"),
+                std::path::PathBuf::from("/zeroth-tests/paths/2.png"),
+            ],
+        })
+    };
+    assert!(
+        item_image_paths(&message(Role::User)).is_empty(),
+        "a paste draws nothing, so it lists nothing"
+    );
+    assert!(
+        item_image_paths(&message(Role::Assistant)).is_empty(),
+        "only the user's own messages carry pastes"
+    );
+    let mut text = match image_read("/zeroth-tests/paths/notes.txt", (1, 1)) {
+        HistoryItem::Tool(tool) => tool,
+        _ => unreachable!(),
+    };
+    text.output = "     1 alpha".to_string();
+    assert!(
+        item_image_paths(&HistoryItem::Tool(text)).is_empty(),
+        "a text read draws no picture, so there is nothing to look for"
+    );
+}
+
+#[test]
+fn a_resumed_read_whose_file_is_gone_leaves_no_blank_rows() {
+    // The reported bug, through the pure half: a conversation resumed after a
+    // reboot carries a `read` of a screenshot that lived under `/tmp`. Its
+    // fact line still says 1883x1007, so the block was reserved — a screenful
+    // of blank rows between the cell and the reply, with no file left to
+    // draw. The boundary's recheck finds no header there, and the
+    // conversation reads exactly as it would with no picture at all.
+    let _guard = drawing(120);
+    let path = "/zeroth-tests/gone/desktop-first.png";
+    let history = vec![
+        image_read(path, (1883, 1007)),
+        HistoryItem::Message(Message {
+            role: Role::Assistant,
+            text: "That is the desktop.".to_string(),
+            timestamp: String::new(),
+            images: Vec::new(),
+        }),
+    ];
+    images::recheck_pictures(history.iter().flat_map(item_image_paths), |_| None);
+    assert!(
+        image_block_lines(&history[0], 100).is_empty(),
+        "no file, no rows"
+    );
+    let lines = conversation_lines(&history, 100, &PathDisplay::VERBATIM, true);
+    images::set_policy(ImagePolicy::default());
+    let pictureless = conversation_lines(&history, 100, &PathDisplay::VERBATIM, true);
+    assert_eq!(lines, pictureless, "not one row is held for the picture");
+    restore();
+}
+
+#[test]
+fn the_conversation_puts_the_picture_between_the_cell_and_the_spacer() {
+    let _guard = drawing(120);
+    let history = vec![image_read("/tmp/cat.png", (700, 689))];
+    let lines = conversation_lines(&history, 100, &PathDisplay::VERBATIM, true);
+    let marks: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| {
+            line.spans
+                .first()
+                .and_then(|s| s.style.underline_color)
+                .and_then(images::carrier_parts)
+                .is_some()
+        })
+        .map(|(at, _)| at)
+        .collect();
+    let first = *marks.first().expect("the picture is in the conversation");
+    let last = *marks.last().unwrap();
+    assert!(
+        lines[first - 1].spans.is_empty(),
+        "exactly one blank row between the cell and the picture"
+    );
+    assert!(!lines[first - 2].spans.is_empty(), "and the cell above it");
+    assert_eq!(last, lines.len() - 2, "then the item's own trailing spacer");
+    assert!(lines[last + 1].spans.is_empty());
+    restore();
+}
+
+#[test]
+fn show_image_tool_reserves_an_inline_picture_block() {
+    let _guard = drawing(120);
+    let item = HistoryItem::Tool(ToolCall {
+        name: "ShowImage".to_string(),
+        args: "/tmp/diagram.png".to_string(),
+        status: ToolStatus::Ok,
+        output: zeroth_model::types::format_show_image("PNG", 700, 689, 17 * 1024),
+        timestamp: String::new(),
+        shell: false,
+        truncated: false,
+        context_output: None,
+        arguments: None,
+        approval_note: None,
+        batch: None,
+        call_id: None,
+        position: None,
+        run: Default::default(),
+    });
+    assert_eq!(
+        item_images(&item),
+        vec![("/tmp/diagram.png".to_string(), (700, 689))]
+    );
+    assert!(!image_block_lines(&item, 100).is_empty());
+    restore();
+}
+
+#[test]
+fn fullscreen_places_a_show_image_but_keeps_a_read_text_only() {
+    let _guard = drawing(120);
+    let item = image_shown("/tmp/logo.png", (1254, 1254));
+    let lines = conversation_lines_carded_fullscreen(
+        &[item],
+        80,
+        &PathDisplay::VERBATIM,
+        true,
+        |_| false,
+        |_, _| None,
+        |_, _, _| {},
+    );
+    assert!(
+        !marked_rows(&lines).is_empty(),
+        "show_image must reserve a picture in the fullscreen frame: {lines:?}"
+    );
+
+    let item = image_read("/tmp/logo.png", (1254, 1254));
+    let lines = conversation_lines_carded_fullscreen(
+        &[item],
+        80,
+        &PathDisplay::VERBATIM,
+        true,
+        |_| false,
+        |_, _| None,
+        |_, _, _| {},
+    );
+    assert!(
+        marked_rows(&lines).is_empty(),
+        "a read keeps its text stand-in in the scrolling frame: {lines:?}"
+    );
+}

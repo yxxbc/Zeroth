@@ -1,0 +1,19 @@
+[package]
+name = "zeroth-tools-file"
+version = "0.1.0"
+edition = "2024"
+description = "The file tools: read, write, edit and remember"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+zeroth-model = { path = "../zeroth-model" }
+zeroth-media = { path = "../zeroth-media" }
+zeroth-tools = { path = "../zeroth-tools" }
+
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+
+tempfile = "3"
+
+[lints]
+workspace = true

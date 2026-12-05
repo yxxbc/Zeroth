@@ -1,0 +1,18 @@
+[package]
+name = "zeroth-context"
+version = "0.1.0"
+edition = "2024"
+description = "The pure conversation context assembly for Zeroth"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+zeroth-model = { path = "../zeroth-model" }
+zeroth-text = { path = "../zeroth-text" }
+zeroth-tools = { path = "../zeroth-tools" }
+zeroth-tools-skill = { path = "../zeroth-tools-skill" }
+zeroth-state = { path = "../zeroth-state" }
+serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
+
+[lints]
+workspace = true

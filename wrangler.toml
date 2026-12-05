@@ -1,0 +1,16 @@
+# The public site — zeroth.yxxbc.bid — as a Workers static-assets project.
+# `scripts/site/stage.sh` builds ./dist/site; `.github/workflows/site.yml`
+# deploys it. See docs/ops/site.md.
+name = "zeroth-site"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+# A custom domain also creates its DNS record when the zone is in this account.
+routes = [
+  { pattern = "zeroth.yxxbc.bid", custom_domain = true }
+]
+
+[assets]
+directory = "./dist/site"
+# The site is one page plus files: an unknown path is a 404, never index.html.
+not_found_handling = "none"

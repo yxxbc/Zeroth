@@ -1,0 +1,815 @@
+//! The inline tool-permission prompt: a modal that replaces the whole live
+//! region while a `write`/`edit`/`bash` call waits on the user.
+//! See `docs/state/permissions.md`.
+//!
+//! One builder ([`permission_lines`]) produces the rows; the renderer paints
+//! them and [`permission_height`](super::layout::permission_height) reserves
+//! exactly that many, so the two can never drift.
+
+use zeroth_model::permission::{
+    PermissionKind, PermissionRequest, command_scope, hints, options, question, title,
+};
+
+use super::agent::live_agent_group_lines;
+use super::file_cell::numbered_body_lines;
+use super::theme::*;
+use super::wrap::{cols, truncate_cols, wrap_output};
+use super::*;
+
+/// A full-width rule in the input box's border colour — the prompt's frame.
+fn rule(width: u16) -> Line<'static> {
+    Line::from(Span::styled(
+        PERMISSION_RULE.repeat(width as usize),
+        Style::new().fg(border_color()),
+    ))
+}
+
+/// The dim dashed rule that frames a file change's numbered body.
+fn body_rule(width: u16) -> Line<'static> {
+    Line::from(Span::styled(
+        PERMISSION_BODY_RULE.repeat(width as usize),
+        Style::new().fg(permission_body_rule_color()),
+    ))
+}
+
+/// A one-space-inset row of `text` in `color`, truncated to the width.
+fn text_row(text: &str, color: Color, width: u16) -> Line<'static> {
+    let room = (width as usize)
+        .saturating_sub(cols(PERMISSION_INDENT))
+        .max(1);
+    Line::from(vec![
+        Span::raw(PERMISSION_INDENT),
+        Span::styled(truncate_cols(text, room), Style::new().fg(color)),
+    ])
+}
+
+/// The title row: the coloured action, plus a dim ` · from the {type} agent`
+/// when a subagent raised the request.
+fn title_row(request: &PermissionRequest, width: u16) -> Line<'static> {
+    let mut spans = vec![
+        Span::raw(PERMISSION_INDENT),
+        Span::styled(
+            title(request.kind).to_string(),
+            Style::new()
+                .fg(permission_title_color())
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(agent) = &request.agent {
+        let text = permission_agent_clause(agent);
+        let room = (width as usize)
+            .saturating_sub(cols(PERMISSION_INDENT) + cols(title(request.kind)))
+            .max(1);
+        spans.push(Span::styled(
+            truncate_cols(&text, room),
+            Style::new().fg(permission_agent_color()),
+        ));
+    }
+    Line::from(spans)
+}
+
+/// One option's rows: `❯ 1. Yes` when highlighted (the whole block in the
+/// accent colour), `  1. Yes` otherwise — the label **word-wrapped** to the
+/// width. A long remember rule (an exact command's whole text) used to be cut
+/// with a `…`, hiding exactly the text being approved; it now wraps like the
+/// command body (`wrap_output`, spaces preserved), the continuation rows
+/// aligned under the label past the marker and number, only the first row
+/// carrying the `❯`.
+fn option_rows(index: usize, label: &str, selected: bool, width: u16) -> Vec<Line<'static>> {
+    let marker = if selected {
+        PERMISSION_MARKER.to_string()
+    } else {
+        " ".repeat(cols(PERMISSION_MARKER))
+    };
+    let number = format!("{}. ", index + 1);
+    let room = (width as usize)
+        .saturating_sub(cols(PERMISSION_INDENT) + cols(PERMISSION_MARKER) + cols(&number))
+        .max(1);
+    let style = if selected {
+        Style::new().fg(permission_selected_color())
+    } else {
+        Style::default()
+    };
+    let mut rows = wrap_output(label, room as u16);
+    if rows.is_empty() {
+        rows.push(String::new());
+    }
+    // A pathological label (a kilobytes-long exact command) caps with the
+    // familiar `…` instead of stacking the option block off the screen bottom
+    // — the region clamps to the terminal and paints top-down, so an
+    // unbounded wrap would push `3. No` and the hints out of reach.
+    if rows.len() > PERMISSION_OPTION_MAX_ROWS {
+        rows.truncate(PERMISSION_OPTION_MAX_ROWS);
+        let last = rows.last_mut().expect("the cap is nonzero");
+        *last = format!("{}…", truncate_cols(last, room.saturating_sub(1)));
+    }
+    let continuation = " ".repeat(cols(PERMISSION_MARKER) + cols(&number));
+    rows.into_iter()
+        .enumerate()
+        .map(|(i, text)| {
+            let lead = if i == 0 {
+                format!("{marker}{number}")
+            } else {
+                continuation.clone()
+            };
+            Line::from(vec![
+                Span::raw(PERMISSION_INDENT),
+                Span::styled(lead, style),
+                Span::styled(text, style),
+            ])
+        })
+        .collect()
+}
+
+/// Per-option wrapped heights at `width` — the seat's map: shared with
+/// [`cursor_position`](super::layout::cursor_position) so the `❯` row the
+/// renderer paints and the row the cursor rests on can never drift. The
+/// selection changes an option's colour, never its height. `project` is the
+/// directory an MCP rule's row names ([`options`]).
+pub(super) fn option_heights(
+    request: &PermissionRequest,
+    project: Option<&str>,
+    width: u16,
+) -> Vec<usize> {
+    options(request, project)
+        .iter()
+        .enumerate()
+        .map(|(i, label)| option_rows(i, label, false, width).len())
+        .collect()
+}
+
+/// The hint row under the options — `{key}{label}` pairs joined by ` · `, keys
+/// in the accent colour.
+fn hint_row(pairs: &[(&str, &str)]) -> Line<'static> {
+    let mut spans = vec![Span::raw(PERMISSION_INDENT)];
+    for (i, (key, label)) in pairs.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(
+                PERMISSION_HINT_SEPARATOR,
+                Style::new().fg(permission_hint_text_color()),
+            ));
+        }
+        spans.push(Span::styled(
+            (*key).to_string(),
+            Style::new().fg(permission_hint_key_color()),
+        ));
+        spans.push(Span::styled(
+            (*label).to_string(),
+            Style::new().fg(permission_hint_text_color()),
+        ));
+    }
+    Line::from(spans)
+}
+
+/// The width available to the amend field's text — the region minus the
+/// inset and the `❯ ` prompt. Shared with [`cursor_position`].
+pub(super) fn amend_field_width(width: u16) -> u16 {
+    super::layout::text_field_width(
+        width.saturating_sub((cols(PERMISSION_INDENT) + cols(PERMISSION_MARKER)) as u16),
+    )
+}
+
+/// Tab's amend field in place of the option rows: the composer's wrapped rows
+/// behind a cyan `❯ ` prompt (continuations indented under it).
+fn amend_rows(input: &TextArea, width: u16) -> Vec<Line<'static>> {
+    let field = amend_field_width(width);
+    input
+        .display_rows(field)
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| {
+            let prefix = if i == 0 {
+                PERMISSION_MARKER.to_string()
+            } else {
+                " ".repeat(cols(PERMISSION_MARKER))
+            };
+            Line::from(vec![
+                Span::raw(PERMISSION_INDENT),
+                Span::styled(prefix, Style::new().fg(permission_selected_color())),
+                Span::raw(text),
+            ])
+        })
+        .collect()
+}
+
+/// The `bash` prompt's body: the command (word-wrapped, spaces preserved) over
+/// the model's own description, both extra-indented.
+fn command_rows(
+    request: &PermissionRequest,
+    width: u16,
+    budget: usize,
+) -> (Vec<Line<'static>>, usize) {
+    let indent = PERMISSION_COMMAND_INDENT;
+    let room = width.saturating_sub(cols(indent) as u16).max(1);
+    let mut source: Vec<(String, Color)> = wrap_output(&request.target, room)
+        .into_iter()
+        .map(|row| (row, permission_target_color()))
+        .collect();
+    source.extend(detail_rows(request, room));
+    let hidden = source.len().saturating_sub(budget.max(1));
+    let shown = source.len() - hidden;
+    let lines = source
+        .into_iter()
+        .take(shown)
+        .map(|(text, color)| {
+            Line::from(vec![
+                Span::raw(indent),
+                Span::styled(text, Style::new().fg(color)),
+            ])
+        })
+        .collect();
+    (lines, hidden)
+}
+
+/// A session-input prompt's body (`docs/tools/interactive-shell.md`) — the `bash`
+/// body's shape, since it answers the same question (*what exactly is about
+/// to run?*): what will be typed, on one line as the cell will show it
+/// (`print(2 + 2)⏎`), over a dim row naming where it goes — `into {command} ·
+/// session {id}`.
+fn session_rows(
+    request: &PermissionRequest,
+    width: u16,
+    budget: usize,
+) -> (Vec<Line<'static>>, usize) {
+    let indent = PERMISSION_COMMAND_INDENT;
+    let room = width.saturating_sub(cols(indent) as u16).max(1);
+    let mut source: Vec<(String, Color)> = wrap_output(&request.body, room)
+        .into_iter()
+        .map(|row| (row, permission_target_color()))
+        .collect();
+    let program = request
+        .detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty());
+    let place = match program {
+        Some(program) => permission_into_program(program, &request.target),
+        None => permission_into_session(&request.target),
+    };
+    source.extend(
+        wrap_output(&place, room)
+            .into_iter()
+            .map(|row| (row, permission_detail_color())),
+    );
+    let hidden = source.len().saturating_sub(budget.max(1));
+    let shown = source.len() - hidden;
+    let lines = source
+        .into_iter()
+        .take(shown)
+        .map(|(text, color)| {
+            Line::from(vec![
+                Span::raw(indent),
+                Span::styled(text, Style::new().fg(color)),
+            ])
+        })
+        .collect();
+    (lines, hidden)
+}
+
+/// The dim one-line description under a `bash` command / an MCP call, wrapped
+/// to `room` — empty when the request carries none.
+fn detail_rows(request: &PermissionRequest, room: u16) -> Vec<(String, Color)> {
+    request
+        .detail
+        .as_ref()
+        .map(|d| d.trim())
+        .filter(|d| !d.is_empty())
+        .map(|detail| {
+            wrap_output(detail, room)
+                .into_iter()
+                .map(|row| (row, permission_detail_color()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The context cells above the prompt as separable chunks, in priority order:
+/// the round's live agent group (when a subagent asked), then one chunk per
+/// queued call — the asked-about front call first, its batch siblings behind
+/// it. [`context_lines`] joins them blank-separated and caps the tail.
+///
+/// **Inside an agent session view the screen is a different conversation**,
+/// so the chunks come from [`queue_chunks`] over that agent's own queue —
+/// its `● Bash(ls -la)` over `⎿ Waiting…`, every parallel sibling behind it,
+/// exactly as the main view shows the main turn's batch. The lead's
+/// `● Agent({description})` cell and the main turn's queue belong to the
+/// screen the user is *not* looking at; showing them here was the reported
+/// "the subagent TUI shows the Agent cell" bug
+/// (`docs/agents/agent-view-streaming.md`).
+fn context_chunks(app: &App, width: u16) -> Vec<Vec<Line<'static>>> {
+    // The request names the call it is about; the prompt's first chunk is
+    // that call, even when an earlier sibling was queued before it (a
+    // parallel batch approves its calls in model order before any starts).
+    let asked = app
+        .permission()
+        .and_then(|prompt| prompt.request.call_id.as_deref());
+    if let Some(run) = app.viewed_agent() {
+        // Only the agent whose view is up has its cells on this screen. A
+        // request from anywhere else — the main turn, a sibling agent — is a
+        // question about a conversation that is not painted here, and a
+        // context cell out of nowhere is exactly what the context is for
+        // *not* being (the prompt then opens with its own rule, the idle
+        // shape).
+        if app.permission().and_then(|p| p.request.agent_id.as_deref())
+            != app.overlays.agent_view.as_deref()
+        {
+            return Vec::new();
+        }
+        return queue_chunks(
+            asked_first(run.tool_queue.iter(), asked).into_iter(),
+            width,
+            app.path_display(),
+        );
+    }
+    let mut chunks = Vec::new();
+    let agents = live_agent_group_lines(app, width);
+    if !agents.is_empty() {
+        chunks.push(agents);
+    }
+    let mut queue = queue_chunks(
+        asked_first(app.tool_queue().iter(), asked).into_iter(),
+        width,
+        app.path_display(),
+    );
+    // The open read/search group the asked-about call follows, at rest
+    // (docs/ui/tool-groups.md) — merged into that call's chunk, so the budget
+    // that may collapse the siblings never drops the call being asked about.
+    let group = super::tool_group::live_group_lines(app, width, None, false);
+    if !group.is_empty() {
+        match queue.first_mut() {
+            Some(first) => {
+                let mut merged = group;
+                merged.push(Line::default());
+                merged.append(first);
+                *first = merged;
+            }
+            None => queue.push(group),
+        }
+    }
+    chunks.extend(queue);
+    chunks
+}
+
+/// The queue with the **asked-about** call moved to the front: the prompt's
+/// first chunk is the call the question is about, and the rest keep their
+/// queue order behind it. A request that names no call (a scripted or resumed
+/// prompt), or whose call is no longer queued, leaves the order as it stands.
+/// What makes a parallel batch's prompt show the fifth call it is asking
+/// about rather than the first one it announced.
+fn asked_first<'a>(
+    queue: impl Iterator<Item = &'a ToolCall>,
+    asked: Option<&str>,
+) -> Vec<&'a ToolCall> {
+    let calls: Vec<&ToolCall> = queue.collect();
+    let Some(asked_index) = asked.and_then(|asked| {
+        calls
+            .iter()
+            .position(|tool| tool.call_id.as_deref() == Some(asked))
+    }) else {
+        return calls;
+    };
+    let mut ordered = Vec::with_capacity(calls.len());
+    ordered.push(calls[asked_index]);
+    ordered.extend(
+        calls
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| *position != asked_index)
+            .map(|(_, tool)| *tool),
+    );
+    ordered
+}
+
+/// One chunk per queued call — each call's ordinary collapsed cell, drawn at
+/// rest (the prompt is a still frame, `docs/ui/tool-pulse.md`). The one walk the
+/// main turn's queue and a viewed agent's share, so a subagent's parallel
+/// batch shows every `⎿ Waiting…` sibling exactly as the main view's does.
+fn queue_chunks<'a>(
+    queue: impl Iterator<Item = &'a ToolCall>,
+    width: u16,
+    paths: &PathDisplay,
+) -> Vec<Vec<Line<'static>>> {
+    queue.map(|tool| tool_lines(tool, width, paths)).collect()
+}
+
+/// The dim summary row standing in for the sibling cells the cap collapsed —
+/// each of them a `⎿ Waiting…` call, so the row wears their colour.
+fn waiting_summary_row(hidden: usize) -> Line<'static> {
+    Line::from(Span::styled(
+        permission_more_waiting(hidden),
+        Style::new().fg(tool_waiting_color()),
+    ))
+}
+
+/// The live cells that sit **above** the prompt: the call being asked about
+/// (and any batch siblings behind it), led by the round's live agent group
+/// when there is one — at most `budget` rows.
+///
+/// A permission prompt must never be a box out of nowhere — it is a question
+/// *about something on screen*, so the strip's context survives the modal even
+/// though the rest of the live region (the status line, the composer, the
+/// bands, the footer) gives way to it. Every queued call renders its ordinary
+/// collapsed cell — Claude Code's look: the one under the prompt shows the
+/// same dim `⎿ Waiting…` its batch siblings do (it genuinely *is* waiting —
+/// the approve seam runs before its `ToolStart`, so nothing has started), and
+/// a call that is truly executing (the main turn's, under a subagent's
+/// request) keeps its running row. No pulse: the prompt is a still frame
+/// ([`tool_lines`] renders a running bullet at rest, `docs/ui/tool-pulse.md`).
+///
+/// The context must not crowd out the prompt itself, though: a model's big
+/// parallel batch queues a screenful of `⎿ Waiting…` siblings, which used to
+/// eat the whole terminal — the body's budget saturated to zero (the prompt
+/// showed no content at all) and the options ran off the screen bottom. So
+/// the cells are kept **whole, in queue order, while they fit the budget**,
+/// and the excess collapses into the dim [`waiting_summary_row`]. The first
+/// chunk — the agent tree that asked, else the asked-about call itself — is
+/// never dropped: the prompt stays a question about something on screen.
+///
+/// Empty when nothing raised the prompt on screen (a resumed session, the
+/// dummy's scripted turn), so the prompt simply opens with its own rule.
+fn context_lines(app: &App, width: u16, budget: usize) -> Vec<Line<'static>> {
+    let chunks = context_chunks(app, width);
+    if chunks.is_empty() {
+        return Vec::new();
+    }
+    // Rows the first `keep` chunks occupy: their cells, the blank separators
+    // between them, and — when anything is left over — the blank + summary
+    // row standing in for the rest.
+    let rows_for = |keep: usize| -> usize {
+        let cells: usize = chunks[..keep].iter().map(Vec::len).sum();
+        let summary = if keep < chunks.len() { 2 } else { 0 };
+        cells + keep.saturating_sub(1) + summary
+    };
+    let mut keep = chunks.len();
+    while keep > 1 && rows_for(keep) > budget {
+        keep -= 1;
+    }
+    let hidden = chunks.len() - keep;
+    let mut out = Vec::new();
+    for chunk in chunks.into_iter().take(keep) {
+        if !out.is_empty() {
+            out.push(Line::default()); // blank row between cells
+        }
+        out.extend(chunk);
+    }
+    if hidden > 0 {
+        out.push(Line::default());
+        out.push(waiting_summary_row(hidden));
+    }
+    out
+}
+
+/// The dim `… +N lines` tail appended when the body did not fit the terminal.
+fn more_row(hidden: usize, width: u16) -> Line<'static> {
+    text_row(&permission_hidden_lines(hidden), tool_dim_color(), width)
+}
+
+/// Every row of the open permission prompt, top rule to bottom rule, at
+/// `width` on a `term_height`-row terminal.
+///
+/// The body — a `write`'s numbered contents, an `edit`'s numbered diff hunks,
+/// a `bash` command and its description — is shown **whole**: the point of
+/// the prompt is that you read what you are approving, all of it. The prompt
+/// is a framed view like the menus and pickers (`docs/ui/view-flow.md`): a page
+/// taller than the terminal is painted bottom-anchored — the question, the
+/// options and the hints close the page, so the anchor keeps them on screen
+/// — and the skipped top flows into the terminal's real scrollback, where
+/// the terminal's own scrolling reads the whole diff. (The retired
+/// cap-and-pad layout hid the body's middle behind a `… +N lines` tail; the
+/// tail survives only past `PERMISSION_BODY_MAX_ROWS`, the safety ceiling
+/// for a pathological body rebuilt every draw tick.)
+///
+/// The context cells above the frame — the asked-about call, a live agent
+/// tree — are kept only while the **whole page fits** the terminal: a live
+/// tree's counters tick, and a flowed row is frozen in scrollback, so
+/// ticking content must never flow. When even the collapsed context cannot
+/// make the page fit, it drops whole and only the static frame flows.
+///
+/// The builder is a **fixpoint at its own height**:
+/// [`permission_height`](super::layout::permission_height) sizes the region
+/// from the terminal, [`render_permission`] rebuilds from the sized region,
+/// and both produce the same rows — the keep-context decision re-derives
+/// identically at either height (pinned by
+/// `the_reserved_height_equals_the_painted_rows`).
+///
+/// Returns an empty vec when no prompt is open, so the callers can treat "no
+/// prompt" and "no rows" alike.
+#[must_use]
+pub fn permission_lines(app: &App, width: u16, term_height: u16) -> Vec<Line<'static>> {
+    permission_lines_and_options(app, width, term_height).0
+}
+
+/// [`permission_lines`] with the row range each **option** occupies, in the
+/// same coordinates — what the mouse needs to turn a click into an answer
+/// (`docs/state/permissions.md`).
+///
+/// Empty when the prompt is in Tab's amend mode (there are no options on
+/// screen then) or when no prompt is open.
+#[must_use]
+pub fn permission_option_rows(
+    app: &App,
+    width: u16,
+    term_height: u16,
+) -> Vec<(std::ops::Range<usize>, usize)> {
+    permission_lines_and_options(app, width, term_height).1
+}
+
+/// Which option a click on the prompt's painted rows lands on.
+///
+/// `lines` is the whole page [`permission_lines`] built, `height` the rows the
+/// live region actually paints — `render_permission` paints the page's **tail**
+/// into it, so the visible window is `lines[lines.len() - height..]` — and
+/// `row` is the pointer's row inside that window. `None` off the options.
+#[must_use]
+pub fn permission_option_at(
+    lines: usize,
+    height: u16,
+    spans: &[(std::ops::Range<usize>, usize)],
+    row: u16,
+) -> Option<usize> {
+    let height = usize::from(height);
+    if height == 0 {
+        return None;
+    }
+    let painted_from = lines.saturating_sub(height);
+    let painted_row = painted_from.checked_add(usize::from(row))?;
+    spans
+        .iter()
+        .find(|(span, _)| span.contains(&painted_row))
+        .map(|(_, index)| *index)
+}
+
+fn permission_lines_and_options(
+    app: &App,
+    width: u16,
+    term_height: u16,
+) -> (Vec<Line<'static>>, Vec<(std::ops::Range<usize>, usize)>) {
+    let Some(prompt) = app.permission() else {
+        return (Vec::new(), Vec::new());
+    };
+    // Where the options sit inside `below`, recorded as they are built.
+    let mut option_spans: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
+    let request = &prompt.request;
+    let file_change = matches!(request.kind, PermissionKind::Write | PermissionKind::Edit);
+
+    // Everything below the body, built FIRST so the context budget can see
+    // its height: the standing notice (commands only), the question, the
+    // options — or Tab's amend field, which is as tall as the feedback typed
+    // — the hint row, and the closing frame.
+    let mut below = Vec::new();
+    if request.kind == PermissionKind::Bash {
+        below.push(Line::default());
+        below.push(text_row(
+            permission_notice(),
+            permission_notice_color(),
+            width,
+        ));
+        below.push(Line::default());
+    }
+    if request.kind == PermissionKind::Session {
+        below.push(Line::default());
+    }
+    below.push(text_row(&question(request), Color::Reset, width));
+    if prompt.amend {
+        below.extend(amend_rows(&app.editor.input, width));
+        below.push(Line::default());
+        below.push(hint_row(permission_amend_hints()));
+    } else {
+        for (i, label) in options(request, app.project_dir()).iter().enumerate() {
+            let start = below.len();
+            let rows = option_rows(i, label, i == prompt.selected, width);
+            below.extend(rows);
+            option_spans.push((start..below.len(), i));
+        }
+        below.push(Line::default());
+        below.push(hint_row(&hints(request)));
+    }
+    let below_len = below.len();
+
+    // The prompt's own frame, rule to rule, with the body whole (up to the
+    // `PERMISSION_BODY_MAX_ROWS` ceiling). A framed body (a file change's
+    // numbered rows) carries its two dashed rules; a command's — and an MCP
+    // call's, which reads like one — does not.
+    let framed = file_change;
+    let framing = if framed { 2 } else { 0 };
+    let mut frame = vec![rule(width), title_row(request, width)];
+    if file_change {
+        // The file named the way the cell it becomes will name it —
+        // relative under the cwd, `~`-relative under home, absolute elsewhere
+        // (`docs/tools/tools.md` *Path display*). The request's own `target` stays
+        // verbatim: it is what the rule engine and the model see.
+        frame.push(text_row(
+            &app.path_display().display(&request.target),
+            permission_target_color(),
+            width,
+        ));
+    } else {
+        // A command — and an MCP call, whose body names the tool the same way
+        // (`docs/tools/mcp.md`) — gaps here instead: its target *is* the body.
+        frame.push(Line::default());
+    }
+    let (body, hidden) = if file_change {
+        numbered_body_lines(
+            &request.body,
+            file_lang(&request.target),
+            request.kind == PermissionKind::Edit,
+            cols(PERMISSION_INDENT),
+            width,
+            PERMISSION_BODY_MAX_ROWS,
+        )
+    } else if request.kind == PermissionKind::Session {
+        session_rows(request, width, PERMISSION_BODY_MAX_ROWS)
+    } else {
+        command_rows(request, width, PERMISSION_BODY_MAX_ROWS)
+    };
+    if framed {
+        frame.push(body_rule(width));
+    }
+    frame.extend(body);
+    if hidden > 0 {
+        frame.push(more_row(hidden, width));
+    }
+    if framed {
+        frame.push(body_rule(width));
+    }
+    frame.extend(below);
+    // Where `below` landed in the page — recorded now, before the closing
+    // rule is pushed, so the option rows can be shifted by exactly the prefix
+    // above them. (Taking it after the push was off by one, and a click on the
+    // option under the pointer answered the one above it.)
+    let options_base = frame.len().saturating_sub(below_len);
+    frame.push(rule(width));
+
+    // The live cells that raised this — kept visible above the modal so the
+    // question reads as being *about* something on screen. Their budget is
+    // whatever the terminal has left once the prompt's fixed rows AND a floor
+    // for the body are set aside — the head is the 4 rows the frame opens
+    // with (the blank after the cells, the rule, the title, the target/gap
+    // row) — so a big parallel batch collapses its excess `⎿ Waiting…`
+    // siblings into the summary row instead of squeezing the body out (see
+    // [`context_lines`]).
+    let context_budget = usize::from(term_height).saturating_sub(
+        4 + below_len + framing + 1 /* the closing rule */ + body_reserve(request, file_change),
+    );
+    let budgeted = context_lines(app, width, context_budget);
+    let context = if budgeted.is_empty() {
+        Vec::new()
+    } else if budgeted.len() + 1 + frame.len() <= usize::from(term_height) {
+        // The page fits with the (possibly collapsed) context above it.
+        budgeted
+    } else if context_is_stable(app) {
+        // The page flows. A queued cell is static text while the prompt
+        // blocks — nothing has started, the approve seam runs *before*
+        // `ToolStart` — so it rides the flow into scrollback safely, and
+        // dropping it instead is pure loss: the prompt becomes a box out of
+        // nowhere (the reported bug). It rides **whole**, uncollapsed: there
+        // is no screenful left to compete for once the page flows, so hiding
+        // siblings behind a summary row would lose them for nothing. Building
+        // it without the budget also keeps the page independent of
+        // `term_height` here, which is what keeps the builder a fixpoint at
+        // the region's own height (`docs/ui/view-flow.md`).
+        context_lines(app, width, usize::MAX)
+    } else {
+        // …unless it **ticks**: a live agent group's bullet blinks at the
+        // frame pulse and its counters advance as the agents work. A flowed
+        // row is frozen in scrollback, so ticking content would either go
+        // stale there or re-sign the flow into a purge rebuild per tick. It
+        // gives way, and only the static frame flows.
+        Vec::new()
+    };
+    // The options were recorded relative to `below`, which `frame` carries at
+    // its end: shift them past the frame's own prefix first (the rule, title,
+    // target and body), then past any context that flowed above the page.
+    for (span, _) in &mut option_spans {
+        *span = (span.start + options_base)..(span.end + options_base);
+    }
+    if context.is_empty() {
+        return (frame, option_spans);
+    }
+    let offset = context.len() + 1;
+    for (span, _) in &mut option_spans {
+        *span = (span.start + offset)..(span.end + offset);
+    }
+    let mut out = context;
+    out.push(Line::default());
+    out.extend(frame);
+    (out, option_spans)
+}
+
+/// Whether the context cells above the prompt are **static** for as long as
+/// it is open — the test for whether they may ride a flowing page into the
+/// terminal's frozen scrollback (`docs/ui/view-flow.md`).
+///
+/// A queued call is: the approve seam runs before its `ToolStart`, so a
+/// `⎿ Waiting…` cell cannot change while the answer is pending. Two things
+/// are not, and both are about something still *moving*: a **live agent
+/// group** (its bullet blinks at the frame pulse, its `{n} tool uses ·
+/// {tokens} tokens` counters advance) and a **running call** — the main
+/// turn's own, under a subagent's request — whose streamed output grows the
+/// cell's peek. Either one is enough to hold the whole context back.
+fn context_is_stable(app: &App) -> bool {
+    // An agent view's context is that agent's own queue and nothing else
+    // ([`context_chunks`]), so its stability is that queue's alone — the
+    // lead's tree is not on this screen to tick.
+    if let Some(run) = app.viewed_agent() {
+        return run
+            .tool_queue
+            .iter()
+            .all(|tool| tool.status != ToolStatus::Running);
+    }
+    app.agent_group().is_none()
+        && app
+            .tool_queue()
+            .iter()
+            .all(|tool| tool.status != ToolStatus::Running)
+}
+
+/// The body rows the context cap must leave free: the body's own natural
+/// height when it is short, else the [`PERMISSION_MIN_BODY_ROWS`] floor — so
+/// a big batch's siblings can take everything a short body doesn't need, but
+/// can never squeeze a tall body below its guaranteed peek. Counts *source*
+/// rows like [`body_fits`] (wrapping only ever makes the shown body cap
+/// earlier, never pushes the options off).
+fn body_reserve(request: &PermissionRequest, file_change: bool) -> usize {
+    let natural = if file_change {
+        request.body.lines().count()
+    } else if request.kind == PermissionKind::Session {
+        // The input's row(s) and the dim row saying where it goes.
+        request.body.lines().count() + 1
+    } else {
+        // A command's target is its body; an MCP call's is its one call row
+        // (plus the ` (MCP)` marker's, when it doesn't fit beside it).
+        request.target.lines().count()
+            + request
+                .detail
+                .as_ref()
+                .map_or(0, |d| d.trim().lines().count())
+    };
+    natural.min(PERMISSION_MIN_BODY_ROWS)
+}
+
+/// The highlight language for the preview — the target path's extension.
+fn file_lang(path: &str) -> Option<&str> {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let (stem, ext) = name.rsplit_once('.')?;
+    (!stem.is_empty() && !ext.is_empty() && !ext.contains(' ')).then_some(ext)
+}
+
+/// Paint the open permission prompt over the whole live region —
+/// bottom-anchored, so a page taller than the region keeps its tail (the
+/// question, the options, the hints, the closing rule) on screen while the
+/// skipped top flows into scrollback (`docs/ui/view-flow.md`). Pure —
+/// [`render_live`] calls this in place of the composer. The region is sized
+/// from the same builder
+/// ([`permission_height`](super::layout::permission_height), the fixpoint),
+/// and the conversation above a fitting prompt is the *real* screen — the
+/// prompt grew by scrolling like any other region, so what the user just
+/// read stays put (`docs/state/permissions.md`).
+pub fn render_permission(
+    area: Rect,
+    buf: &mut Buffer,
+    app: &App,
+) -> Vec<(std::ops::Range<u16>, usize)> {
+    let lines = permission_lines(app, area.width, area.height);
+    let spans = permission_option_rows(app, area.width, area.height);
+    super::view_flow::render_framed_tail(area, buf, lines.clone());
+    painted_option_rows(area, lines.len(), &spans)
+}
+
+/// Where the option rows land **on screen**, from the page as painted: the
+/// page is bottom-aligned in `area` (its tail is what fits), so a page row
+/// maps to `area.y + row - (lines - area.height)`. Rows that fell off the top
+/// are left out — a click cannot reach them.
+fn painted_option_rows(
+    area: Rect,
+    lines: usize,
+    spans: &[(std::ops::Range<usize>, usize)],
+) -> Vec<(std::ops::Range<u16>, usize)> {
+    let height = usize::from(area.height);
+    let from = lines.saturating_sub(height);
+    spans
+        .iter()
+        .filter_map(|(span, index)| {
+            let start = span.start.max(from);
+            let end = span.end.min(from + height);
+            if start >= end {
+                return None;
+            }
+            let top = area.y.saturating_add(u16::try_from(start - from).ok()?);
+            let bottom = area.y.saturating_add(u16::try_from(end - from).ok()?);
+            Some((top..bottom, *index))
+        })
+        .collect()
+}
+
+/// The `bash` "don't ask again" label — the stored rule as the option showed
+/// it (`{prefix} *`, or the exact command) — for the boundary's toast after an
+/// [`zeroth_model::permission::PermissionDecision::ApproveAlways`].
+#[must_use]
+pub fn permission_remember_label(request: &PermissionRequest) -> String {
+    match request.kind {
+        PermissionKind::Bash => command_scope(&request.target).display(),
+        PermissionKind::Session => permission_session_scope().to_string(),
+        PermissionKind::Write | PermissionKind::Edit => permission_edits_scope().to_string(),
+    }
+}

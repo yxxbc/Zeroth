@@ -1,0 +1,331 @@
+//! The `glob` and `grep` tools: native search over the working directory.
+//!
+//! Both walk the tree themselves — no `find`, no `grep` subprocess — so the
+//! result is the same on every platform, the cancel token is honoured between
+//! files, and the byte cap is the schema crate's one rule.
+
+use std::path::Path;
+
+use zeroth_model::cancel::CancelToken;
+use zeroth_tools::TOOL_OUTPUT_MAX_BYTES;
+use zeroth_tools::ToolOutcome;
+
+/// A one-tool argument-parse error → a model-facing failure outcome.
+pub fn arg_error(err: String) -> ToolOutcome {
+    ToolOutcome::error(err)
+}
+
+pub fn resolve_search_root(raw: Option<&str>, work_dir: &Path) -> std::path::PathBuf {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => {
+            let candidate = Path::new(p);
+            if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                work_dir.join(candidate)
+            }
+        }
+        None => work_dir.to_path_buf(),
+    }
+}
+
+/// Minimal glob matcher supporting `*`, `**`, and `?` over `/` path segments.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    glob_match_chars(&p, &t)
+}
+
+pub fn walk_files(
+    root: &Path,
+    base: &Path,
+    cancel: &CancelToken,
+    out: &mut Vec<(String, std::path::PathBuf)>,
+    max_files: usize,
+) {
+    if cancel.is_cancelled() || out.len() >= max_files {
+        return;
+    }
+    if root.is_file() {
+        let rel = root
+            .strip_prefix(base)
+            .unwrap_or(root)
+            .to_string_lossy()
+            .replace('\\', "/");
+        out.push((rel, root.to_path_buf()));
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut dirs = Vec::new();
+    for entry in entries.flatten() {
+        if cancel.is_cancelled() || out.len() >= max_files {
+            return;
+        }
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !SKIP_DIRS.contains(&name.as_ref()) {
+                dirs.push(path);
+            }
+        } else if ft.is_file() {
+            let rel = path
+                .strip_prefix(base)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, path));
+        }
+    }
+    for dir in dirs {
+        walk_files(&dir, base, cancel, out, max_files);
+        if out.len() >= max_files {
+            break;
+        }
+    }
+}
+
+pub fn is_plain_literal(pattern: &str) -> bool {
+    !pattern.is_empty()
+        && !pattern.bytes().any(|b| {
+            matches!(
+                b,
+                b'.' | b'*'
+                    | b'+'
+                    | b'?'
+                    | b'['
+                    | b']'
+                    | b'('
+                    | b')'
+                    | b'{'
+                    | b'}'
+                    | b'|'
+                    | b'^'
+                    | b'$'
+                    | b'\\'
+            )
+        })
+}
+
+pub fn run_glob(arguments: &str, work_dir: &Path, cancel: &CancelToken) -> ToolOutcome {
+    let args: zeroth_tools::GlobArgs = match zeroth_tools::parse_args(arguments) {
+        Ok(args) => args,
+        Err(err) => return arg_error(err),
+    };
+    if args.pattern.trim().is_empty() {
+        return ToolOutcome::error("glob pattern must not be empty");
+    }
+    let root = resolve_search_root(args.path.as_deref(), work_dir);
+    if !root.exists() {
+        return ToolOutcome::error(format!("search path does not exist: {}", root.display()));
+    }
+    let limit = args.limit.unwrap_or(200).clamp(1, 2_000);
+    let mut files = Vec::new();
+    walk_files(&root, &root, cancel, &mut files, 50_000);
+    if cancel.is_cancelled() {
+        return ToolOutcome::error("Interrupted by user");
+    }
+    let mut matches: Vec<String> = files
+        .into_iter()
+        .filter(|(rel, _)| glob_match(&args.pattern, rel))
+        .map(|(rel, _)| rel)
+        .collect();
+    matches.sort();
+    let total = matches.len();
+    if total == 0 {
+        return ToolOutcome::ok("(no matches)");
+    }
+    let truncated = total > limit;
+    if truncated {
+        matches.truncate(limit);
+        matches.push(format!(
+            "… ({} total matches, truncated to {})",
+            total, limit
+        ));
+    }
+    let (output, byte_trunc) =
+        zeroth_tools::truncate_output(matches.join("\n"), TOOL_OUTPUT_MAX_BYTES);
+    ToolOutcome::ok(output).with_truncated(truncated || byte_trunc)
+}
+
+pub fn run_grep(arguments: &str, work_dir: &Path, cancel: &CancelToken) -> ToolOutcome {
+    let args: zeroth_tools::GrepArgs = match zeroth_tools::parse_args(arguments) {
+        Ok(args) => args,
+        Err(err) => return arg_error(err),
+    };
+    if args.pattern.is_empty() {
+        return ToolOutcome::error("grep pattern must not be empty");
+    }
+    let case_insensitive = args.case_insensitive.unwrap_or(false);
+    let plain_literal = !case_insensitive && is_plain_literal(&args.pattern);
+    let re = if plain_literal {
+        None
+    } else {
+        match regex::RegexBuilder::new(&args.pattern)
+            .case_insensitive(case_insensitive)
+            .build()
+        {
+            Ok(re) => Some(re),
+            Err(err) => return ToolOutcome::error(format!("invalid regex pattern: {err}")),
+        }
+    };
+    let root = resolve_search_root(args.path.as_deref(), work_dir);
+    if !root.exists() {
+        return ToolOutcome::error(format!("search path does not exist: {}", root.display()));
+    }
+    let limit = args.limit.unwrap_or(100).clamp(1, 500);
+    let mut files = Vec::new();
+    walk_files(&root, &root, cancel, &mut files, 50_000);
+    if cancel.is_cancelled() {
+        return ToolOutcome::error("Interrupted by user");
+    }
+    let glob_filter = args.glob.as_deref();
+    let filtered: Vec<(String, std::path::PathBuf)> = files
+        .into_iter()
+        .filter(|(rel, path)| {
+            if let Some(gf) = glob_filter {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or(rel);
+                glob_match(gf, rel) || glob_match(gf, name)
+            } else {
+                true
+            }
+        })
+        .collect();
+
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 8)
+        .min(filtered.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let found_hits = std::sync::atomic::AtomicUsize::new(0);
+    let mut per_worker: Vec<Vec<(usize, Vec<String>)>> = (0..workers).map(|_| Vec::new()).collect();
+    let pattern_lit = args.pattern.as_str();
+    std::thread::scope(|scope| {
+        for slot in &mut per_worker {
+            scope.spawn(|| {
+                loop {
+                    if cancel.is_cancelled()
+                        || found_hits.load(std::sync::atomic::Ordering::Relaxed) >= limit
+                    {
+                        break;
+                    }
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((rel, path)) = filtered.get(idx) else {
+                        break;
+                    };
+                    let Ok(meta) = std::fs::metadata(path) else {
+                        continue;
+                    };
+                    if meta.len() > MAX_GREP_FILE_BYTES {
+                        continue;
+                    }
+                    let Ok(bytes) = std::fs::read(path) else {
+                        continue;
+                    };
+                    let probe = &bytes[..bytes.len().min(1024)];
+                    if probe.contains(&0) {
+                        continue;
+                    }
+                    let text = String::from_utf8_lossy(&bytes);
+                    let file_has_hit = match &re {
+                        None => text.contains(pattern_lit),
+                        Some(re) => re.is_match(&text),
+                    };
+                    if !file_has_hit {
+                        continue;
+                    }
+                    let mut file_hits = Vec::new();
+                    for (line_idx, line) in text.lines().enumerate() {
+                        let matched = match &re {
+                            None => line.contains(pattern_lit),
+                            Some(re) => re.is_match(line),
+                        };
+                        if matched {
+                            file_hits.push(format!("{rel}:{}:{line}", line_idx + 1));
+                        }
+                    }
+                    if !file_hits.is_empty() {
+                        found_hits.fetch_add(file_hits.len(), std::sync::atomic::Ordering::Relaxed);
+                        slot.push((idx, file_hits));
+                    }
+                }
+            });
+        }
+    });
+    if cancel.is_cancelled() {
+        return ToolOutcome::error("Interrupted by user");
+    }
+    let mut matched_files: Vec<(usize, Vec<String>)> = per_worker.into_iter().flatten().collect();
+    matched_files.sort_by_key(|(idx, _)| *idx);
+    let mut hits = Vec::new();
+    let mut total_hits = 0usize;
+    let mut total_bytes = 0usize;
+    for (_, file_hits) in matched_files {
+        for row in file_hits {
+            total_hits += 1;
+            if hits.len() < limit && total_bytes < TOOL_OUTPUT_MAX_BYTES {
+                total_bytes += row.len() + 1;
+                hits.push(row);
+            }
+        }
+    }
+    if hits.is_empty() {
+        return ToolOutcome::ok("(no matches)");
+    }
+    let truncated = total_hits > hits.len();
+    if truncated {
+        hits.push(format!(
+            "… ({} total matches, showing first {})",
+            total_hits,
+            hits.len()
+        ));
+    }
+    let (output, byte_trunc) =
+        zeroth_tools::truncate_output(hits.join("\n"), TOOL_OUTPUT_MAX_BYTES);
+    ToolOutcome::ok(output).with_truncated(truncated || byte_trunc)
+}
+
+pub const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+pub const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".venv", "__pycache__"];
+
+pub fn glob_match_chars(p: &[char], t: &[char]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+    let mut star_is_double = false;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == '*' {
+            let is_double = pi + 1 < p.len() && p[pi + 1] == '*';
+            while pi < p.len() && p[pi] == '*' {
+                pi += 1;
+            }
+            if is_double && pi < p.len() && p[pi] == '/' {
+                pi += 1;
+            }
+            star_pi = Some(pi);
+            star_ti = ti;
+            star_is_double = is_double;
+        } else if pi < p.len() && (p[pi] == '?' && t[ti] != '/' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            if !star_is_double && t[star_ti] == '/' {
+                return false;
+            }
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && (p[pi] == '*' || (p[pi] == '/' && pi > 0 && p[pi - 1] == '*')) {
+        pi += 1;
+    }
+    pi == p.len()
+}

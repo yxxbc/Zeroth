@@ -1,0 +1,26 @@
+# 让 workflow 使用的 action 保持最新（docs/ops/release.md）：它们锁在大版本
+# tag 上，新的大版本发布后，就靠这里推动升级。
+#
+# 每次升级只开一个 PR（`actions` 分组），而不是每个 action 各开一个（默认行为，
+# 首次运行就在这里开了三个）：upload-artifact 与 download-artifact 是发布流程
+# 中 build 和 publish 两个 job 传递产物的一对，若分开展示，大版本同步变化时
+# 两边都会红，除了手工升级没有绿色的通过路径。分组之后，这对 action 在同一个
+# PR 里一起升级，release.yml 的演练会照最终发布的方式构建、传递并验证。
+#
+# cooldown 会让新版本先晾满一周：被重打 tag、撤包、或一上线就坏掉的大版本，
+# 头几天就会暴露；按每月检查一次来算，这点等待最多只耽误一个周期。
+#
+# 手工关闭这些 PR 等于忽略该版本（“I won't notify you again about this
+# release”）。想接受升级就 merge；想手工升级，就让 PR 开着——下次检查时它会
+# 因不再需要而自动关闭。
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+    cooldown:
+      default-days: 7

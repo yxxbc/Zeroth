@@ -1,0 +1,17 @@
+[package]
+name = "zeroth-state"
+version = "0.1.0"
+edition = "2024"
+description = "Shared conversation state vocabulary and small catalogs for Zeroth"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
+
+[dev-dependencies]
+unicode-width = "0.2"
+
+[lints]
+workspace = true

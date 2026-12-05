@@ -1,0 +1,1561 @@
+//! Painting the live region and its streaming strip.
+
+use super::*;
+use crate::ui::live::{preview_lines, preview_tool_lines};
+use crate::ui::theme::{
+    INPUT_CHROME_ROWS, STATUS_GAP_ROWS, STATUS_ROWS, TOOL_BACKGROUND_HINT,
+    TOOL_BACKGROUND_HINT_DELAY, TOOL_PULSE_PERIOD, footer_focus_bg, link_url_color, prompt_color,
+    tool_running_color,
+};
+use crate::ui::wrap::cols;
+
+#[test]
+fn render_live_tails_a_running_bash_tool_with_its_streamed_output() {
+    // End-to-end: streamed output accumulates on the running call and the
+    // live strip tails it — the newest line and the `+N lines (Ns)` footer
+    // both show (docs/ui/tool-streaming.md).
+    let mut app = App::new();
+    app.begin_stream();
+    app.start_tool("Bash", "ping -c 10 x", None);
+    for i in 1..=9 {
+        app.push_tool_output(&format!("line {i}\n"));
+    }
+    // The `(Ns)` is the command's own clock, not the status line's
+    // (`set_command_elapsed`, docs/ui/tool-streaming.md) — inject both, apart.
+    app.set_status_times(Duration::from_secs(60), None);
+    app.set_command_elapsed(Some(Duration::from_secs(9)));
+    let pv = preview_rows(&app, 60);
+    let h = live_height(&app.editor.input, 60, 24, true, pv, 0, 0, 0, 0, 0, 0);
+    let mut buf = buffer(60, h);
+    render_live(buf.area, &mut buf, &app);
+    let all: String = (0..h)
+        .map(|y| row(&buf, y, 60))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(all.contains("line 9"), "the newest line tails: {all:?}");
+    assert!(!all.contains("line 4"), "older lines are hidden: {all:?}");
+    assert!(
+        all.contains("+5 lines (9s · wait 2m)"),
+        "the footer shows: {all:?}"
+    );
+}
+
+#[test]
+fn a_silent_running_command_shows_its_clock_and_timeout_live() {
+    // The reported ask, third shape: a command that has printed nothing
+    // shows how long it has run and how long it may on its Running row —
+    // `⎿ Running… (10s · wait 2m)` — with the delayed Ctrl+B hint under
+    // it, instead of a bare `⎿ Running…` that said nothing for as long as
+    // the command took (docs/ui/tool-streaming.md).
+    let mut app = App::new();
+    app.begin_stream();
+    let command = r#"python3 -c "import time; time.sleep(100)""#;
+    app.start_tool(
+        "Bash",
+        command,
+        Some(&format!(r#"{{"command":{command:?},"timeout":120000}}"#)),
+    );
+    app.set_command_elapsed(Some(Duration::from_secs(10)));
+    let preview: Vec<String> = preview_tool_lines(&app, 80).iter().map(plain).collect();
+    assert_eq!(
+        preview,
+        [
+            format!("● Bash({command})"),
+            "  ⎿  Running… (10s · wait 2m)".to_string(),
+            "     (ctrl+b to run in background)".to_string(),
+        ]
+    );
+    // The strip is sized off the same walk, so the row it gained is reserved.
+    assert_eq!(usize::from(preview_rows(&app, 80)), preview.len());
+}
+
+#[test]
+fn a_running_command_whose_output_fits_shows_the_clock_row_under_it() {
+    // Second shape: output, but nothing hidden above the window — the clock
+    // row stands alone under the output, counting against the model's own
+    // `timeout` (600 000 ms here, read off the verbatim arguments).
+    let mut app = App::new();
+    app.begin_stream();
+    app.start_tool(
+        "Bash",
+        "python3 -u -c \"…\"",
+        Some(r#"{"command":"python3 -u -c \"…\"","timeout":600000}"#),
+    );
+    app.push_tool_output("hello world\n");
+    app.set_command_elapsed(Some(Duration::from_secs(10)));
+    let preview: Vec<String> = preview_tool_lines(&app, 80).iter().map(plain).collect();
+    assert_eq!(
+        preview[1..],
+        [
+            "  ⎿  hello world",
+            "     (10s · wait 10m)",
+            "     (ctrl+b to run in background)",
+        ],
+        "{preview:?}"
+    );
+    assert_eq!(usize::from(preview_rows(&app, 80)), preview.len());
+}
+
+#[test]
+fn the_running_tails_footer_counts_from_the_commands_own_start() {
+    // The reported bug: a `bash` call that started a minute into a turn
+    // opened on `+N lines (60s)` — the footer copied the status indicator's
+    // number (the turn's elapsed) under a cell that had just begun. The
+    // footer counts from the command's own `ToolStart` instead: the clock
+    // the boundary already keeps for the delayed Ctrl+B hint
+    // (`set_command_elapsed`, docs/tools/background.md), read unmasked
+    // (docs/ui/tool-streaming.md).
+    let mut app = App::new();
+    app.begin_stream();
+    app.set_status_times(Duration::from_secs(60), None);
+    app.start_tool(
+        "Bash",
+        "for i in $(seq 1 100); do echo $i; sleep 1; done",
+        None,
+    );
+    for i in 1..=9 {
+        app.push_tool_output(&format!("{i}\n"));
+    }
+    app.set_command_elapsed(Some(Duration::from_secs(9)));
+    let footer = |app: &App| {
+        preview_tool_lines(app, 60)
+            .iter()
+            .map(plain)
+            .find(|l| l.contains("lines ("))
+            .expect("the tail carries its footer")
+            .trim()
+            .to_string()
+    };
+    assert_eq!(
+        footer(&app),
+        "+5 lines (9s · wait 2m)",
+        "the command's own runtime, never the turn's 60s"
+    );
+    // A clock to *display*, not the Ctrl+B hint's gate: a composer-replacing
+    // picker blanks `background_hint_elapsed` (it swallows the key) while
+    // keeping the strip — this running cell — on screen above itself, so the
+    // footer must keep counting there (docs/providers/llm.md, docs/tools/background.md).
+    app.open_settings();
+    assert_eq!(
+        app.background_hint_elapsed(),
+        None,
+        "the picker swallows Ctrl+B"
+    );
+    assert_eq!(
+        footer(&app),
+        "+5 lines (9s · wait 2m)",
+        "the footer still counts under a picker"
+    );
+}
+
+#[test]
+fn render_live_draws_the_status_row_while_streaming() {
+    let mut app = App::new();
+    app.begin_stream();
+    app.push_chunk("hi");
+    app.set_status_times(Duration::from_secs(3), None);
+    let h = live_height(&app.editor.input, 40, 24, true, 1, 0, 0, 0, 0, 0, 0);
+    let mut buf = buffer(40, h);
+    render_live(buf.area, &mut buf, &app);
+    let all: String = (0..h)
+        .map(|y| row(&buf, y, 40))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        all.contains("Working…") && all.contains("3s"),
+        "the live status line is drawn in the strip: {all:?}"
+    );
+}
+
+#[test]
+fn the_pre_stream_pause_shows_up_tokens_and_no_preview_bullet() {
+    // After submit, before the first chunk arrives: the user's input is
+    // counted into the tally (arrow ↑), the status spins, and the empty
+    // reply buffer shows NO preview bullet (just the status line).
+    let mut app = App::new();
+    app.begin_stream();
+    app.count_user_input("hello there"); // ↑ N tokens
+    // No preview content yet → the strip is status + gap only (no preview
+    // row, no preview gap): exactly the box + status + the two gaps.
+    assert_eq!(preview_rows(&app, 60), 0);
+    let h = live_height(&app.editor.input, 60, 24, true, 0, 0, 0, 0, 0, 0, 0);
+    assert_eq!(
+        h,
+        STATUS_ROWS + STATUS_GAP_ROWS + INPUT_CHROME_ROWS + 1,
+        "no preview row is reserved during the pause"
+    );
+    let mut buf = buffer(60, h);
+    render_live(buf.area, &mut buf, &app);
+    // The status sits on the strip's top row (row 0) — no blank preview
+    // line above it.
+    assert!(
+        row(&buf, 0, 60).contains('↑') && row(&buf, 0, 60).contains("tokens"),
+        "the status with ↑ tokens is the strip's first row: {:?}",
+        row(&buf, 0, 60)
+    );
+    // No row is an assistant preview line (`● ` at the start). The spinner
+    // cannot be mistaken for one: the default gravity track is braille, and
+    // even the comet's `●` head sits inside `(●•·   )`, never at column 0.
+    for y in 0..h {
+        assert!(
+            !row(&buf, y, 60).starts_with("● "),
+            "no reserved preview bullet row: {:?}",
+            row(&buf, y, 60)
+        );
+    }
+}
+
+#[test]
+fn render_live_grows_the_box_and_wraps_input_across_rows() {
+    let mut app = App::new();
+    app.editor.input = TextArea::from_text("first\nsecond");
+    let h = live_height(&app.editor.input, 20, 24, false, 0, 0, 0, 0, 0, 0, 0);
+    assert_eq!(h, 4, "two rules + two input rows (no strip when idle)");
+    let mut buf = buffer(20, h);
+    render_live(buf.area, &mut buf, &app);
+
+    assert_eq!(buf[(0, 0)].symbol(), "─", "top rule");
+    assert!(row(&buf, 1, 20).contains("❯ first"), "prompt on first line");
+    assert!(
+        row(&buf, 2, 20).contains("second") && !row(&buf, 2, 20).contains("❯"),
+        "continuation line is indented, no prompt"
+    );
+    assert_eq!(
+        buf[(0, 3)].symbol(),
+        "─",
+        "bottom rule moved down as box grew"
+    );
+}
+
+#[test]
+fn render_live_scrolls_input_to_keep_the_end_visible() {
+    // Six input lines but a terminal that only fits four text rows: the box
+    // shows the tail (so the cursor's line stays visible), not the head.
+    let mut app = App::new();
+    app.editor.input = TextArea::from_text(
+        &(0..6)
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let term_h = 6; // live clamps to 6 → text rows = 6 - 2 = 4
+    assert_eq!(
+        live_height(&app.editor.input, 20, term_h, false, 0, 0, 0, 0, 0, 0, 0),
+        6
+    );
+    let mut buf = buffer(20, 6);
+    render_live(buf.area, &mut buf, &app);
+
+    let text: String = (1..5).map(|y| row(&buf, y, 20)).collect();
+    assert!(text.contains("line5"), "last line is visible: {text:?}");
+    assert!(!text.contains("line0"), "first line scrolled off: {text:?}");
+}
+
+#[test]
+fn render_live_strip_stacks_preview_gap_status_then_gap_above_the_box() {
+    // While streaming the strip is four rows: the reply preview, a blank gap,
+    // the live status line, then another blank gap — and only below them the
+    // box's top rule, so the status never butts up against the box.
+    let mut app = App::new();
+    app.begin_stream();
+    app.push_chunk("streaming reply");
+    let mut buf = buffer(40, 7); // preview + gap + status + gap + (two rules + one input)
+    render_live(buf.area, &mut buf, &app);
+
+    assert!(
+        row(&buf, 0, 40).contains("streaming reply"),
+        "preview on row 0"
+    );
+    assert!(
+        row(&buf, 1, 40).trim().is_empty(),
+        "blank gap row below the preview"
+    );
+    assert!(
+        row(&buf, 2, 40).contains("Working"),
+        "status line on row 2: {:?}",
+        row(&buf, 2, 40)
+    );
+    assert!(
+        row(&buf, 3, 40).trim().is_empty(),
+        "blank gap row below the status line"
+    );
+    assert_eq!(
+        buf[(0, 4)].symbol(),
+        "─",
+        "top rule below the status gap, not touching the status"
+    );
+}
+
+#[test]
+fn render_live_has_no_strip_when_idle() {
+    // Idle, the box sits directly under the chat — no preview/gap strip — so
+    // the only separation is the committed blank after the last message.
+    let mut app = App::new();
+    app.editor.input = TextArea::from_text("hello");
+    let mut buf = buffer(40, 3); // just the box: two rules + one input row
+    render_live(buf.area, &mut buf, &app);
+
+    assert_eq!(
+        buf[(0, 0)].symbol(),
+        "─",
+        "top rule on row 0 — no preview strip above it"
+    );
+    assert!(row(&buf, 1, 40).contains("❯ hello"), "input on row 1");
+    assert_eq!(buf[(0, 2)].symbol(), "─", "bottom rule on row 2");
+}
+
+#[test]
+fn render_live_shows_streaming_text_in_preview_row() {
+    let mut app = App::new();
+    app.begin_stream();
+    app.push_chunk("Hi there");
+    // Sized like the boundary sizes it — a 4-row region cannot hold the
+    // preview, the status and the box at once, and it is the preview that
+    // yields (`ui::preview_budget`).
+    let pv = preview_rows(&app, 40);
+    let h = live_height(&app.editor.input, 40, 24, true, pv, 0, 0, 0, 0, 0, 0);
+    let mut buf = buffer(40, h);
+    render_live(buf.area, &mut buf, &app);
+
+    let preview = row(&buf, 0, 40);
+    assert!(preview.contains("●"), "preview shows assistant bullet");
+    assert!(preview.contains("Hi there"), "preview shows streamed text");
+}
+
+#[test]
+fn render_live_previews_a_running_tool_with_a_blinking_bullet() {
+    // While a tool runs, the strip's preview row shows its coloured header
+    // instead of the assistant text, so the user sees what's executing — and
+    // the bullet **blinks** at the injected frame phase, Claude Code's running
+    // dot: shown in the one resting grey, then hidden, the header text never
+    // moving (`docs/ui/tool-pulse.md`). This is the only place the blink reaches
+    // the screen, so it is the wiring this test pins — on the per-call cell
+    // **Verbose output** shows, since a read collapses into the read/search
+    // group's cell otherwise (whose own blink `ui/tests/tool_group.rs` pins).
+    let mut app = App::new();
+    app.settings_mut().verbose = true;
+    app.begin_stream();
+    app.start_tool("Read", "src/main.rs", None);
+    let pv = preview_rows(&app, 40);
+    let h = live_height(&app.editor.input, 40, 24, true, pv, 0, 0, 0, 0, 0, 0);
+    let mut buf = buffer(40, h);
+    render_live(buf.area, &mut buf, &app);
+
+    let shown = row(&buf, 0, 40);
+    assert!(
+        shown.starts_with("● Read(src/main.rs)"),
+        "an un-injected clock shows the bullet: {shown:?}"
+    );
+    assert_eq!(
+        buf[(0, 0)].fg,
+        tool_running_color(),
+        "the shown bullet wears the one resting grey"
+    );
+    // Half a period on, the bullet blanks (of its own width) — the header has
+    // not shifted, and the blank keeps the one grey.
+    app.set_pulse(TOOL_PULSE_PERIOD / 2);
+    render_live(buf.area, &mut buf, &app);
+    let hidden = row(&buf, 0, 40);
+    assert_eq!(
+        buf[(0, 0)].symbol(),
+        " ",
+        "the hidden half blanks the bullet: {hidden:?}"
+    );
+    assert_eq!(buf[(0, 0)].fg, tool_running_color());
+    assert!(
+        hidden.starts_with("  Read(src/main.rs)"),
+        "the header text keeps its column behind the blanks: {hidden:?}"
+    );
+}
+
+#[test]
+fn preview_shows_the_whole_parallel_batch_running_plus_waiting() {
+    // A parallel batch previews every call: the running one + each `Waiting`
+    // sibling, blank-separated. `preview_rows` counts them all, and
+    // `render_live` paints the running cell alongside the `⎿ Waiting…`
+    // siblings — so the batch is visible and clear. See
+    // `docs/tools/parallel-tools.md`.
+    let mut app = App::new();
+    app.begin_stream();
+    let batch: Vec<zeroth_model::events::ToolCallSummary> =
+        ["ping google.com", "ping facebook.com", "ping x.com"]
+            .iter()
+            .map(|cmd| zeroth_model::events::ToolCallSummary {
+                call_id: None,
+                name: "Bash".to_string(),
+                args: (*cmd).to_string(),
+            })
+            .collect();
+    app.start_tool_batch(&batch);
+    app.start_tool("Bash", "ping google.com", None); // the front call → Running
+    // Past the hint delay so the running cell's Ctrl+B hint row shows.
+    app.set_command_elapsed(Some(Duration::from_secs(3)));
+    // Three 2-row cells (header + peek) with two blank separators, plus
+    // the running cell's Ctrl+B hint row = 9 rows.
+    assert_eq!(
+        preview_rows(&app, 40),
+        9,
+        "the whole batch (3 cells + 2 gaps + the running cell's hint) is previewed"
+    );
+    let pv = preview_rows(&app, 40);
+    let h = live_height(&app.editor.input, 40, 30, true, pv, 0, 0, 0, 0, 0, 0);
+    let mut buf = buffer(40, h);
+    render_live(buf.area, &mut buf, &app);
+    let all: String = (0..h)
+        .map(|y| row(&buf, y, 40))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        all.contains("ping google.com") && all.contains("Running…"),
+        "the running call shows its header + Running…: {all:?}"
+    );
+    assert!(
+        all.contains("ping facebook.com") && all.contains("ping x.com"),
+        "the waiting siblings are shown: {all:?}"
+    );
+    assert_eq!(
+        all.matches("Waiting…").count(),
+        2,
+        "exactly the two not-yet-run siblings show Waiting…: {all:?}"
+    );
+}
+
+#[test]
+fn render_live_previews_a_running_tool_with_its_running_row() {
+    // While a backend tool runs the strip shows the whole cell — the header
+    // *and* a `⎿ Running…` row beneath it — not just the header (req 2).
+    let mut app = App::new();
+    app.begin_stream();
+    app.start_tool("Bash", "sleep 1", None);
+    let pv = preview_rows(&app, 40);
+    let h = live_height(&app.editor.input, 40, 24, true, pv, 0, 0, 0, 0, 0, 0);
+    let mut buf = buffer(40, h);
+    render_live(buf.area, &mut buf, &app);
+    assert!(
+        row(&buf, 0, 40).contains("Bash(sleep 1)"),
+        "row 0 shows the header: {:?}",
+        row(&buf, 0, 40)
+    );
+    let all: String = (0..h)
+        .map(|y| row(&buf, y, 40))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        all.contains('⎿') && all.contains("Running…"),
+        "the strip shows the ⎿ Running… row: {all:?}"
+    );
+}
+
+#[test]
+fn render_live_draws_the_queue_above_the_box_as_a_user_message() {
+    let mut app = App::new();
+    app.begin_stream();
+    app.composer.queued.push_back(batch(&["world"]));
+    let q = queued_rows(&app, 40);
+    let h = live_height(&app.editor.input, 40, 24, true, 1, 0, q, 0, 0, 0, 0);
+    let mut buf = buffer(40, h);
+    render_live(buf.area, &mut buf, &app);
+    let rows: Vec<String> = (0..h).map(|y| row(&buf, y, 40)).collect();
+    // The queued "❯ world" sits *above* the box's (first) top rule, not below.
+    let rule = rows
+        .iter()
+        .position(|r| r.contains('─'))
+        .expect("a box rule");
+    let world = rows
+        .iter()
+        .position(|r| r.contains("❯ world"))
+        .expect("the queued message");
+    assert!(
+        world < rule,
+        "the queued message is above the box: {rows:?}"
+    );
+    assert!(
+        rows[world].starts_with("  ❯"),
+        "the queued row is inset two columns: {:?}",
+        rows[world]
+    );
+}
+
+#[test]
+fn render_live_paints_the_footer_on_the_last_row() {
+    let app = with_session();
+    let h = live_height(&app.editor.input, 60, 24, false, 0, 0, 0, 0, 0, 1, 0);
+    let mut buf = buffer(60, h);
+    render_live(buf.area, &mut buf, &app);
+    let last = row(&buf, h - 1, 60);
+    assert!(
+        last.contains("✻ dummy_model_name · ~/zeroth"),
+        "footer under the box: {last:?}"
+    );
+    assert!(last.starts_with("  ✻ dummy"), "two-column inset: {last:?}");
+    assert_eq!(buf[(0, h - 2)].symbol(), "─", "bottom rule right above it");
+}
+
+#[test]
+fn render_live_paints_the_toast_directly_above_the_box_when_idle() {
+    let mut app = App::new();
+    app.show_toast("Copied last message to clipboard", ToastKind::Info);
+    let h = live_height(
+        &app.editor.input,
+        60,
+        24,
+        false,
+        0,
+        0,
+        0,
+        toast_rows(&app),
+        0,
+        0,
+        0,
+    );
+    let mut buf = buffer(60, h);
+    render_live(buf.area, &mut buf, &app);
+    assert!(
+        row(&buf, 0, 60).contains("Copied last message to clipboard"),
+        "the toast is the region's first row: {:?}",
+        row(&buf, 0, 60)
+    );
+    assert!(row(&buf, 0, 60).starts_with("  "), "two-column inset");
+    assert_eq!(
+        buf[(0, 1)].symbol(),
+        "─",
+        "the box's top rule sits directly below the toast"
+    );
+}
+
+#[test]
+fn render_live_paints_the_toast_below_the_status_while_streaming() {
+    let mut app = App::new();
+    app.begin_stream();
+    app.push_chunk("hi");
+    app.set_status_times(Duration::from_secs(1), None);
+    app.show_toast(
+        "/resume is disabled while a task is in progress",
+        ToastKind::Info,
+    );
+    let h = live_height(
+        &app.editor.input,
+        60,
+        24,
+        true,
+        1,
+        0,
+        0,
+        toast_rows(&app),
+        0,
+        0,
+        0,
+    );
+    let mut buf = buffer(60, h);
+    render_live(buf.area, &mut buf, &app);
+    // The toast sits on the strip's last row — directly above the box's top
+    // rule, below the status line.
+    let top_rule = (0..h)
+        .find(|&y| row(&buf, y, 60).chars().all(|c| c == '─'))
+        .expect("the box has a top rule");
+    assert!(top_rule >= 1);
+    assert!(
+        row(&buf, top_rule - 1, 60).contains("/resume is disabled"),
+        "the toast is the row just above the box: {:?}",
+        row(&buf, top_rule - 1, 60)
+    );
+    let all: String = (0..h).map(|y| row(&buf, y, 60)).collect();
+    assert!(all.contains("Working…"), "the status still shows above it");
+}
+
+#[test]
+fn the_previewed_match_highlights_the_query_reversed() {
+    let app = searching(&["git status"], "stat");
+    assert_eq!(app.editor.input.text(), "git status", "the match previews");
+    let h = live_height(&app.editor.input, 60, 24, false, 0, 0, 0, 0, 0, 1, 0);
+    let mut buf = buffer(60, h);
+    render_live(buf.area, &mut buf, &app);
+    // The input row is "❯ git status" on the row inside the box frame:
+    // "stat" starts at column 2 (prompt) + 4 ("git ").
+    let y = 1;
+    assert_eq!(row(&buf, y, 60).trim_end(), "❯ git status");
+    for x in 6..10 {
+        assert!(
+            buf[(x, y)].modifier.contains(Modifier::REVERSED),
+            "match cols reversed at x={x}"
+        );
+    }
+    assert!(
+        !buf[(2, y)].modifier.contains(Modifier::REVERSED),
+        "outside the match stays plain"
+    );
+    assert!(
+        !buf[(10, y)].modifier.contains(Modifier::REVERSED),
+        "the highlight ends with the match"
+    );
+}
+
+#[test]
+fn a_long_shell_output_shows_every_row_inline() {
+    // Past what a `bash` cell would fold, the `!` shell cell keeps going:
+    // every row inline, continuation rows aligned under the corner, and no
+    // `… +N lines (ctrl+o to expand)` row (docs/input/shell-command.md).
+    let output = (1..=6)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut t = tool("seq 6", "", ToolStatus::Ok, &output);
+    t.shell = true;
+    let lines: Vec<String> = tool_lines(&t, 60, &PathDisplay::VERBATIM)
+        .iter()
+        .map(|l| plain(l).trim_end().to_string())
+        .collect();
+    assert_eq!(lines.len(), 6, "every row, no hint: {lines:?}");
+    assert_eq!(lines[0], "  ⎿  1");
+    assert_eq!(lines[1], "     2", "continuation aligned, no corner");
+    assert_eq!(lines[5], "     6");
+    assert!(
+        !lines.iter().any(|l| l.contains("ctrl+o")),
+        "nothing folded: {lines:?}"
+    );
+}
+
+#[test]
+fn the_running_shell_preview_is_the_flush_running_peek() {
+    let mut app = App::new();
+    app.begin_shell("sleep 5");
+    app.set_status_times(Duration::from_secs(5), None);
+    // The `!` run IS the command: `run_shell` starts both clocks together,
+    // and the row shows the command's (docs/input/shell-command.md).
+    app.set_command_elapsed(Some(Duration::from_secs(5)));
+    let q = queued_rows(&app, 60);
+    // A shell turn hides the status line (has_status false), so the strip is
+    // preview + gap only — sized exactly as main.rs::draw does.
+    let h = live_height(
+        &app.editor.input,
+        60,
+        24,
+        strip_has_status(&app),
+        preview_rows(&app, 60),
+        0,
+        q,
+        0,
+        0,
+        footer_rows(&app, 0),
+        0,
+    );
+    let mut buf = buffer(60, h);
+    render_live(buf.area, &mut buf, &app);
+    assert_eq!(
+        row(&buf, 0, 60).trim_end(),
+        "  ⎿  Running… (5s)",
+        "the strip preview is the cell's running peek with its elapsed, flush \
+         under the committed `! sleep 5` header just above the live region"
+    );
+}
+
+#[test]
+fn render_live_paints_the_hint_in_the_footer_slot() {
+    let mut app = backtrack_app();
+    app.set_session_info("model", "~/repo");
+    app.composer.backtrack.primed = true;
+    let footer = footer_rows(&app, 0);
+    let h = live_height(&app.editor.input, 60, 24, false, 0, 0, 0, 0, 0, footer, 0);
+    let mut buf = buffer(60, h);
+    render_live(buf.area, &mut buf, &app);
+    let last = row(&buf, h - 1, 60);
+    assert!(
+        last.contains("esc again to edit previous message"),
+        "the hint takes the footer slot: {last:?}"
+    );
+    assert!(!last.contains("model"), "the session footer made way");
+}
+
+#[test]
+fn render_live_shows_the_model_picker_when_open() {
+    let mut app = App::new();
+    app.open_model_picker("anthropic/claude-3-haiku");
+    app.set_models(three_models());
+    // At its natural height, like the boundary paints it — the picker is
+    // pinned at the region's bottom (the strip above it owns any slack).
+    let mut buf = buffer(60, model_picker_height(&app, 60, 40).unwrap());
+    render_live(buf.area, &mut buf, &app);
+    // The picker stands in for the composer: top rule, the title over its
+    // subtitle, the `❯` search line under them, then the model rows.
+    assert!(row(&buf, 0, 60).starts_with('─'), "top rule");
+    assert!(row(&buf, 1, 60).contains("Select model"), "the title");
+    assert!(row(&buf, 4, 60).contains('❯'), "search line");
+    assert!(
+        row(&buf, 6, 60).contains("anthropic/claude-3-haiku"),
+        "a model row"
+    );
+}
+
+#[test]
+fn the_model_picker_keeps_the_running_turn_strip_above_it() {
+    // The user report: `/model` opened mid-turn swallowed the status
+    // indicator and the running tool's live cell. Like the ↓ manager band, the
+    // picker replaces the composer only — the strip stays above it
+    // (docs/providers/llm.md, docs/tools/background.md).
+    let mut app = App::new();
+    app.begin_stream();
+    app.start_tool("Bash", "seq 1 100", None);
+    app.push_tool_output("35\n36\n");
+    app.open_model_picker("anthropic/claude-3-haiku");
+    app.set_models(three_models());
+    let h = model_picker_height(&app, 60, 40).unwrap();
+    let mut buf = buffer(60, h);
+    render_live(buf.area, &mut buf, &app);
+    let rows: Vec<String> = (0..h).map(|y| row(&buf, y, 60)).collect();
+    let all = rows.join("\n");
+    assert!(
+        all.contains("● Bash(seq 1 100)"),
+        "the running cell stays visible: {all}"
+    );
+    assert!(all.contains("36"), "…tailing its streamed output: {all}");
+    assert!(
+        all.contains("esc to interrupt"),
+        "the status indicator stays: {all}"
+    );
+    assert!(
+        all.contains("anthropic/claude-3-haiku"),
+        "the picker renders too: {all}"
+    );
+    let cell = rows.iter().position(|r| r.contains("● Bash")).unwrap();
+    let picker = rows.iter().position(|r| r.contains('❯')).unwrap();
+    assert!(cell < picker, "the strip sits above the picker: {all}");
+    // The cursor lands on the picker's painted search row, wherever the strip
+    // has pushed it (the seat and the paint share one split).
+    let (_, y) = cursor_position(buf.area, &app);
+    assert_eq!(y as usize, picker, "the cursor sits on the search row");
+}
+
+#[test]
+fn the_login_flow_keeps_the_running_turn_strip_above_it() {
+    // `/login` opens mid-turn for the same reason and keeps the same strip.
+    let mut app = login_app_provider();
+    app.begin_stream();
+    app.push_chunk("checking that for you");
+    let h = key_onboarding_height(&app, 60, 40).unwrap();
+    let mut buf = buffer(60, h);
+    render_live(buf.area, &mut buf, &app);
+    let rows: Vec<String> = (0..h).map(|y| row(&buf, y, 60)).collect();
+    let all = rows.join("\n");
+    assert!(
+        all.contains("esc to interrupt"),
+        "the status indicator stays: {all}"
+    );
+    assert!(
+        all.contains("checking that for you"),
+        "…over the streaming reply's preview: {all}"
+    );
+    assert!(all.contains("OpenRouter"), "the flow renders too: {all}");
+    let status = rows
+        .iter()
+        .position(|r| r.contains("esc to interrupt"))
+        .unwrap();
+    let flow = rows.iter().position(|r| r.contains("OpenRouter")).unwrap();
+    assert!(status < flow, "the strip sits above the flow: {all}");
+    let (_, y) = cursor_position(buf.area, &app);
+    assert!(
+        rows[y as usize].contains('❯'),
+        "the cursor sits on the painted filter row: {:?}",
+        rows[y as usize]
+    );
+}
+
+#[test]
+fn cursor_position_stays_in_the_live_region_when_the_box_collapses() {
+    // A tall queue on a short terminal leaves the input frame no rows at
+    // all: Rect::inner returns Rect::ZERO (origin discarded) and the
+    // hardware cursor used to teleport to the screen's top-left, sitting
+    // over the scrollback.
+    let mut app = App::new();
+    for i in 0..20 {
+        let text = format!("q{i}");
+        app.composer.queued.push_back(batch(&[text.as_str()]));
+    }
+    let area = Rect::new(0, 5, 30, 15);
+    let (_, y) = cursor_position(area, &app);
+    assert!(
+        y >= area.y,
+        "the cursor stays inside the live region (y={y}, region starts at {})",
+        area.y
+    );
+}
+
+#[test]
+fn the_running_preview_hints_ctrl_b_but_the_committed_cell_does_not() {
+    // The hint is live-only: the preview renderer appends it under the
+    // running cell; the committed `tool_lines` never carry it. The hint
+    // waits a few seconds (see below), so inject an elapsed past the delay.
+    let mut app = App::new();
+    app.begin_stream();
+    app.start_tool("Bash", "ping google.com -c 50", None);
+    app.set_command_elapsed(Some(Duration::from_secs(5)));
+    let preview: Vec<String> = preview_tool_lines(&app, 60).iter().map(plain).collect();
+    assert!(
+        preview
+            .iter()
+            .any(|l| l.trim() == "(ctrl+b to run in background)"),
+        "the running preview hints Ctrl+B: {preview:?}"
+    );
+    let committed: Vec<String> =
+        tool_lines(app.current_tool().unwrap(), 60, &PathDisplay::VERBATIM)
+            .iter()
+            .map(plain)
+            .collect();
+    assert!(
+        !committed.iter().any(|l| l.contains("ctrl+b")),
+        "the commit-path cell never carries the hint: {committed:?}"
+    );
+}
+
+#[test]
+fn the_ctrl_b_hint_waits_a_few_seconds_before_showing() {
+    // Like Claude Code: a command that finishes right away never shows the
+    // Ctrl+B hint (it isn't needed) — the hint appears only once the
+    // command has been running a few seconds. The boundary injects the
+    // running command's own elapsed each frame (`set_command_elapsed`);
+    // the preview gates the hint on it (docs/tools/background.md).
+    let mut app = App::new();
+    app.begin_stream();
+    app.start_tool("Bash", "ping google.com -c 50", None);
+    let shows_hint = |app: &App| {
+        preview_tool_lines(app, 60)
+            .iter()
+            .map(plain)
+            .any(|l| l.trim() == TOOL_BACKGROUND_HINT)
+    };
+
+    // Freshly started — no elapsed injected yet: no hint.
+    assert!(!shows_hint(&app), "no hint the instant the command starts");
+    // Under the delay: still no hint (a fast command stays clean).
+    app.set_command_elapsed(Some(TOOL_BACKGROUND_HINT_DELAY - Duration::from_millis(1)));
+    assert!(
+        !shows_hint(&app),
+        "no hint before the command has run a few seconds"
+    );
+    // At/past the delay: the hint appears.
+    app.set_command_elapsed(Some(TOOL_BACKGROUND_HINT_DELAY));
+    assert!(
+        shows_hint(&app),
+        "the hint shows once the command has run a few seconds"
+    );
+}
+
+#[test]
+fn a_running_shell_only_hints_ctrl_b_after_the_delay() {
+    // The `!` shell run is the same: its own elapsed rides the status
+    // (turn == command for a shell), so a quick `!` command never flashes
+    // the hint, and a long one shows it after the delay.
+    let mut app = App::new();
+    app.begin_shell("sleep 30");
+    let shows_hint = |app: &App| {
+        preview_tool_lines(app, 60)
+            .iter()
+            .map(plain)
+            .any(|l| l.trim() == TOOL_BACKGROUND_HINT)
+    };
+    app.set_command_elapsed(Some(Duration::from_secs(1)));
+    assert!(!shows_hint(&app), "a fast `!` command shows no hint");
+    app.set_command_elapsed(Some(Duration::from_secs(4)));
+    assert!(
+        shows_hint(&app),
+        "a long `!` command hints Ctrl+B after the delay"
+    );
+}
+
+#[test]
+fn a_wait_on_a_session_hints_that_ctrl_b_stops_waiting() {
+    // Ctrl+B on `bashwait` or `bashsend` ends the wait, not the command:
+    // the session already runs in the background, so the hint says what the
+    // key does there. `bashkill` does not answer the key at all, so it hints
+    // nothing (docs/tools/background.md).
+    let hints = |name: &str| {
+        let mut app = App::new();
+        app.begin_stream();
+        app.start_tool(name, "gh run watch 36209800650", None);
+        app.set_command_elapsed(Some(TOOL_BACKGROUND_HINT_DELAY));
+        preview_tool_lines(&app, 60)
+            .iter()
+            .map(plain)
+            .filter(|l| l.contains("ctrl+b"))
+            .map(|l| l.trim().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(hints("Bash"), ["(ctrl+b to run in background)"]);
+    assert_eq!(hints("BashWait"), ["(ctrl+b to stop waiting)"]);
+    assert_eq!(hints("BashSend"), ["(ctrl+b to stop waiting)"]);
+    assert_eq!(hints("BashKill"), Vec::<String>::new());
+    // A waiting `agentoutput` too — the agent runs on (docs/agents/agent-tools.md).
+    assert_eq!(hints("AgentOutput"), ["(ctrl+b to stop waiting)"]);
+    assert_eq!(hints("AgentSend"), Vec::<String>::new());
+}
+
+#[test]
+fn a_waiting_agentoutput_tails_the_agents_calls_under_its_wait_clock() {
+    // The lead watches the agent work from its own transcript: each call the
+    // agent starts streams into the waiting cell, which tails them like a
+    // running command, under the wait the call asked for
+    // (docs/agents/agent-tools.md).
+    let mut app = App::new();
+    app.begin_stream();
+    app.start_tool(
+        "AgentOutput",
+        "Fetch GitHub profile",
+        Some(r#"{"agent_id":"a7k2m9x4q","wait":300}"#),
+    );
+    app.push_tool_screen(
+        "Bash(curl -s https://api.github.com/users/devuser)\nBash(curl -s https://api.github.com/users/devuser/repos)\n",
+        "",
+    );
+    app.set_command_elapsed(Some(Duration::from_secs(12)));
+    let texts: Vec<String> = preview_tool_lines(&app, 100).iter().map(plain).collect();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Bash(curl -s https://api.github.com/users/devuser/repos)")),
+        "the newest call is on screen: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("(12s · wait 5m)")),
+        "under the wait it runs: {texts:?}"
+    );
+}
+
+#[test]
+fn a_waiting_batch_sibling_gets_no_ctrl_b_hint() {
+    let mut app = App::new();
+    app.begin_stream();
+    app.start_tool_batch(&[
+        zeroth_model::events::ToolCallSummary {
+            call_id: None,
+            name: "Bash".to_string(),
+            args: "a".to_string(),
+        },
+        zeroth_model::events::ToolCallSummary {
+            call_id: None,
+            name: "Bash".to_string(),
+            args: "b".to_string(),
+        },
+    ]);
+    app.start_tool("Bash", "a", None);
+    // Past the hint delay so the running call shows its hint — the point
+    // here is that the `⎿ Waiting…` sibling still gets none.
+    app.set_command_elapsed(Some(Duration::from_secs(5)));
+    let preview: Vec<String> = preview_tool_lines(&app, 60).iter().map(plain).collect();
+    let hints = preview.iter().filter(|l| l.contains("ctrl+b")).count();
+    assert_eq!(hints, 1, "only the running call hints: {preview:?}");
+}
+
+#[test]
+fn render_live_keeps_the_footer_free_of_the_shell_count() {
+    // 全屏时计数归 F7 agent 条（`docs/ui/redesign.md` §1.11）：footer 那一行既
+    // 没有文字，也不该有任何高亮。
+    use zeroth_model::input::{KeyCode, KeyEvent, KeyModifiers};
+    let mut app = App::new();
+    app.set_fullscreen(true);
+    app.set_session_info("kimi-k2", "~/repo");
+    app.bg_started("bash_1", "ping x.com", None, true, None);
+    app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    let h = live_height(&app.editor.input, 60, 24, false, 0, 0, 0, 0, 0, 1, 0);
+    let mut buf = buffer(60, h);
+    render_live(buf.area, &mut buf, &app);
+    let last = row(&buf, h - 1, 60);
+    assert!(!last.contains("shell"), "{last:?}");
+    for x in 0..60 {
+        assert_ne!(
+            buf[(x, h - 1)].bg,
+            footer_focus_bg(),
+            "column {x} lit up on the footer"
+        );
+    }
+}
+#[test]
+fn the_manager_band_replaces_the_composer_in_render_live() {
+    let mut app = App::new();
+    app.bg_started("bash_1", "ping x.com", None, true, None);
+    app.open_background_view();
+    let h = background_view_height(&app, 60, 30).unwrap();
+    let mut buf = buffer(60, h);
+    render_live(buf.area, &mut buf, &app);
+    let all: String = (0..h)
+        .map(|y| row(&buf, y, 60))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(all.contains("Background"), "the band renders: {all}");
+    assert!(all.contains("1 active shell"));
+    assert!(
+        !all.contains('❯') || all.contains("❯ ping"),
+        "no composer prompt — the band replaced it: {all}"
+    );
+}
+
+#[test]
+fn the_manager_band_keeps_the_running_tool_strip_above_it() {
+    // The user report (docs/tools/background.md): mid-turn, opening the ↓ manager
+    // hid the running tool's live cell and the status line — the band
+    // replaced the whole region. It replaces the composer only: the
+    // streaming strip stays above it, the running cell tailing its output
+    // and the spinner status still ticking.
+    let mut app = App::new();
+    app.bg_started("bash_1", "sleep 100", None, true, None);
+    app.begin_stream();
+    app.start_tool("Bash", "seq 1 100", None);
+    app.push_tool_output("35\n36\n");
+    app.open_background_view();
+    let h = background_view_height(&app, 60, 40).unwrap();
+    let mut buf = buffer(60, h);
+    render_live(buf.area, &mut buf, &app);
+    let rows: Vec<String> = (0..h).map(|y| row(&buf, y, 60)).collect();
+    let all = rows.join("\n");
+    assert!(
+        all.contains("● Bash(seq 1 100)"),
+        "the running cell stays visible: {all}"
+    );
+    assert!(all.contains("36"), "…tailing its streamed output: {all}");
+    assert!(
+        all.contains("esc to interrupt"),
+        "the status line stays: {all}"
+    );
+    assert!(
+        all.contains("1 active shell"),
+        "the band renders too: {all}"
+    );
+    let cell = rows.iter().position(|r| r.contains("● Bash")).unwrap();
+    let band = rows
+        .iter()
+        .position(|r| r.contains("1 active shell"))
+        .unwrap();
+    assert!(cell < band, "the strip sits above the band: {all}");
+}
+
+// --- the composer survives a tall preview under an open band
+// (docs/ui/table-streaming.md *The preview slot is budgeted*) ---
+
+/// The reported bug's own shape: a wide GFM table streaming into a narrow
+/// terminal, its grid taller than the region has rows.
+const STREAMING_TABLE: &str = "\
+## Stats\n\n\
+| Metric | Value |\n\
+|---|---|\n\
+| Followers | 32 |\n\
+| Following | 1 |\n\
+| Public repos | 11 |\n\
+| Public gists | 0 |\n\
+| Account created | 2024-05-29 |\n\
+| Last profile update | 2026-07-30 |";
+
+/// Paint the conversation view the way the boundary does: the frontier
+/// rendered once through a `StreamRender` under the budget's cap, its height
+/// injected, the region sized from the fit — then the whole live region drawn.
+fn paint_live_region(app: &mut App, text: &str, width: u16, term_height: u16) -> Buffer {
+    let mut render = StreamRender::new();
+    let _committed = render.commit(text, width);
+    let preview = render.preview(
+        text,
+        width,
+        stream_preview_max_rows(app, width, term_height),
+    );
+    app.set_stream_preview_rows(u16::try_from(preview.len()).unwrap());
+    let band = band_rows(app, width);
+    let height = live_height(
+        &app.editor.input,
+        width,
+        term_height,
+        strip_has_status(app),
+        fitted_preview_rows(app, width, term_height),
+        crate::ui::tasks::task_rows(app, width),
+        queued_rows(app, width),
+        toast_rows(app),
+        band,
+        footer_rows(app, band),
+        agent_list_rows(app),
+    );
+    let mut buf = buffer(width, height);
+    render_live_with_preview(buf.area, &mut buf, app, Some(&preview));
+    buf
+}
+
+#[test]
+fn the_palette_over_a_streaming_table_keeps_the_composer_on_screen() {
+    // The reported bug: mid-table, on a small terminal, pressing `/` made the
+    // textarea vanish until the turn ended — the forming grid's preview had
+    // been sized against a fixed chrome allowance that knew nothing about the
+    // band, so the strip took every row the region had.
+    let (width, term_height) = (51u16, 24u16);
+    let mut app = App::new();
+    app.begin_stream();
+    app.push_chunk(STREAMING_TABLE);
+    app.set_status_times(Duration::from_secs(9), None);
+    app.editor.input = TextArea::from_text("/");
+    app.command_menu = Some(zeroth_app::app::CommandMenu::new(0));
+
+    let buf = paint_live_region(&mut app, STREAMING_TABLE, width, term_height);
+    let rows: Vec<String> = (0..buf.area.height).map(|y| row(&buf, y, width)).collect();
+    let all = rows.join("\n");
+    assert!(
+        rows.iter().any(|r| r.starts_with("❯ /")),
+        "the composer's prompt row is painted: {all}"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r.trim_end() == "─".repeat(width as usize))
+            .count(),
+        2,
+        "both of the box's rules are painted: {all}"
+    );
+    assert!(all.contains("/clear"), "the palette shows below it: {all}");
+    assert!(
+        all.contains("Working…"),
+        "and the turn's status line is still there: {all}"
+    );
+    assert!(
+        all.contains('│'),
+        "the forming grid still previews in what is left: {all}"
+    );
+}
+
+#[test]
+fn every_band_and_terminal_size_keeps_the_composer() {
+    // The stress sweep behind that one case: a forming table, a thinking
+    // block and a parallel tool batch — the three previews that can outgrow a
+    // screen — under every band that can open below the box, at every
+    // terminal height from the region's floor up. The composer's rules and
+    // its text row survive all of them, and the strip never draws a row it
+    // did not reserve (`render_live_with_preview`'s debug_assert, live here
+    // because tests run with debug assertions on).
+    let width = 51u16;
+    for band in ["", "/", "?", "@src", "$sk"] {
+        for kind in 0..3 {
+            for term_height in LIVE_MIN_HEIGHT..30 {
+                let mut app = App::new();
+                app.begin_stream();
+                match kind {
+                    0 => app.push_chunk(STREAMING_TABLE),
+                    1 => {
+                        app.begin_reasoning();
+                        app.push_thinking(&"a long reasoning line to wrap. ".repeat(20));
+                    }
+                    _ => {
+                        let batch: Vec<zeroth_model::events::ToolCallSummary> = (1..=9)
+                            .map(|i| zeroth_model::events::ToolCallSummary {
+                                call_id: None,
+                                name: "Bash".to_string(),
+                                args: format!("sleep {i}"),
+                            })
+                            .collect();
+                        app.start_tool_batch(&batch);
+                        app.start_tool("Bash", "sleep 1", None);
+                    }
+                }
+                app.set_status_times(Duration::from_secs(9), None);
+                app.editor.input = TextArea::from_text(band);
+                match band {
+                    "/" => app.command_menu = Some(zeroth_app::app::CommandMenu::new(0)),
+                    "?" => app.shortcuts_open = true,
+                    "@src" => {
+                        app.overlays.file_search = Some(FileSearch {
+                            query: "src".to_string(),
+                            matches: (0..8)
+                                .map(|i| zeroth_text::file_search::FileMatch {
+                                    path: format!("src/module_{i}/main.rs"),
+                                    score: 10,
+                                })
+                                .collect(),
+                            selected: 0,
+                            waiting: false,
+                            truncated: false,
+                        });
+                    }
+                    _ => {}
+                }
+                let buf = paint_live_region(&mut app, STREAMING_TABLE, width, term_height);
+                let rows: Vec<String> = (0..buf.area.height).map(|y| row(&buf, y, width)).collect();
+                let ctx = format!("band={band:?} kind={kind} h={term_height}");
+                assert!(
+                    rows.iter().any(|r| r.starts_with('❯')),
+                    "{ctx}: the composer keeps its prompt row:\n{}",
+                    rows.join("\n")
+                );
+                assert!(
+                    buf.area.height <= term_height,
+                    "{ctx}: and the region never outgrows the terminal"
+                );
+            }
+        }
+    }
+}
+
+// --- the caret's own column (docs/input/textarea.md) ---
+
+#[test]
+fn a_word_that_would_touch_the_box_edge_wraps_instead() {
+    // Claude Code's rule: one column of the field is the caret's, so a draft
+    // never fills a row to the terminal's edge — `who` moves to the next row
+    // and the caret sits after it. Filling the row used to leave the caret
+    // no cell, and the wrap added an empty row for it, which read as a
+    // newline the user never typed.
+    let mut app = App::new();
+    app.editor
+        .input
+        .insert_str(&format!("{} who", ".".repeat(66)));
+    assert_eq!(
+        live_height(&app.editor.input, 72, 24, false, 0, 0, 0, 0, 0, 0, 0),
+        4,
+        "two rules + two text rows, no empty third"
+    );
+    let area = Rect::new(0, 0, 72, 4);
+    let mut buf = Buffer::empty(area);
+    render_live(area, &mut buf, &app);
+    assert_eq!(row(&buf, 1, 72).trim_end(), format!("❯ {}", ".".repeat(66)));
+    assert_eq!(row(&buf, 2, 72).trim_end(), "  who");
+    assert_eq!(cursor_position(area, &app), (5, 2), "right after `who`");
+}
+
+#[test]
+fn the_caret_never_leaves_the_box_while_typing() {
+    // Every draft length — the exact fits included — seats the caret inside
+    // the 72 columns: a full row keeps its last column for the caret.
+    let mut app = App::new();
+    for n in 1..=200 {
+        app.editor.input.insert_char('x');
+        let height = live_height(&app.editor.input, 72, 40, false, 0, 0, 0, 0, 0, 0, 0);
+        let area = Rect::new(0, 0, 72, height);
+        let (x, _) = cursor_position(area, &app);
+        assert!(x < 72, "{n} chars: the caret sits at column {x}");
+    }
+}
+
+// --- a `write` streaming into its cell (docs/ui/write-streaming.md) ---
+
+/// One streamed piece of a `write` under slot 0.
+fn write_piece(name: &str, arguments: &str) -> zeroth_model::events::ToolCallFragment {
+    zeroth_model::events::ToolCallFragment {
+        index: 0,
+        name: name.to_string(),
+        arguments: arguments.to_string(),
+    }
+}
+
+#[test]
+fn a_streaming_write_takes_the_preview_slot_and_is_counted_exactly() {
+    let mut app = App::new();
+    app.begin_stream();
+    app.push_tool_call_fragment(&write_piece(
+        "write",
+        r#"{"path":"a.py","content":"one\ntwo\nthr"#,
+    ));
+    let rows = preview_rows(&app, 60);
+    let lines = preview_lines(&app, 60, None, rows);
+    assert_eq!(usize::from(rows), lines.len(), "the count is the paint");
+    let texts: Vec<String> = lines.iter().map(plain).collect();
+    assert_eq!(
+        texts,
+        [
+            "● Write(a.py)",
+            "  ⎿  Writing 3 lines…",
+            "      1 one",
+            "      2 two",
+            "      3 thr",
+        ]
+    );
+}
+
+#[test]
+fn a_streaming_write_shows_in_the_painted_region() {
+    let mut app = App::new();
+    app.begin_stream();
+    app.push_tool_call_fragment(&write_piece(
+        "write",
+        r#"{"path":"a.py","content":"print(1)\npri"#,
+    ));
+    let pv = preview_rows(&app, 60);
+    let h = live_height(&app.editor.input, 60, 30, true, pv, 0, 0, 0, 0, 0, 0);
+    let mut buf = buffer(60, h);
+    render_live(buf.area, &mut buf, &app);
+    let all: String = (0..h)
+        .map(|y| row(&buf, y, 60))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(all.contains("Write(a.py)"), "{all}");
+    assert!(all.contains("Writing 2 lines…"), "{all}");
+    assert!(all.contains("1 print(1)"), "{all}");
+}
+
+#[test]
+fn a_queued_write_previews_its_head_under_waiting() {
+    // After the batch announcement the call is a queued cell — and it keeps
+    // the file it streamed, not a bare `⎿ Waiting…` row, so the cell does
+    // not collapse and then grow back when it resolves.
+    let mut app = App::new();
+    app.begin_stream();
+    app.push_tool_call_fragment(&write_piece(
+        "write",
+        r#"{"path":"a.py","content":"one\ntwo\n"}"#,
+    ));
+    app.push_tool_call_fragment(&zeroth_model::events::ToolCallFragment {
+        index: 1,
+        name: "bash".to_string(),
+        arguments: r#"{"command":"ls"}"#.to_string(),
+    });
+    app.start_tool_batch(&[
+        zeroth_model::events::ToolCallSummary {
+            call_id: None,
+            name: "Bash".to_string(),
+            args: "ls".to_string(),
+        },
+        zeroth_model::events::ToolCallSummary {
+            call_id: None,
+            name: "Write".to_string(),
+            args: "a.py".to_string(),
+        },
+    ]);
+    app.start_tool("Bash", "ls", None);
+    let texts: Vec<String> = preview_tool_lines(&app, 60).iter().map(plain).collect();
+    let at = texts
+        .iter()
+        .position(|row| row == "● Write(a.py)")
+        .expect("the queued write's header");
+    assert_eq!(
+        texts[at + 1..],
+        ["  ⎿  Waiting…", "      1 one", "      2 two"],
+        "{texts:#?}"
+    );
+}
+
+// --- pasted pictures in the composer (docs/input/image-paste.md) ---
+
+/// An app whose composer holds `text` and whose paste list carries one
+/// picture for `[Image #1]`.
+fn pasting(text: &str, path: &str) -> App {
+    let mut app = with_session();
+    app.editor.input = zeroth_text::textarea::TextArea::from_text(text);
+    app.images
+        .push(("[Image #1]".to_string(), std::path::PathBuf::from(path)));
+    app
+}
+
+/// The live region's height for `app` at `width` inside a `term_h` screen.
+fn composer_height(app: &App, width: u16, term_h: u16) -> u16 {
+    let pv = preview_rows(app, width);
+    let hang = crate::ui::layout::hang_rows(app, width);
+    live_height(
+        &app.editor.input,
+        width,
+        term_h,
+        false,
+        pv,
+        hang,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )
+}
+
+#[test]
+fn the_composer_lights_a_paste_placeholder_and_carries_its_target() {
+    // The placeholder is the one token in the draft a click acts on, so it
+    // wears the link dress and the link carrier: an OSC 8 target the
+    // terminal can open, and the same target the screen-owning mode's click
+    // reads (docs/ui/links.md).
+    let app = pasting("look [Image #1] now", "/tmp/paste-1.png");
+    let width = 60u16;
+    let height = composer_height(&app, width, 24);
+    let mut buf = buffer(width, height);
+    render_live(buf.area, &mut buf, &app);
+    let y = (0..height)
+        .find(|&y| row(&buf, y, width).contains("[Image #1]"))
+        .expect("the placeholder is painted");
+    let x0 = row(&buf, y, width).find("[Image #1]").expect("its column");
+    let cell = &buf[(u16::try_from(x0).unwrap(), y)];
+    assert_eq!(cell.fg, link_url_color(), "the link ink");
+    assert!(
+        cell.modifier.contains(Modifier::UNDERLINED),
+        "underlined, like every link: {cell:?}"
+    );
+    assert_eq!(
+        zeroth_text::links::style_link(&cell.style()).as_deref(),
+        Some("file:///tmp/paste-1.png"),
+        "the picture's own target rides the cell"
+    );
+    // The prose around it stays plain.
+    let plain_cell = &buf[(0, y)];
+    assert_eq!(plain_cell.fg, prompt_color(), "the prompt is untouched");
+}
+
+#[test]
+fn a_click_on_the_placeholder_names_the_picture_and_a_click_beside_it_does_not() {
+    let app = pasting("look [Image #1] now", "/tmp/paste-2.png");
+    let width = 60u16;
+    let height = composer_height(&app, width, 24);
+    let area = Rect::new(0, 0, width, height);
+    // The composer's first text row: the one whose prompt column seats the
+    // cursor at byte 0.
+    let text_row = (0..height)
+        .find(|&y| composer_cursor_at(area, &app, 2, y) == Some(0))
+        .expect("the text row");
+    let col = 2 + u16::try_from(cols("look ")).unwrap();
+    assert_eq!(
+        composer_image_at(area, &app, col, text_row),
+        Some(std::path::PathBuf::from("/tmp/paste-2.png")),
+        "a click on the placeholder opens its picture"
+    );
+    assert_eq!(
+        composer_image_at(area, &app, col - 1, text_row),
+        None,
+        "a click on the prose beside it leaves the caret alone"
+    );
+    // A placeholder with no recorded path (a resumed draft's stale text, or
+    // one the user typed by hand) opens nothing.
+    let mut bare = pasting("look [Image #1] now", "/tmp/unused.png");
+    bare.images.clear();
+    assert_eq!(composer_image_at(area, &bare, col, text_row), None);
+}
+
+// --- live cells inside the conversation (full-screen mode) ---
+
+#[test]
+fn the_screen_owning_conversation_shows_the_thinking_header_and_expands_to_the_whole_thought() {
+    // The reported complaint: thinking's detail stayed in one fixed slot above
+    // the composer and showed only its last three rows. In the screen-owning
+    // mode the block now grows where the turn is, in order, and scrolls with
+    // the conversation.
+    let mut app = App::new();
+    app.begin_stream();
+    app.begin_reasoning();
+    for i in 1..=12 {
+        app.push_thinking(&format!("thought line {i}\n"));
+    }
+    // Inline stays as it was: the strip's tail is all that can be shown, and
+    // the conversation gets nothing.
+    assert!(
+        conversation_live_lines(&app, 80).is_empty(),
+        "inline keeps the block in the strip"
+    );
+    app.set_fullscreen(true);
+    let lines: Vec<String> = conversation_live_lines(&app, 80)
+        .iter()
+        .map(plain)
+        .collect();
+    assert!(
+        lines.first().is_some_and(|row| row.contains("Thinking…")),
+        "{lines:#?}"
+    );
+    assert_eq!(lines.len(), 1, "折叠态只有标题一行：{lines:#?}");
+    let expanded: Vec<String> = conversation_live_lines_with_reasoning_expanded(&app, 80, true)
+        .iter()
+        .map(plain)
+        .collect();
+    let body = expanded[1..].join("\n");
+    assert!(
+        body.contains("thought line 1") && body.contains("thought line 12"),
+        "展开才是整段推理，不是窗口：{body}"
+    );
+    // The strip's preview slot is gone, so nothing can overflow it.
+    assert_eq!(preview_rows(&app, 80), 0);
+    assert!(preview_lines(&app, 80, Some(&[]), 5).is_empty());
+    // Settled, the block gives way to the committed `Thought for …` line.
+    app.finish_reasoning(3);
+    assert!(conversation_live_lines(&app, 80).is_empty());
+}
+
+#[test]
+fn the_screen_owning_conversation_carries_a_running_tool_cell() {
+    let mut app = App::new();
+    app.set_fullscreen(true);
+    app.begin_stream();
+    app.start_tool("Bash", "sleep 100", None);
+    for i in 1..=9 {
+        app.push_tool_output(&format!("line {i}\n"));
+    }
+    let texts: Vec<String> = conversation_live_lines(&app, 60)
+        .iter()
+        .map(plain)
+        .collect();
+    assert!(
+        texts.iter().any(|t| t.contains("Bash(sleep 100)")),
+        "the running cell is in the conversation: {texts:#?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("line 9")),
+        "its tail rides it: {texts:#?}"
+    );
+    assert_eq!(preview_rows(&app, 60), 0, "the strip reserves nothing");
+}
+
+#[test]
+fn the_composer_surface_reuses_its_rows_and_invalidates_on_an_edit() {
+    // 2b's first per-surface cache (`ui::Scene`): a frame between keystrokes
+    // must paint byte-for-byte the same composer from the cache, and the first
+    // edit must invalidate it. The cache is caller-owned, so the test holds it
+    // across the three frames exactly like `ConversationView` does.
+    use crate::ui::scene::SurfaceCache;
+    let mut app = App::new();
+    app.editor.input.set_text("hello");
+    let area = Rect::new(0, 0, 40, 6);
+    let paint = |app: &App, cache: &mut SurfaceCache| {
+        let mut buf = Buffer::empty(area);
+        render_workspace_live_cached(area, &mut buf, app, None, cache);
+        (0..area.height)
+            .map(|y| row(&buf, y, area.width))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mut cache = SurfaceCache::default();
+    let first = paint(&app, &mut cache);
+    let cached = paint(&app, &mut cache);
+    assert_eq!(first, cached, "an unchanged draft reuses the cached rows");
+    app.editor.input.insert_char('!');
+    let edited = paint(&app, &mut cache);
+    assert_ne!(first, edited, "the revision counter invalidates the cache");
+    assert!(edited.contains("hello!"), "the edit is painted: {edited:?}");
+}
+
+#[test]
+fn the_footer_surface_reuses_its_row_and_invalidates_on_state_change() {
+    // The footer is static while a turn animates, so it is a surface of its
+    // own: the same state paints the same row from the cache, and a permission
+    // mode change must invalidate it (`ui::Scene`, `docs/ui/footer.md`).
+    use zeroth_model::permission::PermissionMode;
+    let mut app = App::new();
+    app.set_session_info("kimi-k3", "~/x");
+    app.set_permission_mode(Some(PermissionMode::Manual));
+    let area = Rect::new(0, 0, 60, 6);
+    let paint = |app: &App, cache: &mut crate::ui::scene::SurfaceCache| {
+        let mut buf = Buffer::empty(area);
+        render_workspace_live_cached(area, &mut buf, app, None, cache);
+        (0..area.height)
+            .map(|y| row(&buf, y, area.width))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mut cache = crate::ui::scene::SurfaceCache::default();
+    let manual = paint(&app, &mut cache);
+    assert!(manual.contains("manual"), "the mode paints: {manual:?}");
+    let cached = paint(&app, &mut cache);
+    assert_eq!(manual, cached, "an unchanged footer reuses its row");
+    app.set_permission_mode(Some(PermissionMode::Auto));
+    let automatic = paint(&app, &mut cache);
+    assert!(
+        automatic.contains("auto") && !automatic.contains("manual"),
+        "the mode change invalidates the cache: {automatic:?}"
+    );
+}
+
+#[test]
+fn the_jump_hint_is_a_right_aligned_localized_chip() {
+    // pi's scroll-to-end indicator (`docs/ui/full-screen.md`): right-aligned
+    // on the conversation's last row while the reader is scrolled up.
+    let line = crate::ui::jump_hint_line(0);
+    assert_eq!(line.alignment, Some(ratatui::layout::Alignment::Right));
+    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    assert!(text.contains("Jump to latest message"), "{text}");
+    assert!(text.contains("Ctrl+End"), "{text}");
+    let zh = zeroth_state::i18n::with_lang(zeroth_state::i18n::Lang::Zh, || {
+        crate::ui::jump_hint_line(0)
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect::<String>()
+    });
+    assert!(zh.contains("跳到最新消息"), "{zh}");
+}
