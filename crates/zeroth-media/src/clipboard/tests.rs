@@ -5,6 +5,12 @@
 
 use super::*;
 
+// Linux 的拒绝文案与判定住在 `clipboard::linux` 里；`use super::*` 不会带出
+// 一个私有子模块的名字，所以这里显式取用——只在 Linux 上编译，别的平台没有
+// 这些符号。
+#[cfg(target_os = "linux")]
+use super::linux::{NO_DISPLAY_REASON, UNREACHABLE_HINT, require_display};
+
 /// A fresh, empty paste folder.
 fn store() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
