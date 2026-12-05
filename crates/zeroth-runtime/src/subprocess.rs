@@ -142,17 +142,33 @@ pub fn test_detach_helper() -> Option<&'static Path> {
         .as_deref()
 }
 
-/// cargo 为 `test_exe` 处的测试二进制留下 `zeroth` 二进制的位置：测试二进制
-/// 所在的 `deps/` 目录旁边（`target/debug/deps/zeroth-…` →
-/// `target/debug/zeroth`），否则就在测试二进制自己旁边。
+/// cargo 为 `test_exe` 处的测试二进制留下 `zeroth` 二进制的位置。
+///
+/// 布局有两代，都得认：
+///
+/// - `target/debug/deps/zeroth-<hash>`（经典布局）——上跳一层就是
+///   `target/debug/zeroth`；
+/// - `target/debug/build/<crate>/<hash>/out/zeroth-<hash>`（构建目录布局）
+///   ——要上跳四层。
+///
+/// 所以不猜层数：从测试二进制所在目录一路向上，**第一个**含可执行 `zeroth`
+/// 的目录就是答案，走到 `target` 为止。猜错层数的代价很隐蔽——找不到辅助程序
+/// 时终端会话会静默退回管道，只在没有 `setsid` 的机器上表现为一堆 tty 测试
+/// 失败。
 pub fn built_binary_beside(test_exe: &Path) -> Option<PathBuf> {
-    let mut dir = test_exe
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())?;
-    if dir.ends_with("deps") {
+    let name = format!("zeroth{}", std::env::consts::EXE_SUFFIX);
+    let mut dir = test_exe.parent()?;
+    loop {
+        let candidate = dir.join(&name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+        // `target` 之上是仓库根，再往上就与这次构建无关了。
+        if dir.file_name().is_some_and(|name| name == "target") {
+            return None;
+        }
         dir = dir.parent()?;
     }
-    Some(dir.join(format!("zeroth{}", std::env::consts::EXE_SUFFIX)))
 }
 
 /// 启动 shell 子进程的一种方式，按 [`tiers`] 的偏好排序。每一层的完整理由见
@@ -750,25 +766,51 @@ mod tests {
     }
 
     #[test]
-    fn the_test_helper_sits_beside_the_deps_directory() {
+    fn the_test_helper_is_found_in_both_cargo_layouts() {
         // `main()` 把自己的二进制装成辅助程序；测试二进制的 `main` 是
-        // libtest 的，所以测试用 cargo 建在它们所运行的 `deps/` 目录旁边的
-        // `zeroth`。
+        // libtest 的，所以测试要用 cargo 建出的那个 `zeroth`。两代布局都要认：
+        // 经典 `target/<profile>/deps/`，以及构建目录布局
+        // `target/<profile>/build/<crate>/<hash>/out/`。
+        //
+        // 查找的判据是“那里确实有一个可执行的 zeroth”，所以这里建真的目录树
+        // ——拿假路径去断言只会测到字符串拼接，而真正出错的地方正是拼接之外
+        // 的那一步。
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
         let bin = format!("zeroth{}", std::env::consts::EXE_SUFFIX);
-        assert_eq!(
-            built_binary_beside(Path::new("/w/target/debug/deps/zeroth-0123abcd")),
-            Some(PathBuf::from("/w/target/debug").join(&bin))
-        );
-        assert_eq!(
-            built_binary_beside(Path::new("/w/target/x/release/deps/zeroth-0123abcd")),
-            Some(PathBuf::from("/w/target/x/release").join(&bin))
-        );
-        // 从 `deps/` 里拷出来的测试二进制，看自己旁边。
-        assert_eq!(
-            built_binary_beside(Path::new("/w/bin/zeroth-0123abcd")),
-            Some(PathBuf::from("/w/bin").join(&bin))
-        );
-        assert_eq!(built_binary_beside(Path::new("zeroth")), None);
+        let place = |path: &Path| {
+            std::fs::create_dir_all(path.parent().expect("a parent")).unwrap();
+            std::fs::write(path, b"#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        };
+        let built = root.join("target/debug").join(&bin);
+        place(&built);
+
+        // 经典布局：测试二进制在 `deps/` 里，二进位上跳一层。
+        let classic = root.join("target/debug/deps/zeroth-0123abcd");
+        std::fs::create_dir_all(classic.parent().expect("deps")).unwrap();
+        assert_eq!(built_binary_beside(&classic), Some(built.clone()));
+
+        // 构建目录布局：`build/<crate>/<hash>/out/`，要上跳四层。
+        let nested = root.join("target/debug/build/zeroth-kernel/abc123/out/zeroth_kernel-abc123");
+        std::fs::create_dir_all(nested.parent().expect("out")).unwrap();
+        assert_eq!(built_binary_beside(&nested), Some(built.clone()));
+
+        // 测试二进制旁边就有副本时，先用它。
+        let beside = root.join("bin").join(&bin);
+        place(&beside);
+        let copied = root.join("bin/zeroth-0123abcd");
+        assert_eq!(built_binary_beside(&copied), Some(beside));
+
+        // 一路走到 `target` 都没有，就是没有。
+        std::fs::remove_file(&built).unwrap();
+        assert_eq!(built_binary_beside(&classic), None);
+        // 没有父目录的路径同样什么也不给。
+        assert_eq!(built_binary_beside(Path::new("/")), None);
     }
 
     #[test]

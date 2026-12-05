@@ -134,7 +134,10 @@ fn shrinking_a_pasted_screenshot_never_materialises_its_pixels() {
         "the payload budget ({budget} bytes) must stay under the source's own RGBA \
          ({source_rgba} bytes), or neither ceiling below means anything"
     );
-    assert_eq!(small.size, (2000, 1125));
+    // 载荷受**两个**上限约束：边长 2000，以及 1.5 MP 的面积。4000x2250 按边长
+    // 会给出 2000x1125，但那仍是 225 万像素，越过面积上限，于是按面积缩到
+    // 1632x918（zeroth_media::images::geometry）。
+    assert_eq!(small.size, (1632, 918));
     drop(small);
     assert!(
         growth < budget,
