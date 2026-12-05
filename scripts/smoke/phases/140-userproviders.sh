@@ -129,7 +129,7 @@ p_close() {
 	local _
 	for _ in 1 2 3 4; do
 		pane_has "$1" -F "dummy_model_name ·" && return 0
-		pane_has "$1" -F "[acme]coder-large ·" && return 0
+		pane_has "$1" -F "✻ coder-large ·" && return 0
 		keys "$1" Escape
 		sleep 0.3
 	done
@@ -195,7 +195,9 @@ dump "/model over the user's provider" "$picker"
 expect_has "$picker" -E "acme/coder-large +\[acme\]" "the model rows are not tagged with the user's provider"
 expect_lacks "$picker" -F "unavailable" "a provider fetch failed"
 keys "$S140" Enter
-wait_for 5 "$S140" -F "[acme]coder-large ·" || fail "picking a model did not switch the footer to it"
+# 底栏只写模型的短名（`model_suffix`：最后一段），不带提供方前缀——
+# 前缀在 /model 的列表里，那里是选的地方。
+wait_for 5 "$S140" -F "✻ coder-large ·" || fail "picking a model did not switch the footer to it"
 first="$(p_turn "$S140" "hello acme" 1)" || fail "the first turn never settled"
 reply="$(pane "$S140")"
 dump "a turn against the user's provider" "$reply"

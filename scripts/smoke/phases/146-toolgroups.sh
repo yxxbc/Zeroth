@@ -145,10 +145,11 @@ for cell in "Bash(ls -la)" "Read(about.py)" 'Search "card()" · .' "Bash(head -n
 	expect_has "$verbose" -F "$cell" "Verbose output did not give $cell its own cell back"
 done
 expect_lacks "$verbose" -F "$GROUP146" "Verbose output left the collapsed line on screen"
-expect_eq "$(grep -cE "^Thought for [0-9]+s" <<<"$verbose")" "2" \
+# 展开后的组是一棵树：组里的思考是子行，缩进两格，所以锚点要允许前导空白。
+expect_eq "$(grep -cE "^[[:space:]]*Thought for [0-9]+s" <<<"$verbose")" "2" \
 	"Verbose output lost a thought"
 # …each back in its place: the first between the listing and the search.
-first_thought="$(grep -nE "^Thought for [0-9]+s" <<<"$verbose" | head -1 | cut -d: -f1)"
+first_thought="$(grep -nE '^[[:space:]]*Thought for [0-9]+s' <<<"$verbose" | head -1 | cut -d: -f1)"
 search_cell="$(grep -nF 'Search "card()" · .' <<<"$verbose" | tail -1 | cut -d: -f1)"
 if [ -z "$first_thought" ] || [ -z "$search_cell" ] || [ "$first_thought" -ge "$search_cell" ]; then
 	fail "Verbose output did not put the thought between the rounds back above the search (rows ${first_thought:-none}, ${search_cell:-none})"

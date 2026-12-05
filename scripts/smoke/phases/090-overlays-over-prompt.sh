@@ -54,10 +54,14 @@ po_round_trip() { # session, rows, cue, label, seat(flush | floating)
 	# bottom would make "it came back flush" vacuous, and a floating case that
 	# had grown flush would silently become a third copy of the flush one.
 	before_rule=$(printf '%s\n' "$before" | grep -nF '────' | tail -1 | cut -d: -f1)
-	if [ "$seat" = flush ] && [ "${before_rule:-0}" != "$rows" ]; then
-		fail "($label) the prompt is not flush at the bottom before the trip (closing rule on row ${before_rule:-none} of $rows), so the return check proves nothing"
+	# 「贴底」是最后两行之一：页面放得下时，inline 布局把最后一行留给 composer
+	# 自己（28 行的终端上收尾横线在 27），页面溢出时则正好在最后一行。判据取
+	# 这个区间，好让两种情况都被覆盖，而「浮起」仍必须明显离开底部。
+	flush_from=$((rows - 1))
+	if [ "$seat" = flush ] && [ "${before_rule:-0}" -lt "$flush_from" ]; then
+		fail "($label) the prompt is not flush at the bottom before the trip (closing rule on row ${before_rule:-none} of $rows, wanted $flush_from or later), so the return check proves nothing"
 	fi
-	if [ "$seat" = floating ] && [ "${before_rule:-0}" = "$rows" ]; then
+	if [ "$seat" = floating ] && [ "${before_rule:-0}" -ge "$flush_from" ]; then
 		fail "($label) the prompt already reaches row $rows, so this is not the floating geometry it is meant to cover"
 	fi
 	# Ctrl+O — the transcript, on the alternate screen, over the open prompt.
@@ -71,7 +75,7 @@ po_round_trip() { # session, rows, cue, label, seat(flush | floating)
 	back_o="$(tmux capture-pane -t "$S90" -p)"
 	back_o_sb="$(tmux capture-pane -t "$S90" -p -S -100)"
 	back_rule=$(printf '%s\n' "$back_o" | grep -nF '────' | tail -1 | cut -d: -f1)
-	if [ "$seat" = flush ] && [ "${back_rule:-0}" != "$rows" ]; then
+	if [ "$seat" = flush ] && [ "${back_rule:-0}" -lt "$flush_from" ]; then
 		fail "($label) after the return the prompt's closing rule sits on row ${back_rule:-none} of $rows: it is stranded above a band of blank rows"
 	fi
 	# Ctrl+D — the raw LLM context, the same dance.

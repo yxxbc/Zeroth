@@ -168,7 +168,7 @@ l_server() {
 	local step
 	submit "$1" "/login"
 	wait_for 5 "$1" -F "Sign in with a local model" || fail "/login did not open"
-	keys "$1" Home Down Down # the local-model row precedes management
+	keys "$1" Home Down # 根页：API key 第一行，本地模型第二行
 	sleep 0.2
 	keys "$1" Enter
 	wait_for 5 "$1" -F "enter connect" || fail "Sign in with a local model did not open the server list"
@@ -186,8 +186,7 @@ dump "the /login root" "$root"
 for want in "Sign in with an API key" "Sign in with an API key" "Sign in with a local model"; do
 	expect_has "$root" -F "$want" "the /login root did not show \"$want\""
 done
-keys "$S141" Down
-sleep 0.2
+# 根页第一行 `Sign in with an API key` 已高亮：Enter 直接进列表。
 keys "$S141" Enter
 key_list="$(wait_pane 5 "$S141" -F "Keys are saved to")" || fail "the API-key list did not open"
 dump "the API-key list" "$key_list"
@@ -197,7 +196,7 @@ expect_lacks "$key_list" -F "LM Studio" "LM Studio is offered a key field"
 expect_lacks "$key_list" -F "llama.cpp" "llama.cpp is offered a key field"
 keys "$S141" Escape
 sleep 0.3
-keys "$S141" Home Down Down
+keys "$S141" Home Down
 sleep 0.2
 keys "$S141" Enter
 local_list="$(wait_pane 5 "$S141" -F "enter connect")" || fail "Sign in with a local model did not open the server list"
