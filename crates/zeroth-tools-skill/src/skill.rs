@@ -29,20 +29,28 @@ use zeroth_tools::{ToolCallRequest, ToolOutcome};
 /// on a fresh install is what is authored in `prompts/skills/` — beside every
 /// other `include_str!`'d markdown this crate embeds, and editable on disk
 /// once it is there.
-const BUILTIN_SKILL_FILES: [(&str, &str); 3] = [
+const BUILTIN_SKILL_FILES: [(&str, &[u8]); 4] = [
     (
         "frontend-design/SKILL.md",
-        include_str!("../../../prompts/skills/frontend-design/SKILL.md"),
+        include_bytes!("../../../prompts/skills/frontend-design/SKILL.md"),
     ),
     // Apache-2.0 like this crate; carried so the attribution travels with
     // the seeded copy.
     (
         "frontend-design/LICENSE.txt",
-        include_str!("../../../prompts/skills/frontend-design/LICENSE.txt"),
+        include_bytes!("../../../prompts/skills/frontend-design/LICENSE.txt"),
     ),
     (
         "zeroth-project/SKILL.md",
-        include_str!("../../../prompts/skills/zeroth-project/SKILL.md"),
+        include_bytes!("../../../prompts/skills/zeroth-project/SKILL.md"),
+    ),
+    // The project's own mark, at 256 px so the embed costs tens of kilobytes
+    // rather than the 508 KB of the 1254 px original. A skill is a directory
+    // on disk once seeded, so this is a file the body can point at rather
+    // than a blob the model reads.
+    (
+        "zeroth-project/logo.png",
+        include_bytes!("../../../prompts/skills/zeroth-project/logo.png"),
     ),
 ];
 
@@ -194,7 +202,7 @@ pub fn sync_builtin_skills(root: &Path) -> Vec<SkillError> {
     for (relative, contents) in BUILTIN_SKILL_FILES {
         let path = root.join(relative);
         let written = previous.get(relative).map(String::as_str);
-        let want = zeroth_model::trust::fingerprint(contents.as_bytes());
+        let want = zeroth_model::trust::fingerprint(contents);
         // The three-way rule (`docs/tools/skills.md`): refresh our **untouched**
         // copy so a release's improvement lands; leave a copy the user **edited**
         // alone; write a file that is missing. "Untouched" is the fingerprint
@@ -1356,7 +1364,8 @@ mod tests {
                 continue;
             }
             skills += 1;
-            let parsed = parse_skill(contents, dir).expect("the built-in parses");
+            let text = std::str::from_utf8(contents).expect("a text skill");
+            let parsed = parse_skill(text, dir).expect("the built-in parses");
             assert_eq!(parsed.name, dir, "the frontmatter name matches its folder");
             assert!(
                 !parsed.description.is_empty() && !parsed.description.ends_with('…'),
@@ -1428,6 +1437,7 @@ mod tests {
                 .find(|(other, _)| *other == format!("{dir}/{SKILL_FILE_NAME}"))
                 .map(|(_, contents)| *contents)
                 .expect("the skill it belongs to");
+            let body = std::str::from_utf8(body).expect("a text skill body");
             assert!(
                 body.contains(file),
                 "{path} is seeded but {dir}/{SKILL_FILE_NAME} never names it"
@@ -1451,7 +1461,8 @@ mod tests {
                 continue;
             }
             let dir = path.split('/').next().unwrap_or_default();
-            let body = parse_skill(contents, dir)
+            let text = std::str::from_utf8(contents).expect("a text skill");
+            let body = parse_skill(text, dir)
                 .expect("the built-in parses")
                 .body;
             let rendered = render_skill_body(Path::new("/seeded"), &body);
@@ -1522,7 +1533,8 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path().join("skills");
         assert!(sync_builtin_skills(&root).is_empty());
-        let snapshot = |root: &Path| -> Vec<(String, String)> {
+        // 字节而非字符串：skill 目录里现在有 logo.png，它不是 UTF-8。
+        let snapshot = |root: &Path| -> Vec<(String, Vec<u8>)> {
             let mut files = Vec::new();
             let mut dirs = vec![root.to_path_buf()];
             while let Some(dir) = dirs.pop() {
@@ -1534,7 +1546,7 @@ mod tests {
                         let relative = path.strip_prefix(root).expect("under root");
                         files.push((
                             relative.to_string_lossy().into_owned(),
-                            std::fs::read_to_string(&path).expect("read"),
+                            std::fs::read(&path).expect("read"),
                         ));
                     }
                 }

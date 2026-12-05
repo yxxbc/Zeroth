@@ -38,7 +38,10 @@ fn publish(temporary: &Path, path: &Path) -> std::io::Result<()> {
 /// Write `contents` to `path` through a unique temporary file in the same
 /// directory, then rename it into place. A reader sees either the old file or
 /// the complete new one, never a torn write.
-pub fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+///
+/// Takes any byte source, so a seeded skill's own `logo.png` lands through the
+/// same path as its `SKILL.md` (`zeroth-tools-skill::skill`).
+pub fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
     let temporary = temporary(path);
     std::fs::write(&temporary, contents)?;
     publish(&temporary, path)

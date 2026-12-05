@@ -25,6 +25,11 @@ implementation and history, not mascot lore.
   <https://github.com/yxxbc/Zeroth>.
 - The mascot (Crestling) is a separate, fictional identity. Treat its Sector
   Zeroth narrative as mascot lore, not as evidence about the real project.
+- **Mark.** The project's logo ships beside this file as `logo.png` (256×256,
+  transparent background). It sits in the skill's own base directory — the one
+  named at the top of this body — not in the repository root, so resolve it
+  relative to that. Use it when a page, README, or deck needs the mark; do not
+  redraw or recolour it.
 - The repository is the source of truth. Verify current external facts (the
   latest release, repository activity, current maintainers) against it when
   browsing is available; a local checkout may be out of date.
