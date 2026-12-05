@@ -183,7 +183,7 @@ launch "$S141" 100 32 "$L_APP"
 submit "$S141" "/login"
 root="$(wait_pane 5 "$S141" -F "Sign in with a local model")" || fail "/login's root does not offer a local model"
 dump "the /login root" "$root"
-for want in "Sign in with an account" "Sign in with an API key" "Sign in with a local model"; do
+for want in "Sign in with an API key" "Sign in with an API key" "Sign in with a local model"; do
 	expect_has "$root" -F "$want" "the /login root did not show \"$want\""
 done
 keys "$S141" Down

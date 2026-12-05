@@ -17,28 +17,38 @@ smoke_begin
 S66="${S}_thinking"
 launch "$S66" 80 24
 submit "$S66" "$USER_MSG"
-# The live block: the header goes up at ThinkingStart and the thought trickles
-# in after it (≈2s for the canned reasoning), so poll the VISIBLE screen for the
-# TEXT — polling the header alone would win on the frame before the first delta
-# and then assert against an empty block.
+# The live block: 一条 `Thinking… · N toks` 头，正文默认**不**展开（展开在
+# Ctrl+O 里）。所以轮询等的是这条头，而不是思考的正文——正文从来不进实时块，
+# 等它只会把整个 15 秒跑满，然后拿收拢后的最后一帧去做断言。
+#
+# 头会随脉冲闪：隐藏的半周期里 `●` 被抹成两个空格、标签留在原列
+# （`docs/ui/tool-pulse.md`），所以匹配要允许两种形态。
 think_live=""
 think_live_header=0
 for _ in $(seq 1 150); do # up to ~15s
-	think_live="$(tmux capture-pane -t "$S66" -p)"
-	if printf '%s' "$think_live" | grep -qF "● Thinking…"; then
+	# 连回滚一起抓：回合的输出比 24 行窗口高，实时块会先被顶出可见区。
+	frame="$(tmux capture-pane -t "$S66" -p -S -200)"
+	# 带上计数的那一帧才是要断言的：第一帧头已经在了，token 还是 0。
+	if printf '%s' "$frame" | grep -qE "^(● |  )Thinking… · [0-9]+ toks"; then
+		think_live="$frame"
 		think_live_header=1
-	fi
-	if printf '%s' "$think_live" | grep -qF "Let me read the file first."; then
 		break
+	fi
+	if printf '%s' "$frame" | grep -qE "^(● |  )Thinking…"; then
+		think_live="$frame"
+		think_live_header=1
 	fi
 	sleep 0.1
 done
 echo "==== Phase 66: captured pane (the live thinking block) ===="
 printf '%s\n' "$think_live"
 if [ "$think_live_header" -ne 1 ]; then
-	fail "the live '● Thinking…' header never showed while the model thought"
+	fail "the live 'Thinking…' header never showed while the model thought"
 fi
-expect_has "$think_live" -F "Let me read the file first." "the chain-of-thought did not stream into the live block"
+# 实时头带上已经数到的 token：`Thinking… · 22 toks`。
+expect_has "$think_live" -E "^(● |  )Thinking… · [0-9]+ toks" "the live header does not carry the running token count"
+# 正文不在这里：实时块只报进度，思考内容要 Ctrl+O 展开（下面断言）。
+expect_lacks "$think_live" -F "Let me read the file first." "the chain-of-thought leaked into the live block; it belongs to Ctrl+O"
 # Invariant 4, LIVE: the block goes up over a finalised segment, so the header
 # sits under a blank row instead of butting against the paragraph that was
 # streaming (the reported bug — the flush used to wait for the phase's end, so
@@ -70,6 +80,9 @@ fi
 # Ctrl+O expands it back.
 tmux send-keys -t "$S66" C-o
 sleep 0.6
+# 翻页器开在底部；思考单元格在对话开头，先跳回顶部再找它的正文。
+tmux send-keys -t "$S66" Home
+sleep 0.4
 think_overlay="$(tmux capture-pane -t "$S66" -p -S -200)"
 if ! printf '%s' "$think_overlay" | grep -qF "Then edit it and run it."; then
 	echo "==== Phase 66: captured overlay ===="

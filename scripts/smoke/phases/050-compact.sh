@@ -53,6 +53,6 @@ expect_has "$compact_empty" -F "Nothing to compact" "/compact on an empty conver
 expect_has "$compact_pane" -F "Context compacted" "the '● Context compacted' cell never committed"
 expect_has "$compact_pane" -F "hello there" "the transcript above the marker was not preserved (append-only compaction)"
 expect_lacks "$compact_pane" -F "canned handoff summary" "the streamed summary text rendered into the conversation (it must stay hidden)"
-expect_has "$compact_ctx" -F "Another language model" "Ctrl+D does not show the SUMMARY_PREFIX bridge (the derivation did not compact)"
+expect_has "$compact_ctx" -F "A previous model worked on this problem" "Ctrl+D does not show the SUMMARY_PREFIX bridge (the derivation did not compact)"
 expect_lacks "$compact_ctx" -F "Happy to help" "the old assistant reply is still in the derived context (it must compact away)"
 expect_has "$compact_ctx" -F "hello there" "the recent user message dropped from the compacted context (the budget walk must keep it)"

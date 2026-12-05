@@ -463,6 +463,10 @@ smoke_finish() {
 		rm -rf "$SMOKE_TMP" 2>/dev/null
 	fi
 	elapsed=$(($(date +%s) - SMOKE_T0))
+	# 结论行必须是**一行的开头**：运行器用 `^(PASS|dropped|FAIL): Phase` 判定
+	# 这个阶段有没有给出结论。阶段最后一步常是 `cat` 一个不以换行结尾的文件
+	# （permissions.json 之类），结论会粘在 `}` 后面，于是被当成“没打印结论”。
+	printf '\n'
 	if [ "$rc" -eq 130 ] || [ "$rc" -eq 143 ]; then
 		echo "ABORT: Phase $SMOKE_PHASE — $SMOKE_PHASE_TITLE (signal, ${elapsed}s)" >&2
 		exit "$rc"

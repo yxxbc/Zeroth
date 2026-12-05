@@ -118,15 +118,16 @@ print(system[start:].split("\n\n## ")[0])
 PY
 )" || fail "no environment block reached the wire"
 dump "the environment block on the wire" "$block"
-expect_has "$block" -xF "User $E_USER" "the block does not name the user as 'User $E_USER'"
-expect_has "$block" -xF "CWD $E_CWD" "the block does not name the cwd as 'CWD $E_CWD'"
-expect_has "$block" -xE 'Date [A-Z][a-z]+day [0-9]{4}-[0-9]{2}-[0-9]{2}' "the block has no weekday-and-ISO date line"
-order="$(printf '%s\n' "$block" | sed -n -E 's/^(Date|OS|User|CWD) .*/\1/p' | tr '\n' ' ')"
-expect_eq "$order" "Date OS User CWD " "the block's lines are out of order"
+# 环境块是一串 `- 标签: 值` 的行（prompts/environment.md），标签后面跟冒号。
+expect_has "$block" -xF -e "- User: $E_USER" "the block does not name the user as '- User: $E_USER'"
+expect_has "$block" -xF -e "- Working directory: $E_CWD" "the block does not name the cwd as '- Working directory: $E_CWD'"
+expect_has "$block" -xE -e '- Date: [A-Z][a-z]+day [0-9]{4}-[0-9]{2}-[0-9]{2}' "the block has no weekday-and-ISO date line"
+order="$(printf '%s\n' "$block" | sed -n -E 's/^- (Date|OS|User|Working directory): .*/\1/p' | tr '\n' ' ')"
+expect_eq "$order" "Date OS User Working directory " "the block's lines are out of order"
 
 # Ctrl+D: the same line in the context the user can inspect.
 keys "$S127" C-d
-debug="$(wait_pane 5 "$S127" -F "User $E_USER")" || fail "Ctrl+D does not show 'User $E_USER'"
+debug="$(wait_pane 5 "$S127" -F -e "- User: $E_USER")" || fail "Ctrl+D does not show '- User: $E_USER'"
 dump "Ctrl+D" "$debug"
 keys "$S127" Escape
 
@@ -162,5 +163,5 @@ print(system[start:].split("\n\n## ")[0])
 PY
 )" || fail "the request after /cd carried no environment block"
 dump "the environment block after /cd" "$moved_block"
-expect_has "$moved_block" -xF "CWD $E_SUB_CWD" "the environment block did not follow /cd"
-expect_lacks "$moved_block" -xF "CWD $E_CWD" "the environment block still names the launch directory after /cd"
+expect_has "$moved_block" -xF -e "- Working directory: $E_SUB_CWD" "the environment block did not follow /cd"
+expect_lacks "$moved_block" -xF -e "- Working directory: $E_CWD" "the environment block still names the launch directory after /cd"

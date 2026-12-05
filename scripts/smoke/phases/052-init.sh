@@ -42,7 +42,7 @@ sleep 0.4
 tmux send-keys -t "$S52" -l "/init"
 sleep 0.3
 tmux send-keys -t "$S52" Enter
-init_pane="$(wait_pane 1 "$S52" -S -60 -- -F "Generate a file named AGENTS.md")" # the prompt commits as the user message immediately
+init_pane="$(wait_pane 1 "$S52" -S -60 -- -F 'Write an `AGENTS.md` for this repository')" # the prompt commits as the user message immediately
 echo "==== captured pane (/init submitted the bundled prompt) ===="
 printf '%s\n' "$init_pane"
 # Still inside the 2s pre-stream pause: /init again -> the busy toast.
@@ -62,6 +62,6 @@ expect_has "$init_ctx" -F "Contents of $WORK52/AGENTS.md (project instructions" 
 expect_has "$init_ctx" -F "checked into the" "the 'Contents of' heading lost its caption"
 expect_lacks "$init_ctx" -F "<INSTRUCTIONS>" "the retired codex <INSTRUCTIONS> fragment is back"
 expect_has "$init_ctx" -F "Umbral-Kite-77" "the planted AGENTS.md content is missing from the context view"
-expect_has "$init_pane" -F "Generate a file named AGENTS.md" "/init did not submit the bundled AGENTS.md prompt as the user message"
+expect_has "$init_pane" -F 'Write an `AGENTS.md` for this repository' "/init did not submit the bundled AGENTS.md prompt as the user message"
 expect_has "$init_busy" -F "/init is disabled while a task is in progress" "mid-turn /init was not rejected with the busy toast"
 rm -rf "$WORK52" 2>/dev/null

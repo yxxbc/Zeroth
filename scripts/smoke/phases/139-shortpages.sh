@@ -79,7 +79,8 @@ echo "==== Phase 139: /login's provider list on 12 rows ===="
 printf '%s\n' "$short_login"
 expect_has "$short_login" -E '^  ❯ *$' "/login lost its filter line on 12 rows"
 expect_has "$short_login" -E '^  → .+ · (✔|◯) ' "/login lost its highlighted provider on 12 rows"
-expect_has "$short_login" -E '^  ↓ [0-9]+ more below$' "/login does not name the providers under its window"
+# 提供方列表是分页器：底部报的是页码，不是「还有 N 行」。
+expect_has "$short_login" -E '^ *\([0-9]+/[0-9]+\)$' "/login does not name the page it is on"
 expect_lacks "$short_login" -F "Keys are saved to" "/login still shows its note on 12 rows"
 # One Esc back to the sign-in fork, one more to close it — sent apart, since
 # two ESC bytes in one write read as a single Alt+Esc.
@@ -227,7 +228,7 @@ tiny_login="$(wait_pane 5 "$S139T" -F "Sign in with an API key")"
 echo "==== Phase 139: /login on 7 rows ===="
 printf '%s\n' "$tiny_login"
 expect_eq "$(printf '%s\n' "$tiny_login" | sed -n 2p)" "  Select login method" "/login on 7 rows does not put its title under the rule"
-expect_has "$tiny_login" -E '^  → Sign in with an account$' "/login on 7 rows lost its highlighted row"
+expect_has "$tiny_login" -E '^  → Sign in with an API key$' "/login on 7 rows lost its highlighted row"
 expect_has "$tiny_login" -E '^    Sign in with a local model$' "/login on 7 rows lost a way in"
 expect_has "$tiny_login" -F "escape/ctrl+c cancel" "/login on 7 rows lost its hint"
 tmux send-keys -t "$S139T" Down Enter

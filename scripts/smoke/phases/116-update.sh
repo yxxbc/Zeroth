@@ -24,8 +24,10 @@ UP_FAKE_TAG="v$UP_FAKE"
 # The status file the build's own channel writes: an rc/dev build keeps its
 # early-access check out of update.json, so the checks read that file instead.
 case "$UP_VERSION" in
-*-dev.* | *-nightly.* | *-canary.*) UP_FILE="update-dev.json" ;;
-*-rc.* | *-preview.* | *-alpha.* | *-beta.*) UP_FILE="update-rc.json" ;;
+# 版本号只有三种形态（latest / rc / dev），裸的 `0.0.0-dev` 也算 dev——
+# 带不带 `.DATE.N` 后缀都是同一个渠道。
+*-dev | *-dev.* | *-nightly* | *-canary*) UP_FILE="update-dev.json" ;;
+*-rc | *-rc.* | *-preview* | *-alpha* | *-beta*) UP_FILE="update-rc.json" ;;
 *) UP_FILE="update.json" ;;
 esac
 UP_DIST="$UP_TMP/dist"

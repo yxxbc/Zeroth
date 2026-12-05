@@ -12,10 +12,10 @@ S136="${S}_cline"
 launch "$S136" 90 30
 submit "$S136" "/login"
 sleep 0.5
-tmux send-keys -t "$S136" Down
-sleep 0.3
+# 根页第一行就是 `Sign in with an API key`，已经高亮——按 Enter 直接进去；
+# 再按 Down 会落到第二行（本地模型）的列表上。
 tmux send-keys -t "$S136" Enter
-sleep 0.4
+sleep 0.5
 login_keys="$(tmux capture-pane -t "$S136" -p)"
 echo "==== Phase 136: the API-key list carries Cline ===="
 printf '%s\n' "$login_keys"

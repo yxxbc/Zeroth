@@ -139,8 +139,7 @@ p_close() {
 p_key_list() {
 	submit "$1" "/login"
 	wait_for 5 "$1" -F "Sign in with an API key" || fail "/login did not open"
-	keys "$1" Down
-	sleep 0.2
+	# 根页第一行已经高亮，Enter 直接进 API-key 列表；Down 会落到本地模型那行。
 	keys "$1" Enter
 	wait_pane 5 "$1" -F "Keys are saved to"
 }
