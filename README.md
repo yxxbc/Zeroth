@@ -29,7 +29,6 @@
 curl -fsSL https://zeroth.yxxbc.bid/install.sh | sh
 ```
 
-自动识别平台、校验 SHA-256，安装到 `~/.local/bin`。支持 Linux（x86_64 / arm64）与 macOS（Intel / Apple Silicon）；Windows 请用 WSL2。
 
 <img src="assets/web/shots/demo.gif" alt="Zeroth 演示：工具调用、子代理、Web 搜索" width="100%" />
 
