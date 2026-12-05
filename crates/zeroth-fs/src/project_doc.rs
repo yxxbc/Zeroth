@@ -226,7 +226,7 @@ fn budget_from_env() -> usize {
 }
 
 /// [`load_user_instructions`] 的显式预算版本：组合 [`find_project_root`]、
-/// [`doc_chain`]、逐目录的 [`read_first_doc`]、[`budget_docs`] 与
+/// [`doc_chain`]、逐目录的 `read_first_doc`、[`budget_docs`] 与
 /// [`instructions_section`]。读不到的文件直接跳过；预算为 0 时连发现都不做。
 #[must_use]
 pub fn load_user_instructions_with(cwd: &Path, max_bytes: usize) -> Option<String> {

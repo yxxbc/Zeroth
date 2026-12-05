@@ -217,13 +217,13 @@ impl ServerSave {
     }
 }
 
-/// The inline `/login` onboarding flow's state (`None` on [`App`] when closed).
+/// The inline `/login` onboarding flow's state (`None` on `App` when closed).
 /// Like the `/model` picker it **replaces the composer** in the bottom live
 /// region; unlike it, it's a multi-step flow rooted at [`KeyStep::Method`] —
 /// an API key ([`KeyStep::Provider`] → [`KeyStep::Key`]), or a local model
 /// server ([`KeyStep::Local`] → [`KeyStep::Server`]). The chosen key is
-/// persisted to `.env` by the boundary ([`Action::SaveApiKey`]); a server's
-/// address only once its connection test passes ([`App::finish_server_test`]).
+/// persisted to `.env` by the boundary (`Action::SaveApiKey`); a server's
+/// address only once its connection test passes (`App::finish_server_test`).
 /// See `docs/providers/llm.md` and `docs/providers/local-models.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct KeyOnboarding {
@@ -232,7 +232,7 @@ pub struct KeyOnboarding {
     /// Index pinned before entering confirmation, independent of filtering.
     pub chosen_connection: Option<usize>,
     /// The API-key providers to choose from, injected at open
-    /// ([`App::open_key_onboarding`]).
+    /// (`App::open_key_onboarding`).
     pub providers: Vec<ProviderChoice>,
     /// The local model servers to choose from, injected at the same time.
     pub locals: Vec<LocalChoice>,

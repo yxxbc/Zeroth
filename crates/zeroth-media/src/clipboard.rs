@@ -197,9 +197,9 @@ impl<W: Write> Write for CappedWriter<W> {
 ///
 /// 任何失败都返回一句给人看的短话（循环把它提交成红色的 `Failed to paste image: {msg}`），
 /// 且目录里不留任何东西。Linux 上**名字里根本没有显示服务器**的会话第一个就被拦下
-/// （[`linux::require_display`]）：那是每个容器与 SSH 登录，从前它们拿到的是 arboard 的
+/// （`linux::require_display`）：那是每个容器与 SSH 登录，从前它们拿到的是 arboard 的
 /// X11 探测撞上的任何东西。macOS 上对应的闸门是窗口服务器
-/// （[`macos::require_gui_session`]），理由一样：先问，拒绝的理由才能说清是什么坏了。
+/// （`macos::require_gui_session`），理由一样：先问，拒绝的理由才能说清是什么坏了。
 pub fn read_clipboard_image(dir: &Path) -> Result<PathBuf, String> {
     #[cfg(target_os = "linux")]
     linux::require_display(

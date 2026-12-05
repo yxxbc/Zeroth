@@ -295,7 +295,7 @@ pub enum Action {
     CloseDonatePicker,
     /// Enter, `c`, or a digit on the donation page: copy this address to the
     /// system clipboard. The loop does the I/O and raises the toast, like
-    /// [`Action::CopyDeviceCode`]; the page stays open. See `docs/ui/donate.md`.
+    /// `Action::CopyDeviceCode`; the page stays open. See `docs/ui/donate.md`.
     CopyDonationAddress(DonationAddress),
     /// `/secrets`: the page is already open ([`App::secrets_page`]). Like
     /// `/skills` it works mid-turn — it only replaces the composer. The loop

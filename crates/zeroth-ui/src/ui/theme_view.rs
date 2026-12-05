@@ -260,7 +260,7 @@ pub(super) fn theme_view_lines(app: &App, width: u16, height: u16) -> Vec<Line<'
 }
 
 /// 选择器在 `height` 行的终端上占用的行数（即构建出的页面行数，
-/// [`theme_view_lines`]）。[`theme_picker_height`] 据此预留，
+/// `theme_view_lines`）。[`theme_picker_height`] 据此预留，
 /// [`render_live`] 据此调用 [`render_theme_picker`]。
 pub(super) fn theme_menu_rows(app: &App, width: u16, height: u16) -> u16 {
     u16::try_from(theme_view_lines(app, width, height).len()).unwrap_or(u16::MAX)
@@ -269,7 +269,7 @@ pub(super) fn theme_menu_rows(app: &App, width: u16, height: u16) -> u16 {
 /// `/theme` 打开时内联区域的应有高度；未打开返回 `None`（调用方回落到
 /// [`live_height`]）。与其他选择器一样，它**替换**输入区、且只替换输入区：
 /// 上方的流式条保留，所以中途打开 `/theme` 不会遮住正在跑的回合。
-/// 整页高于终端时自动用紧凑页（[`theme_view_lines`]），并夹到终端高度。
+/// 整页高于终端时自动用紧凑页（`theme_view_lines`），并夹到终端高度。
 #[must_use]
 pub fn theme_picker_height(app: &App, width: u16, term_height: u16) -> Option<u16> {
     app.menus.theme_picker.as_ref()?;

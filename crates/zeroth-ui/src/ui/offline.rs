@@ -61,7 +61,7 @@ struct RowInks {
 }
 
 /// 把 `outage` 排成挂在状态行下的若干行，时间点为 `elapsed`：`⎿` 槽线、
-/// 当下这一帧涟漪（[`ripple_spans`]）、一小段间隔，然后是
+/// 当下这一帧涟漪（`ripple_spans`）、一小段间隔，然后是
 /// `No connection to {host} — trying again · {n} attempts`——主机名用警告琥珀色，
 /// 其余暗色。句子在自己那一列内折行，主机名过长或终端过窄时多占几行，
 /// 而不会截掉末尾。

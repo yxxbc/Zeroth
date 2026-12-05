@@ -16,7 +16,7 @@ use super::wrap::cols;
 use super::*;
 
 /// `app` 在 `width` 下占用的条带行数：没有提示为 0，否则恰等于
-/// [`status_tip_lines`] 的行数。这是 [`hang_rows`] 中提示的那一半，会与待办
+/// `status_tip_lines` 的行数。这是 [`hang_rows`] 中提示的那一半，会与待办
 /// 清单一起穿过 `live_height`/`live_layout`/`cursor_position`。
 #[must_use]
 pub fn tip_rows(app: &App, width: u16) -> u16 {

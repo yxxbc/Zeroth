@@ -407,7 +407,7 @@ fn one_text(text: &str) -> Option<Block<'_>> {
 }
 
 /// One `image` content block for a URL as a JSON tree — the tests' view of
-/// [`image_source`] — or `None` for a value this API cannot represent.
+/// `image_source` — or `None` for a value this API cannot represent.
 #[must_use]
 pub fn image_block(url: &str) -> Option<Value> {
     let block = Block::Image {

@@ -328,8 +328,9 @@ pub enum RoundOutcome {
     CutOff {
         text: String,
         /// 本轮已产生的 reasoning。回复有正文时随该 assistant 消息一起
-        /// 带回，模型不必从零重推；正文为空时丢弃（空 assistant 消息
-        /// 不该发回，见 [`continue_unfinished`]）。
+        /// 带回，模型不必从零重推；正文为空时丢弃——空 assistant 消息不该
+        /// 发回（`continue_unfinished` 里的 `keeps_empty_turn` 是这条规则的
+        /// 唯一出口，它按 reasoning 的 wire 形态决定）。
         provider_reasoning: Option<ProviderReasoning>,
     },
     /// assistant 请求了工具调用。`assistant` 是要逐字追加的消息

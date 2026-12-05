@@ -150,7 +150,7 @@ struct IoState {
     /// hides_input`，由监视器读出）。
     hidden_input: bool,
     /// 上次写输入时的 [`IoState::seq`]：它之后的输出才是程序的回答
-    /// （[`IoState::password_prompt`]）。
+    /// （`IoState::password_prompt`）。
     input_seq: u64,
     /// 模型上次 look 时的 [`IoState::seq`]：它之后的输出对模型才是新闻
     /// （[`IoState::printed_after`]）。
@@ -389,7 +389,7 @@ impl SessionIo {
     /// `Use another port? (Y/n)` 时，否则会一直没人看见，直到有人来看；而一个
     /// 被提醒过的会话在模型再看它之前不再提醒，反复发问的程序也就不会一轮接一轮
     /// 地没人读（`docs/tools/bash-tools.md`）。只有长得像提示符的行才算
-    /// （[`IoState::unseen_question`]）；探测能看见时，正在干活的程序会被排除。
+    /// （`IoState::unseen_question`）；探测能看见时，正在干活的程序会被排除。
     pub fn take_unseen_prompt(&self, min_quiet: std::time::Duration) -> bool {
         let mut state = self.lock();
         let quiet = state.quiet_since().elapsed();
@@ -599,7 +599,7 @@ impl SessionIo {
 
     /// 会话是否停在**密码提示符**上——终端关着回显读一行，提示符是上次输入
     /// 之后摆出来的，且探测没看到有进程树在干活
-    /// （[`IoState::password_prompt`]）？报告的那一行会点出它
+    /// （`IoState::password_prompt`）？报告的那一行会点出它
     /// （`pty::report::Waiting::Password`）。
     #[must_use]
     pub fn password_prompt(&self) -> bool {

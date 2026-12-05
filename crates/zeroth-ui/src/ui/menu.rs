@@ -756,13 +756,13 @@ impl ShortcutsGrid {
 }
 
 /// 打开的 `?` 条带在 `width` 下的带样式行，裁到 `height` 行：
-/// `shortcuts()` 条目按 [`MENU_INDENT`] 缩进——条带占用页脚的槽位，所以从
-/// 页脚的位置开始，也正是每条带名字所在的列——按
-/// [`ShortcutsGrid::for_width`] 排成宽到放得下的尽可能多的列，键青色、
+/// `shortcuts()` 条目按 `MENU_INDENT` 缩进——条带占用页脚的槽位，所以从
+/// 页脚的位置开始，也正是每条带名字所在的列——按 `ShortcutsGrid::for_width`
+/// 排成宽到放得下的尽可能多的列，键青色、
 /// 标签压暗。窄终端拿到的标签去掉了 `for`/`to`，只要能借此保住两列；再窄
 /// 就每行一条——绝不把条目从词中间裁断，那正是绘制裁剪曾经对固定第二列
 /// 做过的事（`docs/ui/shortcuts.md`）。`esc` 条目随上下文变化
-///（[`shortcut_shown`]）。
+///（`shortcut_shown`）。
 ///
 /// 行数多于 `height` 的条带——终端太矮，区域给的行比 [`shortcuts_rows`]
 /// 要的少——只显示放得下的行，但**最后一行留出**，压暗的 `… +N more` 数出

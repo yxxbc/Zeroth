@@ -120,7 +120,7 @@ fn is_transient_status(status: u16) -> bool {
     matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
 }
 
-/// Is this failure worth retrying? See [`classify`].
+/// Is this failure worth retrying? See `classify`.
 #[must_use]
 pub fn is_retryable(err: &LlmError) -> bool {
     matches!(

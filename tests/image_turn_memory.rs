@@ -92,7 +92,11 @@ fn later_turns_with_a_picture_in_context_cost_nothing_picture_sized() {
 
     let dir = tempfile::tempdir().expect("tempdir");
     let path: PathBuf = dir.path().join("1.png");
-    std::fs::write(&path, screenshot_png(1920, 1200)).expect("write");
+    // 1440x900 在 1.5 MP 的上传上限之下，所以请求里带的就是这个文件本身——
+    // 下面的 `body > picture` 因此成立。更大的图会先被缩到上限再编码，请求体
+    // 反而可能小于原文件，那条断言就不再说明任何事
+    // （zeroth_media::images::geometry）。
+    std::fs::write(&path, screenshot_png(1440, 900)).expect("write");
     let picture = std::fs::metadata(&path).expect("stat").len() as usize;
 
     let mut cfg = ModelConfig::fallback();

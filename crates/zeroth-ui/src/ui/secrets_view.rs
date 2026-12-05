@@ -6,7 +6,7 @@
 //! 这里的那条规矩：**值在构造器里就被遮蔽**，绝不在落笔时才遮掩——列表永远
 //! 显示固定的八点遮罩，与值的长度无关；表单每个输入的字符一个点，上限为字段
 //! 宽度；并且没有任何路径会把值写进 `Line`（流出的行会作为正文提交进真实回滚
-//! 缓冲）。[`secrets_build`] 连同各行一起返回表单光标的座位，因为三个字段让
+//! 缓冲）。`secrets_build` 连同各行一起返回表单光标的座位，因为三个字段让
 //! "`❯` 在哪一行"这个问题无法仅凭行本身作答。
 
 use super::layout::text_field_width;
@@ -467,7 +467,7 @@ pub(super) fn secrets_build(app: &App, width: u16, height: u16) -> SecretsBuild 
     }
 }
 
-/// 页面的各行（[`secrets_build`] 的）——[`render_secrets_picker`] 所画（底部
+/// 页面的各行（`secrets_build` 的）——[`render_secrets_picker`] 所画（底部
 /// 对齐）、`secrets_menu_rows` 所数、流出所依（`docs/ui/view-flow.md`），因此
 /// 预留高度与实际绘制不可能对不上。页面关闭时为空。
 #[must_use]

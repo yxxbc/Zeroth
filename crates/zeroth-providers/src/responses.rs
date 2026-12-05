@@ -125,7 +125,7 @@ impl super::body::BodySource for RequestSource {
 }
 
 /// Split `messages` into the `instructions` string and the `input` array as
-/// JSON trees — the tests' view of [`split_input`].
+/// JSON trees — the tests' view of `split_input`.
 #[must_use]
 pub fn build_input(messages: &[ChatMessage]) -> (String, Vec<Value>) {
     let (instructions, items) = split_input(messages);

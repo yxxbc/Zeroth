@@ -1105,8 +1105,8 @@ const LADDER: [Stage; 7] = [
 
 /// 整个带框页面——它的几级页面中第一个放得进 `height` 行的（`first_page_that_fits`，
 /// 亦见 `docs/ui/view-flow.md` 的 *A page that sheds rows before it flows*）。
-/// 梯级见 [`LADDER`]；再往下就把图例本身开窗：三行骑着高亮项、夹在预留的
-/// `↑`/`↓` 位之间，铺在标题行与提示之间，也就是紧凑页的梯子（[`compact_page`]），
+/// 梯级见 `LADDER`；再往下就把图例本身开窗：三行骑着高亮项、夹在预留的
+/// `↑`/`↓` 位之间，铺在标题行与提示之间，也就是紧凑页的梯子（`compact_page`），
 /// 一路退到只剩标题行——于是没有终端矮到容不下某一页，也不会有内容流出。
 /// [`render_context_usage`] 画的就是它，`context_usage_menu_rows` 数的也是它，
 /// 预留高度与实际绘制因此不可能对不上。页面关闭时为空。
