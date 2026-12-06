@@ -11,12 +11,12 @@ build_public_branch() {
   local tmp_dir
   tmp_dir="$(mktemp -d)"
 
+  local tmp_branch="tmp-public-$$"
   git worktree prune >/dev/null 2>&1 || true
-  git branch -D public-showcase >/dev/null 2>&1 || true
   git worktree add --detach "$tmp_dir" HEAD >/dev/null
   (
     cd "$tmp_dir"
-    git switch --orphan public-showcase >/dev/null
+    git switch --orphan "$tmp_branch" >/dev/null
 
     for item in README.md LICENSE THIRD_PARTY.md assets .github; do
       if [ -e "$ROOT_DIR/$item" ]; then
@@ -26,6 +26,9 @@ build_public_branch() {
 
     git add -A
     git commit -m "docs: publish public showcase without source code" >/dev/null
+    git branch -f public-showcase HEAD
+    git switch --detach HEAD >/dev/null 2>&1
+    git branch -D "$tmp_branch" >/dev/null 2>&1 || true
   )
   git worktree remove --force "$tmp_dir" >/dev/null 2>&1 || true
   rm -rf "$tmp_dir"
