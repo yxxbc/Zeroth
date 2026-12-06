@@ -174,6 +174,17 @@ if [ "$WANT_ALL" -eq 1 ]; then
 	fi
 fi
 
+	# The machine's own headroom: a gate or a smoke run needs an idle CPU, and
+	# the rule for when to wait is AGENTS.md §0.4.
+	if [ -x "$ROOT/scripts/load_guard.sh" ]; then
+		note "load"
+		if "$ROOT/scripts/load_guard.sh" --check --quiet; then
+			ok load "idle enough to start a build or the smoke suite"
+		else
+			warn load "busy right now — scripts/load_guard.sh waits for it to cool (AGENTS.md §0.4)"
+		fi
+	fi
+
 if [ "$FAILS" -gt 0 ]; then
 	printf '\n%s%d missing, %d to look at.%s\n' "$c_bad" "$FAILS" "$WARNS" "$c_off" >&2
 	exit 1
