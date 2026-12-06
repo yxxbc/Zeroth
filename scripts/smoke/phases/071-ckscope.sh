@@ -4,100 +4,101 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-CK_SESS="$(mktemp -d "$SMOKE_TMP/cksess.XXXXXX")"
-
-# checkpoints refuse the directories that are not projects, and
-# say so (docs/state/checkpoint.md). Phase 49 covers the home dir; these are the
-# three that made zeroth "take seconds to boot": a SHARED scratch parent
-# (`/tmp` — every program's junk, measured 9.7 s to first frame on a 235 MB
-# tree), zeroth's OWN state dir (where the store lives *inside* the work
-# tree, so each snapshot hashed the previous ones back in — the reported 2 GB
-# `.zeroth`), and a tree simply past the cost budget (forced here with a
-# tiny ZEROTH_CHECKPOINT_MAX_BYTES rather than by writing 128 MiB). Each
-# must disable the store AND raise the reason as a toast — a feature that goes
-# quiet without saying why is what made this hard to place.
+# Where checkpoints must decline to run, and how loudly
+# (docs/state/checkpoint.md). Phase 49 covers the home directory; this phase
+# covers the three cases behind "zeroth takes seconds to boot":
+#
+#   (a) a shared scratch parent — `/tmp`, everyone's junk. Measured at 9.7 s to
+#       first frame over a 235 MB tree.
+#   (b) zeroth's own state directory — with the store inside the work tree each
+#       snapshot hashed the earlier ones back in, which is the reported 2 GB
+#       `.zeroth`.
+#   (c) a tree past the cost budget — forced here with a tiny
+#       ZEROTH_CHECKPOINT_MAX_BYTES instead of writing 128 MiB.
+#
+# Each refusal must both disable the store and say why in a toast. A guard that
+# goes quiet is what made the original report hard to place.
 S71="${S}_ckscope"
-CK71="$(mktemp -d "$SMOKE_TMP/ck71.XXXXXX")"
-WORK71="$(mktemp -d "$SMOKE_TMP/work71.XXXXXX")"
-printf 'print("hi")\n' >"$WORK71/app.py"
-CKAPP71="env HOME=$SMOKE_REAL_HOME $CFG_ENV ZEROTH_CHECKPOINTS=1 ZEROTH_CHECKPOINTS_DIR=$CK71 ZEROTH_SESSIONS_DIR=$CK_SESS ZEROTH_STARTUP_DELAY_MS=$SMOKE_STARTUP_MS $BIN_ABS"
+ck_session="$(mktemp -d "$SMOKE_TMP/cksess.XXXXXX")"
+ck_root="$(mktemp -d "$SMOKE_TMP/ck71.XXXXXX")"
+ck_project="$(mktemp -d "$SMOKE_TMP/work71.XXXXXX")"
+printf 'print("hi")\n' >"$ck_project/app.py"
+ck_app="env HOME=$SMOKE_REAL_HOME $CFG_ENV ZEROTH_CHECKPOINTS=1 ZEROTH_CHECKPOINTS_DIR=$ck_root ZEROTH_SESSIONS_DIR=$ck_session ZEROTH_STARTUP_DELAY_MS=$SMOKE_STARTUP_MS $BIN_ABS"
 
-# Launch in $2, wait for the footer, and report the toast row + store entries.
-ck71_launch() {
-	tmux new-session -d -s "$S71" -x 100 -y 24 -c "$2" "$3"
-	ck71_ready=0
+# Starts the app in a directory, waits for the footer, and reports the refusal
+# toast (if any) and how many entries the store gained. The store root can be
+# overridden per call so that (e) can point it inside the project.
+probe() { # probe LABEL DIRECTORY COMMAND [STORE-ROOT]
+	local label="$1" dir="$2" cmd="$3" root="${4:-$ck_root}"
+	started=0 frame="" entries=0
+	tmux new-session -d -s "$S71" -x 100 -y 24 -c "$dir" "$cmd"
+	started=0
 	for _ in $(seq 1 60); do
-		if tmux capture-pane -t "$S71" -p | grep -qF "dummy_model_name"; then
-			ck71_ready=1
+		tmux capture-pane -t "$S71" -p | grep -qF "dummy_model_name" && {
+			started=1
 			break
-		fi
+		}
 		sleep 0.1
 	done
-	ck71_pane="$(tmux capture-pane -t "$S71" -p)"
-	ck71_store="$(ls -A "$CK71" 2>/dev/null | wc -l | tr -d ' ')"
+	frame="$(tmux capture-pane -t "$S71" -p)"
+	entries="$(ls -A "$root" 2>/dev/null | wc -l | tr -d ' ')"
 	tmux kill-session -t "$S71" 2>/dev/null
-	echo "==== Phase 71 ($1): ready=$ck71_ready store_entries=$ck71_store ===="
-	printf '%s\n' "$ck71_pane" | grep -F "Checkpoints off" || echo "     (no refusal toast)"
-	if [ "$ck71_ready" != 1 ]; then
-		fail "($1) the app did not start"
-	fi
+	echo "==== Phase 71 ($label): ready=$started store_entries=$entries ===="
+	printf '%s\n' "$frame" | grep -F "Checkpoints off" || echo "     (no refusal toast)"
+	[ "$started" = 1 ] || fail "($label) the app did not start"
 }
 
-# (a) `/tmp` itself — refused before the store is ever created.
-ck71_launch "shared scratch parent" /tmp "$CKAPP71"
-if [ "$ck71_store" != 0 ]; then
-	fail "launching in /tmp initialized the checkpoint store (a shared scratch dir must never be snapshot)"
-fi
-expect_has "$ck71_pane" -F "shared scratch directory" "no 'Checkpoints off — a shared scratch directory…' toast in /tmp"
+# (a) `/tmp` — refused before the store is even created.
+probe "shared scratch parent" /tmp "$ck_app"
+[ "$entries" = 0 ] || fail "launching in /tmp initialized the checkpoint store (a shared scratch dir must never be snapshot)"
+expect_has "$frame" -F "shared scratch directory" "no 'Checkpoints off — a shared scratch directory…' toast in /tmp"
 
-# (b) zeroth's own state dir (here $SMOKE_CFG, via ZEROTH_CONFIG_DIR)
-# — the self-inclusion case, refused in both directions.
-ck71_launch "own state directory" "$SMOKE_CFG" "$CKAPP71"
-if [ "$ck71_store" != 0 ]; then
-	fail "launching in the state dir initialized the store (the store would snapshot itself)"
-fi
-expect_has "$ck71_pane" -F "own state directory" "no 'Checkpoints off — this is zeroth's own state directory' toast"
+# (b) zeroth's own state directory ($SMOKE_CFG via ZEROTH_CONFIG_DIR) — the
+# self-inclusion case, refused from either side.
+probe "own state directory" "$SMOKE_CFG" "$ck_app"
+[ "$entries" = 0 ] || fail "launching in the state dir initialized the store (the store would snapshot itself)"
+expect_has "$frame" -F "own state directory" "no 'Checkpoints off — this is zeroth's own state directory' toast"
 
-# (c) past the cost budget — the general guard, for the huge project no
-# denylist can name. The store is init'd (the probe needs it) but must hold
-# no commit.
-ck71_launch "over the cost budget" "$WORK71" "ZEROTH_CHECKPOINT_MAX_BYTES=1 $CKAPP71"
-expect_has "$ck71_pane" -F "too big to snapshot" "no 'Checkpoints off — … too big to snapshot per turn' toast over the budget"
-ck71_dir="$CK71/$(printf '%s' "$WORK71" | sed 's/[^a-zA-Z0-9]/-/g')"
-if git --git-dir="$ck71_dir" rev-parse HEAD >/dev/null 2>&1; then
+# (c) past the cost budget — the guard no denylist can express. The store is
+# created (the probe needs it) but must end up holding no commit.
+probe "over the cost budget" "$ck_project" "ZEROTH_CHECKPOINT_MAX_BYTES=1 $ck_app"
+expect_has "$frame" -F "too big to snapshot" "no 'Checkpoints off — … too big to snapshot per turn' toast over the budget"
+store_dir="$ck_root/$(printf '%s' "$ck_project" | sed 's/[^a-zA-Z0-9]/-/g')"
+git --git-dir="$store_dir" rev-parse HEAD >/dev/null 2>&1 &&
 	fail "an over-budget tree was snapshot anyway (the probe must refuse before 'git add -A')"
-fi
-expect_lacks "$ck71_pane" -F "Snapshotting" "a refused tree announced a snapshot it will not take"
+expect_lacks "$frame" -F "Snapshotting" "a refused tree announced a snapshot it will not take"
 
-# (d) the control: the same directory under the default budget checkpoints —
-# and, cold, its session-start snapshot ANNOUNCES itself above the banner
-# (`Snapshotting 1 file (12 B) for checkpoints…`, docs/state/checkpoint.md
+# (d) the control: the same directory, default budget. It checkpoints, and its
+# cold session-start snapshot announces itself above the banner
+# (`Snapshotting 1 file (12 B) for checkpoints…` — docs/state/checkpoint.md,
 # "Saying so").
-ck71_launch "in-budget project (control)" "$WORK71" "$CKAPP71"
-if ! git --git-dir="$ck71_dir" rev-parse HEAD >/dev/null 2>&1; then
+probe "in-budget project (control)" "$ck_project" "$ck_app"
+git --git-dir="$store_dir" rev-parse HEAD >/dev/null 2>&1 ||
 	fail "an ordinary project did not snapshot (the guards must be scoped, not a blanket disable)"
-fi
-expect_lacks "$ck71_pane" -F "Checkpoints off" "an ordinary project raised a refusal toast"
-expect_has "$ck71_pane" -F "Snapshotting 1 file (" "the cold session-start snapshot never announced itself (docs/state/checkpoint.md 'Saying so')"
+expect_lacks "$frame" -F "Checkpoints off" "an ordinary project raised a refusal toast"
+expect_has "$frame" -F "Snapshotting 1 file (" "the cold session-start snapshot never announced itself (docs/state/checkpoint.md 'Saying so')"
 
-# (e) a checkpoints root pointed INSIDE the project. This is the mechanism
-# behind the 2 GB `.zeroth`: without the anchored self-exclude every
-# `git add -A` re-stages the previous snapshots' objects and the tracked set
-# compounds turn after turn. It must NOT cost the project its checkpoints —
-# the store simply keeps itself out of its own snapshots. Two launches, so a
-# second snapshot would have the first one's objects to re-stage.
-WORK71B="$(mktemp -d "$SMOKE_TMP/work71b.XXXXXX")"
-printf 'print("hi")\n' >"$WORK71B/app.py"
-CK71B="$WORK71B/.ck"
-CKAPP71B="env HOME=$SMOKE_REAL_HOME $CFG_ENV ZEROTH_CHECKPOINTS=1 ZEROTH_CHECKPOINTS_DIR=$CK71B ZEROTH_SESSIONS_DIR=$CK_SESS ZEROTH_STARTUP_DELAY_MS=$SMOKE_STARTUP_MS $BIN_ABS"
-CK71="$CK71B" ck71_launch "store inside the project" "$WORK71B" "$CKAPP71B"
-expect_has "$ck71_pane" -F "Snapshotting 1 file (" "the cold first launch never announced its snapshot"
-CK71="$CK71B" ck71_launch "store inside the project (2)" "$WORK71B" "$CKAPP71B"
-# The relaunch finds a warm store with nothing new: the probe reports zero,
-# so there is nothing to announce (the files>0 gate keeps relaunches quiet).
-expect_lacks "$ck71_pane" -F "Snapshotting" "a warm store announced a snapshot with nothing new"
-ck71b_dir="$CK71B/$(printf '%s' "$WORK71B" | sed 's/[^a-zA-Z0-9]/-/g')"
-ck71b_tracked="$(git --git-dir="$ck71b_dir" --work-tree="$WORK71B" ls-files 2>/dev/null)"
-echo "==== Phase 71 (store inside the project): tracked=$(printf '%s' "$ck71b_tracked" | tr '\n' ' ') ===="
-expect_has "$ck71b_tracked" -x "app.py" "a project holding its own checkpoints root lost its snapshots (the self-exclude must cost it nothing)"
-expect_lacks "$ck71b_tracked" "^\.ck/" "the store staged its own objects (the compounding that made .zeroth 2 GB)"
+# (e) a checkpoints root pointed INSIDE the project — the mechanism behind the
+# 2 GB `.zeroth`. Without an anchored self-exclude, every `git add -A` restages
+# the objects of the snapshots before it and the tracked set compounds turn by
+# turn. The project must NOT lose its checkpoints over this: the store keeps
+# itself out of its own snapshots. Two launches, so the second snapshot has the
+# first one's objects available to restage.
+nested_project="$(mktemp -d "$SMOKE_TMP/work71b.XXXXXX")"
+printf 'print("hi")\n' >"$nested_project/app.py"
+nested_root="$nested_project/.ck"
+nested_app="env HOME=$SMOKE_REAL_HOME $CFG_ENV ZEROTH_CHECKPOINTS=1 ZEROTH_CHECKPOINTS_DIR=$nested_root ZEROTH_SESSIONS_DIR=$ck_session ZEROTH_STARTUP_DELAY_MS=$SMOKE_STARTUP_MS $BIN_ABS"
+
+probe "store inside the project" "$nested_project" "$nested_app" "$nested_root"
+expect_has "$frame" -F "Snapshotting 1 file (" "the cold first launch never announced its snapshot"
+
+# A relaunch finds a warm store and nothing new, so the files>0 gate keeps it
+# quiet.
+probe "store inside the project (2)" "$nested_project" "$nested_app" "$nested_root"
+expect_lacks "$frame" -F "Snapshotting" "a warm store announced a snapshot with nothing new"
+
+nested_store="$nested_root/$(printf '%s' "$nested_project" | sed 's/[^a-zA-Z0-9]/-/g')"
+nested_tracked="$(git --git-dir="$nested_store" --work-tree="$nested_project" ls-files 2>/dev/null)"
+echo "==== Phase 71 (store inside the project): tracked=$(printf '%s' "$nested_tracked" | tr '\n' ' ') ===="
+expect_has "$nested_tracked" -x "app.py" "a project holding its own checkpoints root lost its snapshots (the self-exclude must cost it nothing)"
+expect_lacks "$nested_tracked" "^\.ck/" "the store staged its own objects (the compounding that made .zeroth 2 GB)"
