@@ -43,7 +43,8 @@ pub fn ask_user(
     cancel: &CancelToken,
     call: &ToolCallRequest,
 ) -> ToolOutcome {
-    let questions = match parse_questions(&call.arguments) {
+    let parsed = parse_questions(&call.arguments);
+    let questions = match parsed {
         Ok(parsed) => parsed,
         Err(message) => return ToolOutcome::error(message),
     };
@@ -165,6 +166,18 @@ mod tests {
         (outcome, rx)
     }
 
+    /// The outcome's one-line summary opens with `headline`.
+    #[track_caller]
+    fn assert_leads_with(output: &str, headline: &str) {
+        assert!(output.starts_with(headline), "got {output}");
+    }
+
+    /// The instruction handed back to the model mentions `needle`.
+    #[track_caller]
+    fn assert_mentions(context: &str, needle: &str) {
+        assert!(context.contains(needle), "got {context}");
+    }
+
     #[test]
     fn bad_arguments_resolve_recoverably_without_raising_the_modal() {
         let (outcome, mut events) = ask_now("not json");
@@ -217,11 +230,7 @@ mod tests {
                 "the cell names what went unanswered: {}",
                 outcome.output
             );
-            assert!(
-                outcome.output.starts_with(headline),
-                "got {}",
-                outcome.output
-            );
+            assert_leads_with(&outcome.output, headline);
             // Turning the question down is a rejection in the rollout
             // (docs/state/rollout-records.md).
             assert_eq!(
@@ -229,7 +238,7 @@ mod tests {
                 Some(zeroth_model::events::ToolErrorKind::Rejected)
             );
             let context = outcome.context.expect("the model reads the instruction");
-            assert!(context.contains(needle), "got {context}");
+            assert_mentions(&context, needle);
         }
     }
 
@@ -260,20 +269,14 @@ mod tests {
             );
             let outcome = waiter.join().unwrap();
             assert!(!outcome.ok, "nothing was submitted");
-            assert_eq!(
-                outcome.error_kind,
-                Some(zeroth_model::events::ToolErrorKind::TimedOut)
-            );
+            let kind = outcome.error_kind;
+            assert_eq!(kind, Some(zeroth_model::events::ToolErrorKind::TimedOut));
             let row = format!(
                 "· Pick one? {}",
                 if partial { "→ B" } else { "(A / B)" }
             );
             assert!(outcome.output.contains(&row), "got {}", outcome.output);
-            assert!(
-                outcome.output.starts_with(&format!("{headline} 10m")),
-                "got {}",
-                outcome.output
-            );
+            assert_leads_with(&outcome.output, &format!("{headline} 10m"));
             let context = outcome.context.expect("the model reads the instruction");
             assert!(context.contains("not available"), "got {context}");
             assert_eq!(context.contains(r#""Pick one?":"B""#), partial, "{context}");

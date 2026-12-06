@@ -1,18 +1,27 @@
-//! 交互式会话各线程共享的状态（`docs/tools/interactive-shell.md`）：输出的两套
-//! 视图、最后一次输出的时刻、是否已经退出，以及**由谁上报退出**的握手。
+//! The state an interactive session's threads share
+//! (`docs/tools/interactive-shell.md`): the two views of its output, when it
+//! last spoke, whether it has exited — and the handshake that decides **who
+//! announces the exit**.
 //!
-//! 一个会话有三方参与者。**监视器**（`crate::background` 里的线程）把每一块输出
-//! 喂进来，并记录退出。**等待中的调用**——带 `tty` 的 `bash`，或 `bash_session`——
-//! 阻塞到会话稳定（[`crate::pty::settle`]）之后取一次 **look**：自上次以来发生了
-//! 什么，写给人看的报告。**事件循环**则通过注册表的事件得知会话。
+//! Three parties take part in a session. The **monitor** (the thread in
+//! `crate::background`) pushes every chunk of output in and notes the exit.
+//! A **waiting call** — `bash` with `tty`, or `bash_session` — blocks until the
+//! session settles ([`crate::pty::settle`]) and then takes one **look**: a
+//! human-readable account of what happened since its previous look. The
+//! **event loop** hears about the session through its registry.
 //!
-//! 退出是微妙的一环。模型**看见**了退出——某次调用的报告写了 `Exit code: N`——
-//! 之后再来一条 `[background] … completed` 通知，轻则噪音，重则凭空多出一轮。
-//! 因此最后完成的一方负责**定稿**：没有调用在等时退出的监视器立即定稿，算作未观察
-//! （[`Finish::Now`]）；有调用在等时，它把定稿留给那个调用（[`Finish::Waiter`]），
-//! 调用在收尾时（[`SessionIo::end_wait`]）完成——报告覆盖了退出才算观察过。
+//! The exit is the delicate part. Once the model has **seen** it — some call's
+//! report carried `Exit code: N` — another `[background] … completed` notice is
+//! noise at best and a phantom turn at worst. So whichever party finishes last
+//! **finalizes** the exit: a monitor whose session ends with nobody waiting
+//! finalizes at once, counting the exit as unobserved ([`Finish::Now`]); when a
+//! call *is* waiting, the monitor leaves finalizing to it
+//! ([`Finish::Waiter`]) and the call closes the books in
+//! [`SessionIo::end_wait`] — observed exactly when a report already covered the
+//! exit.
 //!
-//! 这里没有进程：测试用线程冒充监视器，和用假回合测 agent 循环是一个路子。
+//! There are no processes here: tests stand in for the monitor with threads,
+//! the same trick the agent loop uses when it fakes a turn.
 
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -26,51 +35,59 @@ use crate::pty::settle::{self, Observation, Settle, WaitKind};
 use crate::pty::spawn::LineMode;
 use crate::pty::transcript::Transcript;
 
-/// 等待中的调用多久醒一次（没有新东西时），好重新问一遍取消与交接谓词——
-/// 短到 Esc 和 Ctrl+B 立刻生效。
+/// How often a blocked call wakes on its own (with nothing new to look at) to
+/// re-ask its cancellation and handoff predicates — short enough that Esc and
+/// Ctrl+B act at once.
 const WAIT_POLL: Duration = Duration::from_millis(20);
 
-/// 一段**突发**输出最长持续多久（[`Transcript::new_burst`]）：一段连续输出之后
-/// 的短暂停顿仍算同一段，免得把一次重绘当成两次。
+/// The longest a single **burst** of output may last
+/// ([`Transcript::new_burst`]). A brief gap inside one run of output still
+/// belongs to that run, so a redraw is not mistaken for two.
 const BURST_SPAN: Duration = Duration::from_millis(100);
 
-/// 两次流式更新之间至少隔多久（[`SessionIo::wait`]）。
+/// The minimum spacing between two streaming updates
+/// ([`SessionIo::wait`]).
 const STREAM_INTERVAL: Duration = Duration::from_millis(50);
 
-/// 输入或输出停下多久之后，才值得问内核程序阻塞在哪里
-/// （[`SessionIo::wants_probe`]）。
+/// How long input and output must fall still before it is worth asking the
+/// kernel where the program is blocked ([`SessionIo::wants_probe`]).
 pub const PROBE_QUIET: Duration = Duration::from_millis(200);
 
-/// 喂给 transcript 的换行最多几个就先取走已完成的行（[`SessionIo::absorb`]）——
-/// 远小于它自己的保留上限，而取行正是上限生效的地方。
+/// The largest number of line breaks handed to the transcript in one go
+/// before the lines already complete are taken back out
+/// ([`SessionIo::absorb`]). Well below the transcript's own retention cap,
+/// which is where taking them out matters.
 const STREAM_SLICE_LINES: usize = crate::pty::transcript::MAX_RETAINED_LINES / 2;
 
-/// 一次等待调用最多向运行中的单元格流多少已稳定的文本；超过之后只有实时行继续
-/// 变动。调用结束时单元格会被报告替换，报告自带自己的尾部。
+/// The most settled text one waiting call streams into a live cell. Past this
+/// only the live line keeps moving; when the call ends the cell is replaced by
+/// the report, which brings its own tail.
 const STREAM_MAX_BYTES: usize = 64 * 1024;
 
-/// 把 `bytes` 按每 `lines` 个换行切段（换行、垂直制表、换页都算——它们都会让
-/// 终端光标下移一行），最后一段带上剩余部分。跨段被切断的转义序列由 transcript
-/// 的解析器自己接上。
+/// Yields `bytes` in chunks of `lines` line breaks each — a newline, vertical
+/// tab or form feed all move the terminal cursor down a row — with the
+/// remainder in the final chunk. An escape sequence split across chunks is
+/// reassembled by the transcript parser itself.
 fn line_slices(bytes: &[u8], lines: usize) -> impl Iterator<Item = &[u8]> {
-    let mut rest = bytes;
+    let mut remaining = bytes;
     std::iter::from_fn(move || {
-        if rest.is_empty() {
+        if remaining.is_empty() {
             return None;
         }
-        let cut = rest
+        let wanted = lines.max(1) - 1;
+        let end = remaining
             .iter()
             .enumerate()
-            .filter(|(_, byte)| matches!(byte, b'\n' | 0x0b | 0x0c))
-            .nth(lines.max(1) - 1)
-            .map_or(rest.len(), |(at, _)| at + 1);
-        let (piece, tail) = rest.split_at(cut);
-        rest = tail;
-        Some(piece)
+            .filter(|(_, b)| matches!(b, b'\n' | 0x0b | 0x0c))
+            .nth(wanted)
+            .map_or(remaining.len(), |(at, _)| at + 1);
+        let (head, tail) = remaining.split_at(end);
+        remaining = tail;
+        Some(head)
     })
 }
 
-/// 见模块文档。
+/// See the module documentation.
 pub struct SessionIo {
     state: Mutex<IoState>,
     changed: Condvar,
@@ -82,198 +99,219 @@ impl std::fmt::Debug for SessionIo {
     }
 }
 
-/// 监视器对内核的最后一次探测结果，连同它属于哪一代：输出或输入一移动，旧结果
-/// 就必须作废。
+/// What the monitor's last probe of the kernel found, tagged with the
+/// generation it belongs to: once output or input moves, the old answer is
+/// worthless.
 struct ProbeWatch {
     verdict: Probe,
     epoch: u64,
 }
 
-/// 正在键入的按键批次：最晚何时打完，以及还有几个调用没交出“打完了”的信号。
+/// A batch of keys being typed: the latest moment it will finish, and how many
+/// calls have yet to report "done".
 struct Typing {
     until: Option<Instant>,
     calls: usize,
 }
 
 struct IoState {
-    /// 会话创建的时刻——launch 等待的起点。
+    /// When the session came into being — the origin launch waits from.
     created: Instant,
     transcript: Transcript,
-    /// 屏幕——TTY 会话独有；管道没有屏幕可展示。
+    /// The screen — sessions with a terminal have one; a pipe has nothing to
+    /// paint.
     screen: Option<Screen>,
-    /// 迄今吸收了多少块输出——[`Mark`] 比较的就是它。
+    /// How many chunks of output have been absorbed so far — the number
+    /// [`Mark`] compares.
     seq: u64,
     last_output: Option<Instant>,
-    /// 监视器已回收进程并抽干输出。
+    /// The monitor has reaped the process and drained its output.
     finished: bool,
     code: Option<i32>,
-    /// 阻塞在 [`SessionIo::wait`] 里、尚未走到 `end_wait` 的调用数。
+    /// Calls blocked in [`SessionIo::wait`] that have not yet reached
+    /// `end_wait`.
     waiters: usize,
-    /// 退出之后已经写过一份覆盖它的报告。
+    /// A report covering the exit has been written since it happened.
     exit_reported: bool,
-    /// 退出已定稿（监视器或等待者完成）。
+    /// The exit has been finalized (by the monitor or by a waiter).
     finalized: bool,
-    /// 事件循环已经被告知这个会话。
+    /// The event loop has been told about this session.
     announced: bool,
-    /// 程序逐键读取终端（raw 模式）——菜单、编辑器、readline 提示符——因此
-    /// 无论光标在哪都算在等键（[`IoState::keys_wanted`]）。
+    /// The program reads the terminal key by key (raw mode) — a menu, an
+    /// editor, a readline prompt — so keys count as wanted wherever the cursor
+    /// sits ([`IoState::keys_wanted`]).
     reading_keys: bool,
-    /// 正在输入的那一行从哪里开始，在 Enter 提交之前（
-    /// [`IoState::track_submitted_line`]）。
+    /// Where the line currently being typed began, until Enter submits it
+    /// ([`IoState::track_submitted_line`]).
     open_line: Option<(usize, usize)>,
-    /// 某个 Node REPL 行开始处那个非空的主提示符。它再次出现，或出现续行/编辑器
-    /// 提示符，就算这一行有了回答。
+    /// A non-empty primary prompt seen where some Node REPL line began. Its
+    /// return, a continuation prompt, or the editor prompt means that line has
+    /// been answered.
     repl_prompt: Option<String>,
-    /// 终端按整行读取（规范模式）——监视器读出模式之前是 `None`。行模式下单键
-    /// 到不了程序，因此它画出的屏幕是展示，而不是在等键
-    /// （[`IoState::paints_keys_screen`]）。
+    /// The terminal reads whole lines (canonical mode); `None` until the
+    /// monitor has read the mode off the terminal. A single key cannot reach a
+    /// program in line mode, so a screen it paints is a display, not a request
+    /// for keys ([`IoState::paints_keys_screen`]).
     canonical: Option<bool>,
-    /// 当前这段输出突发何时开始（[`BURST_SPAN`]）——第一段之前是 `None`，输入
-    /// 之后也是（它引发的回答另起一段）。
+    /// When the current burst began ([`BURST_SPAN`]) — `None` before the first
+    /// one and after input, whose answer starts a burst of its own.
     burst_began: Option<Instant>,
-    /// 监视器的探测最后一次看到程序阻塞在哪（[`crate::pty::probe`]）——输出或
-    /// 输入一动，立刻回到 [`Probe::Unknown`]。
+    /// Where the monitor's probe last saw the program blocked
+    /// ([`crate::pty::probe`]) — any output or input resets it to
+    /// [`Probe::Unknown`].
     probe: ProbeWatch,
-    /// 最后一次写入输入的时刻——探测的安静也从它算起。
+    /// When input was last written — the probe's quiet period starts here too.
     last_input: Option<Instant>,
-    /// 按键批次（[`SessionIo::typing_for`]）。
+    /// The batch of keys being typed ([`SessionIo::typing_for`]).
     typing: Typing,
-    /// 上次 look 展示的是屏幕而不是行——程序在主屏上原地编辑时会一直保持
-    /// （[`IoState::screen_should_show`]）。
+    /// The last look showed a screen rather than lines — a program editing the
+    /// main screen in place keeps it so ([`IoState::screen_should_show`]).
     screen_view: bool,
-    /// 程序切到了备用屏，但还没在上面画任何东西（[`Screen::undrawn`]）。
+    /// The program switched to the alternate screen but has not painted
+    /// anything there yet ([`Screen::undrawn`]).
     awaiting_frame: bool,
-    /// 最近一次切到的备用屏第一次被画上是何时：从不停笔的屏幕，从第一帧起就
-    /// 像在等键一样被观察（[`IoState::answer_started`]）。
+    /// When the most recent alternate screen was first painted: a screen that
+    /// never rests is watched for keys from its first frame onward
+    /// ([`IoState::answer_started`]).
     drawn_at: Option<Instant>,
-    /// 终端按整行读取且回显关闭——密码提示符（`pty::spawn::LineMode::
-    /// hides_input`，由监视器读出）。
+    /// The terminal reads whole lines with echo off — a password prompt
+    /// (`pty::spawn::LineMode::hides_input`, read by the monitor).
     hidden_input: bool,
-    /// 上次写输入时的 [`IoState::seq`]：它之后的输出才是程序的回答
-    /// （`IoState::password_prompt`）。
+    /// [`IoState::seq`] at the last write of input: only output after it is
+    /// the program's answer (`IoState::password_prompt`).
     input_seq: u64,
-    /// 模型上次 look 时的 [`IoState::seq`]：它之后的输出对模型才是新闻
-    /// （[`IoState::printed_after`]）。
+    /// [`IoState::seq`] at the model's last look: only output after it is news
+    /// to the model ([`IoState::printed_after`]).
     looked_seq: u64,
-    /// 上次提交的是密码提示符处的一行：在程序打印可见文本之前
-    /// （[`Transcript::answered`]）它都在校验密码，这段沉默不该结束调用。
+    /// The last submission was a line at a password prompt: until the program
+    /// prints visible text ([`Transcript::answered`]) it is still checking the
+    /// password, and that silence must not end the call.
     awaiting_answer: bool,
-    /// 把输出再折叠一遍作为**数据**——保留制表符和行尾空格，超限时两端都留
-    /// （`docs/tools/bash-tools.md`）——供在 launch 内就退出的命令的报告使用。
-    /// 只有 TTY 会话需要：管道的 transcript 本身就是数据。
+    /// Output folded a second time as **data** — tabs and trailing spaces
+    /// kept, both ends preserved when over the limit
+    /// (`docs/tools/bash-tools.md`) — for the report of a command that exits
+    /// inside launch. Sessions with a terminal only: a pipe's transcript is
+    /// already data.
     data: Option<DataView>,
-    /// 会话全部输出被 tee 到的文件；报告不得不截断时会指出它
-    /// （[`HeadTail::render`]）。
+    /// The file all of the session's output is teed to; a report that had to
+    /// truncate points at it ([`HeadTail::render`]).
     log: Option<std::path::PathBuf>,
-    /// 模型已经 look 过这个会话——数据视图只用于 launch 那一次“全部输出”的
-    /// 报告，从不用于“有什么新东西”。
+    /// The model has looked at this session — the data view serves only that
+    /// one launch-time "all output" report, never "what is new".
     looked: bool,
-    /// 程序曾经切到过备用屏：它在那里画的东西是屏幕，永远不是数据行。
+    /// The program has been on the alternate screen at some point: what it
+    /// paints there is a screen and never data lines.
     alternate_used: bool,
-    /// 命令退出时还留着自己启动的进程（`server & …`），随它一起停了——报告要
-    /// 提醒模型如何避免（`llm::zeroth_tools::REAPED_NOTE`）。
+    /// Processes the command left behind (`server & …`) were stopped with it —
+    /// the report warns the model how to avoid that
+    /// (`llm::zeroth_tools::REAPED_NOTE`).
     stranded: bool,
-    /// 模型上次被告知“这个会话停在没人等的提示符上”时的 [`IoState::seq`]
-    /// （[`SessionIo::take_unseen_prompt`]）；它晚于 [`IoState::looked_seq`] 时
-    /// 模型还没再看过，就不再提醒。
+    /// [`IoState::seq`] when the model was last told "this session waits at a
+    /// prompt nobody is watching" ([`SessionIo::take_unseen_prompt`]). While it
+    /// is newer than [`IoState::looked_seq`] the model has not looked again,
+    /// so it is not told twice.
     prompt_told_seq: u64,
 }
 
-/// 输出作为数据：普通命令的管道一直有的那种折叠，以及为模型保留的部分。
+/// Output viewed as data: the fold an ordinary piped command always gets, plus
+/// the part kept for the model.
 #[derive(Default)]
 struct DataView {
     fold: Fold,
     kept: HeadTail,
 }
 
-/// 会话输出历史里的一个点——在调用写输入之前（或启动时）取，之后回答它的
-/// 输出都从这里算起，连调用开始等待之前到达的回显也算。
+/// A point in a session's output history, taken before a call writes input (or
+/// when it launches). Everything that answers the call is counted from here,
+/// including the echo of its own input that arrives before the wait begins.
 #[derive(Debug, Clone, Copy)]
 pub struct Mark {
     at: Instant,
     seq: u64,
 }
 
-/// 一次等待如何结束。
+/// How a wait ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitEnd {
-    /// 会话稳定了。
+    /// The session settled.
     Settled(Settle),
-    /// 调用自己的取消触发了（Esc）。
+    /// The call's own cancellation fired (Esc).
     Cancelled,
-    /// 交接谓词触发了（运行中命令上的 Ctrl+B）。
+    /// The handoff predicate fired (Ctrl+B on a running command).
     Handoff,
 }
 
-/// 监视器刚记录的退出由谁定稿。
+/// Who finalizes the exit the monitor has just recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Finish {
-    /// 没有人在等：监视器立即定稿，算作未观察。
+    /// Nobody is waiting: the monitor finalizes now, counting it unobserved.
     Now,
-    /// 有调用在等；它离开时定稿。
+    /// A call is waiting; it finalizes on its way out.
     Waiter,
 }
 
 impl SessionIo {
-    /// 会话的共享状态——TTY 会话带一块屏幕。
+    /// The session's shared state — with a screen when it has a terminal.
     #[must_use]
     pub fn new(tty: bool) -> Self {
         Self::with_waiters(tty, 0)
     }
 
-    /// 同 [`new`](Self::new)，但启动它的调用已经登记为等待者——这样在调用来得及
-    /// 等待之前就退出的命令，也把退出留给那个调用去报告。
+    /// Like [`new`](Self::new), except the launching call is already registered
+    /// as a waiter — so a command that exits before the call gets around to
+    /// waiting still leaves the exit for that call to report.
     #[must_use]
     pub fn waited(tty: bool) -> Self {
         Self::with_waiters(tty, 1)
     }
 
     fn with_waiters(tty: bool, waiters: usize) -> Self {
+        let blank = IoState {
+            created: Instant::now(),
+            transcript: if tty {
+                Transcript::new()
+            } else {
+                Transcript::for_pipe()
+            },
+            screen: tty.then(Screen::default),
+            seq: 0,
+            last_output: None,
+            finished: false,
+            code: None,
+            waiters,
+            exit_reported: false,
+            finalized: false,
+            announced: false,
+            reading_keys: false,
+            open_line: None,
+            repl_prompt: None,
+            canonical: None,
+            burst_began: None,
+            probe: ProbeWatch {
+                verdict: Probe::Unknown,
+                epoch: 0,
+            },
+            last_input: None,
+            typing: Typing {
+                until: None,
+                calls: 0,
+            },
+            screen_view: false,
+            awaiting_frame: false,
+            drawn_at: None,
+            hidden_input: false,
+            input_seq: 0,
+            looked_seq: 0,
+            awaiting_answer: false,
+            data: tty.then(DataView::default),
+            log: None,
+            looked: false,
+            alternate_used: false,
+            stranded: false,
+            prompt_told_seq: 0,
+        };
         Self {
-            state: Mutex::new(IoState {
-                created: Instant::now(),
-                transcript: if tty {
-                    Transcript::new()
-                } else {
-                    Transcript::for_pipe()
-                },
-                screen: tty.then(Screen::default),
-                seq: 0,
-                last_output: None,
-                finished: false,
-                code: None,
-                waiters,
-                exit_reported: false,
-                finalized: false,
-                announced: false,
-                reading_keys: false,
-                open_line: None,
-                repl_prompt: None,
-                canonical: None,
-                burst_began: None,
-                probe: ProbeWatch {
-                    verdict: Probe::Unknown,
-                    epoch: 0,
-                },
-                last_input: None,
-                typing: Typing {
-                    until: None,
-                    calls: 0,
-                },
-                screen_view: false,
-                awaiting_frame: false,
-                drawn_at: None,
-                hidden_input: false,
-                input_seq: 0,
-                looked_seq: 0,
-                awaiting_answer: false,
-                data: tty.then(DataView::default),
-                log: None,
-                looked: false,
-                alternate_used: false,
-                stranded: false,
-                prompt_told_seq: 0,
-            }),
+            state: Mutex::new(blank),
             changed: Condvar::new(),
         }
     }
@@ -282,54 +320,57 @@ impl SessionIo {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// 会话有终端吗（因而有屏幕、有输入）？
+    /// Does the session have a terminal (and so a screen and input)?
     #[must_use]
     pub fn is_tty(&self) -> bool {
         self.lock().screen.is_some()
     }
 
-    /// 此刻在会话输出历史里的位置（见 [`Mark`]）。
+    /// Where the session's output history stands right now (see [`Mark`]).
     #[must_use]
     pub fn mark(&self) -> Mark {
+        let seq = self.lock().seq;
         Mark {
             at: Instant::now(),
-            seq: self.lock().seq,
+            seq,
         }
     }
 
-    /// 把一个调用登记为等待者——在它**动手之前**——并返回它从哪一点开始等待。
-    /// 每次 `begin_wait` 都必须跟一次 [`end_wait`](Self::end_wait)。
+    /// Registers a call as a waiter — **before** it does anything — and
+    /// returns the point it waits from. Every `begin_wait` owes one
+    /// [`end_wait`](Self::end_wait).
     pub fn begin_wait(&self) -> Mark {
         let mut state = self.lock();
         state.waiters += 1;
+        let seq = state.seq;
         Mark {
             at: Instant::now(),
-            seq: state.seq,
+            seq,
         }
     }
 
-    /// 会话最开始的位置——launch 从这里等起，所以启动调用开始等待之前到达的
-    /// 输出仍然能回答它。
+    /// The very beginning of the session — where launch waits from, so output
+    /// that arrived before the launching call began to wait can still answer
+    /// it.
     #[must_use]
     pub fn origin_mark(&self) -> Mark {
-        Mark {
-            at: self.lock().created,
-            seq: 0,
-        }
+        let created = self.lock().created;
+        Mark { at: created, seq: 0 }
     }
 
-    /// 监视器：把一块输出折进两套视图。返回终端欠程序的查询应答，以及这块输出
-    /// 完成的行（写给临时输出文件）。
+    /// Monitor: fold one chunk of output into both views. Returns the replies
+    /// the terminal owes the program, and the lines this chunk completed (for
+    /// the temporary output file).
     pub fn absorb(&self, bytes: &[u8]) -> (Vec<u8>, String) {
         let mut state = self.lock();
-        let had_alternate = state.screen.as_ref().is_some_and(Screen::alternate);
+        let was_alternate = state.screen.as_ref().is_some_and(Screen::alternate);
         let replies = state
             .screen
             .as_mut()
             .map(|screen| screen.feed(bytes))
             .unwrap_or_default();
         let now = Instant::now();
-        state.watch_frame(had_alternate, now);
+        state.watch_frame(was_alternate, now);
         state.begin_burst_if_due(now);
         let committed = state.feed_views(bytes);
         state.note_output();
@@ -338,94 +379,103 @@ impl SessionIo {
         (replies, committed)
     }
 
-    /// 监视器：进程退出了（`code`，`None` 表示信号），输出已抽干。返回 transcript
-    /// 未完成的尾巴（写给临时输出文件），以及由谁定稿退出。
+    /// Monitor: the process has exited (`code`; `None` means by signal) and its
+    /// output is drained. Returns the transcript's unfinished tail (for the
+    /// temporary output file) and who finalizes the exit.
     pub fn finish(&self, code: Option<i32>) -> (String, Finish) {
         let mut state = self.lock();
         state.finished = true;
         state.code = code;
         if let Some(data) = state.data.as_mut() {
-            let rest = std::mem::take(&mut data.fold).finish();
-            data.kept.push(&rest);
+            let at_end = std::mem::take(&mut data.fold).finish();
+            data.kept.push(&at_end);
         }
-        let rest = state.take_tail();
-        let finish = if state.waiters == 0 {
-            state.finalized = true;
-            Finish::Now
-        } else {
-            Finish::Waiter
+        let tail = state.take_tail();
+        let finish = match state.waiters {
+            0 => {
+                state.finalized = true;
+                Finish::Now
+            }
+            _ => Finish::Waiter,
         };
         drop(state);
         self.changed.notify_all();
-        (rest, finish)
+        (tail, finish)
     }
 
-    /// 进程退出后的退出码——信号是 `Some(None)`，还在跑是 `None`。
+    /// The exit code after the process has gone — `Some(None)` for a signal,
+    /// `None` while it still runs.
     #[must_use]
     pub fn exit(&self) -> Option<Option<i32>> {
         let state = self.lock();
         state.finished.then_some(state.code)
     }
 
-    /// 会话全部输出被 tee 到的文件——报告不得不截断时会指出它，模型好去读剩下的。
+    /// The file all of the session's output is teed to; a report that must
+    /// truncate points there so the model can read the rest.
     pub fn set_log(&self, path: std::path::PathBuf) {
         self.lock().log = Some(path);
     }
 
-    /// 监视器：命令退出时还留着自己启动的进程，那个进程随它停了（见
-    /// [`stranded`](Self::stranded)）。
+    /// Monitor: the command left processes of its own behind and they were
+    /// stopped with it (see [`stranded`](Self::stranded)).
     pub fn set_stranded(&self) {
         self.lock().stranded = true;
     }
 
-    /// 命令退出时是否留下了自己启动的进程——它起的 `server &`——并随它一起停了？
+    /// Did the command leave processes it started — its own `server &` — behind,
+    /// stopped together with it?
     #[must_use]
     pub fn stranded(&self) -> bool {
         self.lock().stranded
     }
 
-    /// 监视器：这个会话——已宣告、在运行、没人在等——是否在模型上次 look 之后
-    /// 停下来要输入，且已经安静了 `min_quiet`？只回答一次：后台的 dev server 问
-    /// `Use another port? (Y/n)` 时，否则会一直没人看见，直到有人来看；而一个
-    /// 被提醒过的会话在模型再看它之前不再提醒，反复发问的程序也就不会一轮接一轮
-    /// 地没人读（`docs/tools/bash-tools.md`）。只有长得像提示符的行才算
-    /// （`IoState::unseen_question`）；探测能看见时，正在干活的程序会被排除。
+    /// Monitor: has this session — announced, running, nobody waiting — come
+    /// to rest asking for input since the model last looked, after at least
+    /// `min_quiet` of stillness? Answered only once: otherwise a background dev
+    /// server asking `Use another port? (Y/n)` would stay unseen until someone
+    /// came looking, while a session already reported does not nag again before
+    /// the model looks, so a program that keeps asking cannot pile up unread
+    /// turns (`docs/tools/bash-tools.md`). Only a line that looks like a prompt
+    /// counts (`IoState::unseen_question`); when a probe can see, a program
+    /// busy at work is ruled out.
     pub fn take_unseen_prompt(&self, min_quiet: std::time::Duration) -> bool {
         let mut state = self.lock();
         let quiet = state.quiet_since().elapsed();
-        if !state.unseen_question()
-            || quiet < min_quiet
-            || !(state.password_prompt() || state.keys_wanted())
-        {
-            return false;
+        let question = state.unseen_question()
+            && quiet >= min_quiet
+            && (state.password_prompt() || state.keys_wanted());
+        if question {
+            state.prompt_told_seq = state.seq;
         }
-        state.prompt_told_seq = state.seq;
-        true
+        question
     }
 
-    /// 自上次“未见的提示符”被提醒以来，模型看过这个会话吗？
-    /// （[`take_unseen_prompt`](Self::take_unseen_prompt)）事件循环在发出那条
-    /// `… is waiting for input` 之前会问：如果同伴调用的 look 先一步把提示符展示
-    /// 给了模型，这条通知只会晚于回答才到（`docs/tools/bash-tools.md`）。
+    /// Has the model looked at this session since its last "unseen prompt" was
+    /// reported ([`take_unseen_prompt`](Self::take_unseen_prompt))? The event
+    /// loop asks before sending that `… is waiting for input` notice: should a
+    /// companion call's look have shown the prompt to the model first, the
+    /// notice would trail the answer it is about
+    /// (`docs/tools/bash-tools.md`).
     #[must_use]
     pub fn prompt_seen(&self) -> bool {
         let state = self.lock();
         state.prompt_told_seq <= state.looked_seq
     }
 
-    /// 把会话标记为已向事件循环宣告；这次调用是第一个这么做的就返回 `true`
-    /// （由它发事件），否则 `false`。
+    /// Marks the session as announced to the event loop; `true` for the call
+    /// that got there first (and so sends the event), `false` after that.
     pub fn announce(&self) -> bool {
         !std::mem::replace(&mut self.lock().announced, true)
     }
 
-    /// 事件循环知道这个会话了吗？
+    /// Does the event loop know this session yet?
     #[must_use]
     pub fn announced(&self) -> bool {
         self.lock().announced
     }
 
-    /// 屏幕的文本形式，给 ↓ 管理器用——管道会话是 `None`。
+    /// The screen as text, for the ↓ manager — `None` for a piped session.
     #[must_use]
     pub fn screen_text(&self) -> Option<String> {
         self.lock()
@@ -434,37 +484,46 @@ impl SessionIo {
             .map(|screen| screen.snapshot().rows.join("\n"))
     }
 
-    /// 会话**此刻**是否停在提示符上——屏幕在等键，且安静时间达到了 `since` 起
-    /// 一次 `kind` 调用所需的长度（[`settle::prompt_quiet`]），或者全屏程序自调用
-    /// 的按键以来已经画了 [`settle::SCREEN_BUSY`]——也就是等待会稳定下来的那个
-    /// 判断。等待超时之后的报告也这么说：一次没看到新东西的轮询以超时结束，但
-    /// 程序并不会因此就不在提示符上。管道永远不算，退出之后也不算。
+    /// Is the session sitting at a prompt **right now** — the screen waiting
+    /// for keys, with as much quiet as a `kind` call from `since` needs
+    /// ([`settle::prompt_quiet`]), or a full-screen program that has painted
+    /// for [`settle::SCREEN_BUSY`] since the call's keys? That is the same
+    /// verdict a wait would settle on, and a report written after a wait timed
+    /// out still says so: a poll that saw nothing new ends in a timeout, but
+    /// the program is no less at a prompt for it. Pipes never count, nor does
+    /// anything after the exit.
     #[must_use]
     pub fn waiting(&self, kind: WaitKind, since: Mark) -> bool {
         let state = self.lock();
-        // 超时的输入调用可能留下还在飞的按键。安静时间也要从它们的送达算起，
-        // 和 wait 一致，这样它的报告与 bashlist 不会把这些键要回答的提示符
-        // 当成一个新问题。
+        // An input call that timed out may have left keys in flight. Their
+        // delivery must start the quiet clock too, just as `wait` has it, so
+        // this report and `bashlist` do not read the prompt those keys are
+        // meant to answer as a fresh question.
         let quiet = state.quiet_since().elapsed();
-        // 探测看到的读和终端的隐藏行都是确凿的：不需要比任何提示符更长的安静。
-        let exact = state.probe.verdict == Probe::Reading || state.password_prompt();
-        let needed = if exact {
+        // A read the probe saw and a hidden line on the terminal are certain:
+        // neither needs more quiet than any prompt does.
+        let certain = state.probe.verdict == Probe::Reading || state.password_prompt();
+        let needed = if certain {
             settle::PROMPT_QUIET
         } else {
             settle::prompt_quiet(kind, state.printed_after(kind, since))
         };
-        // 从不停笔的全屏程序一直都在等键（`settle::SCREEN_BUSY`）。
-        let drawing = state.paints_keys_screen()
+        // A full-screen program that never stops painting is forever waiting
+        // for keys (`settle::SCREEN_BUSY`).
+        let painting = state.paints_keys_screen()
             && state.printed_after(kind, since)
             && state.answer_started(since).elapsed() >= settle::SCREEN_BUSY;
-        !state.finished
-            && ((quiet >= needed && (exact || state.keys_wanted()))
-                || (drawing && state.keys_wanted()))
+        if state.finished {
+            return false;
+        }
+        let at_prompt = quiet >= needed && (certain || state.keys_wanted());
+        at_prompt || (painting && state.keys_wanted())
     }
 
-    /// 监视器该去问内核程序阻塞在哪了吗（[`crate::pty::probe`]）？终端上有调用
-    /// 在等，且距最后一次输出或输入已安静 [`PROBE_QUIET`]——管道永远不问，退出
-    /// 之后也不问。
+    /// Should the monitor go ask the kernel where the program is blocked
+    /// ([`crate::pty::probe`])? A call is waiting on the terminal, and
+    /// [`PROBE_QUIET`] has passed since the last output or input — pipes are
+    /// never asked, nor is a finished session.
     #[must_use]
     pub fn wants_probe(&self) -> bool {
         let state = self.lock();
@@ -474,23 +533,25 @@ impl SessionIo {
             && (state.waiters > 0 || state.unseen_question())
     }
 
-    /// 记录探测看到的结果（[`crate::pty::probe::probe`]），有变化就唤醒等待中的
-    /// 调用。
+    /// Records what a probe found ([`crate::pty::probe::probe`]), waking any
+    /// waiting call when it changes.
     pub fn set_probe(&self, probe: Probe) {
-        let changed = std::mem::replace(&mut self.lock().probe.verdict, probe) != probe;
-        if changed {
+        if std::mem::replace(&mut self.lock().probe.verdict, probe) != probe {
             self.changed.notify_all();
         }
     }
 
-    /// 当前探测的代号——监视器问完内核、写回结果之前用它确认中间没有新动静。
+    /// The current probe generation — the monitor uses it to be sure nothing
+    /// moved between asking the kernel and writing the result back.
     #[must_use]
     pub fn probe_epoch(&self) -> u64 {
         self.lock().probe.epoch
     }
 
-    /// 把探测结果写回，但只在它问的那一代还是当前这一代时：中间若有输出或输入，
-    /// 旧结论必须丢掉，否则可能凭空造出一个读，或者复活一个刚消费掉输入的读。
+    /// Writes a probe result back, but only while the generation it was asked
+    /// in is still current: output or input in between must discard the old
+    /// verdict, or it could invent a read, or revive one whose input has just
+    /// been consumed.
     pub fn set_probe_for(&self, epoch: u64, probe: Probe) {
         let changed = {
             let mut state = self.lock();
@@ -502,16 +563,19 @@ impl SessionIo {
         }
     }
 
-    /// 程序即将被输入：它接下来画的东西才算回答了按键——菜单移动高亮、行编辑器
-    /// 回显——所以此前它自己的重绘不再计入动画（[`Transcript::new_input`]）。
-    /// `typed` 是写进去的内容：它能否到达按整行读取的程序
-    /// （[`crate::pty::keys::reaches_line_reader`]）决定密码提示符是否仍然成立。
+    /// Input is about to be written: only what the program paints from now on
+    /// answers the keys — a menu moving its highlight, a line editor echoing —
+    /// so its own earlier repaints no longer count as animation
+    /// ([`Transcript::new_input`]). `typed` is what goes in; whether it can
+    /// reach a line-reading program
+    /// ([`crate::pty::keys::reaches_line_reader`]) decides if a password prompt
+    /// still stands.
     pub fn note_input(&self, typed: &[u8]) {
         self.note(typed, false);
     }
 
-    /// 敲进 Node 自己 REPL 的键：提交的行求值期间，它的终端一直保持 raw，回显
-    /// 不算新提示符。
+    /// Keys typed into Node's own REPL: while a submitted line evaluates its
+    /// terminal stays raw, and its echo does not count as a new prompt.
     pub fn note_repl_input(&self, typed: &[u8]) {
         self.note(typed, true);
     }
@@ -519,38 +583,41 @@ impl SessionIo {
     fn note(&self, typed: &[u8], node_repl: bool) {
         let mut state = self.lock();
         state.track_submitted_line(typed, node_repl);
-        // 交出了一个密码：程序校验之后才会出声（sudo 要几秒），调用等的是它的
-        // 回答。
+        // A password was handed over: the program only speaks once it has
+        // checked it (sudo takes seconds), and the call waits for that answer.
         state.awaiting_answer = crate::pty::keys::submits_line(typed) && state.password_prompt();
         state.transcript.new_input();
         state.burst_began = None;
-        // 探测看到的那个读马上要消费这些键。
+        // The read the probe saw is about to consume exactly these keys.
         state.probe.verdict = Probe::Unknown;
         state.probe.epoch += 1;
         state.last_input = Some(Instant::now());
-        // 能到达行读取器的键回答了它的提示符；仍在编辑行上的文本没有，密码
-        // 提示符因此继续成立。
+        // Keys that can reach a line reader have answered its prompt; text
+        // still being edited on the line has not, so a password prompt stays
+        // standing.
         if crate::pty::keys::reaches_line_reader(typed) {
             state.input_seq = state.seq;
         }
     }
 
-    /// 刚发出的键最多要 `bound` 才打完——写手在它们之间可能停顿的上限
-    /// （[`crate::pty::keys::typing_bound`]）——在写手说“打完了”之前都算正在
-    /// 输入（[`typed`](Self::typed)）：最后一个键就是程序安静时间的起点，探测
-    /// 也一样。
+    /// The keys just handed to the writer take at most `bound` to finish — the
+    /// longest pause the writer may leave between them
+    /// ([`crate::pty::keys::typing_bound`]). Until the writer reports
+    /// [`typed`](Self::typed) this counts as typing in progress: the last key
+    /// is where the program's quiet period (and the probe's) begins.
     pub fn typing_for(&self, bound: Duration) {
         let mut state = self.lock();
-        let until = Instant::now() + bound;
-        state.typing.until = Some(state.typing.until.map_or(until, |at| at.max(until)));
-        state.last_input = state.typing.until;
+        let ceiling = Instant::now() + bound;
+        let until = state.typing.until.map_or(ceiling, |at| at.max(ceiling));
+        state.typing.until = Some(until);
+        state.last_input = Some(until);
         state.typing.calls += 1;
         state.probe.epoch += 1;
         state.probe.verdict = Probe::Unknown;
     }
 
-    /// 一个调用的键都出去了（由会话的写手调用）：等所有调用的都出去，输入就算
-    /// 在此刻结束。
+    /// One call's keys are all out (the session's writer says so): once every
+    /// call's are, typing ends at this instant.
     pub fn typed(&self) {
         let mut state = self.lock();
         state.typing.calls = state.typing.calls.saturating_sub(1);
@@ -565,7 +632,7 @@ impl SessionIo {
         self.changed.notify_all();
     }
 
-    /// 还有键正在打吗？
+    /// Are keys still going out?
     #[cfg(test)]
     fn typing(&self) -> bool {
         self.lock()
@@ -574,18 +641,18 @@ impl SessionIo {
             .is_some_and(|until| Instant::now() < until)
     }
 
-    /// 单独记录终端是否关着回显按整行读——密码提示符
-    /// （`pty::spawn::LineMode::hides_input`）：这是测试用的缝，只覆盖
-    /// [`set_line_mode`](Self::set_line_mode) 记录的一部分。
+    /// Records on its own whether the terminal reads whole lines with echo off
+    /// — a password prompt (`pty::spawn::LineMode::hides_input`). A test seam
+    /// covering one part of what [`set_line_mode`](Self::set_line_mode) records.
     #[cfg(test)]
     fn set_hidden_input(&self, hidden: bool) {
-        let changed = std::mem::replace(&mut self.lock().hidden_input, hidden) != hidden;
-        if changed {
+        if std::mem::replace(&mut self.lock().hidden_input, hidden) != hidden {
             self.changed.notify_all();
         }
     }
 
-    /// 单独记录程序是否逐键读取——同样是测试用的缝。
+    /// Records on its own whether the program reads key by key — another test
+    /// seam.
     #[cfg(test)]
     fn set_reading_keys(&self, reading_keys: bool) {
         let changed = {
@@ -597,19 +664,21 @@ impl SessionIo {
         }
     }
 
-    /// 会话是否停在**密码提示符**上——终端关着回显读一行，提示符是上次输入
-    /// 之后摆出来的，且探测没看到有进程树在干活
-    /// （`IoState::password_prompt`）？报告的那一行会点出它
-    /// （`pty::report::Waiting::Password`）。
+    /// Is the session at a **password prompt** — reading a line with echo off,
+    /// the prompt put up after the last input, and no probe seeing a process
+    /// tree at work (`IoState::password_prompt`)? The report's first line names
+    /// it (`pty::report::Waiting::Password`).
     #[must_use]
     pub fn password_prompt(&self) -> bool {
         self.lock().password_prompt()
     }
 
-    /// 记录程序如何读它的终端——监视器在输出到达时、以及每次空闲轮询时从终端上
-    /// 读出模式（`pty::spawn::line_mode`）：逐键读、关回显读整行
-    /// （[`LineMode::hides_input`]）、或干脆按整行读（规范模式，单键根本到不了）。
-    /// 三项一起写，等待中的调用就不会拿半个模式去判断屏幕。
+    /// Records how the program reads its terminal. The monitor reads the mode
+    /// off the terminal when output arrives and on every idle poll
+    /// (`pty::spawn::line_mode`): key by key, a whole line with echo off
+    /// ([`LineMode::hides_input`]), or plain whole lines (canonical mode, where
+    /// no single key can arrive). All three are written together, so a waiting
+    /// call never judges the screen on half a mode.
     pub fn set_line_mode(&self, mode: LineMode) {
         let changed = {
             let mut state = self.lock();
@@ -624,9 +693,10 @@ impl SessionIo {
         }
     }
 
-    /// 光标所在行是否以 `typed` 结尾、光标紧跟其后——调用敲进去、行编辑器回显
-    /// 出来、还在等 Enter 的文本（[`Screen::holds_at_cursor`]）？备用屏上永远
-    /// 不是：全屏程序把敲进来的东西插进去，而不是握着一行。
+    /// Does the cursor's line end in `typed`, the cursor right behind it — text
+    /// a call typed, a line editor echoed, Enter still to come
+    /// ([`Screen::holds_at_cursor`])? Never on the alternate screen: a
+    /// full-screen program inserts what is typed rather than holding a line.
     #[must_use]
     pub fn holds_typed(&self, typed: &str) -> bool {
         self.lock()
@@ -635,8 +705,8 @@ impl SessionIo {
             .is_some_and(|screen| !screen.alternate() && screen.holds_at_cursor(typed))
     }
 
-    /// 程序设置的、会改变按键形态的模式——光标键模式、括号粘贴
-    /// （[`crate::pty::keys::encode`]）。管道没有。
+    /// Modes the program has set that change what keys look like — cursor-key
+    /// mode, bracketed paste ([`crate::pty::keys::encode`]). A pipe has none.
     #[must_use]
     pub fn modes(&self) -> crate::pty::keys::Modes {
         self.lock()
@@ -646,12 +716,13 @@ impl SessionIo {
             .unwrap_or_default()
     }
 
-    /// 阻塞到会话稳定（见 [`crate::pty::settle`]）——或调用的 `cancelled` /
-    /// `handoff` 谓词触发——期间把 look 将报告的内容流给 `stream(settled, live)`
-    /// （[`Transcript::take_stream`]）：`settled` 是要追加的文本，`live` 是替换
-    /// 上次流出的实时行。调用必须已经是等待者
-    /// （[`begin_wait`](Self::begin_wait)，或 launch 的
-    /// [`waited`](Self::waited) 会话）。
+    /// Blocks until the session settles (see [`crate::pty::settle`]) — or the
+    /// call's `cancelled` / `handoff` predicate fires — streaming what the
+    /// upcoming look will report to `stream(settled, live)`
+    /// ([`Transcript::take_stream`]): `settled` is text to append, `live` the
+    /// live line replacing the last one streamed. The call must already be a
+    /// waiter ([`begin_wait`](Self::begin_wait), or a launch on a
+    /// [`waited`](Self::waited) session).
     pub fn wait(
         &self,
         kind: WaitKind,
@@ -663,12 +734,13 @@ impl SessionIo {
     ) -> WaitEnd {
         let mut streamer = Streamer::default();
         loop {
-            let (update, seen) = self.observe(&mut streamer, kind, since);
-            if let Some(update) = update {
+            let (pending, seen) = self.observe(&mut streamer, kind, since);
+            if let Some(update) = pending {
                 streamer.send(update, stream);
             }
             if let Some(settled) = settle::settle(kind, timeout, &seen) {
-                // 最后再看一次，越过节流，让单元格停在报告开始的地方。
+                // One last look past the throttle, so the cell comes to rest
+                // where the report begins.
                 let update = self.lock().transcript.take_stream();
                 streamer.send(update, stream);
                 return WaitEnd::Settled(settled);
@@ -683,7 +755,8 @@ impl SessionIo {
         }
     }
 
-    /// 等待循环的一次观测：该流的更新，以及 [`settle::settle`] 要看的快照。
+    /// One observation of the wait loop: the update due to stream, and the
+    /// snapshot [`settle::settle`] reads.
     fn observe(
         &self,
         streamer: &mut Streamer,
@@ -692,28 +765,29 @@ impl SessionIo {
     ) -> (Option<crate::pty::transcript::Stream>, Observation) {
         let mut state = self.lock();
         let now = Instant::now();
-        let update = streamer
+        let pending = streamer
             .pace
             .due(now, state.last_output)
             .then(|| state.transcript.take_stream());
         let output = state.printed_after(kind, since);
-        let last = if output {
+        let latest = if output {
             state.last_output.unwrap_or(since.at)
         } else {
             since.at
         };
-        // 调用自己的键是隔一会儿一个打进去的，屏幕必须回答的是最后一个。
-        let typing_until = state.typing.until.filter(|&until| until > since.at);
-        let last = typing_until.map_or(last, |until| last.max(until));
+        // The call's own keys go in one at a time, and the screen must answer
+        // the last of them.
+        let keys_done = state.typing.until.filter(|&until| until > since.at);
+        let latest = keys_done.map_or(latest, |until| latest.max(until));
         let seen = Observation {
             elapsed: now.saturating_duration_since(since.at),
-            quiet: now.saturating_duration_since(last),
+            quiet: now.saturating_duration_since(latest),
             output,
             awaiting_keys: state.keys_wanted(),
             reading: state.probe.verdict == Probe::Reading,
             secret: state.password_prompt(),
             answer_pending: state.password_in_flight(),
-            typing: typing_until.is_some_and(|until| now < until),
+            typing: keys_done.is_some_and(|until| now < until),
             full_screen: state.paints_keys_screen(),
             undrawn: state.screen.as_ref().is_some_and(Screen::undrawn),
             since_keys: now.saturating_duration_since(state.answer_started(since)),
@@ -721,11 +795,13 @@ impl SessionIo {
             busy: state.probe.verdict == Probe::Idle || state.progress_shown(),
             key_by_key: state.reading_keys,
         };
-        (update, seen)
+        (pending, seen)
     }
 
-    /// 没有可做的事时睡一会儿：上面观测之后才落地的退出不再睡；也不超过一个被
-    /// 压住、等输出停顿的更新所剩的时间，好让它就在停顿里被采样。
+    /// Sleeps a little when there is nothing to do. An exit recorded after the
+    /// observation above cuts the sleep short; so does the time left before a
+    /// held update that is waiting for output to pause, so that it can be
+    /// sampled inside the pause.
     fn park(&self, streamer: &mut Streamer, exited: bool) {
         let state = self.lock();
         if exited || !state.finished {
@@ -742,13 +818,14 @@ impl SessionIo {
         }
     }
 
-    /// 模型的 look：自上次 look 以来一切的报告（见 [`crate::pty::report`]），
-    /// 针对处于 `status` 的会话。覆盖了退出的报告（[`Status::Exited`]、
-    /// [`Status::Stopped`]）就是让退出成为**已观察**的那份报告。
+    /// The model's look: a report of everything since the previous look (see
+    /// [`crate::pty::report`]) for a session in `status`. A report covering the
+    /// exit ([`Status::Exited`], [`Status::Stopped`]) is the one that makes the
+    /// exit **observed**.
     pub fn look(&self, session: &str, status: Status) -> String {
         let mut state = self.lock();
-        let screen_view = state.screen_should_show();
-        state.screen_view = screen_view;
+        let show_screen = state.screen_should_show();
+        state.screen_view = show_screen;
         let data = state.data_for(&status);
         let update = state.transcript.take_update();
         state.looked_seq = state.seq;
@@ -757,15 +834,18 @@ impl SessionIo {
             _ if data.is_some() => View::Data {
                 text: data.unwrap_or_default(),
             },
-            // 全屏程序：它的屏幕，上面压着接管之前主屏打印的东西（`git commit`
-            // 在编辑器之前的提示）——主屏的行不在备用屏上，所以不会显示两遍。
+            // A full-screen program: its screen, with whatever the main screen
+            // printed before it took over laid over the top (`git commit`'s
+            // hint before the editor) — main-screen lines are not on the
+            // alternate screen, so nothing appears twice.
             Some(screen) if screen.alternate() => View::Screen {
                 before: update.text,
                 snapshot: screen.snapshot(),
             },
-            // 在主屏上画画的程序（`clear`、`watch` 式的重绘、dialog——见
-            // `IoState::screen_should_show`）：屏幕已经握着最近的行。
-            Some(screen) if screen_view => View::Screen {
+            // A program painting on the main screen (`clear`, a `watch`-style
+            // redraw, dialog — see `IoState::screen_should_show`): the screen
+            // already holds the latest lines.
+            Some(screen) if show_screen => View::Screen {
                 before: String::new(),
                 snapshot: screen.snapshot(),
             },
@@ -785,9 +865,10 @@ impl SessionIo {
         report::report(session, status, &view)
     }
 
-    /// 等待的调用结束了（look 也取过了）。当这个调用必须定稿退出时返回
-    /// `Some(observed)`——监视器把退出留给了调用们，而这是最后一个离开的——
-    /// `observed` 表示有没有报告覆盖它。
+    /// A waiting call is done (its look has been taken too). Returns
+    /// `Some(observed)` when this call must finalize the exit — the monitor
+    /// left it to the waiters and this is the last to leave — where
+    /// `observed` says whether a report covered the exit.
     pub fn end_wait(&self) -> Option<bool> {
         let mut state = self.lock();
         state.waiters = state.waiters.saturating_sub(1);
@@ -799,15 +880,16 @@ impl SessionIo {
     }
 }
 
-/// 等待调用流向运行中单元格的流（[`SessionIo::wait`]）：按
-/// [`STREAM_INTERVAL`] 节流，在帧边界采样（[`Pace`]），只在有变化时发送，
-/// 稳定文本以 [`STREAM_MAX_BYTES`] 封顶。
+/// What a waiting call streams into a running cell ([`SessionIo::wait`]):
+/// throttled to [`STREAM_INTERVAL`], sampled on frame boundaries ([`Pace`]),
+/// sent only when something changed, with settled text capped at
+/// [`STREAM_MAX_BYTES`].
 struct Streamer {
-    /// 下次采样的时刻。
+    /// When to sample next.
     pace: Pace,
-    /// 上次发送的实时行。
+    /// The live line sent last.
     shown: String,
-    /// 迄今发送的稳定字节数。
+    /// Settled bytes sent so far.
     settled: usize,
 }
 
@@ -822,7 +904,7 @@ impl Default for Streamer {
 }
 
 impl Streamer {
-    /// 把 `update` 交给 `stream`——除非它没改变屏幕上的任何东西。
+    /// Hands `update` to `stream` — unless it changes nothing on screen.
     fn send(&mut self, update: crate::pty::transcript::Stream, stream: &mut dyn FnMut(&str, &str)) {
         let settled = if self.settled < STREAM_MAX_BYTES {
             self.settled += update.settled.len();
@@ -839,9 +921,10 @@ impl Streamer {
 }
 
 impl IoState {
-    /// 安静从最后一次输出或输入送达之后算起。还有隔时发送的键没打完时，
-    /// `last_input` 握着它们预计打完的时刻；写手在全部出去之后会把它换成实际
-    /// 时间。
+    /// Quiet is measured from whichever came last, output or input. While keys
+    /// are still being sent at intervals, `last_input` holds the moment they
+    /// are expected to finish; the writer replaces it with the real time once
+    /// all are out.
     fn quiet_since(&self) -> Instant {
         [self.last_output, self.last_input]
             .into_iter()
@@ -850,13 +933,18 @@ impl IoState {
             .unwrap_or(self.created)
     }
 
-    /// 程序在等键吗？先听探测的（[`crate::pty::probe`]）：读终端的线程无论光标
-    /// 在哪都算在等，而全都在干活的进程树无论屏幕显示什么都算忙。没有探测结果
-    /// 时看屏幕：画着一块自己要用键的屏幕（[`Self::paints_keys_screen`]——不是
-    /// 留在行模式下读整行的展示）总是像在等；否则就是光标处的提示符
-    /// （[`Screen::cursor_mid_line`]）或逐键读取的程序，不论光标在哪——除非光标
-    /// 下那一行是**动画**（[`Transcript::cursor_line_animated`]）：进度条或
-    /// 转圈动画会把光标恰好停在提示符的位置，然后停一会儿。管道永远不算。
+    /// Is the program after keys? The probe is heard first
+    /// ([`crate::pty::probe`]): a thread reading the terminal counts wherever
+    /// the cursor is, and a process tree with every process at work counts busy
+    /// whatever the screen shows. With no probe verdict the screen decides: a
+    /// screen it paints for its own keys
+    /// ([`Self::paints_keys_screen`] — not a display left in line mode to read
+    /// whole lines) always looks like a wait; otherwise a prompt at the cursor
+    /// ([`Screen::cursor_mid_line`]) or a key-by-key program, wherever the
+    /// cursor is — unless the line under the cursor is an **animation**
+    /// ([`Transcript::cursor_line_animated`]): a progress bar or spinner parks
+    /// the cursor exactly where a prompt would sit, then holds still for a
+    /// while. Pipes never count.
     fn keys_wanted(&self) -> bool {
         match self.probe.verdict {
             Probe::Reading => self.screen.is_some(),
@@ -865,40 +953,46 @@ impl IoState {
         }
     }
 
-    /// **屏幕**说程序在等键吗——探测没有定论时 [`Self::keys_wanted`] 退回到的
-    /// 判断？
+    /// Does the **screen** say the program is after keys — the verdict
+    /// [`Self::keys_wanted`] falls back to when the probe has none?
     fn screen_shows_wait(&self) -> bool {
-        // 已提交的密码可能让旧提示符留在屏幕上，同时终端控制序列还在到达。只有
-        // 可见文本才算回答；探测真正看到的读在 `keys_wanted` 里仍然优先。
+        // A submitted password can leave the old prompt on screen while
+        // terminal control sequences still arrive. Only visible text is an
+        // answer; a read the probe truly saw still wins in `keys_wanted`.
         if self.password_in_flight() {
             return false;
         }
-        // 切过去了却还没画的屏幕没有什么可回答的。
+        // A screen switched to but not yet painted has nothing to answer.
         self.screen.as_ref().is_some_and(|screen| {
-            !screen.undrawn()
-                && (self.paints_keys_screen()
-                    || (!self.transcript.cursor_line_animated()
-                        && ((self.reading_keys && !self.transcript.line_held())
-                            || self.cursor_at_prompt(screen))))
+            if screen.undrawn() {
+                return false;
+            }
+            let animated = self.transcript.cursor_line_animated();
+            let at_prompt = !animated && self.cursor_at_prompt(screen);
+            let keyed = !animated && self.reading_keys && !self.transcript.line_held();
+            self.paints_keys_screen() || keyed || at_prompt
         })
     }
 
-    /// 隐藏光标在进度展示和提示符库里都很常见。只有拿到“输出正在被更新”的证据
-    /// 才否定它，这样旧行被擦掉之后的隐藏菜单和问题仍能被认出来。
+    /// A hidden cursor is common both for progress displays and for prompt
+    /// libraries. Only evidence that output is being updated rules it out, so
+    /// a hidden menu or question still shows once the old lines are erased.
     fn cursor_at_prompt(&self, screen: &Screen) -> bool {
         screen.cursor_mid_line() && !self.progress_shown()
     }
 
-    /// 确凿的进度证据同样能防止：中继后面的命令还在干活时，一段沉默提前结束了
-    /// 输入调用。
+    /// Certain evidence of progress likewise keeps a silence from ending an
+    /// input call early while a command behind a relay is still at work.
     fn progress_shown(&self) -> bool {
         self.screen.as_ref().is_some_and(Screen::cursor_hidden)
             && (self.transcript.redrew_above_output() || self.transcript.cursor_line_progress())
     }
 
-    /// 握住一行在 Node REPL 提示符处提交的内容，直到它的下一个提示符——即使
-    /// 求值期间打印了日志。多行提交、以及在无提示符处开始的行（`.editor`）保持
-    /// 原来的输入行为。预输入和未被处理的 Ctrl+C 不会破坏已有的握持。
+    /// Holds a line submitted at a Node REPL prompt until its next prompt —
+    /// even if logs are printed while it evaluates. Multi-line submissions and
+    /// lines begun where there is no prompt (`.editor`) keep the old input
+    /// behaviour. Type-ahead and an unprocessed Ctrl+C do not break an existing
+    /// hold.
     fn track_submitted_line(&mut self, typed: &[u8], node_repl: bool) {
         let (row, col) = self.transcript.cursor();
         let open = self.open_line.filter(|&(open_row, _)| open_row == row);
@@ -924,45 +1018,49 @@ impl IoState {
         }
     }
 
-    /// 原生 Node 在顶层 await 求值期间让终端保持 raw。一行换行日志不算就绪：
-    /// 要等一个新的主提示符/续行提示符，或者编辑器横幅——它之后的下一次输入
-    /// 没有可见提示符。
+    /// Native Node keeps its terminal raw while a top-level await evaluates. A
+    /// line of newline-terminated log output does not mean ready: wait for a
+    /// new primary or continuation prompt, or for the editor banner — the next
+    /// input after it has no visible prompt.
     fn release_repl_line(&mut self) {
         if !self.transcript.line_held() || self.transcript.cursor_on_held_line() {
             return;
         }
         let prefix = self.transcript.cursor_prefix();
-        let prompt = matches!(prefix.as_str(), "... " | "| ")
+        let prompted = matches!(prefix.as_str(), "... " | "| ")
             || self.repl_prompt.as_ref().is_some_and(|p| p == &prefix);
         let editor = prefix.is_empty()
             && self.transcript.previous_line().as_deref()
                 == Some("// Entering editor mode (Ctrl+D to finish, Ctrl+C to cancel)");
-        if prompt || editor {
+        if prompted || editor {
             self.transcript.release_line();
         }
     }
 
-    /// 这个会话会不会在问一件没人看见的事——已宣告、在运行、没有调用在等、自
-    /// 模型上次 look 以来有输出且此后也没提醒过——光凭屏幕的形状：光标处的
-    /// 提示符、逐键读取的程序、或关回显读整行？监视器会探测这样的会话
-    /// （[`SessionIo::wants_probe`]），好让
-    /// [`SessionIo::take_unseen_prompt`] 分清问题和正在干活的程序；在行首结束的
-    /// 一行日志输出永远不算。
+    /// Might this session be asking something nobody has seen — announced,
+    /// running, no call waiting, output since the model last looked, no report
+    /// since — judging purely by the shape of the screen: a prompt at the
+    /// cursor, a key-by-key program, or a whole line read with echo off? The
+    /// monitor probes such a session ([`SessionIo::wants_probe`]) so that
+    /// [`SessionIo::take_unseen_prompt`] can tell a question from a program at
+    /// work; a log line that ends at the start of a line never counts.
     fn unseen_question(&self) -> bool {
+        let fresh = self.seq > self.looked_seq && self.prompt_told_seq <= self.looked_seq;
+        let hidden = self.screen.is_some() && self.hidden_input && self.seq > self.input_seq;
         self.announced
             && self.waiters == 0
             && !self.finished
-            && self.seq > self.looked_seq
-            && self.prompt_told_seq <= self.looked_seq
-            && ((self.screen.is_some() && self.hidden_input && self.seq > self.input_seq)
-                || self.screen_shows_wait())
+            && fresh
+            && (hidden || self.screen_shows_wait())
     }
 
-    /// look 是否要展示**屏幕**——一个在主屏上画画的程序？自上次 look 以来的
-    /// 绝对定位会打开它；只在原地编辑的输出——退格、相对移动或列移动、插入或
-    /// 删除一个字符（`Transcript::edited_in_place`）——会保持它，因为 dialog
-    /// 一旦画好，就只靠这些动作移动焦点；而普通行输出会关掉它，于是 `clear`
-    /// 之后的普通命令又按行来读。
+    /// Should a look show the **screen** — a program painting on the main
+    /// screen? Absolute positioning since the last look turns it on; output
+    /// that only edits in place — backspace, relative or column moves,
+    /// inserting or deleting a character (`Transcript::edited_in_place`) —
+    /// keeps it, because dialog, once drawn, moves its focus by nothing else;
+    /// ordinary line output turns it off again, so a plain command after
+    /// `clear` reads as lines once more.
     fn screen_should_show(&self) -> bool {
         if self.transcript.screen_addressed() {
             true
@@ -973,9 +1071,11 @@ impl IoState {
         }
     }
 
-    /// 自 `since` 开始的调用，其屏幕回答从何时开始：它最后一个键打完的时刻，
-    /// 或者更晚——自那以后切到的屏幕的第一帧（[`IoState::drawn_at`]）：一个
-    /// 花了几秒才画出东西的程序，从第一帧看起，而不是报告一个画了一半的屏幕。
+    /// When the screen's answer for a call from `since` begins: the moment its
+    /// last key went out, or later — the first frame of a screen switched to
+    /// after that ([`IoState::drawn_at`]). A program that took seconds to paint
+    /// anything is watched from its first frame rather than reported
+    /// half-drawn.
     fn answer_started(&self, since: Mark) -> Instant {
         let last_key = self
             .typing
@@ -987,49 +1087,61 @@ impl IoState {
             .unwrap_or(last_key)
     }
 
-    /// 程序是否在**画一块它要用键的屏幕**——备用屏上的全屏程序，或者在终端
-    /// 逐键读取时用光标定位重绘主屏的程序（`top`）？这样的程序可能永远不安静
-    /// （[`settle::SCREEN_BUSY`]）；为进度条而使用屏幕定位的命令（apt 的滚动
-    /// 区域）读的是整行，不算——备用屏上却让终端保持行模式的**展示**也不算
-    /// （`gh run watch`、`tput smcup` 循环），因为任何在那里用键的程序都会先
-    /// 关掉行模式。中继把终端保持 raw，所以它承载的东西仍然算；还没读出的模式
-    /// 也算。
+    /// Is the program **painting a screen it wants keys for** — a full-screen
+    /// program on the alternate screen, or one that redraws the main screen by
+    /// cursor positioning while reading key by key (`top`)? Such a program may
+    /// never fall quiet ([`settle::SCREEN_BUSY`]). Commands that use screen
+    /// addressing for a progress bar (apt's scrolling region) read whole lines
+    /// and do not count — nor does a **display** on the alternate screen that
+    /// leaves the terminal in line mode (`gh run watch`, a `tput smcup` loop),
+    /// since any program using keys there would turn line mode off first. A
+    /// relay keeps the terminal raw, so what it carries still counts; so does a
+    /// mode not yet read.
     fn paints_keys_screen(&self) -> bool {
         self.screen.as_ref().is_some_and(|screen| {
-            !screen.undrawn()
-                && ((screen.alternate() && !self.in_line_mode())
-                    || (self.transcript.screen_addressed() && self.reading_keys))
+            if screen.undrawn() {
+                return false;
+            }
+            (screen.alternate() && !self.in_line_mode())
+                || (self.transcript.screen_addressed() && self.reading_keys)
         })
     }
 
-    /// 终端按整行读取吗——规范模式，按监视器最后读到的？模式未知时是 `false`。
+    /// Does the terminal read whole lines — canonical mode, as the monitor last
+    /// read it? `false` while the mode is unknown.
     fn in_line_mode(&self) -> bool {
         self.canonical == Some(true)
     }
 
-    /// 终端是否正关着回显读一行——密码提示符——而且是程序在上次输入之后才摆出来
-    /// 的？刚在提示符处敲的键会到达仍在原模式的程序：在它回答之前，那是正在路上
-    /// 的回答，不是第二个提示符。探测的话同样优先，和 [`Self::keys_wanted`] 一样：
-    /// 全都在干活的进程树，或者在等一件不是终端的事的进程树，关回显是它自己的
-    /// 原因（吞掉预输入），并没有在问什么。管道永远不算。
+    /// Is the terminal reading a line with echo off — a password prompt — and
+    /// did the program put it up after the last input? Keys just typed at a
+    /// prompt reach a program still in its old mode: until it answers, that is
+    /// an answer on its way, not a second prompt. The probe takes precedence
+    /// here as in [`Self::keys_wanted`]: a process tree all at work, or one
+    /// blocked on something other than the terminal, has echo off of its own
+    /// accord (to swallow type-ahead) and is not asking anything. Pipes never
+    /// count.
     fn password_prompt(&self) -> bool {
+        let on_the_way = self.awaiting_answer && !self.transcript.answered();
         self.screen.is_some()
             && self.hidden_input
             && self.seq > self.input_seq
-            && (self.probe.verdict == Probe::Reading || !self.password_in_flight())
+            && (self.probe.verdict == Probe::Reading || !on_the_way)
             && !matches!(self.probe.verdict, Probe::Idle | Probe::Elsewhere)
     }
 
-    /// 已提交的密码还没收到可见的回答吗？换行、空格或终端控制都不足以确立另一个
-    /// 提示符，即使程序校验密码期间回显仍然关着。
+    /// Has a submitted password gone without a visible answer yet? A newline, a
+    /// space or terminal control is not enough to establish another prompt,
+    /// even while echo stays off during the check.
     fn password_in_flight(&self) -> bool {
         self.awaiting_answer && !self.transcript.answered()
     }
 
-    /// 对从 `since` 开始的 `kind` 调用，程序打印过新东西吗？launch 或输入调用
-    /// 看自调用开始以来的任何东西——对它所作所为的回答。纯等待看自模型上次
-    /// look 以来的任何东西：模型正在决定要不要等的时候冒出来的问题，和等待期间
-    /// 冒出来的一样新。
+    /// For a `kind` call from `since`, has the program printed anything new? A
+    /// launch or input call sees anything since it began — the answer to what
+    /// it did. A plain wait sees anything since the model last looked: a
+    /// question that comes up while the model is deciding whether to wait is as
+    /// new as one that comes up during the wait.
     fn printed_after(&self, kind: WaitKind, since: Mark) -> bool {
         let from = if kind == WaitKind::Wait {
             since.seq.min(self.looked_seq)
@@ -1039,22 +1151,24 @@ impl IoState {
         self.seq > from
     }
 
-    /// transcript 未完成的尾巴——最后一行，没有以换行结束。
+    /// The transcript's unfinished tail — the last line, with no newline to end
+    /// it.
     fn take_tail(&mut self) -> String {
         self.transcript.take_rest()
     }
 
-    /// 监视器刚喂进一块输出后，更新备用屏的“第一帧”记账。
-    fn watch_frame(&mut self, had_alternate: bool, now: Instant) {
+    /// After the monitor has just fed a chunk in, updates the alternate
+    /// screen's "first frame" bookkeeping.
+    fn watch_frame(&mut self, was_alternate: bool, now: Instant) {
         let Some(alternate) = self.screen.as_ref().map(Screen::alternate) else {
             return;
         };
-        self.alternate_used |= alternate || had_alternate;
-        if alternate && !had_alternate {
+        self.alternate_used |= alternate || was_alternate;
+        if alternate && !was_alternate {
             self.awaiting_frame = true;
         }
-        if self.awaiting_frame && (!alternate || !self.screen.as_ref().is_some_and(Screen::undrawn))
-        {
+        let still_blank = self.screen.as_ref().is_some_and(Screen::undrawn);
+        if self.awaiting_frame && (!alternate || !still_blank) {
             self.awaiting_frame = false;
             if alternate {
                 self.drawn_at = Some(now);
@@ -1062,7 +1176,8 @@ impl IoState {
         }
     }
 
-    /// 距上一段突发开始已超过 [`BURST_SPAN`]，就另起一段。
+    /// Starts a new burst once [`BURST_SPAN`] has passed since the last one
+    /// began.
     fn begin_burst_if_due(&mut self, now: Instant) {
         if self
             .burst_began
@@ -1073,9 +1188,10 @@ impl IoState {
         }
     }
 
-    /// 把一块输出折进两套视图，返回这块输出完成的行。一段一段地喂：一次换行会
-    /// 把 transcript 裁到保留上限，一块里的行若多过上限，流（会话的日志）还没
-    /// 取走的行就会被丢掉。
+    /// Folds one chunk into both views and returns the lines it completed. It
+    /// is fed a slice at a time: one newline trims the transcript to its
+    /// retention cap, and if a chunk held more lines than the cap, lines the
+    /// stream (the session's log) had not taken yet would be lost.
     fn feed_views(&mut self, bytes: &[u8]) -> String {
         let mut committed = String::new();
         for slice in line_slices(bytes, STREAM_SLICE_LINES) {
@@ -1091,7 +1207,8 @@ impl IoState {
         committed
     }
 
-    /// 一块输出落定：历史前进一格，探测结论作废，安静从头算起。
+    /// A chunk of output has landed: history advances one step, the probe
+    /// verdict lapses, and quiet starts over.
     fn note_output(&mut self) {
         self.seq += 1;
         self.probe.epoch += 1;
@@ -1099,16 +1216,17 @@ impl IoState {
         self.probe.verdict = Probe::Unknown;
     }
 
-    /// 命令在 launch 内退出、且只写过普通行时，把输出作为数据报告——两端都
-    /// 保留（`docs/tools/bash-tools.md`）。必须在 transcript 的 look 重置它
-    /// 注意到的东西之前读。
+    /// When a command exits inside launch and has only written ordinary lines,
+    /// reports the output as data — kept at both ends
+    /// (`docs/tools/bash-tools.md`). Must be read before the transcript's look
+    /// resets what it noticed.
     fn data_for(&self, status: &Status) -> Option<String> {
-        (matches!(status, Status::Exited(_))
+        let fits = matches!(status, Status::Exited(_))
             && !self.looked
             && !self.alternate_used
             && !self.transcript.screen_addressed()
-            && !self.transcript.edited_in_place())
-        .then(|| {
+            && !self.transcript.edited_in_place();
+        fits.then(|| {
             self.data
                 .as_ref()
                 .map(|data| data.kept.render(self.log.as_deref()))
@@ -1123,70 +1241,71 @@ mod tests {
     use crate::pty::report::Waiting;
     use std::sync::Arc;
 
-    const LONG: Duration = Duration::from_secs(10);
+    /// A budget no test should ever hit; only settling or exit should end
+    /// these waits.
+    const BUDGET: Duration = Duration::from_secs(10);
 
     fn never() -> bool {
         false
     }
 
-    /// 一次不流式、不取消、预算为 `budget` 的等待。
-    fn await_for(io: &SessionIo, kind: WaitKind, since: Mark, budget: Duration) -> WaitEnd {
-        io.wait(kind, since, budget, &never, &never, &mut |_, _| {})
+    /// Waits without streaming or cancelling, giving up after `budget`.
+    fn wait_for(term: &SessionIo, kind: WaitKind, from: Mark, budget: Duration) -> WaitEnd {
+        term.wait(kind, from, budget, &never, &never, &mut |_, _| {})
     }
 
-    /// 预算很宽的等待：只该由会话稳定或退出结束。
-    fn settle_for(io: &SessionIo, kind: WaitKind, since: Mark) -> WaitEnd {
-        await_for(io, kind, since, LONG)
+    /// A wait with plenty of budget.
+    fn wait_until(term: &SessionIo, kind: WaitKind, from: Mark) -> WaitEnd {
+        wait_for(term, kind, from, BUDGET)
     }
 
-    fn running_input() -> Status {
+    fn status_input() -> Status {
         Status::Running {
             waiting: Waiting::Input,
         }
     }
 
-    fn running_quiet() -> Status {
-        Status::Running {
-            waiting: Waiting::No,
-        }
+    fn status_calm() -> Status {
+        Status::Running { waiting: Waiting::No }
     }
 
-    fn look_input(io: &SessionIo) -> String {
-        io.look("s1", running_input())
+    fn input_report(term: &SessionIo) -> String {
+        term.look("s1", status_input())
     }
 
-    fn look_quiet(io: &SessionIo) -> String {
-        io.look("s1", running_quiet())
+    fn calm_report(term: &SessionIo) -> String {
+        term.look("s1", status_calm())
     }
 
-    /// 模型看一眼，不关心报告内容。
-    fn look_at(io: &SessionIo) {
-        let _ = look_quiet(io);
+    /// The model takes a look; the report's contents do not matter here.
+    fn take_look(term: &SessionIo) {
+        let _ = calm_report(term);
     }
 
-    /// 起一个替身监视器线程，`delay` 之后把 `chunks` 依次喂进去。
-    fn feed_later(io: &Arc<SessionIo>, delay: Duration, chunks: &'static [&'static [u8]]) {
-        let io = Arc::clone(io);
+    /// A stand-in monitor: after `pause`, absorb `pieces` one after another.
+    fn feed_after(term: &Arc<SessionIo>, pause: Duration, pieces: &'static [&'static [u8]]) {
+        let term = Arc::clone(term);
         std::thread::spawn(move || {
-            std::thread::sleep(delay);
-            for chunk in chunks {
-                io.absorb(chunk);
+            std::thread::sleep(pause);
+            for piece in pieces {
+                term.absorb(piece);
             }
         });
     }
 
-    /// 同样，但每块之间隔一段突发。
-    fn feed_paced(io: &Arc<SessionIo>, chunks: &'static [&'static [u8]]) {
-        let io = Arc::clone(io);
+    /// The same, with a full burst span between pieces.
+    fn feed_spaced(term: &Arc<SessionIo>, pieces: &'static [&'static [u8]]) {
+        let term = Arc::clone(term);
         std::thread::spawn(move || {
-            for chunk in chunks {
+            for piece in pieces {
                 std::thread::sleep(BURST_SPAN + Duration::from_millis(50));
-                io.absorb(chunk);
+                term.absorb(piece);
             }
         });
     }
 
-    fn quiet_for_a_prompt() {
+    /// Sleeps past the prompt quiet period.
+    fn pause_prompt_quiet() {
         std::thread::sleep(settle::PROMPT_QUIET + Duration::from_millis(100));
     }
 
@@ -1199,151 +1318,159 @@ mod tests {
 
     #[test]
     fn a_prompt_settles_and_the_report_says_so() {
-        let io = Arc::new(SessionIo::new(true));
-        let since = io.begin_wait();
-        feed_later(&io, Duration::from_millis(30), &[b"Python 3\r\n", b">>> "]);
+        let term = Arc::new(SessionIo::new(true));
+        let from = term.begin_wait();
+        feed_after(&term, Duration::from_millis(30), &[b"Python 3\r\n", b">>> "]);
         assert_eq!(
-            settle_for(&io, WaitKind::Launch, since),
+            wait_until(&term, WaitKind::Launch, from),
             WaitEnd::Settled(Settle::Prompt)
         );
         assert_eq!(
-            look_input(&io),
+            input_report(&term),
             "Running (session s1, waiting for input)\nPython 3\n>>>"
         );
-        assert_eq!(io.end_wait(), None, "nothing to finalize while it runs");
+        assert_eq!(term.end_wait(), None, "still running: nothing to close");
     }
 
     #[test]
     fn an_alternate_screen_is_waited_for_its_first_frame() {
-        // btop 1.4 切到备用屏后先探测 GPU，什么都不画：launch 展示的是第一帧，
-        // 而不是“从没见过它画东西”两秒后的空白。
-        let io = Arc::new(SessionIo::waited(true));
-        io.absorb(b"\x1b[?1049h\x1b[?25l");
-        let since = io.origin_mark();
+        // btop 1.4 switches to the alternate screen and probes for a GPU
+        // before painting a thing: launch must show the first frame, not a
+        // blank screen two seconds after "it never drew anything".
+        let term = Arc::new(SessionIo::waited(true));
+        term.absorb(b"\x1b[?1049h\x1b[?25l");
+        let from = term.origin_mark();
         assert!(
-            !io.waiting(WaitKind::Launch, since),
+            !term.waiting(WaitKind::Launch, from),
             "nothing to answer yet"
         );
-        feed_later(&io, Duration::from_millis(2_500), &[b"\x1b[1;1fCPU  5%"]);
+        feed_after(&term, Duration::from_millis(2_500), &[b"\x1b[1;1fCPU  5%"]);
         let began = Instant::now();
         assert_eq!(
-            settle_for(&io, WaitKind::Launch, since),
+            wait_until(&term, WaitKind::Launch, from),
             WaitEnd::Settled(Settle::Prompt)
         );
         assert!(began.elapsed() >= Duration::from_millis(2_500));
-        assert!(io.look("s", running_input()).contains("CPU  5%"));
+        assert!(term.look("s", status_input()).contains("CPU  5%"));
     }
 
     #[test]
     fn a_late_first_frame_is_reported_in_full() {
-        // 一帧分几块、隔一会儿才写完，且距切换已经数秒：调用开始两秒——一个
-        // 从不停笔的屏幕最长的观察期——就让第一块结束了调用，look 只看到四分
-        // 之一帧。第一帧要像第一键的回答一样等。
-        let io = Arc::new(SessionIo::waited(true));
-        io.absorb(b"\x1b[?1049h\x1b[?25l");
-        let since = io.origin_mark();
-        feed_later(&io, Duration::from_millis(2_200), &[b"\x1b[1;1Htop half"]);
-        feed_later(
-            &io,
+        // A frame arrives in pieces, a beat apart and seconds after the
+        // switch: a call sampling two seconds in — the longest a never-resting
+        // screen is observed — would end on the first piece and see a quarter
+        // of the frame. The first frame deserves the same patience as the
+        // answer to a first key.
+        let term = Arc::new(SessionIo::waited(true));
+        term.absorb(b"\x1b[?1049h\x1b[?25l");
+        let from = term.origin_mark();
+        feed_after(&term, Duration::from_millis(2_200), &[b"\x1b[1;1Htop half"]);
+        feed_after(
+            &term,
             Duration::from_millis(2_260),
             &[b"\x1b[20;1Hbottom half"],
         );
         assert_eq!(
-            settle_for(&io, WaitKind::Launch, since),
+            wait_until(&term, WaitKind::Launch, from),
             WaitEnd::Settled(Settle::Prompt)
         );
-        let look = io.look("s", running_input());
-        assert!(look.contains("bottom half"), "{look}");
+        let report = term.look("s", status_input());
+        assert!(report.contains("bottom half"), "{report}");
     }
 
     #[test]
     fn a_main_screen_edited_in_place_stays_a_screen() {
-        // dialog 用绝对定位在主屏画菜单，之后只靠列移动和颜色移动焦点：下一次
-        // look 说“没有新输出”，模型永远不知道 Tab 把焦点移到了 Cancel。
-        let io = SessionIo::new(true);
-        io.absorb(b"\x1b[H\x1b[2J\x1b[3;5H< \x1b[7mOK\x1b[m >  < Cancel >");
-        assert!(io.look("s", running_input()).contains("Screen ("));
-        io.absorb(b"\r\x1b[6C\x1b[mOK\x1b[6C\x1b[7mCancel\x1b[m");
-        let look = io.look("s", running_input());
-        assert!(look.contains("Screen ("), "{look}");
-        assert!(look.contains("\"Cancel\""), "the focus, named: {look}");
-        // 之后是普通行——程序走了，shell 在打印——又变回行。
-        io.absorb(b"\r\n$ ls\r\nfile.txt\r\n$ ");
-        let look = io.look("s", running_input());
-        assert!(!look.contains("Screen ("), "{look}");
+        // dialog paints its menu on the main screen with absolute positioning,
+        // then only moves the focus by columns and colours: the next look would
+        // say "no new output" and the model would never learn that Tab moved
+        // the focus to Cancel.
+        let term = SessionIo::new(true);
+        term.absorb(b"\x1b[H\x1b[2J\x1b[3;5H< \x1b[7mOK\x1b[m >  < Cancel >");
+        assert!(term.look("s", status_input()).contains("Screen ("));
+        term.absorb(b"\r\x1b[6C\x1b[mOK\x1b[6C\x1b[7mCancel\x1b[m");
+        let report = term.look("s", status_input());
+        assert!(report.contains("Screen ("), "{report}");
+        assert!(report.contains("\"Cancel\""), "named focus: {report}");
+        // Ordinary lines follow — the program is gone and the shell is
+        // printing — so the view goes back to lines.
+        term.absorb(b"\r\n$ ls\r\nfile.txt\r\n$ ");
+        let report = term.look("s", status_input());
+        assert!(!report.contains("Screen ("), "{report}");
     }
 
     #[test]
     fn typed_keys_end_the_typing_early() {
-        // 写手按程序的读取节奏发键，远早于最坏上限：它说“都出去了”的地方，就是
-        // 调用开始数程序安静的地方。
-        let io = Arc::new(SessionIo::new(true));
-        io.absorb(b"\x1b[?1049h> apple\r\n  banana");
-        let since = io.begin_wait();
-        io.note_input(b"\x1b[B");
-        io.typing_for(Duration::from_secs(30));
-        io.absorb(b"\x1b[H  apple\r\n> banana");
-        io.typed();
-        let started = Instant::now();
+        // The writer paces keys to the program and finishes long before the
+        // worst-case bound: where it says "all out", the call starts counting
+        // the program's quiet period.
+        let term = Arc::new(SessionIo::new(true));
+        term.absorb(b"\x1b[?1049h> apple\r\n  banana");
+        let from = term.begin_wait();
+        term.note_input(b"\x1b[B");
+        term.typing_for(Duration::from_secs(30));
+        term.absorb(b"\x1b[H  apple\r\n> banana");
+        term.typed();
+        let began = Instant::now();
         assert_eq!(
-            settle_for(&io, WaitKind::Input, since),
+            wait_until(&term, WaitKind::Input, from),
             WaitEnd::Settled(Settle::Prompt)
         );
-        let took = started.elapsed();
+        let took = began.elapsed();
         assert!(took < Duration::from_secs(5), "{took:?}");
     }
 
     #[test]
     fn typing_lasts_until_every_call_is_out() {
-        // 一个调用在打字中途结束，后面还有下一个调用的键：第一批打完不等于
-        // 第二批。
-        let io = SessionIo::new(true);
-        io.typing_for(Duration::from_secs(30));
-        io.typing_for(Duration::from_secs(30));
-        io.typed();
-        assert!(io.typing(), "the second call's keys are still going");
-        io.typed();
-        assert!(!io.typing());
+        // One call stops halfway while another call's keys remain: the first
+        // batch being out does not mean the second is.
+        let term = SessionIo::new(true);
+        term.typing_for(Duration::from_secs(30));
+        term.typing_for(Duration::from_secs(30));
+        term.typed();
+        assert!(term.typing(), "the second call's keys are still going");
+        term.typed();
+        assert!(!term.typing());
     }
 
     #[test]
     fn a_wait_covers_the_typing_of_its_keys() {
-        // 键是隔一会儿一个发出去的（`pty::keys`）：只回答了第一个就安静下来的
-        // 菜单还没回答其余的，所以调用要等最后一个打完、屏幕此后一直安静。
-        let io = Arc::new(SessionIo::new(true));
-        io.absorb(b"\x1b[?1049h> apple\r\n  banana");
-        let since = io.begin_wait();
-        io.note_input(b"\x1b[B");
-        io.typing_for(Duration::from_millis(900));
-        io.absorb(b"\x1b[H  apple\r\n> banana");
-        let started = Instant::now();
+        // Keys go out one every so often (`pty::keys`): a menu that settled
+        // after the first one has not answered the rest, so the call waits
+        // until the last key and the stillness that follows it.
+        let term = Arc::new(SessionIo::new(true));
+        term.absorb(b"\x1b[?1049h> apple\r\n  banana");
+        let from = term.begin_wait();
+        term.note_input(b"\x1b[B");
+        term.typing_for(Duration::from_millis(900));
+        term.absorb(b"\x1b[H  apple\r\n> banana");
+        let began = Instant::now();
         assert_eq!(
-            settle_for(&io, WaitKind::Input, since),
+            wait_until(&term, WaitKind::Input, from),
             WaitEnd::Settled(Settle::Prompt)
         );
-        let took = started.elapsed();
+        let took = began.elapsed();
         assert!(took >= Duration::from_millis(1_300), "{took:?}");
     }
 
     #[test]
     fn a_screen_that_never_rests_is_answered_within_seconds() {
-        // `watch -n 0.1`、时钟、仪表：永远不安静，却仍是用键的程序——调用在
-        // SCREEN_BUSY 之后拿回它的屏幕。
-        let io = Arc::new(SessionIo::new(true));
-        io.absorb(b"\x1b[?1049h\x1b[H00.0");
-        let since = io.begin_wait();
+        // `watch -n 0.1`, a clock, a gauge: never quiet, yet still a program
+        // that takes keys — the call gets its screen back after SCREEN_BUSY.
+        let term = Arc::new(SessionIo::new(true));
+        term.absorb(b"\x1b[?1049h\x1b[H00.0");
+        let from = term.begin_wait();
         let drawer = {
-            let io = Arc::clone(&io);
+            let term = Arc::clone(&term);
             std::thread::spawn(move || {
                 for n in 1..=40 {
                     std::thread::sleep(Duration::from_millis(100));
-                    io.absorb(format!("\x1b[H{:02}.{}", n / 10, n % 10).as_bytes());
+                    term.absorb(format!("\x1b[H{:02}.{}", n / 10, n % 10).as_bytes());
                 }
             })
         };
-        let started = Instant::now();
-        let end = settle_for(&io, WaitKind::Input, since);
-        let took = started.elapsed();
+        let began = Instant::now();
+        let end = wait_until(&term, WaitKind::Input, from);
+        let took = began.elapsed();
         assert_eq!(end, WaitEnd::Settled(Settle::Prompt));
         assert!(took >= settle::SCREEN_BUSY, "{took:?}");
         assert!(
@@ -1351,7 +1478,7 @@ mod tests {
             "{took:?}"
         );
         assert!(
-            io.waiting(WaitKind::Input, since),
+            term.waiting(WaitKind::Input, from),
             "the report says it takes keys"
         );
         drawer.join().unwrap();
@@ -1359,181 +1486,194 @@ mod tests {
 
     #[test]
     fn a_key_reading_main_screen_answers_like_a_full_one() {
-        // `top` 用光标定位重绘主屏、逐键读取：和全屏程序是同一种。为进度条
-        // （apt 的滚动区域）而使用屏幕定位的命令不读键，照旧被等到底。
-        for reading_keys in [true, false] {
-            let io = Arc::new(SessionIo::new(true));
-            io.set_reading_keys(reading_keys);
-            io.absorb(b"\x1b[H\x1b[2Jtop - 00.0");
-            let since = io.begin_wait();
+        // `top` repaints the main screen by cursor positioning and reads key by
+        // key — the same shape as a full-screen program. Commands using
+        // positioning for a progress bar (apt's scrolling region) read whole
+        // lines and are waited out as before.
+        for takes_keys in [true, false] {
+            let term = Arc::new(SessionIo::new(true));
+            term.set_reading_keys(takes_keys);
+            term.absorb(b"\x1b[H\x1b[2Jtop - 00.0");
+            let from = term.begin_wait();
             let drawer = {
-                let io = Arc::clone(&io);
+                let term = Arc::clone(&term);
                 std::thread::spawn(move || {
                     for n in 1..=30 {
                         std::thread::sleep(Duration::from_millis(100));
-                        io.absorb(format!("\x1b[Htop - {:02}.{}", n / 10, n % 10).as_bytes());
+                        term.absorb(format!("\x1b[Htop - {:02}.{}", n / 10, n % 10).as_bytes());
                     }
                 })
             };
-            let end = await_for(&io, WaitKind::Input, since, Duration::from_millis(2_600));
-            let expected = if reading_keys {
+            let end = wait_for(
+                &term,
+                WaitKind::Input,
+                from,
+                Duration::from_millis(2_600),
+            );
+            let wanted = if takes_keys {
                 Settle::Prompt
             } else {
                 Settle::Timeout
             };
-            assert_eq!(
-                end,
-                WaitEnd::Settled(expected),
-                "reading keys: {reading_keys}"
-            );
+            assert_eq!(end, WaitEnd::Settled(wanted), "takes keys: {takes_keys}");
             drawer.join().unwrap();
         }
     }
 
-    /// 监视器从终端上读到的模式（`pty::spawn::line_mode`）：按整行读的程序、
-    /// 逐键读的程序、把终端保持 raw 的中继、密码提示符。
-    const LINE_MODE: LineMode = LineMode {
-        canonical: true,
-        echo: true,
-        processed_output: true,
-    };
-    const KEY_BY_KEY: LineMode = LineMode {
-        canonical: false,
-        echo: false,
-        processed_output: true,
-    };
-    const RELAY: LineMode = LineMode {
-        canonical: false,
-        echo: false,
-        processed_output: false,
-    };
-    const HIDDEN_LINE: LineMode = LineMode {
-        canonical: true,
-        echo: false,
-        processed_output: true,
-    };
+    /// A terminal mode as the monitor reads it off the terminal
+    /// (`pty::spawn::line_mode`).
+    const fn layout(canonical: bool, echo: bool, opost: bool) -> LineMode {
+        LineMode {
+            canonical,
+            echo,
+            processed_output: opost,
+        }
+    }
 
-    /// `gh run watch` 画出的帧：备用屏从左上角清空，状态块，光标停在它下面
-    /// 一行的行首——没有一个字节是在读键。
+    /// Line-by-line reading.
+    const LINE_MODE: LineMode = layout(true, true, true);
+    /// Key-by-key reading with echo off (readline, a menu).
+    const KEY_BY_KEY: LineMode = layout(false, false, true);
+    /// Raw through and through — a relay.
+    const RELAY: LineMode = layout(false, false, false);
+    /// A whole line read with echo off — a password prompt.
+    const HIDDEN_LINE: LineMode = layout(true, false, true);
+
+    /// The frame `gh run watch` paints: the alternate screen cleared from the
+    /// top-left, a status block, the cursor parked at column zero one line
+    /// below — not a byte of it reads keys.
     const GH_FRAME: &[u8] = b"\x1b[?1049h\x1b[0;0H\x1b[JRefreshing run status every 30 seconds. \
         Press Ctrl+C to quit.\r\n\r\n* v0.7.0 Release \xc2\xb7 36209800650\r\n\r\nJOBS\r\n\
         * build (ID 108313779167)\r\n";
 
     #[test]
     fn a_line_mode_display_on_the_alternate_screen_asks_nothing() {
-        // `gh run watch`：备用屏每几秒重绘一次，终端留在行模式，单键到不了
-        // 程序。用键的全屏程序会先关掉行模式；留着不关的是展示，安静的屏幕
-        // 不是提示符，无论哪个调用来看。
-        let io = SessionIo::waited(true);
-        io.set_line_mode(LINE_MODE);
-        io.absorb(GH_FRAME);
+        // `gh run watch`: the alternate screen repaints every few seconds
+        // while the terminal stays in line mode, where a single key cannot
+        // reach the program. A full-screen program that takes keys turns line
+        // mode off first; one that leaves it on is a display, and a quiet
+        // screen is not a prompt, whichever call looks.
+        let term = SessionIo::waited(true);
+        term.set_line_mode(LINE_MODE);
+        term.absorb(GH_FRAME);
         std::thread::sleep(settle::PROMPT_QUIET + Duration::from_millis(50));
         for kind in [WaitKind::Launch, WaitKind::Input, WaitKind::Wait] {
-            assert!(!io.waiting(kind, io.origin_mark()), "{kind:?}");
+            assert!(!term.waiting(kind, term.origin_mark()), "{kind:?}");
         }
     }
 
     #[test]
     fn a_wait_rides_out_a_line_mode_display() {
-        // 报告过的案例：后台启动 `gh run watch`，再去等它。它的第一帧——没人
-        // 看过、两次重绘之间是安静的——几秒内就以“等待输入”结束了等待，模型
-        // 于是杀掉了一个正照它要求干活的命令。
-        let io = Arc::new(SessionIo::new(true));
-        io.set_line_mode(LINE_MODE);
-        io.absorb(GH_FRAME);
+        // The reported case: `gh run watch` is started in the background and
+        // then waited on. Its first frame — unseen, quiet between repaints —
+        // ended the wait as "waiting for input" within seconds, and the model
+        // killed a command doing exactly what it had asked for.
+        let term = Arc::new(SessionIo::new(true));
+        term.set_line_mode(LINE_MODE);
+        term.absorb(GH_FRAME);
         std::thread::sleep(settle::WAIT_PROMPT_QUIET);
-        let since = io.begin_wait();
-        let end = await_for(&io, WaitKind::Wait, since, Duration::from_millis(1_500));
+        let from = term.begin_wait();
+        let end = wait_for(&term, WaitKind::Wait, from, Duration::from_millis(1_500));
         assert_eq!(end, WaitEnd::Settled(Settle::Timeout));
-        let waiting = report::Waiting::of(io.waiting(WaitKind::Wait, since), io.password_prompt());
-        let look = io.look("s1", Status::Running { waiting });
-        assert!(look.starts_with("Running (session s1)\nScreen ("), "{look}");
+        let waiting = report::Waiting::of(term.waiting(WaitKind::Wait, from), term.password_prompt());
+        let report = term.look("s1", Status::Running { waiting });
+        assert!(
+            report.starts_with("Running (session s1)\nScreen ("),
+            "{report}"
+        );
     }
 
     #[test]
     fn a_line_mode_display_waits_out_like_a_batch_command() {
-        // 从不停笔的全屏程序一直在等键，launch 在 SCREEN_BUSY 之后拿回屏幕；
-        // 行模式下的展示不等键，像任何边干边打印的命令一样跑到底。只凭行模式
-        // 就能分开两者：逐键读、保持 raw 的中继、还没读出的模式都保留屏幕回答。
-        for (mode, expected) in [
+        // A full-screen program that never stops painting is forever waiting
+        // for keys, so launch gets its screen back after SCREEN_BUSY; a
+        // display in line mode waits for no keys and runs to the end like any
+        // command printing as it works. Line mode alone tells them apart: a
+        // key-by-key reader, a relay keeping the terminal raw, and a mode not
+        // yet read all keep the screen's answer.
+        for (mode, wanted) in [
             (Some(LINE_MODE), Settle::Timeout),
             (Some(KEY_BY_KEY), Settle::Prompt),
             (Some(RELAY), Settle::Prompt),
             (None, Settle::Prompt),
         ] {
-            let io = Arc::new(SessionIo::waited(true));
+            let term = Arc::new(SessionIo::waited(true));
             if let Some(mode) = mode {
-                io.set_line_mode(mode);
+                term.set_line_mode(mode);
             }
-            io.absorb(b"\x1b[?1049h\x1b[H00.0");
+            term.absorb(b"\x1b[?1049h\x1b[H00.0");
             let drawer = {
-                let io = Arc::clone(&io);
+                let term = Arc::clone(&term);
                 std::thread::spawn(move || {
                     for n in 1..=30 {
                         std::thread::sleep(Duration::from_millis(100));
-                        io.absorb(format!("\x1b[H{:02}.{}", n / 10, n % 10).as_bytes());
+                        term.absorb(format!("\x1b[H{:02}.{}", n / 10, n % 10).as_bytes());
                     }
                 })
             };
-            let end = await_for(
-                &io,
+            let end = wait_for(
+                &term,
                 WaitKind::Launch,
-                io.origin_mark(),
+                term.origin_mark(),
                 Duration::from_millis(2_600),
             );
-            assert_eq!(end, WaitEnd::Settled(expected), "{mode:?}");
+            assert_eq!(end, WaitEnd::Settled(wanted), "{mode:?}");
             drawer.join().unwrap();
         }
     }
 
     #[test]
     fn the_alternate_screen_still_asks_when_a_key_can_reach_it() {
-        // 行模式只排除了单键：逐键读取的程序、替身后面的程序保持 raw 的中继、
-        // 还没读出的模式，无论光标在哪都仍在等键；而在行模式下，光标处的提示
-        // 符、内核看到的读、关回显读一行，仍然是问题。
-        let quiet = |mode: Option<LineMode>, text: &[u8], probe: Option<Probe>| {
-            let io = SessionIo::new(true);
+        // Line mode only rules out single keys: a key-by-key reader, a relay
+        // behind another program that keeps the terminal raw, and a mode not
+        // yet read are all still waiting for keys wherever the cursor sits.
+        // In line mode, a prompt at the cursor, a read the kernel saw and a
+        // line read with echo off remain questions.
+        let make = |mode: Option<LineMode>, text: &[u8], probe: Option<Probe>| {
+            let term = SessionIo::new(true);
             if let Some(mode) = mode {
-                io.set_line_mode(mode);
+                term.set_line_mode(mode);
             }
-            io.absorb(text);
+            term.absorb(text);
             if let Some(probe) = probe {
-                io.set_probe(probe);
+                term.set_probe(probe);
             }
             std::thread::sleep(settle::PROMPT_QUIET + Duration::from_millis(50));
-            io
+            term
         };
         for mode in [Some(KEY_BY_KEY), Some(RELAY), None] {
-            let io = quiet(mode, GH_FRAME, None);
-            assert!(io.waiting(WaitKind::Launch, io.origin_mark()), "{mode:?}");
+            let term = make(mode, GH_FRAME, None);
+            assert!(term.waiting(WaitKind::Launch, term.origin_mark()), "{mode:?}");
         }
-        let prompt = quiet(Some(LINE_MODE), b"\x1b[?1049h\x1b[HName: ", None);
+        let prompt = make(Some(LINE_MODE), b"\x1b[?1049h\x1b[HName: ", None);
         assert!(
             prompt.waiting(WaitKind::Launch, prompt.origin_mark()),
             "a prompt by the cursor"
         );
-        let read = quiet(Some(LINE_MODE), GH_FRAME, Some(Probe::Reading));
+        let read = make(Some(LINE_MODE), GH_FRAME, Some(Probe::Reading));
         assert!(
             read.waiting(WaitKind::Launch, read.origin_mark()),
             "a read the kernel saw"
         );
-        let secret = quiet(Some(HIDDEN_LINE), GH_FRAME, None);
+        let secret = make(Some(HIDDEN_LINE), GH_FRAME, None);
         assert!(secret.password_prompt(), "a line read with echo off");
         assert!(secret.waiting(WaitKind::Launch, secret.origin_mark()));
     }
 
     #[test]
     fn a_background_line_mode_display_asks_nothing() {
-        // 没人在等，且屏幕自模型上次 look 以来变过：监视器会告诉模型一个它没
-        // 见过的问题——但行模式下的展示没有问题，连探测都不做。
-        let io = SessionIo::new(true);
-        io.announce();
-        io.set_line_mode(LINE_MODE);
-        io.absorb(GH_FRAME);
+        // Nobody is waiting and the screen has changed since the model's last
+        // look: the monitor would tell the model about a question it never saw
+        // — but a display in line mode asks nothing, so not even a probe runs.
+        let term = SessionIo::new(true);
+        term.announce();
+        term.set_line_mode(LINE_MODE);
+        term.absorb(GH_FRAME);
         std::thread::sleep(PROBE_QUIET + Duration::from_millis(20));
-        assert!(!io.wants_probe(), "nothing shaped like a question");
-        assert!(!io.take_unseen_prompt(Duration::ZERO));
-        // 同一块屏幕压在逐键读取器上，仍然值得告诉模型。
+        assert!(!term.wants_probe(), "nothing shaped like a question");
+        assert!(!term.take_unseen_prompt(Duration::ZERO));
+        // The same screen with a key-by-key reader behind it is still worth
+        // telling the model about.
         let menu = SessionIo::new(true);
         menu.announce();
         menu.set_line_mode(KEY_BY_KEY);
@@ -1543,24 +1683,27 @@ mod tests {
 
     #[test]
     fn a_program_waiting_elsewhere_asks_nothing_nor_is_busy() {
-        // 事件循环在两次网络调用之间，`Fetching... ` 留着没换行：内核看到它在
-        // 等 socket，不是终端（`pty::probe::Probe::Elsewhere`）。不是提示符——
-        // 但也不是忙碌的进程树，所以安静行照旧把输入调用交回来。
-        let io = Arc::new(SessionIo::new(true));
-        let since = io.begin_wait();
-        io.absorb(b"Fetching... ");
-        io.set_probe(Probe::Elsewhere);
+        // Between two network calls the event loop leaves `Fetching... `
+        // unterminated: the kernel sees it waiting on a socket, not on the
+        // terminal (`pty::probe::Probe::Elsewhere`). Not a prompt — but not a
+        // busy process tree either, so the quiet line hands the input call back
+        // as usual.
+        let term = Arc::new(SessionIo::new(true));
+        let from = term.begin_wait();
+        term.absorb(b"Fetching... ");
+        term.set_probe(Probe::Elsewhere);
         assert_eq!(
-            settle_for(&io, WaitKind::Input, since),
+            wait_until(&term, WaitKind::Input, from),
             WaitEnd::Settled(Settle::Quiet)
         );
-        assert!(!io.waiting(WaitKind::Input, since));
+        assert!(!term.waiting(WaitKind::Input, from));
     }
 
     #[test]
     fn a_program_waiting_elsewhere_poses_no_question() {
-        // 回显关着、后台有一行像问题的输出、raw 模式终端上有一块屏幕：只要
-        // 内核看到程序在等终端以外的东西，这些都不算在问。
+        // Echo off, a prompt-shaped line in a background session, a screen on
+        // a raw-mode terminal: as soon as the kernel sees the program waiting
+        // for something other than the terminal, none of it is asking.
         let hidden = SessionIo::new(true);
         hidden.absorb(b"Password: ");
         hidden.set_hidden_input(true);
@@ -1581,43 +1724,45 @@ mod tests {
 
     #[test]
     fn an_echo_before_the_wait_still_answers_it() {
-        // 标记在写输入之前取：落在写入与等待之间的输出，仍然让调用以提示符
-        // 稳定。
-        let io = Arc::new(SessionIo::new(true));
-        let since = io.begin_wait();
-        io.absorb(b">>> 1+1\r\n2\r\n>>> ");
-        let started = Instant::now();
+        // The mark is taken before the input is written: output landing between
+        // the write and the wait still lets the call settle at the prompt.
+        let term = Arc::new(SessionIo::new(true));
+        let from = term.begin_wait();
+        term.absorb(b">>> 1+1\r\n2\r\n>>> ");
+        let began = Instant::now();
         assert_eq!(
-            settle_for(&io, WaitKind::Input, since),
+            wait_until(&term, WaitKind::Input, from),
             WaitEnd::Settled(Settle::Prompt)
         );
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(began.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
     fn a_launch_waits_from_the_sessions_start() {
-        // 启动调用开始等待之前到达的输出也能回答它——提示符不会被当成沉默。
-        let io = SessionIo::waited(true);
-        io.absorb(b"Name? ");
-        let started = Instant::now();
+        // Output that arrived before the launch call began waiting still
+        // answers it — the prompt is not mistaken for silence.
+        let term = SessionIo::waited(true);
+        term.absorb(b"Name? ");
+        let began = Instant::now();
         assert_eq!(
-            settle_for(&io, WaitKind::Launch, io.origin_mark()),
+            wait_until(&term, WaitKind::Launch, term.origin_mark()),
             WaitEnd::Settled(Settle::Prompt)
         );
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            began.elapsed() < Duration::from_secs(2),
             "not the line-quiet fallback"
         );
     }
 
     #[test]
     fn the_stream_matches_what_the_look_reports() {
-        // 运行中的单元格展示的，正是 look 交给模型的东西：光标够不着的行只追加
-        // 一次，够得着的行随重绘替换（`docs/tools/interactive-shell.md`）。
-        let io = Arc::new(SessionIo::new(true));
-        let since = io.begin_wait();
-        feed_paced(
-            &io,
+        // The running cell shows exactly what the look hands the model: lines
+        // out of cursor reach are appended once, lines within reach are
+        // replaced as they redraw (`docs/tools/interactive-shell.md`).
+        let term = Arc::new(SessionIo::new(true));
+        let from = term.begin_wait();
+        feed_spaced(
+            &term,
             &[
                 b"Downloading\r\n",
                 b"  10%",
@@ -1628,10 +1773,10 @@ mod tests {
         let mut view = String::new();
         let mut live_len = 0;
         let mut frames = Vec::new();
-        let end = io.wait(
+        let end = term.wait(
             WaitKind::Launch,
-            since,
-            LONG,
+            from,
+            BUDGET,
             &never,
             &never,
             &mut |settled, live| {
@@ -1651,38 +1796,41 @@ mod tests {
             "a redrawn frame never lingers beside the next: {frames:?}"
         );
         assert_eq!(
-            look_input(&io),
+            input_report(&term),
             format!("Running (session s1, waiting for input)\n{view}")
         );
     }
 
     #[test]
     fn a_frame_written_in_pieces_never_arrives_half_drawn() {
-        // npm 的转圈动画把每帧写成列移动、擦除、字符三次写入，监视器能分开读。
-        // 在中间采样，单元格会显示刚被擦空的那行：空了、退回 `Running…`、框子
-        // 移动，一帧又一帧。到点的更新要等输出停顿，而一帧的几块之间从不停顿
-        // （`pty::pace`）。
+        // npm's spinner writes each frame as three pieces — column move, erase,
+        // glyph — which the monitor reads separately. Sampling in between shows
+        // the cell the line just erased: blank, back to `Running…`, the box
+        // jumping from frame to frame. An update that comes due must wait for
+        // output to pause, and the pieces of one frame never pause between them
+        // (`pty::pace`).
         //
-        // 几块之间隔一毫秒是空转而不是睡眠：睡眠到调度器回来才结束，在负载高的
-        // 机器上——macOS 三核跑整套测试——可能越过节流器的稳定窗口，把一帧从
-        // 并不存在的停顿处切开。
+        // The one millisecond between pieces is spinning, not sleeping: a sleep
+        // lasts until the scheduler returns, which under load — the whole suite
+        // on three cores of macOS — can pass the throttle's settling window and
+        // cut a frame at a pause that never happened.
         use std::sync::atomic::{AtomicBool, Ordering};
-        let io = Arc::new(SessionIo::new(true));
-        let since = io.begin_wait();
+        let term = Arc::new(SessionIo::new(true));
+        let from = term.begin_wait();
         let done = Arc::new(AtomicBool::new(false));
         {
-            let io = Arc::clone(&io);
+            let term = Arc::clone(&term);
             let done = Arc::clone(&done);
             std::thread::spawn(move || {
-                io.absorb("installing\r\n⠋".as_bytes());
+                term.absorb("installing\r\n⠋".as_bytes());
                 for glyph in "⠙⠹⠸⠼⠴⠦⠧⠇⠏⠋⠙⠹⠸⠼".chars() {
                     std::thread::sleep(Duration::from_millis(60));
-                    io.absorb(b"\x1b[1G\x1b[0K");
+                    term.absorb(b"\x1b[1G\x1b[0K");
                     let apart = std::time::Instant::now() + Duration::from_millis(1);
                     while std::time::Instant::now() < apart {
                         std::hint::spin_loop();
                     }
-                    io.absorb(glyph.to_string().as_bytes());
+                    term.absorb(glyph.to_string().as_bytes());
                 }
                 std::thread::sleep(Duration::from_millis(60));
                 done.store(true, Ordering::SeqCst);
@@ -1691,10 +1839,10 @@ mod tests {
         let mut view = String::new();
         let mut live_len = 0;
         let mut frames = Vec::new();
-        let end = io.wait(
+        let end = term.wait(
             WaitKind::Launch,
-            since,
-            LONG,
+            from,
+            BUDGET,
             &|| done.load(Ordering::SeqCst),
             &never,
             &mut |settled, live| {
@@ -1720,18 +1868,18 @@ mod tests {
 
     #[test]
     fn lines_past_the_cursor_settle_once_into_the_stream() {
-        let io = Arc::new(SessionIo::new(true));
-        let since = io.begin_wait();
-        let lines: String = (1..=60).map(|n| format!("line {n}\r\n")).collect();
-        io.absorb(lines.as_bytes());
-        io.absorb(b"$ ");
+        let term = Arc::new(SessionIo::new(true));
+        let from = term.begin_wait();
+        let log: String = (1..=60).map(|n| format!("line {n}\r\n")).collect();
+        term.absorb(log.as_bytes());
+        term.absorb(b"$ ");
         let mut view = String::new();
         let mut live_len = 0;
         let mut settled_all = String::new();
-        let _ = io.wait(
+        let _ = term.wait(
             WaitKind::Launch,
-            since,
-            LONG,
+            from,
+            BUDGET,
             &never,
             &never,
             &mut |settled, live| {
@@ -1749,159 +1897,148 @@ mod tests {
             "the tail is still in reach"
         );
         assert_eq!(
-            look_input(&io),
+            input_report(&term),
             format!("Running (session s1, waiting for input)\n{view}")
         );
     }
 
     #[test]
     fn an_unwatched_exit_is_finalized_at_once() {
-        let io = SessionIo::new(true);
-        io.absorb(b"bye\r\n");
-        let (rest, finish) = io.finish(Some(0));
+        let term = SessionIo::new(true);
+        term.absorb(b"bye\r\n");
+        let (rest, finish) = term.finish(Some(0));
         assert_eq!(finish, Finish::Now);
         assert_eq!(rest, "", "the finished line went to the stream already");
-        assert_eq!(io.exit(), Some(Some(0)));
+        assert_eq!(term.exit(), Some(Some(0)));
     }
 
     #[test]
     fn a_waited_exit_is_observed() {
-        let io = Arc::new(SessionIo::new(true));
-        let since = io.begin_wait();
+        let term = Arc::new(SessionIo::new(true));
+        let from = term.begin_wait();
         let monitor = {
-            let io = Arc::clone(&io);
+            let term = Arc::clone(&term);
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(30));
-                io.absorb(b"done\r\n");
-                io.finish(Some(0)).1
+                term.absorb(b"done\r\n");
+                term.finish(Some(0)).1
             })
         };
         assert_eq!(
-            settle_for(&io, WaitKind::Input, since),
+            wait_until(&term, WaitKind::Input, from),
             WaitEnd::Settled(Settle::Exited)
         );
         assert_eq!(monitor.join().unwrap(), Finish::Waiter);
-        // 之前从没看过：整段输出，作为数据。
+        // Never looked at before: the whole output, as data.
         assert_eq!(
-            io.look("s1", Status::Exited(Some(0))),
+            term.look("s1", Status::Exited(Some(0))),
             "Exit code: 0\ndone\n"
         );
-        assert_eq!(io.end_wait(), Some(true), "the report covered the exit");
-        assert_eq!(io.end_wait(), None, "finalized once");
+        assert_eq!(term.end_wait(), Some(true), "the report covered the exit");
+        assert_eq!(term.end_wait(), None, "finalized once");
     }
 
     #[test]
     fn an_exit_missed_by_the_report_finalizes_unobserved() {
-        // 调用停在“稳定之后、look 之前”时监视器完成：调用报告的是运行中，
-        // 所以这次退出还欠模型一条通知。
-        let io = SessionIo::new(true);
-        let _ = io.begin_wait();
-        assert_eq!(io.finish(Some(0)).1, Finish::Waiter);
-        let _ = look_quiet(&io);
-        assert_eq!(io.end_wait(), Some(false));
+        // The monitor finishes while the call sits between "settled" and
+        // "look": the call reports a running session, so the exit still owes
+        // the model a notice.
+        let term = SessionIo::new(true);
+        let _ = term.begin_wait();
+        assert_eq!(term.finish(Some(0)).1, Finish::Waiter);
+        let _ = calm_report(&term);
+        assert_eq!(term.end_wait(), Some(false));
     }
 
     #[test]
     fn a_registered_waiter_keeps_the_exit_it_caused() {
-        // `kill` 结束它，`input` 可能敲 `exit`——退出可能落在调用走到 wait
-        // 之前。先登记，调用就仍然拥有它。
-        let io = SessionIo::new(true);
-        let since = io.begin_wait();
-        assert_eq!(io.finish(None).1, Finish::Waiter, "left to the call");
+        // `kill` ends it and `input` may type `exit` — the exit can land before
+        // the call reaches its wait. Registered first, the call still owns it.
+        let term = SessionIo::new(true);
+        let from = term.begin_wait();
+        assert_eq!(term.finish(None).1, Finish::Waiter, "left to the call");
         assert_eq!(
-            settle_for(&io, WaitKind::Wait, since),
+            wait_until(&term, WaitKind::Wait, from),
             WaitEnd::Settled(Settle::Exited)
         );
-        let _ = io.look("s1", Status::Stopped);
-        assert_eq!(io.end_wait(), Some(true), "observed");
-        // launch 生来就是等待者。
+        let _ = term.look("s1", Status::Stopped);
+        assert_eq!(term.end_wait(), Some(true), "observed");
+        // A launch is born a waiter.
         let launched = SessionIo::waited(true);
         assert_eq!(launched.finish(Some(0)).1, Finish::Waiter);
     }
 
     #[test]
     fn cancel_and_handoff_both_end_a_wait() {
-        let io = SessionIo::new(true);
-        let since = io.begin_wait();
+        let term = SessionIo::new(true);
+        let from = term.begin_wait();
         assert_eq!(
-            io.wait(
-                WaitKind::Wait,
-                since,
-                LONG,
-                &|| true,
-                &never,
-                &mut |_, _| {}
-            ),
+            term.wait(WaitKind::Wait, from, BUDGET, &|| true, &never, &mut |_, _| {}),
             WaitEnd::Cancelled
         );
-        let _ = io.end_wait();
-        let since = io.begin_wait();
+        let _ = term.end_wait();
+        let from = term.begin_wait();
         assert_eq!(
-            io.wait(
-                WaitKind::Wait,
-                since,
-                LONG,
-                &never,
-                &|| true,
-                &mut |_, _| {}
-            ),
+            term.wait(WaitKind::Wait, from, BUDGET, &never, &|| true, &mut |_, _| {}),
             WaitEnd::Handoff
         );
-        let _ = io.end_wait();
+        let _ = term.end_wait();
     }
 
     #[test]
     fn a_wait_ends_at_its_budget() {
-        let io = SessionIo::new(true);
-        let since = io.begin_wait();
+        let term = SessionIo::new(true);
+        let from = term.begin_wait();
         assert_eq!(
-            await_for(&io, WaitKind::Wait, since, Duration::from_millis(60)),
+            wait_for(&term, WaitKind::Wait, from, Duration::from_millis(60)),
             WaitEnd::Settled(Settle::Timeout)
         );
     }
 
     #[test]
     fn a_full_screen_program_is_reported_as_a_screen() {
-        let io = SessionIo::new(true);
-        io.absorb(b"$ vim\r\n\x1b[?1049h\x1b[H\x1b[2J~\r\n~");
+        let term = SessionIo::new(true);
+        term.absorb(b"$ vim\r\n\x1b[?1049h\x1b[H\x1b[2J~\r\n~");
         assert_eq!(
-            look_input(&io),
+            input_report(&term),
             "Running (session s1, waiting for input)\n$ vim\n\
              Screen (40x120, cursor at line 2, column 2 \u{2014} \"~\u{2038}\"):\n~\n~",
             "the line typed before the program took over, then its screen"
         );
-        // 回到主屏，下一次 look 又是行。
-        io.absorb(b"\x1b[?1049l$ ");
+        // Back on the main screen, the next look is lines again.
+        term.absorb(b"\x1b[?1049l$ ");
         assert_eq!(
-            look_input(&io),
+            input_report(&term),
             "Running (session s1, waiting for input)\n$"
         );
     }
 
     #[test]
     fn a_pipe_has_no_screen_and_waits_for_no_keys() {
-        let io = Arc::new(SessionIo::new(false));
-        let since = io.begin_wait();
-        feed_later(&io, Duration::from_millis(10), &[b"prompt? "]);
+        let term = Arc::new(SessionIo::new(false));
+        let from = term.begin_wait();
+        feed_after(&term, Duration::from_millis(10), &[b"prompt? "]);
         assert_eq!(
-            await_for(&io, WaitKind::Wait, since, Duration::from_millis(900)),
+            wait_for(&term, WaitKind::Wait, from, Duration::from_millis(900)),
             WaitEnd::Settled(Settle::Timeout),
             "stdin is /dev/null"
         );
-        assert_eq!(look_quiet(&io), "Running (session s1)\nprompt?");
+        assert_eq!(calm_report(&term), "Running (session s1)\nprompt?");
     }
 
     #[test]
     fn pipe_lines_start_at_the_left_edge() {
-        // 后台服务器的日志：按终端的换行来读，管道的裸 `\n` 会保留列，每行都从
-        // 上一行结束的地方开始——一旦越过 MAX_LINE_CHARS，最新的行就整行被丢。
-        let io = SessionIo::new(false);
+        // A background server's log: read with terminal newlines in mind, a
+        // pipe's bare `\n` would keep the column, so every line would begin
+        // where the previous one ended — and once past MAX_LINE_CHARS the
+        // newest line would be dropped whole.
+        let term = SessionIo::new(false);
         let log: String = (1..=400)
             .map(|n| format!("127.0.0.1 - - \"GET /{n} HTTP/1.1\" 200 -\n"))
             .collect();
-        io.absorb(log.as_bytes());
-        let look = look_quiet(&io);
-        let mut lines = look.lines();
+        term.absorb(log.as_bytes());
+        let report = calm_report(&term);
+        let mut lines = report.lines();
         assert_eq!(lines.next(), Some("Running (session s1)"));
         assert_eq!(
             lines.next(),
@@ -1911,48 +2048,50 @@ mod tests {
             lines.last(),
             Some("127.0.0.1 - - \"GET /400 HTTP/1.1\" 200 -")
         );
-        assert!(look.lines().all(|line| !line.starts_with(' ')), "{look}");
+        assert!(report.lines().all(|line| !line.starts_with(' ')), "{report}");
     }
 
     #[test]
     fn a_session_at_its_prompt_still_reports_waiting() {
-        // 一次没看到新输出的轮询以超时结束，而不是在提示符上稳定——但程序仍坐在
-        // 提示符上，报告必须继续这么说（只被告知“Running”的模型会接着轮询）。
-        let io = SessionIo::new(true);
-        io.absorb(b"Full name: ");
+        // A poll that saw no new output ends in a timeout rather than settling
+        // at the prompt — but the program still sits at its prompt, and the
+        // report has to keep saying so (a model told only "Running" would keep
+        // polling).
+        let term = SessionIo::new(true);
+        term.absorb(b"Full name: ");
         assert!(
-            !io.waiting(WaitKind::Input, io.origin_mark()),
+            !term.waiting(WaitKind::Input, term.origin_mark()),
             "not while the prompt is still arriving"
         );
         std::thread::sleep(settle::PROMPT_QUIET + Duration::from_millis(50));
-        assert!(io.waiting(WaitKind::Input, io.origin_mark()));
+        assert!(term.waiting(WaitKind::Input, term.origin_mark()));
         assert!(
-            !io.waiting(WaitKind::Wait, io.origin_mark()),
+            !term.waiting(WaitKind::Wait, term.origin_mark()),
             "a wait that saw the prompt arrive gives it longer"
         );
-        // 遇到提示符的调用报告了它；模型再次轮询。
-        look_at(&io);
-        let since = io.begin_wait();
+        // A call met the prompt and reported it; the model polls again.
+        take_look(&term);
+        let from = term.begin_wait();
         assert_eq!(
-            await_for(&io, WaitKind::Wait, since, Duration::from_millis(60)),
+            wait_for(&term, WaitKind::Wait, from, Duration::from_millis(60)),
             WaitEnd::Settled(Settle::Timeout)
         );
         assert!(
-            io.waiting(WaitKind::Wait, since),
+            term.waiting(WaitKind::Wait, from),
             "a wait that saw nothing new: it sat at its prompt throughout"
         );
-        let _ = look_input(&io);
+        let _ = input_report(&term);
         assert!(
-            io.waiting(WaitKind::Wait, since),
+            term.waiting(WaitKind::Wait, from),
             "a look does not change where it stands"
         );
         assert_eq!(
-            io.look(
+            term.look(
                 "s1",
                 Status::Running {
                     waiting: report::Waiting::of(
-                        io.waiting(WaitKind::Wait, since),
-                        io.password_prompt()
+                        term.waiting(WaitKind::Wait, from),
+                        term.password_prompt()
                     )
                 }
             ),
@@ -1963,389 +2102,410 @@ mod tests {
 
     #[test]
     fn a_report_ignores_a_prompt_its_keys_are_answering() {
-        // bashsend 可能在还有隔时发送的键排队时就用完预算。它的报告、bashlist
-        // 和零预算的 bashwait 都不能把旧提示符误当成又在要键。
-        let io = SessionIo::new(true);
-        io.absorb(b"Ready> ");
-        io.lock().last_output = Some(Instant::now() - Duration::from_secs(5));
-        let since = io.begin_wait();
-        io.note_input(b"\x1b[C");
-        io.typing_for(Duration::from_secs(30));
+        // bashsend may run out of budget while keys are still queued for paced
+        // sending. Neither its report, bashlist, nor a zero-budget bashwait may
+        // take the old prompt for one asking again.
+        let term = SessionIo::new(true);
+        term.absorb(b"Ready> ");
+        term.lock().last_output = Some(Instant::now() - Duration::from_secs(5));
+        let from = term.begin_wait();
+        term.note_input(b"\x1b[C");
+        term.typing_for(Duration::from_secs(30));
         for kind in [WaitKind::Input, WaitKind::Wait] {
-            assert!(!io.waiting(kind, since), "{kind:?}: keys are still queued");
+            assert!(
+                !term.waiting(kind, from),
+                "{kind:?}: keys are still queued"
+            );
         }
     }
 
     #[test]
     fn a_report_counts_quiet_from_the_last_key() {
-        let io = SessionIo::new(true);
-        io.absorb(b"Ready> ");
-        io.lock().last_output = Some(Instant::now() - Duration::from_secs(5));
-        let since = io.begin_wait();
-        io.note_input(b"\x1b[C");
-        io.typing_for(Duration::from_secs(30));
-        io.typed();
+        let term = SessionIo::new(true);
+        term.absorb(b"Ready> ");
+        term.lock().last_output = Some(Instant::now() - Duration::from_secs(5));
+        let from = term.begin_wait();
+        term.note_input(b"\x1b[C");
+        term.typing_for(Duration::from_secs(30));
+        term.typed();
         assert!(
-            !io.waiting(WaitKind::Input, since),
+            !term.waiting(WaitKind::Input, from),
             "the program has not had time to answer the last key"
         );
-        io.lock().last_input = Some(Instant::now() - settle::PROMPT_QUIET);
-        assert!(io.waiting(WaitKind::Input, since));
+        term.lock().last_input = Some(Instant::now() - settle::PROMPT_QUIET);
+        assert!(term.waiting(WaitKind::Input, from));
     }
 
     #[test]
     fn a_report_of_an_unseen_prompt_waits_for_queued_keys() {
-        let io = SessionIo::new(true);
-        io.announce();
-        io.note_input(b"\x1b[C");
-        io.typing_for(Duration::from_secs(30));
-        io.absorb(b"Ready> ");
-        io.lock().last_output = Some(Instant::now() - Duration::from_secs(5));
+        let term = SessionIo::new(true);
+        term.announce();
+        term.note_input(b"\x1b[C");
+        term.typing_for(Duration::from_secs(30));
+        term.absorb(b"Ready> ");
+        term.lock().last_output = Some(Instant::now() - Duration::from_secs(5));
         assert!(
-            !io.take_unseen_prompt(Duration::from_secs(3)),
+            !term.take_unseen_prompt(Duration::from_secs(3)),
             "the input already queued can answer this prompt"
         );
-        io.typed();
+        term.typed();
         assert!(
-            !io.take_unseen_prompt(Duration::from_secs(3)),
+            !term.take_unseen_prompt(Duration::from_secs(3)),
             "the program still needs time to answer the delivered keys"
         );
-        io.lock().last_input = Some(Instant::now() - Duration::from_secs(3));
-        assert!(io.take_unseen_prompt(Duration::from_secs(3)));
+        term.lock().last_input = Some(Instant::now() - Duration::from_secs(3));
+        assert!(term.take_unseen_prompt(Duration::from_secs(3)));
     }
 
-    /// 在提示符处敲过 `await sleep(8000)` 之后的 Node REPL：行回显了，Enter
-    /// 只留下一个空行，之后一直没动静，直到 promise 落定——终端全程 raw，事件
-    /// 循环的等待握着终端（`Probe::Polling`）。连同敲它的调用开始处的标记。
+    /// A Node REPL after `await sleep(8000)` was typed at its prompt: the line
+    /// echoed, Enter left a bare newline, and then nothing happens until the
+    /// promise settles — the terminal stays raw the whole time, the event
+    /// loop's wait holding it (`Probe::Polling`). Returned with the mark taken
+    /// where the typing call began.
     fn node_awaiting() -> (Arc<SessionIo>, Mark) {
-        let io = Arc::new(SessionIo::waited(true));
-        io.set_line_mode(KEY_BY_KEY);
-        io.absorb(b"Welcome to Node.js v22.22.2.\r\n> ");
-        let since = io.mark();
-        io.note_repl_input(b"await sleep(8000)\r");
-        io.absorb(b"await sleep(8000)\r\r\n");
-        (io, since)
+        let term = Arc::new(SessionIo::waited(true));
+        term.set_line_mode(KEY_BY_KEY);
+        term.absorb(b"Welcome to Node.js v22.22.2.\r\n> ");
+        let from = term.mark();
+        term.note_repl_input(b"await sleep(8000)\r");
+        term.absorb(b"await sleep(8000)\r\r\n");
+        (term, from)
     }
 
     #[test]
     fn an_unanswered_node_line_is_no_prompt() {
-        // 实测：每次进入顶层 await 的调用都在半秒内返回“等待输入”，之后的
-        // 每次 bashwait 也一样——模型根本等不了。内核、模式和光标都是 REPL
-        // 在提示符处的样子；差别在于提示符处敲的那一行还没有回答。
-        let (io, since) = node_awaiting();
-        quiet_for_a_prompt();
-        assert!(!io.waiting(WaitKind::Input, since), "still evaluating");
+        // Measured: every call entering a top-level await returned "waiting for
+        // input" within half a second, and so did every bashwait after it — the
+        // model could not wait at all. Kernel, mode and cursor all look like a
+        // REPL at its prompt; what differs is that the line typed there has not
+        // been answered.
+        let (term, from) = node_awaiting();
+        pause_prompt_quiet();
+        assert!(!term.waiting(WaitKind::Input, from), "still evaluating");
         assert_eq!(
-            settle_for(&io, WaitKind::Input, since),
+            wait_until(&term, WaitKind::Input, from),
             WaitEnd::Settled(Settle::Quiet),
             "running, not asking"
         );
-        io.absorb(b"\x1b[90mundefined\x1b[39m\r\n> ");
-        quiet_for_a_prompt();
-        assert!(io.waiting(WaitKind::Input, since), "back at its prompt");
+        term.absorb(b"\x1b[90mundefined\x1b[39m\r\n> ");
+        pause_prompt_quiet();
+        assert!(term.waiting(WaitKind::Input, from), "back at its prompt");
     }
 
     #[test]
     fn a_node_await_runs_on_through_newline_logs() {
-        let (io, _) = node_awaiting();
+        let (term, _) = node_awaiting();
         for log in [b"starting\r\n".as_slice(), b"tick\r\n"] {
-            io.absorb(log);
+            term.absorb(log);
             for probe in [Probe::Unknown, Probe::Polling] {
-                io.set_probe(probe);
-                assert!(!io.lock().keys_wanted(), "a log is no REPL response");
+                term.set_probe(probe);
+                assert!(!term.lock().keys_wanted(), "a log is no REPL response");
             }
         }
-        io.absorb(b"42\r\n> ");
-        assert!(io.lock().keys_wanted(), "the next prompt answers the line");
-        io.absorb(b"\r\n");
-        assert!(io.lock().keys_wanted(), "the prompt released the hold");
+        term.absorb(b"42\r\n> ");
+        assert!(term.lock().keys_wanted(), "the next prompt answers the line");
+        term.absorb(b"\r\n");
+        assert!(term.lock().keys_wanted(), "the prompt released the hold");
     }
 
     #[test]
     fn a_node_hold_allows_editor_continuations_and_nested_questions() {
         for split in [false, true] {
-            let io = SessionIo::waited(true);
-            io.set_line_mode(KEY_BY_KEY);
-            io.absorb(b"> ");
+            let term = SessionIo::waited(true);
+            term.set_line_mode(KEY_BY_KEY);
+            term.absorb(b"> ");
             if split {
-                io.note_repl_input(b".edi");
-                io.absorb(b".edi");
-                io.note_repl_input(b"tor\r");
-                io.absorb(b"tor\r\r\n");
+                term.note_repl_input(b".edi");
+                term.absorb(b".edi");
+                term.note_repl_input(b"tor\r");
+                term.absorb(b"tor\r\r\n");
             } else {
-                io.note_repl_input(b".editor\r");
-                io.absorb(b".editor\r\r\n");
+                term.note_repl_input(b".editor\r");
+                term.absorb(b".editor\r\r\n");
             }
-            io.absorb(b"// Entering editor mode (Ctrl+D to finish, Ctrl+C to cancel)\r\n");
-            assert!(io.lock().keys_wanted(), "editor reads at column zero");
-            io.note_repl_input(b"const x = 1\r");
-            io.absorb(b"const x = 1\r\n");
-            assert!(io.lock().keys_wanted(), "editor accepts the next line");
+            term.absorb(b"// Entering editor mode (Ctrl+D to finish, Ctrl+C to cancel)\r\n");
+            assert!(term.lock().keys_wanted(), "editor reads at column zero");
+            term.note_repl_input(b"const x = 1\r");
+            term.absorb(b"const x = 1\r\n");
+            assert!(term.lock().keys_wanted(), "editor accepts the next line");
         }
-        let (io, _) = node_awaiting();
-        io.absorb(b"... ");
-        assert!(io.lock().keys_wanted(), "incomplete JavaScript continues");
-        io.absorb(b"\r\n");
-        assert!(io.lock().keys_wanted(), "continuation releases the hold");
+        let (term, _) = node_awaiting();
+        term.absorb(b"... ");
+        assert!(term.lock().keys_wanted(), "incomplete JavaScript continues");
+        term.absorb(b"\r\n");
+        assert!(term.lock().keys_wanted(), "continuation releases the hold");
 
-        let (io, _) = node_awaiting();
-        io.absorb(b"Name? ");
+        let (term, _) = node_awaiting();
+        term.absorb(b"Name? ");
         assert!(
-            io.lock().keys_wanted(),
+            term.lock().keys_wanted(),
             "a nested question has a cursor prompt"
         );
-        io.absorb(b"\r\n");
-        io.set_probe(Probe::Reading);
-        assert!(io.lock().keys_wanted(), "a proven terminal read wins");
+        term.absorb(b"\r\n");
+        term.set_probe(Probe::Reading);
+        assert!(term.lock().keys_wanted(), "a proven terminal read wins");
     }
 
     #[test]
     fn a_node_hold_remembers_a_custom_prompt_across_splits() {
-        let io = SessionIo::waited(true);
-        io.set_line_mode(KEY_BY_KEY);
-        io.absorb(b"custom> ");
-        io.note_repl_input(b"await ");
-        io.absorb(b"await ");
-        io.note_repl_input(b"x\r");
-        io.absorb(b"x\r\r\ncustom> unrelated log\r\n");
+        let term = SessionIo::waited(true);
+        term.set_line_mode(KEY_BY_KEY);
+        term.absorb(b"custom> ");
+        term.note_repl_input(b"await ");
+        term.absorb(b"await ");
+        term.note_repl_input(b"x\r");
+        term.absorb(b"x\r\r\ncustom> unrelated log\r\n");
         assert!(
-            !io.lock().keys_wanted(),
+            !term.lock().keys_wanted(),
             "the prompt prefix inside a log is no answer"
         );
-        io.absorb(b"42\r\ncustom> ");
-        io.absorb(b"\r\n");
+
+        term.absorb(b"42\r\ncustom> ");
+        term.absorb(b"\r\n");
         assert!(
-            io.lock().keys_wanted(),
+            term.lock().keys_wanted(),
             "the exact prompt released the hold"
         );
     }
 
     #[test]
     fn a_continuation_releases_the_hold_but_keeps_the_primary_prompt() {
-        let io = SessionIo::waited(true);
-        io.set_line_mode(KEY_BY_KEY);
-        io.absorb(b"> ");
-        io.note_repl_input(b"if (true) {\r");
-        io.absorb(b"if (true) {\r\r\n| ");
+        let term = SessionIo::waited(true);
+        term.set_line_mode(KEY_BY_KEY);
+        term.absorb(b"> ");
+        term.note_repl_input(b"if (true) {\r");
+        term.absorb(b"if (true) {\r\r\n| ");
         assert!(
-            !io.lock().transcript.line_held(),
+            !term.lock().transcript.line_held(),
             "the continuation is ready"
         );
-        io.note_repl_input(b"await x; }\r");
-        io.absorb(b"await x; }\r\r\nstarting\r\n");
-        assert!(!io.lock().keys_wanted(), "the continued evaluation runs");
-        io.absorb(b"42\r\n> ");
-        io.absorb(b"\r\n");
+        term.note_repl_input(b"await x; }\r");
+        term.absorb(b"await x; }\r\r\nstarting\r\n");
+        assert!(!term.lock().keys_wanted(), "the continued evaluation runs");
+        term.absorb(b"42\r\n> ");
+        term.absorb(b"\r\n");
         assert!(
-            io.lock().keys_wanted(),
+            term.lock().keys_wanted(),
             "the original prompt released the hold"
         );
     }
 
     #[test]
     fn a_pure_wait_outlasts_an_unanswered_node_line() {
-        let (io, _) = node_awaiting();
-        let _ = look_quiet(&io);
-        let since = io.begin_wait();
-        feed_later(
-            &io,
+        let (term, _) = node_awaiting();
+        let _ = calm_report(&term);
+        let from = term.begin_wait();
+        feed_after(
+            &term,
             Duration::from_millis(1_500),
             &[b"\x1b[90mundefined\x1b[39m\r\n> "],
         );
-        let started = Instant::now();
+        let began = Instant::now();
         assert_eq!(
-            settle_for(&io, WaitKind::Wait, since),
+            wait_until(&term, WaitKind::Wait, from),
             WaitEnd::Settled(Settle::Prompt)
         );
         assert!(
-            started.elapsed() >= Duration::from_millis(1_500),
+            began.elapsed() >= Duration::from_millis(1_500),
             "waited for the answer, not the half second a prompt gets"
         );
-        io.end_wait();
+        let _ = term.end_wait();
     }
 
     #[test]
     fn only_one_node_line_waits_for_its_answer() {
         let raw = || {
-            let io = SessionIo::waited(true);
-            io.set_line_mode(KEY_BY_KEY);
-            io
+            let term = SessionIo::waited(true);
+            term.set_line_mode(KEY_BY_KEY);
+            term
         };
-        // `.editor` 模式：行从行首敲起，没有提示符——它的沉默是在等下一行。
-        let io = raw();
-        io.absorb(b"> .editor\r\n// Entering editor mode (Ctrl+D to finish, Ctrl+C to cancel)\r\n");
-        io.note_repl_input(b"function f() {\r");
-        io.absorb(b"function f() {\r\n");
-        quiet_for_a_prompt();
+        // `.editor` mode: the line is typed from column zero with no prompt in
+        // front of it — its silence is waiting for the next line.
+        let term = raw();
+        term.absorb(b"> .editor\r\n// Entering editor mode (Ctrl+D to finish, Ctrl+C to cancel)\r\n");
+        term.note_repl_input(b"function f() {\r");
+        term.absorb(b"function f() {\r\n");
+        pause_prompt_quiet();
         assert!(
-            io.waiting(WaitKind::Launch, io.origin_mark()),
+            term.waiting(WaitKind::Launch, term.origin_mark()),
             "typed at no prompt"
         );
-        // 分两次敲的一行，从第一次敲的地方开始。
-        let io = raw();
-        io.absorb(b"\r\n");
-        io.note_repl_input(b"function f() {");
-        io.absorb(b"function f() {");
-        io.note_repl_input(b"\r");
-        io.absorb(b"\r\n");
-        quiet_for_a_prompt();
+        // A line typed in two goes, from where the first one started.
+        let term = raw();
+        term.absorb(b"\r\n");
+        term.note_repl_input(b"function f() {");
+        term.absorb(b"function f() {");
+        term.note_repl_input(b"\r");
+        term.absorb(b"\r\n");
+        pause_prompt_quiet();
         assert!(
-            io.waiting(WaitKind::Launch, io.origin_mark()),
+            term.waiting(WaitKind::Launch, term.origin_mark()),
             "began at no prompt"
         );
-        let io = raw();
-        io.absorb(b"> ");
-        io.note_repl_input(b"await x");
-        io.absorb(b"await x");
-        io.note_repl_input(b"\r");
-        io.absorb(b"\r\r\n");
-        quiet_for_a_prompt();
+        let term = raw();
+        term.absorb(b"> ");
+        term.note_repl_input(b"await x");
+        term.absorb(b"await x");
+        term.note_repl_input(b"\r");
+        term.absorb(b"\r\r\n");
+        pause_prompt_quiet();
         assert!(
-            !io.waiting(WaitKind::Launch, io.origin_mark()),
+            !term.waiting(WaitKind::Launch, term.origin_mark()),
             "began at the prompt"
         );
-        // 一次敲好几行：哪一行还在跑，屏幕说不出来。
-        let io = raw();
-        io.absorb(b"> ");
-        io.note_repl_input(b"const x = 1\rawait x\r");
-        io.absorb(b"const x = 1\r\r\n");
-        quiet_for_a_prompt();
+        // Several lines submitted at once: the screen cannot say which one is
+        // still running.
+        let term = raw();
+        term.absorb(b"> ");
+        term.note_repl_input(b"const x = 1\rawait x\r");
+        term.absorb(b"const x = 1\r\r\n");
+        pause_prompt_quiet();
         assert!(
-            io.waiting(WaitKind::Launch, io.origin_mark()),
+            term.waiting(WaitKind::Launch, term.origin_mark()),
             "several lines"
         );
-        // 别的程序：一个问题有了回答，然后完全没有提示符地读行
-        // （`How many numbers? 3`，然后是数字）。
-        let io = raw();
-        io.absorb(b"How many numbers? ");
-        io.note_input(b"3\r");
-        io.absorb(b"3\r\r\n");
-        quiet_for_a_prompt();
+        // Another program: a question was answered, and then it reads lines with
+        // no prompt at all (`How many numbers? 3`, then the numbers).
+        let term = raw();
+        term.absorb(b"How many numbers? ");
+        term.note_input(b"3\r");
+        term.absorb(b"3\r\r\n");
+        pause_prompt_quiet();
         assert!(
-            io.waiting(WaitKind::Launch, io.origin_mark()),
+            term.waiting(WaitKind::Launch, term.origin_mark()),
             "not Node's REPL"
         );
     }
 
     #[test]
     fn the_answer_wait_outlasts_typeahead_and_a_swallowed_ctrl_c() {
-        // await 运行期间敲的键被 REPL 缓存，不回显；它自己吞下的 Ctrl+C 让它
-        // 继续求值。
-        let (io, since) = node_awaiting();
-        io.note_repl_input(b"1 + 1\r");
-        io.note_repl_input(b"\x03");
-        quiet_for_a_prompt();
-        assert!(!io.waiting(WaitKind::Input, since));
-        io.absorb(b"Uncaught Error: Script execution was interrupted by SIGINT\r\n> ");
-        quiet_for_a_prompt();
-        assert!(io.waiting(WaitKind::Input, since));
+        // Keys typed while the await runs are buffered by the REPL and not
+        // echoed; the Ctrl+C it swallows itself lets it keep evaluating.
+        let (term, from) = node_awaiting();
+        term.note_repl_input(b"1 + 1\r");
+        term.note_repl_input(b"\x03");
+        pause_prompt_quiet();
+        assert!(!term.waiting(WaitKind::Input, from));
+        term.absorb(b"Uncaught Error: Script execution was interrupted by SIGINT\r\n> ");
+        pause_prompt_quiet();
+        assert!(term.waiting(WaitKind::Input, from));
     }
 
     #[test]
     fn a_background_repl_mid_line_is_not_reported() {
-        let io = SessionIo::new(true);
-        io.set_line_mode(KEY_BY_KEY);
-        io.absorb(b"> ");
-        io.note_repl_input(b"await sleep(8000)\r");
-        io.absorb(b"await sleep(8000)\r\r\n");
-        io.announce();
-        assert!(!io.take_unseen_prompt(Duration::ZERO), "still evaluating");
-        io.absorb(b"undefined\r\n> ");
-        assert!(io.take_unseen_prompt(Duration::ZERO), "back at its prompt");
+        let term = SessionIo::new(true);
+        term.set_line_mode(KEY_BY_KEY);
+        term.absorb(b"> ");
+        term.note_repl_input(b"await sleep(8000)\r");
+        term.absorb(b"await sleep(8000)\r\r\n");
+        term.announce();
+        assert!(
+            !term.take_unseen_prompt(Duration::ZERO),
+            "still evaluating"
+        );
+        term.absorb(b"undefined\r\n> ");
+        assert!(
+            term.take_unseen_prompt(Duration::ZERO),
+            "back at its prompt"
+        );
     }
 
     #[test]
     fn a_key_by_key_reader_waits_wherever_its_cursor_sits() {
-        // 主屏上的菜单把光标留在新一行的行首——按“光标处提示符”的规则不算——
-        // 但它已经把终端设成 raw 逐键读取：它在等键。
-        let io = Arc::new(SessionIo::new(true));
-        io.absorb(b"? Pick a fruit\r\n> Apple\r\n  Banana\r\n");
-        io.set_reading_keys(true);
-        let started = Instant::now();
+        // A menu on the main screen leaves the cursor at the start of a fresh
+        // line — no prompt by the cursor rule — but it has put the terminal in
+        // raw key-by-key mode: it is waiting for keys.
+        let term = Arc::new(SessionIo::new(true));
+        term.absorb(b"? Pick a fruit\r\n> Apple\r\n  Banana\r\n");
+        term.set_reading_keys(true);
+        let began = Instant::now();
         assert_eq!(
-            settle_for(&io, WaitKind::Launch, io.origin_mark()),
+            wait_until(&term, WaitKind::Launch, term.origin_mark()),
             WaitEnd::Settled(Settle::Prompt)
         );
         assert!(
-            started.elapsed() < settle::LINE_QUIET,
+            began.elapsed() < settle::LINE_QUIET,
             "settled as a prompt, not by the line-quiet fallback"
         );
-        assert!(io.waiting(WaitKind::Input, io.origin_mark()));
-        // 回到按行读：又由光标规则决定。
-        io.set_reading_keys(false);
-        assert!(!io.waiting(WaitKind::Input, io.origin_mark()));
+        assert!(term.waiting(WaitKind::Input, term.origin_mark()));
+        // Back to reading whole lines: the cursor rule decides again.
+        term.set_reading_keys(false);
+        assert!(!term.waiting(WaitKind::Input, term.origin_mark()));
     }
 
     #[test]
     fn an_in_place_redraw_is_no_prompt() {
-        // `\r` 之后原地重绘的进度条把光标留在它后面，和提示符一样——但一段又
-        // 一段原地变化的行是动画，停多久都一样。
-        let io = Arc::new(SessionIo::new(true));
-        let since = io.begin_wait();
-        feed_paced(
-            &io,
+        // A progress bar redrawn in place after `\r` leaves the cursor behind
+        // it, just like a prompt — but a line changing in place over and over
+        // is an animation, however long it rests.
+        let term = Arc::new(SessionIo::new(true));
+        let from = term.begin_wait();
+        feed_spaced(
+            &term,
             &[b" 10% [#---] ", b"\r 20% [##--] ", b"\r 30% [###-] "],
         );
         assert_eq!(
-            await_for(&io, WaitKind::Input, since, Duration::from_millis(1_500)),
+            wait_for(&term, WaitKind::Input, from, Duration::from_millis(1_500)),
             WaitEnd::Settled(Settle::Timeout)
         );
-        assert!(!io.waiting(WaitKind::Input, since));
+        assert!(!term.waiting(WaitKind::Input, from));
     }
 
     #[test]
     fn a_question_after_an_in_place_redraw_is_a_prompt() {
-        let io = Arc::new(SessionIo::new(true));
-        let since = io.begin_wait();
-        feed_paced(
-            &io,
+        let term = Arc::new(SessionIo::new(true));
+        let from = term.begin_wait();
+        feed_spaced(
+            &term,
             &[b" 10%", b"\r 20%", b"\r 30%", b"\r\nContinue? [Y/n] "],
         );
-        let started = Instant::now();
+        let began = Instant::now();
         assert_eq!(
-            settle_for(&io, WaitKind::Input, since),
+            wait_until(&term, WaitKind::Input, from),
             WaitEnd::Settled(Settle::Prompt)
         );
-        assert!(started.elapsed() < settle::LINE_QUIET);
+        assert!(began.elapsed() < settle::LINE_QUIET);
     }
 
     #[test]
     fn a_redraw_answering_the_keys_just_typed_is_still_a_prompt() {
-        // 菜单每按一键移动一次高亮；它在模型敲键之前画的东西，不会让这一次重绘
-        // 变成动画。
-        let io = SessionIo::new(true);
+        // A menu moves its highlight on every key; what it drew before the model
+        // typed must not turn this redraw into an animation.
+        let term = SessionIo::new(true);
         for frame in [
             &b"? Pick: Apple"[..],
             b"\r? Pick: Banana",
             b"\r? Pick: Cherry",
         ] {
-            io.absorb(frame);
+            term.absorb(frame);
             std::thread::sleep(BURST_SPAN + Duration::from_millis(50));
         }
         std::thread::sleep(settle::PROMPT_QUIET);
         assert!(
-            !io.waiting(WaitKind::Input, io.origin_mark()),
+            !term.waiting(WaitKind::Input, term.origin_mark()),
             "redrawn by nobody's keys"
         );
-        let since = io.begin_wait();
-        io.note_input(b"\x1b[B");
-        io.absorb(b"\r? Pick: Durian");
-        let started = Instant::now();
+        let from = term.begin_wait();
+        term.note_input(b"\x1b[B");
+        term.absorb(b"\r? Pick: Durian");
+        let began = Instant::now();
         assert_eq!(
-            settle_for(&io, WaitKind::Input, since),
+            wait_until(&term, WaitKind::Input, from),
             WaitEnd::Settled(Settle::Prompt)
         );
-        assert!(started.elapsed() < settle::LINE_QUIET);
+        assert!(began.elapsed() < settle::LINE_QUIET);
     }
 
     #[test]
     fn typed_text_held_at_the_prompt_is_seen_at_the_cursor() {
-        // 行编辑器把敲进提示符的内容回显出来，握着直到 Enter；光标就停在它后面。
-        let io = SessionIo::new(true);
-        io.absorb(b">>> print(1)");
-        assert!(io.holds_typed("print(1)"));
-        assert!(!io.holds_typed("print(2)"));
-        // 全屏程序把敲进来的东西插进去——编辑器缓冲区的一行不是等 Enter 的行。
+        // A line editor echoes what was typed at the prompt and holds it until
+        // Enter; the cursor rests right behind it.
+        let term = SessionIo::new(true);
+        term.absorb(b">>> print(1)");
+        assert!(term.holds_typed("print(1)"));
+        assert!(!term.holds_typed("print(2)"));
+        // A full-screen program inserts what is typed — a line in an editor's
+        // buffer is not a line waiting for Enter.
         let vim = SessionIo::new(true);
         vim.absorb(b"\x1b[?1049h\x1b[Hhello world");
         assert!(!vim.holds_typed("world"));
@@ -2357,117 +2517,122 @@ mod tests {
 
     #[test]
     fn a_row_that_merely_ends_like_the_key_holds_nothing() {
-        // 往 top 里敲 `1`：它最后一行恰好以 `1` 结尾，但光标停在屏幕边缘，
-        // 离它很远——键进了程序，没有落在等 Enter 的行上。
-        let io = SessionIo::new(true);
-        io.absorb(b"   21 root   rt   0 S  0.0  0:00.27 migration/1\x1b[1;120H");
-        assert!(!io.holds_typed("1"));
-        let io = SessionIo::new(true);
-        io.absorb(b">>> x = 1");
-        assert!(io.holds_typed("x = 1"), "right after it, it is held");
+        // Typing `1` into top: its last row happens to end in `1`, but the
+        // cursor sits at the screen edge, far away from it — the key went into
+        // the program, not onto a line waiting for Enter.
+        let term = SessionIo::new(true);
+        term.absorb(b"   21 root   rt   0 S  0.0  0:00.27 migration/1\x1b[1;120H");
+        assert!(!term.holds_typed("1"));
+        let term = SessionIo::new(true);
+        term.absorb(b">>> x = 1");
+        assert!(term.holds_typed("x = 1"), "right after it, it is held");
     }
 
     #[test]
     fn a_program_seen_reading_its_terminal_waits_with_no_prompt() {
-        // `read x`、`cat`：屏幕上没有任何东西在问，但探测看到了读
-        // （`pty::probe`）——launch 干脆地以“在等”稳定。
-        let io = Arc::new(SessionIo::waited(true));
-        io.set_probe(Probe::Reading);
-        let started = Instant::now();
+        // `read x`, `cat`: nothing on the screen asks anything, yet the probe saw
+        // the read (`pty::probe`) — launch settles as "waiting" at once.
+        let term = Arc::new(SessionIo::waited(true));
+        term.set_probe(Probe::Reading);
+        let began = Instant::now();
         assert_eq!(
-            settle_for(&io, WaitKind::Launch, io.origin_mark()),
+            wait_until(&term, WaitKind::Launch, term.origin_mark()),
             WaitEnd::Settled(Settle::Prompt)
         );
         assert!(
-            started.elapsed() < settle::LINE_QUIET,
+            began.elapsed() < settle::LINE_QUIET,
             "not the quiet fallback"
         );
-        assert!(io.waiting(WaitKind::Launch, io.origin_mark()));
+        assert!(term.waiting(WaitKind::Launch, term.origin_mark()));
     }
 
     #[test]
     fn a_program_seen_at_work_is_busy_whatever_its_screen_shows() {
-        // 睡着的命令上方留着 `Working... `，形状像提示符，但每个进程都在干活：
-        // 不是提示符（`pty::probe`）。
-        let io = Arc::new(SessionIo::new(true));
-        let since = io.begin_wait();
-        io.absorb(b"Working... ");
-        io.set_probe(Probe::Idle);
+        // `Working... ` sits above a sleeping command, prompt-shaped, but every
+        // process is at work: not a prompt (`pty::probe`).
+        let term = Arc::new(SessionIo::new(true));
+        let from = term.begin_wait();
+        term.absorb(b"Working... ");
+        term.set_probe(Probe::Idle);
         assert_eq!(
-            await_for(&io, WaitKind::Input, since, Duration::from_millis(1_200)),
+            wait_for(&term, WaitKind::Input, from, Duration::from_millis(1_200)),
             WaitEnd::Settled(Settle::Timeout)
         );
-        assert!(!io.waiting(WaitKind::Input, since));
-        // 新输出让结论作废：又由屏幕来决定。
-        io.absorb(b"\r\nContinue? ");
+        assert!(!term.waiting(WaitKind::Input, from));
+        // New output voids that conclusion: the screen decides again.
+        term.absorb(b"\r\nContinue? ");
         std::thread::sleep(settle::PROMPT_QUIET + Duration::from_millis(50));
-        assert!(io.waiting(WaitKind::Input, since));
+        assert!(term.waiting(WaitKind::Input, from));
     }
 
     #[test]
     fn a_probe_started_before_new_output_cannot_hide_its_question() {
-        let io = SessionIo::new(true);
-        io.absorb(b"Working...\r\n");
-        // 监视器从这里开始遍历 /proc。命令在那次遍历报告完它早先的活之前
-        // 就发问了。
-        let epoch = io.probe_epoch();
-        io.absorb(b"Continue? [y/N] ");
-        io.set_probe_for(epoch, Probe::Idle);
-        assert!(io.lock().keys_wanted(), "discard the obsolete busy verdict");
-        io.set_probe_for(io.probe_epoch(), Probe::Idle);
-        assert!(!io.lock().keys_wanted(), "accept a current verdict");
+        let term = SessionIo::new(true);
+        term.absorb(b"Working...\r\n");
+        // The monitor starts walking /proc from here. The command asks its
+        // question before that walk has reported its earlier work.
+        let epoch = term.probe_epoch();
+        term.absorb(b"Continue? [y/N] ");
+        term.set_probe_for(epoch, Probe::Idle);
+        assert!(
+            term.lock().keys_wanted(),
+            "discard the obsolete busy verdict"
+        );
+        term.set_probe_for(term.probe_epoch(), Probe::Idle);
+        assert!(!term.lock().keys_wanted(), "accept a current verdict");
     }
 
     #[test]
     fn every_input_boundary_invalidates_an_in_flight_probe() {
-        let io = SessionIo::new(true);
+        let term = SessionIo::new(true);
         for change in [
             SessionIo::note_input as fn(&SessionIo, &[u8]),
             SessionIo::note_repl_input,
         ] {
-            let epoch = io.probe_epoch();
-            change(&io, b"answer\r");
-            io.set_probe_for(epoch, Probe::Reading);
-            assert_eq!(io.lock().probe.verdict, Probe::Unknown);
+            let epoch = term.probe_epoch();
+            change(&term, b"answer\r");
+            term.set_probe_for(epoch, Probe::Reading);
+            assert_eq!(term.lock().probe.verdict, Probe::Unknown);
         }
-        let epoch = io.probe_epoch();
-        io.typing_for(Duration::from_secs(1));
-        io.set_probe_for(epoch, Probe::Reading);
-        assert_eq!(io.lock().probe.verdict, Probe::Unknown);
-        let epoch = io.probe_epoch();
-        io.typed();
-        io.set_probe_for(epoch, Probe::Reading);
-        assert_eq!(io.lock().probe.verdict, Probe::Unknown);
-        io.set_probe_for(io.probe_epoch(), Probe::Reading);
-        assert_eq!(io.lock().probe.verdict, Probe::Reading);
+        let epoch = term.probe_epoch();
+        term.typing_for(Duration::from_secs(1));
+        term.set_probe_for(epoch, Probe::Reading);
+        assert_eq!(term.lock().probe.verdict, Probe::Unknown);
+        let epoch = term.probe_epoch();
+        term.typed();
+        term.set_probe_for(epoch, Probe::Reading);
+        assert_eq!(term.lock().probe.verdict, Probe::Unknown);
+        term.set_probe_for(term.probe_epoch(), Probe::Reading);
+        assert_eq!(term.lock().probe.verdict, Probe::Reading);
     }
 
     #[test]
     fn a_command_that_exits_in_its_launch_reports_its_output_as_data() {
-        // 制表符和行尾空格是模型会原样抄走的数据（`docs/tools/bash-tools.md`）；
-        // transcript 是给人读的，会把它们展开、裁掉。
-        let io = Arc::new(SessionIo::waited(true));
-        io.absorb(b"col1\tcol2   \r\n");
-        let _ = io.finish(Some(0));
+        // Tabs and trailing spaces are data the model copies verbatim
+        // (`docs/tools/bash-tools.md`); the transcript is meant for people and
+        // expands and trims them.
+        let term = Arc::new(SessionIo::waited(true));
+        term.absorb(b"col1\tcol2   \r\n");
+        let _ = term.finish(Some(0));
         assert_eq!(
-            settle_for(&io, WaitKind::Launch, io.origin_mark()),
+            wait_until(&term, WaitKind::Launch, term.origin_mark()),
             WaitEnd::Settled(Settle::Exited)
         );
         assert_eq!(
-            io.look("s1", Status::Exited(Some(0))),
+            term.look("s1", Status::Exited(Some(0))),
             "Exit code: 0\ncol1\tcol2   \n"
         );
     }
 
     #[test]
     fn a_long_launch_output_keeps_both_ends_and_names_its_log() {
-        let io = Arc::new(SessionIo::waited(true));
-        io.set_log(std::path::PathBuf::from("/tmp/t/b1.output"));
+        let term = Arc::new(SessionIo::waited(true));
+        term.set_log(std::path::PathBuf::from("/tmp/t/b1.output"));
         for n in 1..=20_000 {
-            io.absorb(format!("{n}\r\n").as_bytes());
+            term.absorb(format!("{n}\r\n").as_bytes());
         }
-        let _ = io.finish(Some(0));
-        let report = io.look("s1", Status::Exited(Some(0)));
+        let _ = term.finish(Some(0));
+        let report = term.look("s1", Status::Exited(Some(0)));
         assert!(report.starts_with("Exit code: 0\n1\n2\n3\n"), "{report}");
         assert!(
             report.contains("lines omitted — the full output is in /tmp/t/b1.output]\n"),
@@ -2478,40 +2643,41 @@ mod tests {
 
     #[test]
     fn output_that_moves_back_over_its_lines_keeps_the_transcript() {
-        // 用光标上移重绘的多行进度展示：逐行折叠会把每次重绘都重复一遍——
-        // transcript 跟着它走（`docs/tools/interactive-shell.md`）。
-        let io = Arc::new(SessionIo::waited(true));
-        io.absorb(b"a\r\nb\r\n\x1b[2Aa!\r\n");
-        let _ = io.finish(Some(0));
+        // A multi-line progress display redrawn by moving the cursor up: folding
+        // line by line would repeat every redraw — the transcript follows it
+        // (`docs/tools/interactive-shell.md`).
+        let term = Arc::new(SessionIo::waited(true));
+        term.absorb(b"a\r\nb\r\n\x1b[2Aa!\r\n");
+        let _ = term.finish(Some(0));
         assert_eq!(
-            io.look("s1", Status::Exited(Some(0))),
+            term.look("s1", Status::Exited(Some(0))),
             "Exit code: 0\na!\nb"
         );
     }
 
     #[test]
     fn an_exit_after_a_look_reports_only_what_is_new() {
-        // 数据视图只用于 launch 那一次“全部输出”；模型已经看过的会话只报告之后
-        // 来的东西。
-        let io = Arc::new(SessionIo::waited(true));
-        io.absorb(b"first\r\n");
-        let _ = look_quiet(&io);
-        io.absorb(b"second\r\n");
-        let _ = io.finish(Some(0));
+        // The data view serves only that one launch-time "all output" report; a
+        // session the model has already looked at reports only what came after.
+        let term = Arc::new(SessionIo::waited(true));
+        term.absorb(b"first\r\n");
+        let _ = calm_report(&term);
+        term.absorb(b"second\r\n");
+        let _ = term.finish(Some(0));
         assert_eq!(
-            io.look("s1", Status::Exited(Some(0))),
+            term.look("s1", Status::Exited(Some(0))),
             "Exit code: 0\nsecond"
         );
     }
 
     #[test]
     fn a_chunk_longer_than_the_transcript_keeps_every_line_in_the_stream() {
-        // 流就是会话的日志，长输出的截断会指出它
-        // （`docs/tools/bash-tools.md`）：一次读进比 transcript 保留上限还多行
-        // 的突发，会丢掉中间的行。
-        let io = SessionIo::new(true);
+        // The stream is the session's log, and the report's truncation points at
+        // it (`docs/tools/bash-tools.md`): a burst reading in more lines than the
+        // transcript retains would lose the lines in between.
+        let term = SessionIo::new(true);
         let burst: String = (1..=5000).map(|n| format!("{n}\r\n")).collect();
-        let (_, committed) = io.absorb(burst.as_bytes());
+        let (_, committed) = term.absorb(burst.as_bytes());
         let lines: Vec<&str> = committed.lines().collect();
         assert_eq!(lines.len(), 5000);
         assert_eq!(lines.first(), Some(&"1"));
@@ -2528,58 +2694,61 @@ mod tests {
 
     #[test]
     fn a_background_prompt_nobody_saw_is_told_once() {
-        let io = SessionIo::new(true);
-        io.absorb(b"Port 3000 is in use. Use another? (Y/n) ");
+        let term = SessionIo::new(true);
+        term.absorb(b"Port 3000 is in use. Use another? (Y/n) ");
         assert!(
-            !io.take_unseen_prompt(Duration::ZERO),
+            !term.take_unseen_prompt(Duration::ZERO),
             "a session never announced is its call's to report"
         );
-        io.announce();
+        term.announce();
         assert!(
-            !io.take_unseen_prompt(Duration::from_secs(60)),
+            !term.take_unseen_prompt(Duration::from_secs(60)),
             "not quiet long enough yet"
         );
-        assert!(io.take_unseen_prompt(Duration::ZERO));
-        assert!(!io.take_unseen_prompt(Duration::ZERO), "once per prompt");
-        // 提醒过、模型还没看：反复发问的程序在模型看过之前不再提醒。
-        io.absorb(b"\r\nUse another? (Y/n) ");
-        assert!(!io.take_unseen_prompt(Duration::ZERO));
-        // 模型看过的提示符不是新闻；下一个才是。
-        let _ = look_input(&io);
-        assert!(!io.take_unseen_prompt(Duration::ZERO));
-        io.absorb(b"\r\nready> ");
-        assert!(io.take_unseen_prompt(Duration::ZERO));
+        assert!(term.take_unseen_prompt(Duration::ZERO));
+        assert!(!term.take_unseen_prompt(Duration::ZERO), "once per prompt");
+        // Told, and the model has not looked: a program that keeps asking is not
+        // reported again before the model looks.
+        term.absorb(b"\r\nUse another? (Y/n) ");
+        assert!(!term.take_unseen_prompt(Duration::ZERO));
+        // A prompt the model has looked at is no news; the next one is.
+        let _ = input_report(&term);
+        assert!(!term.take_unseen_prompt(Duration::ZERO));
+        term.absorb(b"\r\nready> ");
+        assert!(term.take_unseen_prompt(Duration::ZERO));
     }
 
     #[test]
     fn a_told_prompt_is_seen_once_the_model_looks() {
-        // 事件循环只在模型此后还没看过时才发那条提醒：同伴调用的 look 先到，
-        // 已经把提示符展示给模型，通知就会晚于它要的回答
-        // （`docs/tools/bash-tools.md`）。
-        let io = SessionIo::new(true);
-        io.announce();
-        io.absorb(b"Use another port? (Y/n) ");
-        assert!(io.take_unseen_prompt(Duration::ZERO));
-        assert!(!io.prompt_seen(), "told, and not yet looked at");
-        let _ = look_input(&io);
-        assert!(io.prompt_seen(), "the look showed the model that prompt");
+        // The event loop sends that notice only while the model has not looked
+        // since: a companion call's look arriving first has already shown the
+        // prompt, and the notice would trail the answer it is about
+        // (`docs/tools/bash-tools.md`).
+        let term = SessionIo::new(true);
+        term.announce();
+        term.absorb(b"Use another port? (Y/n) ");
+        assert!(term.take_unseen_prompt(Duration::ZERO));
+        assert!(!term.prompt_seen(), "told, and not yet looked at");
+        let _ = input_report(&term);
+        assert!(term.prompt_seen(), "the look showed the model that prompt");
     }
 
     #[test]
     fn a_background_line_of_output_is_not_a_prompt() {
-        // 服务器的日志在行首结束：没有要回答的，也没有值得探测的。
+        // Server logs end at the start of a line: nothing to answer, and
+        // nothing worth probing.
         let log = SessionIo::new(true);
         log.announce();
         log.absorb(b"listening on :3000\r\n");
         assert!(!log.take_unseen_prompt(Duration::ZERO));
-        // 内核看到程序在干活时，形状像提示符的一行也不是：编译器跑着，
-        // `Compiling... ` 留着没换行。
+        // Nor is a prompt-shaped line while the kernel sees the program at work:
+        // a compiler runs with `Compiling... ` left unterminated.
         let busy = SessionIo::new(true);
         busy.announce();
         busy.absorb(b"Compiling... ");
         busy.set_probe(Probe::Idle);
         assert!(!busy.take_unseen_prompt(Duration::ZERO));
-        // 管道没有提示符可提醒。
+        // A pipe has no prompt to report.
         let pipe = SessionIo::new(false);
         pipe.announce();
         pipe.absorb(b"Continue? ");
@@ -2588,15 +2757,16 @@ mod tests {
 
     #[test]
     fn a_quiet_background_prompt_is_probed_until_it_is_told() {
-        // 有调用在等时探测才跑；没人在等时，只为一个可能正在问没人看见的问题
-        // 的会话而跑，所以安静打印日志的服务器永远不会被遍历。
-        let io = SessionIo::new(true);
-        io.announce();
-        io.absorb(b"Overwrite? [y/N] ");
+        // A probe runs when a call waits; with nobody waiting it runs only for a
+        // session that may be asking a question nobody saw, so a server quietly
+        // printing logs is never walked.
+        let term = SessionIo::new(true);
+        term.announce();
+        term.absorb(b"Overwrite? [y/N] ");
         std::thread::sleep(PROBE_QUIET);
-        assert!(io.wants_probe());
-        assert!(io.take_unseen_prompt(Duration::ZERO));
-        assert!(!io.wants_probe(), "told: nothing left to find out");
+        assert!(term.wants_probe());
+        assert!(term.take_unseen_prompt(Duration::ZERO));
+        assert!(!term.wants_probe(), "told: nothing left to find out");
         let log = SessionIo::new(true);
         log.announce();
         log.absorb(b"GET / 200\r\n");
@@ -2606,132 +2776,139 @@ mod tests {
 
     #[test]
     fn a_program_seen_at_work_outlasts_the_quiet_line() {
-        // 用整行回答过、然后安静下来的命令，过去不管在干什么都会在 LINE_QUIET
-        // 之后把调用交回来；内核看到在干活的程序就是在干活
-        // （`docs/tools/bash-tools.md`），要继续跑。
-        let io = Arc::new(SessionIo::new(true));
-        let since = io.begin_wait();
-        io.absorb(b"compiling\r\n");
-        io.set_probe(Probe::Idle);
-        let started = Instant::now();
+        // A command that answered a whole line and then fell quiet used to hand
+        // the call back after LINE_QUIET whatever it was doing; a program the
+        // kernel sees working is working (`docs/tools/bash-tools.md`) and must
+        // keep running.
+        let term = Arc::new(SessionIo::new(true));
+        let from = term.begin_wait();
+        term.absorb(b"compiling\r\n");
+        term.set_probe(Probe::Idle);
+        let began = Instant::now();
         assert_eq!(
-            await_for(
-                &io,
+            wait_for(
+                &term,
                 WaitKind::Input,
-                since,
+                from,
                 settle::LINE_QUIET + Duration::from_millis(600)
             ),
             WaitEnd::Settled(Settle::Timeout)
         );
-        assert!(started.elapsed() > settle::LINE_QUIET);
+        assert!(began.elapsed() > settle::LINE_QUIET);
     }
 
     #[test]
     fn a_wait_on_a_key_reader_whose_prompt_was_seen_returns_at_once() {
-        // 模型上次 look 已经展示过提示符处的 REPL：等待片刻即止，而不是等到
-        // 预算（`docs/tools/bash-tools.md`）。
-        let io = Arc::new(SessionIo::new(true));
-        io.absorb(b">>> ");
-        io.set_reading_keys(true);
-        let _ = look_input(&io);
-        let since = io.begin_wait();
-        let started = Instant::now();
+        // The model's last look already showed the REPL at its prompt: the wait
+        // ends after a moment rather than running to its budget
+        // (`docs/tools/bash-tools.md`).
+        let term = Arc::new(SessionIo::new(true));
+        term.absorb(b">>> ");
+        term.set_reading_keys(true);
+        let _ = input_report(&term);
+        let from = term.begin_wait();
+        let began = Instant::now();
         assert_eq!(
-            settle_for(&io, WaitKind::Wait, since),
+            wait_until(&term, WaitKind::Wait, from),
             WaitEnd::Settled(Settle::Prompt)
         );
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(began.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
     fn input_makes_the_verdict_stale_too() {
-        let io = SessionIo::new(true);
-        io.set_probe(Probe::Reading);
-        io.note_input(b"x\r");
+        let term = SessionIo::new(true);
+        term.set_probe(Probe::Reading);
+        term.note_input(b"x\r");
         std::thread::sleep(settle::PROMPT_QUIET + Duration::from_millis(50));
         assert!(
-            !io.waiting(WaitKind::Input, io.origin_mark()),
+            !term.waiting(WaitKind::Input, term.origin_mark()),
             "the read the probe saw has taken the input"
         );
     }
 
     #[test]
     fn a_password_prompt_ends_a_wait_that_began_after_it() {
-        // sudo 的重试：`Sorry, try again.` 和一个新提示符，打印在两次调用之间，
-        // 终端正在读一行隐藏输入。在这一切之后才开始的一次纯等待没看到属于自己
-        // 的输出——它仍然会结束，以密码提示符的身份
-        // （`docs/tools/interactive-shell.md`）。
-        let io = Arc::new(SessionIo::new(true));
-        io.note_input(b"hunter2\r");
-        io.absorb(b"\r\nSorry, try again.\r\n[sudo] password for u: ");
-        io.set_hidden_input(true);
-        let since = io.begin_wait();
-        let started = Instant::now();
+        // A sudo retry: `Sorry, try again.` and a fresh prompt, printed between
+        // two calls, with the terminal reading a hidden line. A pure wait begun
+        // after all that saw no output of its own — it still ends, as a password
+        // prompt (`docs/tools/interactive-shell.md`).
+        let term = Arc::new(SessionIo::new(true));
+        term.note_input(b"hunter2\r");
+        term.absorb(b"\r\nSorry, try again.\r\n[sudo] password for u: ");
+        term.set_hidden_input(true);
+        let from = term.begin_wait();
+        let began = Instant::now();
         assert_eq!(
-            settle_for(&io, WaitKind::Wait, since),
+            wait_until(&term, WaitKind::Wait, from),
             WaitEnd::Settled(Settle::Prompt)
         );
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            began.elapsed() < Duration::from_secs(2),
             "{:?}",
-            started.elapsed()
+            began.elapsed()
         );
-        assert!(io.waiting(WaitKind::Wait, since));
-        assert!(io.password_prompt());
+        assert!(term.waiting(WaitKind::Wait, from));
+        assert!(term.password_prompt());
     }
 
     #[test]
     fn a_hidden_line_read_is_a_password_prompt_wherever_the_cursor_is() {
-        // 在自己的行上发问：光标处没有提示符，但终端自己的模式说明了它在等
-        // 什么。
-        let io = Arc::new(SessionIo::waited(true));
-        io.absorb(b"Enter the passphrase on the next line\r\n");
-        io.set_hidden_input(true);
-        let started = Instant::now();
+        // Asking on a line of its own: no prompt by the cursor, but the
+        // terminal's own mode says what it is waiting for.
+        let term = Arc::new(SessionIo::waited(true));
+        term.absorb(b"Enter the passphrase on the next line\r\n");
+        term.set_hidden_input(true);
+        let began = Instant::now();
         assert_eq!(
-            settle_for(&io, WaitKind::Launch, io.origin_mark()),
+            wait_until(&term, WaitKind::Launch, term.origin_mark()),
             WaitEnd::Settled(Settle::Prompt)
         );
         assert!(
-            started.elapsed() < settle::LINE_QUIET,
+            began.elapsed() < settle::LINE_QUIET,
             "not the quiet fallback"
         );
-        assert!(io.password_prompt());
-        io.set_hidden_input(false);
-        assert!(!io.password_prompt(), "echo back on: the read is over");
+        assert!(term.password_prompt());
+        term.set_hidden_input(false);
+        assert!(!term.password_prompt(), "echo back on: the read is over");
     }
 
     #[test]
     fn control_output_after_a_password_is_not_another_prompt() {
-        // 登录程序校验密码时可能保持回显关闭，并在给出结论前输出换行或终端
-        // 控制序列。这些字节和屏幕上还留着的旧提示符都不算又要输入。
+        // A login program may keep echo off while it checks the password and
+        // print newlines or terminal control sequences before its verdict.
+        // Neither those bytes nor the old prompt still on screen mean it wants
+        // input again.
         for mode in [HIDDEN_LINE, LINE_MODE] {
             for output in [b"\r\n".as_slice(), b"\x1b[0m", b" "] {
-                let io = SessionIo::new(true);
-                io.absorb(b"Password: ");
-                io.set_line_mode(HIDDEN_LINE);
-                look_at(&io);
-                io.note_input(b"fixture\r");
-                io.set_line_mode(mode);
-                io.absorb(output);
-                let quiet_since = Instant::now() - settle::PROMPT_QUIET;
-                io.lock().last_output = Some(quiet_since);
-                let since = Mark {
-                    at: quiet_since,
+                let term = SessionIo::new(true);
+                term.absorb(b"Password: ");
+                term.set_line_mode(HIDDEN_LINE);
+                take_look(&term);
+                term.note_input(b"fixture\r");
+                term.set_line_mode(mode);
+                term.absorb(output);
+                let quiet_from = Instant::now() - settle::PROMPT_QUIET;
+                term.lock().last_output = Some(quiet_from);
+                let from = Mark {
+                    at: quiet_from,
                     seq: 1,
                 };
-                assert!(!io.password_prompt(), "{mode:?}, {output:?}");
+                assert!(!term.password_prompt(), "{mode:?}, {output:?}");
                 for kind in [WaitKind::Input, WaitKind::Wait] {
-                    assert!(!io.waiting(kind, since), "{kind:?}, {mode:?}, {output:?}");
+                    assert!(
+                        !term.waiting(kind, from),
+                        "{kind:?}, {mode:?}, {output:?}"
+                    );
                     assert_eq!(
-                        await_for(&io, kind, since, Duration::ZERO),
+                        wait_for(&term, kind, from, Duration::ZERO),
                         WaitEnd::Settled(Settle::Timeout),
                         "{kind:?}, {mode:?}, {output:?}"
                     );
                 }
-                io.announce();
+                term.announce();
                 assert!(
-                    !io.take_unseen_prompt(Duration::ZERO),
+                    !term.take_unseen_prompt(Duration::ZERO),
                     "no background prompt: {mode:?}, {output:?}"
                 );
             }
@@ -2741,132 +2918,136 @@ mod tests {
     #[test]
     fn a_password_retry_can_reprint_the_same_prompt_or_be_seen_reading() {
         for probe in [Probe::Unknown, Probe::Reading] {
-            let io = SessionIo::new(true);
-            io.absorb(b"Password: ");
-            io.set_line_mode(HIDDEN_LINE);
-            io.note_input(b"fixture\r");
-            io.absorb(if probe == Probe::Reading {
+            let term = SessionIo::new(true);
+            term.absorb(b"Password: ");
+            term.set_line_mode(HIDDEN_LINE);
+            term.note_input(b"fixture\r");
+            term.absorb(if probe == Probe::Reading {
                 b"\r\n"
             } else {
-                // 重印一模一样的文本仍是可见的回答。
+                // Reprinting the very same text is still a visible answer.
                 b"\rPassword: "
             });
-            io.set_probe(probe);
-            let quiet_since = Instant::now() - settle::PROMPT_QUIET;
+            term.set_probe(probe);
+            let quiet_from = Instant::now() - settle::PROMPT_QUIET;
             {
-                let mut state = io.lock();
-                state.last_output = Some(quiet_since);
-                state.last_input = Some(quiet_since);
+                let mut state = term.lock();
+                state.last_output = Some(quiet_from);
+                state.last_input = Some(quiet_from);
             }
-            assert!(io.password_prompt(), "{probe:?}");
-            assert!(io.waiting(WaitKind::Input, io.origin_mark()), "{probe:?}");
+            assert!(term.password_prompt(), "{probe:?}");
+            assert!(term.waiting(WaitKind::Input, term.origin_mark()), "{probe:?}");
         }
     }
 
     #[test]
     fn keys_the_program_has_not_answered_are_no_second_password_prompt() {
-        // 刚敲进去：在程序回答之前，仍处在提示符模式的终端是正在路上的回答，
-        // 不是新提示符。
-        let io = Arc::new(SessionIo::new(true));
-        io.absorb(b"Password: ");
-        io.set_hidden_input(true);
-        let since = io.begin_wait();
-        io.note_input(b"hunter2\r");
-        assert!(!io.password_prompt());
+        // Just typed: before the program answers, a terminal still in prompt
+        // mode is an answer on its way, not a fresh prompt.
+        let term = Arc::new(SessionIo::new(true));
+        term.absorb(b"Password: ");
+        term.set_hidden_input(true);
+        let from = term.begin_wait();
+        term.note_input(b"hunter2\r");
+        assert!(!term.password_prompt());
         assert_eq!(
-            await_for(&io, WaitKind::Input, since, Duration::from_millis(1_000)),
+            wait_for(&term, WaitKind::Input, from, Duration::from_millis(1_000)),
             WaitEnd::Settled(Settle::Timeout)
         );
     }
 
     #[test]
     fn a_question_the_model_has_not_seen_ends_a_wait_begun_after_it() {
-        // 发问于模型上次 look 之后、等待开始之前——它正在思考：对模型是新的，
-        // 所以等待会像亲眼看着它到达一样结束。
-        let io = Arc::new(SessionIo::new(true));
-        io.absorb(b"working\r\n");
-        look_at(&io);
-        io.absorb(b"Proceed? [Y/n] ");
+        // Asked after the model's last look and before the wait began — while
+        // the model was thinking: new to it, so the wait ends as if it had
+        // watched the question arrive.
+        let term = Arc::new(SessionIo::new(true));
+        term.absorb(b"working\r\n");
+        take_look(&term);
+        term.absorb(b"Proceed? [Y/n] ");
         std::thread::sleep(settle::WAIT_PROMPT_QUIET);
-        let since = io.begin_wait();
-        let started = Instant::now();
+        let from = term.begin_wait();
+        let began = Instant::now();
         assert_eq!(
-            settle_for(&io, WaitKind::Wait, since),
+            wait_until(&term, WaitKind::Wait, from),
             WaitEnd::Settled(Settle::Prompt)
         );
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            began.elapsed() < Duration::from_secs(2),
             "{:?}",
-            started.elapsed()
+            began.elapsed()
         );
-        assert!(io.waiting(WaitKind::Wait, since));
+        assert!(term.waiting(WaitKind::Wait, from));
     }
 
     #[test]
     fn a_submitted_password_is_waited_on_until_the_program_answers() {
-        // sudo 校验密码要几秒才出声——比 LINE_QUIET 长。调用等的是结论，不是
-        // 沉默。
-        let io = Arc::new(SessionIo::new(true));
-        io.absorb(b"[sudo] password for u: ");
-        io.set_hidden_input(true);
-        let since = io.begin_wait();
-        io.note_input(b"letmein\r");
-        // 它读到了行，打开回显，并换了行。
-        io.set_hidden_input(false);
-        io.absorb(b"\r\n");
+        // sudo takes seconds to check a password before making a sound — longer
+        // than LINE_QUIET. The call waits for the verdict, not the silence.
+        let term = Arc::new(SessionIo::new(true));
+        term.absorb(b"[sudo] password for u: ");
+        term.set_hidden_input(true);
+        let from = term.begin_wait();
+        term.note_input(b"letmein\r");
+        // It read the line, turned echo back on, and moved to a new line.
+        term.set_hidden_input(false);
+        term.absorb(b"\r\n");
         let verdict = {
-            let io = Arc::clone(&io);
+            let term = Arc::clone(&term);
             std::thread::spawn(move || {
                 std::thread::sleep(settle::LINE_QUIET + Duration::from_millis(500));
-                io.set_hidden_input(true);
-                io.absorb(b"Sorry, try again.\r\n[sudo] password for u: ");
+                term.set_hidden_input(true);
+                term.absorb(b"Sorry, try again.\r\n[sudo] password for u: ");
             })
         };
         assert_eq!(
-            settle_for(&io, WaitKind::Input, since),
+            wait_until(&term, WaitKind::Input, from),
             WaitEnd::Settled(Settle::Prompt)
         );
         verdict.join().expect("verdict");
-        assert!(io.password_prompt());
+        assert!(term.password_prompt());
     }
 
     #[test]
     fn once_a_password_is_answered_silence_ends_the_call_again() {
-        // 通过了：命令的头几个字就是回答，之后的一停就是平常的安静行。
-        let io = Arc::new(SessionIo::new(true));
-        io.absorb(b"[sudo] password for u: ");
-        io.set_hidden_input(true);
-        let since = io.begin_wait();
-        io.note_input(b"hunter2\r");
-        io.set_hidden_input(false);
-        io.absorb(b"\r\nresolving dependencies...\r\n");
-        let started = Instant::now();
+        // It went through: the command's first words are the answer, and the
+        // pause after them is an ordinary quiet line.
+        let term = Arc::new(SessionIo::new(true));
+        term.absorb(b"[sudo] password for u: ");
+        term.set_hidden_input(true);
+        let from = term.begin_wait();
+        term.note_input(b"hunter2\r");
+        term.set_hidden_input(false);
+        term.absorb(b"\r\nresolving dependencies...\r\n");
+        let began = Instant::now();
         assert_eq!(
-            settle_for(&io, WaitKind::Input, since),
+            wait_until(&term, WaitKind::Input, from),
             WaitEnd::Settled(Settle::Quiet)
         );
-        assert!(started.elapsed() < settle::LINE_QUIET + Duration::from_millis(500));
+        assert!(began.elapsed() < settle::LINE_QUIET + Duration::from_millis(500));
     }
 
     #[test]
     fn a_hidden_cursor_after_a_password_does_not_report_a_progress_bar_as_input() {
-        // sudo 的 root 进程让探测看不见。pacman 隐藏光标，但它最初的 0% 帧还
-        // 没动起来：它的一停过去会在半秒后把 bashsend 以“等待输入”结束。
-        let io = SessionIo::new(true);
-        io.absorb(b"[sudo] password for u: ");
-        io.set_line_mode(HIDDEN_LINE);
-        look_at(&io);
-        io.note_input(b"test-password\r");
-        io.set_line_mode(RELAY);
-        io.absorb(
+        // sudo's root process is invisible to the probe. pacman hides the
+        // cursor, but its first 0% frame has not moved yet: its pause used to
+        // end bashsend as "waiting for input" half a second in.
+        let term = SessionIo::new(true);
+        term.absorb(b"[sudo] password for u: ");
+        term.set_line_mode(HIDDEN_LINE);
+        take_look(&term);
+        term.note_input(b"test-password\r");
+        term.set_line_mode(RELAY);
+        term.absorb(
             b"\r\n\x1b[?25l:: Synchronizing package databases...\r\n\
             omarchy   0.0 B  0.00 B/s --:-- [Co  o  o]   0%",
         );
-        // 不睡也能推进安静区间；否定这个假提示符不需要探测结论或第二帧。
-        let quiet_since = Instant::now() - settle::WAIT_PROMPT_QUIET;
-        io.lock().last_output = Some(quiet_since);
-        let since = Mark {
-            at: quiet_since,
+        // The quiet interval can be advanced without sleeping; denying this
+        // false prompt takes neither a probe verdict nor a second frame.
+        let quiet_from = Instant::now() - settle::WAIT_PROMPT_QUIET;
+        term.lock().last_output = Some(quiet_from);
+        let from = Mark {
+            at: quiet_from,
             seq: 1,
         };
         for (kind, expected) in [
@@ -2875,20 +3056,20 @@ mod tests {
             (WaitKind::Wait, Settle::Timeout),
         ] {
             assert_eq!(
-                await_for(&io, kind, since, Duration::ZERO),
+                wait_for(&term, kind, from, Duration::ZERO),
                 WaitEnd::Settled(expected),
                 "{kind:?}"
             );
-            assert!(!io.waiting(kind, since), "{kind:?}: the report agrees");
+            assert!(!term.waiting(kind, from), "{kind:?}: the report agrees");
         }
-        io.announce();
+        term.announce();
         assert!(
-            !io.take_unseen_prompt(Duration::ZERO),
+            !term.take_unseen_prompt(Duration::ZERO),
             "no background notice"
         );
-        io.absorb(b"\r\n\x1b[?25hProceed? [Y/n] ");
+        term.absorb(b"\r\n\x1b[?25hProceed? [Y/n] ");
         assert!(
-            io.take_unseen_prompt(Duration::ZERO),
+            term.take_unseen_prompt(Duration::ZERO),
             "a later question still asks"
         );
     }
@@ -2900,8 +3081,9 @@ mod tests {
             b"Continue? [y/N] ".as_slice(),
             b"Continue? \r\n\x1b[1F\x1b[11G",
             b"Choose:\r\n> alpha\r\n  beta\x1b[2A\x1b[8G",
-            // 收起的菜单会留下已分配的行，但会擦掉它们装的内容。两种擦除都不是
-            // 后续问题下面的输出。
+            // A collapsed menu leaves its allotted rows behind but erases what
+            // filled them. Neither kind of erase is output under the next
+            // question.
             b"Choose:\r\n> alpha\r\n  beta\r\n\x1b[3F\x1b[JSelected alpha\r\nContinue? [y/N] ",
             b"Choose:\r\n> alpha\r\n  beta\r\n\x1b[K\x1b[1F\x1b[2K\x1b[1F\x1b[2K\x1b[1F\x1b[2KSelected alpha\r\nContinue? [y/N] ",
             b"Choose:\r\noption\r\x1b[6X\x1b[1FContinue? ",
@@ -2909,15 +3091,16 @@ mod tests {
             b"Target: 50%",
             b"CPU quota (%) ",
             b"Select [25%, 50%, 100%]: 50%",
-            // 新问题不必恢复光标，也不必擦掉旧进度条插入点右边的尾巴。
+            // A new question need not restore the cursor or erase the tail to
+            // the right of an old progress bar's insertion point.
             b"download [----------] 100%\rContinue? [y/N] ",
             b"download [----------] 100%\r\nContinue? [y/N] ",
         ] {
-            let io = SessionIo::new(true);
-            io.set_line_mode(RELAY);
-            io.absorb(b"\x1b[?25l");
-            io.absorb(text);
-            if !io.lock().keys_wanted() {
+            let term = SessionIo::new(true);
+            term.set_line_mode(RELAY);
+            term.absorb(b"\x1b[?25l");
+            term.absorb(text);
+            if !term.lock().keys_wanted() {
                 missed.push(String::from_utf8_lossy(text).into_owned());
             }
         }
@@ -2929,18 +3112,19 @@ mod tests {
         for text in [
             b"omarchy   0.0 B  0.00 B/s --:-- [Co  o  o]   0%".as_slice(),
             b"download [----------] 100%",
-            // 最后一行状态被重写在新的换行之上，即使它下面没有非空文本。
+            // The last status line is rewritten in place over a new line, even
+            // with no non-empty text below it.
             b"omarchy\r\n\x1b[1Fomarchy is up to date\x1b[K",
             b"core\r\nextra\r\n\x1b[2Fcore is up to date\x1b[K",
         ] {
-            let io = SessionIo::new(true);
-            io.set_line_mode(RELAY);
-            io.absorb(b"\x1b[?25l");
-            io.absorb(text);
-            assert!(!io.lock().keys_wanted(), "{text:?}");
-            look_at(&io);
+            let term = SessionIo::new(true);
+            term.set_line_mode(RELAY);
+            term.absorb(b"\x1b[?25l");
+            term.absorb(text);
+            assert!(!term.lock().keys_wanted(), "{text:?}");
+            take_look(&term);
             assert!(
-                !io.lock().keys_wanted(),
+                !term.lock().keys_wanted(),
                 "still busy after a look: {text:?}"
             );
         }
@@ -2948,33 +3132,34 @@ mod tests {
 
     #[test]
     fn a_paused_progress_display_waits_past_the_input_quiet_cutoff() {
-        // root 拥有的命令对探测不可见。认出它的进度，也该阻止 bashsend 提前
-        // 两秒返回；否则一个正确的标签还得再调用一次。
-        let io = SessionIo::new(true);
-        io.set_line_mode(RELAY);
-        io.note_input(b"y\r");
-        io.absorb(b"\x1b[?25ldownload [----------] 0%");
-        let quiet_since = Instant::now() - settle::LAUNCH_QUIET;
+        // A command owned by root is invisible to the probe. Recognising its
+        // progress should also keep bashsend from returning two seconds early;
+        // otherwise a correct label needs yet another call.
+        let term = SessionIo::new(true);
+        term.set_line_mode(RELAY);
+        term.note_input(b"y\r");
+        term.absorb(b"\x1b[?25ldownload [----------] 0%");
+        let quiet_from = Instant::now() - settle::LAUNCH_QUIET;
         {
-            let mut state = io.lock();
-            state.last_output = Some(quiet_since);
-            state.last_input = Some(quiet_since);
+            let mut state = term.lock();
+            state.last_output = Some(quiet_from);
+            state.last_input = Some(quiet_from);
         }
-        let since = Mark {
-            at: quiet_since,
+        let from = Mark {
+            at: quiet_from,
             seq: 0,
         };
         for kind in [WaitKind::Input, WaitKind::Launch] {
             assert_eq!(
-                await_for(&io, kind, since, Duration::ZERO),
+                wait_for(&term, kind, from, Duration::ZERO),
                 WaitEnd::Settled(Settle::Timeout),
                 "only the explicit budget ends this wait: {kind:?}"
             );
         }
-        io.absorb(b"\r\nContinue? [y/N] ");
-        assert!(io.lock().keys_wanted(), "a later question still wins");
-        io.set_probe(Probe::Reading);
-        assert!(io.lock().keys_wanted(), "an observed terminal read wins");
+        term.absorb(b"\r\nContinue? [y/N] ");
+        assert!(term.lock().keys_wanted(), "a later question still wins");
+        term.set_probe(Probe::Reading);
+        assert!(term.lock().keys_wanted(), "an observed terminal read wins");
     }
 
     #[test]
@@ -2985,14 +3170,14 @@ mod tests {
             (KEY_BY_KEY, Probe::Unknown, b"Choose an item: ".as_slice()),
             (RELAY, Probe::Unknown, b"\x1b[?1049hmenu".as_slice()),
         ] {
-            let io = SessionIo::new(true);
-            io.set_line_mode(mode);
-            io.absorb(b"\x1b[?25l");
-            io.absorb(text);
-            io.set_probe(probe);
-            io.lock().last_output = Some(Instant::now() - settle::PROMPT_QUIET);
+            let term = SessionIo::new(true);
+            term.set_line_mode(mode);
+            term.absorb(b"\x1b[?25l");
+            term.absorb(text);
+            term.set_probe(probe);
+            term.lock().last_output = Some(Instant::now() - settle::PROMPT_QUIET);
             assert!(
-                io.waiting(WaitKind::Launch, io.origin_mark()),
+                term.waiting(WaitKind::Launch, term.origin_mark()),
                 "{mode:?}, {probe:?}"
             );
         }
@@ -3000,92 +3185,94 @@ mod tests {
 
     #[test]
     fn a_wait_on_unseen_output_hears_the_probe_first() {
-        // 等待之前打印的、形状像提示符的一行，压在一个忙碌的命令上：在等待的
-        // 第一次观测就稳定，会抢在探测前面——而探测在等待一开始就问，看到每个
-        // 进程都在干活。
-        let io = Arc::new(SessionIo::new(true));
-        look_at(&io);
-        io.absorb(b"Working... ");
+        // A prompt-shaped line printed before the wait and sitting on top of a
+        // busy command: settling on the wait's first observation would jump the
+        // probe — which asks as soon as the wait begins and sees every process
+        // at work.
+        let term = Arc::new(SessionIo::new(true));
+        take_look(&term);
+        term.absorb(b"Working... ");
         std::thread::sleep(settle::WAIT_PROMPT_QUIET);
-        let since = io.begin_wait();
+        let from = term.begin_wait();
         let prober = {
-            let io = Arc::clone(&io);
+            let term = Arc::clone(&term);
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(50));
-                io.set_probe(Probe::Idle);
+                term.set_probe(Probe::Idle);
             })
         };
-        let end = await_for(&io, WaitKind::Wait, since, Duration::from_millis(1_500));
+        let end = wait_for(&term, WaitKind::Wait, from, Duration::from_millis(1_500));
         prober.join().expect("prober");
         assert_eq!(end, WaitEnd::Settled(Settle::Timeout));
     }
 
     #[test]
     fn a_question_the_model_has_seen_leaves_a_wait_to_its_timeout() {
-        // 它在上次报告里：模型仍然选择等待。
-        let io = Arc::new(SessionIo::new(true));
-        io.absorb(b"Proceed? [Y/n] ");
-        look_at(&io);
-        let since = io.begin_wait();
+        // It was in the last report: the model still chose to wait.
+        let term = Arc::new(SessionIo::new(true));
+        term.absorb(b"Proceed? [Y/n] ");
+        take_look(&term);
+        let from = term.begin_wait();
         assert_eq!(
-            await_for(&io, WaitKind::Wait, since, Duration::from_millis(1_000)),
+            wait_for(&term, WaitKind::Wait, from, Duration::from_millis(1_000)),
             WaitEnd::Settled(Settle::Timeout)
         );
     }
 
     #[test]
     fn text_typed_without_its_enter_leaves_the_password_prompt_standing() {
-        // 终端握着一行直到 Enter：在那之前敲的东西都还没到程序，它仍在问——
-        // 而且立刻就这么说。
-        let io = Arc::new(SessionIo::new(true));
-        io.absorb(b"[sudo] password for u: ");
-        io.set_hidden_input(true);
-        let since = io.begin_wait();
-        io.note_input(b"hunter2");
-        assert!(io.password_prompt());
-        let started = Instant::now();
+        // The terminal holds a line until Enter: what was typed before it has
+        // not reached the program, which is still asking — and says so at once.
+        let term = Arc::new(SessionIo::new(true));
+        term.absorb(b"[sudo] password for u: ");
+        term.set_hidden_input(true);
+        let from = term.begin_wait();
+        term.note_input(b"hunter2");
+        assert!(term.password_prompt());
+        let began = Instant::now();
         assert_eq!(
-            settle_for(&io, WaitKind::Input, since),
+            wait_until(&term, WaitKind::Input, from),
             WaitEnd::Settled(Settle::Prompt)
         );
         assert!(
-            started.elapsed() < settle::LINE_QUIET,
+            began.elapsed() < settle::LINE_QUIET,
             "not the quiet fallback"
         );
-        io.note_input(b"\r");
-        assert!(!io.password_prompt(), "the Enter: the answer is on its way");
+        term.note_input(b"\r");
+        assert!(!term.password_prompt(), "the Enter: the answer is on its way");
     }
 
     #[test]
     fn a_hidden_line_nobody_reads_is_no_password_prompt() {
-        // 关掉回显来吞预输入的脚本，会把终端留在密码提示符的模式里——但内核看到
-        // 每个进程都在干活：忙，不是在问（`pty::probe`）。
-        let io = Arc::new(SessionIo::new(true));
-        let since = io.begin_wait();
-        io.absorb(b"Installing... ");
-        io.set_hidden_input(true);
-        io.set_probe(Probe::Idle);
-        assert!(!io.password_prompt());
+        // A script that turns echo off to swallow type-ahead leaves the terminal
+        // in a password prompt's mode — but the kernel sees every process at
+        // work: busy, not asking (`pty::probe`).
+        let term = Arc::new(SessionIo::new(true));
+        let from = term.begin_wait();
+        term.absorb(b"Installing... ");
+        term.set_hidden_input(true);
+        term.set_probe(Probe::Idle);
+        assert!(!term.password_prompt());
         assert_eq!(
-            await_for(&io, WaitKind::Wait, since, Duration::from_millis(1_000)),
+            wait_for(&term, WaitKind::Wait, from, Duration::from_millis(1_000)),
             WaitEnd::Settled(Settle::Timeout)
         );
-        // 又看不见了——输出让结论作废：由模式决定。
-        io.absorb(b"\r\nPassword: ");
-        assert!(io.password_prompt());
+        // Invisible again — the output voided the verdict: the mode decides.
+        term.absorb(b"\r\nPassword: ");
+        assert!(term.password_prompt());
     }
 
     #[test]
     fn the_monitor_probes_a_quiet_terminal_a_call_waits_on() {
-        let io = SessionIo::new(true);
+        let term = SessionIo::new(true);
         std::thread::sleep(PROBE_QUIET + Duration::from_millis(20));
-        assert!(!io.wants_probe(), "nobody is waiting");
-        let _since = io.begin_wait();
-        assert!(io.wants_probe());
-        io.absorb(b"x");
-        assert!(!io.wants_probe(), "output just arrived");
+        assert!(!term.wants_probe(), "nobody is waiting");
+        let _from = term.begin_wait();
+        assert!(term.wants_probe());
+        term.absorb(b"x");
+        assert!(!term.wants_probe(), "output just arrived");
         std::thread::sleep(PROBE_QUIET + Duration::from_millis(20));
-        assert!(io.wants_probe());
+        assert!(term.wants_probe());
         let pipe = SessionIo::waited(false);
         std::thread::sleep(PROBE_QUIET + Duration::from_millis(20));
         assert!(!pipe.wants_probe(), "a pipe has no terminal to read");
@@ -3093,16 +3280,17 @@ mod tests {
 
     #[test]
     fn the_probe_waits_for_the_keys_to_be_typed() {
-        // 处在调用两个键之间的程序正阻塞着读它们：这时去问，内核对“在等输入”
-        // 的回答没错，但它拿最后一个键做什么还没发生。
-        let io = SessionIo::new(true);
-        let _since = io.begin_wait();
-        io.note_input(b"\x1b[B");
-        io.typing_for(Duration::from_millis(400));
+        // A program between two keys of a call is blocked reading them: asked
+        // now, the kernel's "waiting for input" is true, but what it will do
+        // with the last key has not happened yet.
+        let term = SessionIo::new(true);
+        let _from = term.begin_wait();
+        term.note_input(b"\x1b[B");
+        term.typing_for(Duration::from_millis(400));
         std::thread::sleep(PROBE_QUIET + Duration::from_millis(20));
-        assert!(!io.wants_probe(), "keys are still being typed");
+        assert!(!term.wants_probe(), "keys are still being typed");
         std::thread::sleep(Duration::from_millis(400));
-        assert!(io.wants_probe(), "quiet since the last key");
+        assert!(term.wants_probe(), "quiet since the last key");
     }
 
     #[test]
@@ -3130,8 +3318,8 @@ mod tests {
 
     #[test]
     fn a_terminal_query_is_answered_through_absorb() {
-        let io = SessionIo::new(true);
-        let (replies, _) = io.absorb(b"ab\x1b[6n");
+        let term = SessionIo::new(true);
+        let (replies, _) = term.absorb(b"ab\x1b[6n");
         assert_eq!(replies, b"\x1b[1;3R");
         let (replies, _) = SessionIo::new(false).absorb(b"ab\x1b[6n");
         assert!(replies.is_empty(), "a pipe has no terminal to answer for");
@@ -3139,10 +3327,10 @@ mod tests {
 
     #[test]
     fn announcing_happens_once() {
-        let io = SessionIo::new(true);
-        assert!(!io.announced());
-        assert!(io.announce());
-        assert!(!io.announce(), "the second announce sends nothing");
-        assert!(io.announced());
+        let term = SessionIo::new(true);
+        assert!(!term.announced());
+        assert!(term.announce());
+        assert!(!term.announce(), "the second announce sends nothing");
+        assert!(term.announced());
     }
 }

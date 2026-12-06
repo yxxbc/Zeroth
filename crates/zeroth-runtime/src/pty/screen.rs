@@ -1097,45 +1097,45 @@ mod tests {
 
     #[test]
     fn cursor_line_is_the_row_under_the_cursor() {
-        let mut s = small();
-        s.feed(b"one\r\nFull name: ");
-        assert_eq!(s.cursor_line(), "Full name:");
-        s.feed(b"Ada\r\n");
-        assert_eq!(s.cursor_line(), "", "a fresh line");
+        let mut term = small();
+        term.feed(b"one\r\nFull name: ");
+        assert_eq!(term.cursor_line(), "Full name:");
+        term.feed(b"Ada\r\n");
+        assert_eq!(term.cursor_line(), "", "a fresh line");
     }
 
     #[test]
     fn written_rows_are_trimmed_and_the_blank_tail_dropped() {
-        let snap = drawn(5, 20, b"hello\r\nworld   \r\n").snapshot();
+        let shot = drawn(5, 20, b"hello\r\nworld   \r\n").snapshot();
         assert_eq!(
-            snap.rows,
+            shot.rows,
             vec!["hello", "world"],
             "right-trimmed, blank tail dropped"
         );
-        assert_eq!(snap.cursor, (3, 1));
-        assert_eq!(snap.size, (5, 20));
-        assert!(!snap.alternate);
+        assert_eq!(shot.cursor, (3, 1));
+        assert_eq!(shot.size, (5, 20));
+        assert!(!shot.alternate);
     }
 
     #[test]
     fn blank_rows_inside_the_text_stay() {
-        let snap = drawn(5, 20, b"top\x1b[4;1Hbottom").snapshot();
-        assert_eq!(snap.rows, vec!["top", "", "", "bottom"]);
+        let shot = drawn(5, 20, b"top\x1b[4;1Hbottom").snapshot();
+        assert_eq!(shot.rows, vec!["top", "", "", "bottom"]);
     }
 
     #[test]
     fn alternate_screen_keeps_its_own_canvas() {
-        let mut s = small();
-        s.feed(b"shell$ ");
-        s.feed(b"\x1b[?1049h\x1b[H\x1b[2J~\r\n~\x1b[5;1H-- INSERT --");
-        assert!(s.alternate());
-        let snap = s.snapshot();
-        assert!(snap.alternate);
-        assert_eq!(snap.rows, vec!["~", "~", "", "", "-- INSERT --"]);
-        s.feed(b"\x1b[?1049l");
-        assert!(!s.alternate());
+        let mut term = small();
+        term.feed(b"shell$ ");
+        term.feed(b"\x1b[?1049h\x1b[H\x1b[2J~\r\n~\x1b[5;1H-- INSERT --");
+        assert!(term.alternate());
+        let shot = term.snapshot();
+        assert!(shot.alternate);
+        assert_eq!(shot.rows, vec!["~", "~", "", "", "-- INSERT --"]);
+        term.feed(b"\x1b[?1049l");
+        assert!(!term.alternate());
         assert_eq!(
-            s.snapshot().rows,
+            term.snapshot().rows,
             vec!["shell$"],
             "the main screen comes back"
         );
@@ -1143,36 +1143,36 @@ mod tests {
 
     #[test]
     fn cursor_reports_name_the_place_the_query_stood() {
-        let mut s = small();
-        let replies = s.feed(b"ab\x1b[6ncd");
+        let mut term = small();
+        let replies = term.feed(b"ab\x1b[6ncd");
         assert_eq!(replies, b"\x1b[1;3R", "row 1, column 3 at the query");
-        let replies = s.feed(b"\r\n\x1b[?6n");
+        let replies = term.feed(b"\r\n\x1b[?6n");
         assert_eq!(replies, b"\x1b[?2;1R", "the DEC form keeps its marker");
     }
 
     #[test]
     fn status_and_attribute_queries_get_answers() {
-        let mut s = small();
-        assert_eq!(s.feed(b"\x1b[5n"), b"\x1b[0n");
-        assert_eq!(s.feed(b"\x1b[c"), b"\x1b[?1;2c");
-        assert_eq!(s.feed(b"\x1b[0c"), b"\x1b[?1;2c");
-        assert_eq!(s.feed(b"\x1b[>c"), b"\x1b[>0;0;0c");
+        let mut term = small();
+        assert_eq!(term.feed(b"\x1b[5n"), b"\x1b[0n");
+        assert_eq!(term.feed(b"\x1b[c"), b"\x1b[?1;2c");
+        assert_eq!(term.feed(b"\x1b[0c"), b"\x1b[?1;2c");
+        assert_eq!(term.feed(b"\x1b[>c"), b"\x1b[>0;0;0c");
     }
 
     #[test]
     fn size_colour_and_mode_queries_get_answers() {
-        let mut s = small();
-        assert_eq!(s.feed(b"\x1b[18t"), b"\x1b[8;5;20t");
+        let mut term = small();
+        assert_eq!(term.feed(b"\x1b[18t"), b"\x1b[8;5;20t");
         assert_eq!(
-            s.feed(b"\x1b]10;?\x07"),
+            term.feed(b"\x1b]10;?\x07"),
             b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\"
         );
         assert_eq!(
-            s.feed(b"\x1b]11;?\x1b\\"),
+            term.feed(b"\x1b]11;?\x1b\\"),
             b"\x1b]11;rgb:0000/0000/0000\x1b\\"
         );
         assert_eq!(
-            s.feed(b"\x1b[?2026$p"),
+            term.feed(b"\x1b[?2026$p"),
             b"\x1b[?2026;0$y",
             "a mode request is answered 'not recognized'"
         );
@@ -1180,51 +1180,51 @@ mod tests {
 
     #[test]
     fn answers_keep_the_order_the_queries_arrived_in() {
-        let mut s = small();
-        let replies = s.feed(b"\x1b[5nx\x1b[6n");
+        let mut term = small();
+        let replies = term.feed(b"\x1b[5nx\x1b[6n");
         assert_eq!(replies, b"\x1b[0n\x1b[1;2R");
-        assert!(s.feed(b"plain").is_empty(), "no query, no reply");
+        assert!(term.feed(b"plain").is_empty(), "no query, no reply");
     }
 
     #[test]
     fn decckm_switches_the_cursor_keys() {
-        let mut s = small();
-        assert!(!s.application_cursor());
-        s.feed(b"\x1b[?1h");
-        assert!(s.application_cursor());
-        s.feed(b"\x1b[?1l");
-        assert!(!s.application_cursor());
+        let mut term = small();
+        assert!(!term.application_cursor());
+        term.feed(b"\x1b[?1h");
+        assert!(term.application_cursor());
+        term.feed(b"\x1b[?1l");
+        assert!(!term.application_cursor());
     }
 
     #[test]
     fn dec_line_drawing_reads_as_a_box() {
         // dialog、whiptail、mc 在没有 UTF-8 locale 时画的东西：DEC 特殊图形
         // 集里的字母，而不是 `lqqk`。
-        let snap = drawn(5, 20, b"\x1b(0lqqk\r\nx  x\r\nmqqj\x1b(B ok").snapshot();
-        assert_eq!(snap.rows, vec!["┌──┐", "│  │", "└──┘ ok"]);
+        let shot = drawn(5, 20, b"\x1b(0lqqk\r\nx  x\r\nmqqj\x1b(B ok").snapshot();
+        assert_eq!(shot.rows, vec!["┌──┐", "│  │", "└──┘ ok"]);
     }
 
     #[test]
     fn line_drawing_parked_in_g1_shows_when_shifted_in() {
-        let snap = drawn(5, 20, b"\x1b)0a\x0eqq\x0fb").snapshot();
-        assert_eq!(snap.rows, vec!["a──b"]);
+        let shot = drawn(5, 20, b"\x1b)0a\x0eqq\x0fb").snapshot();
+        assert_eq!(shot.rows, vec!["a──b"]);
     }
 
     #[test]
     fn rep_writes_the_last_character_again() {
         // REP（`CSI n b`）：ncurses 用它重复任意一串相同字符——缩进、列间
         // 空白、一条横线。丢掉它，这一行剩下的部分就左移过来。
-        let snap = drawn(5, 20, b"a\x1b[4b|").snapshot();
-        assert_eq!(snap.rows, vec!["aaaaa|"]);
-        let snap = drawn(5, 20, b"\x1b(0q\x1b[5b\x1b(B!").snapshot();
-        assert_eq!(snap.rows, vec!["──────!"], "a repeated rule");
+        let shot = drawn(5, 20, b"a\x1b[4b|").snapshot();
+        assert_eq!(shot.rows, vec!["aaaaa|"]);
+        let shot = drawn(5, 20, b"\x1b(0q\x1b[5b\x1b(B!").snapshot();
+        assert_eq!(shot.rows, vec!["──────!"], "a repeated rule");
     }
 
     #[test]
     fn rep_keeps_the_gap_it_stands_for() {
         // 从 nano 重绘快捷键栏录下来的：一个空格再加五个，然后是下一个标签。
-        let snap = drawn(3, 40, b"M-U Undo \x1b[6bM-A Set Mark").snapshot();
-        assert_eq!(snap.rows, vec!["M-U Undo       M-A Set Mark"]);
+        let shot = drawn(3, 40, b"M-U Undo \x1b[6bM-A Set Mark").snapshot();
+        assert_eq!(shot.rows, vec!["M-U Undo       M-A Set Mark"]);
     }
 
     #[test]
@@ -1237,29 +1237,29 @@ mod tests {
     #[test]
     fn irm_shifts_the_rest_of_the_row_along() {
         // IRM（`CSI 4 h`）：写入把这一行余下的内容往右推，而不是覆盖。
-        let snap = drawn(5, 20, b"world\r\x1b[4hhello \x1b[4lX").snapshot();
-        assert_eq!(snap.rows, vec!["hello Xorld"]);
+        let shot = drawn(5, 20, b"world\r\x1b[4hhello \x1b[4lX").snapshot();
+        assert_eq!(shot.rows, vec!["hello Xorld"]);
     }
 
     #[test]
     fn a_reverse_video_selection_is_named() {
         // curses 菜单只用反显表示选中项，别的什么也不加——三行文字无论选
         // 哪一行都一模一样。
-        let snap = drawn(5, 20, b"  apple\r\n\x1b[7m  banana\x1b[m\r\n  cherry").snapshot();
-        assert_eq!(snap.highlights, vec![(2, "banana".to_string())]);
+        let shot = drawn(5, 20, b"  apple\r\n\x1b[7m  banana\x1b[m\r\n  cherry").snapshot();
+        assert_eq!(shot.highlights, vec![(2, "banana".to_string())]);
     }
 
     #[test]
     fn only_runs_unlike_their_neighbours_are_highlights() {
         // whiptail：一个上色的框，选中项另有自己的颜色。框在这里就是背景，
         // 不算高亮。
-        let snap = drawn(
+        let shot = drawn(
             5,
             20,
             b"\x1b[44m        \r\n  \x1b[41mitem\x1b[44m  \r\n        \x1b[m",
         )
         .snapshot();
-        assert_eq!(snap.highlights, vec![(2, "item".to_string())]);
+        assert_eq!(shot.highlights, vec![(2, "item".to_string())]);
 
         let plain = drawn(5, 20, b"\x1b[44m        \r\n        \r\n        \x1b[m").snapshot();
         assert!(plain.highlights.is_empty(), "a plain box");
@@ -1268,47 +1268,47 @@ mod tests {
     #[test]
     fn a_legend_row_has_no_highlight() {
         // nano 的快捷键行、htop 的功能键栏。
-        let snap = drawn(
+        let shot = drawn(
             3,
             40,
             b"\r\n\x1b[7m^G\x1b[m Help \x1b[7m^O\x1b[m Out \x1b[7m^W\x1b[m Find \x1b[7m^K\x1b[m Cut",
         )
         .snapshot();
-        assert!(snap.highlights.is_empty());
+        assert!(shot.highlights.is_empty());
     }
 
     #[test]
     fn touching_and_near_touching_runs_join() {
         // htop 的双色表头；dialog 被自己的空隙切开的选中项。
-        let snap = drawn(
+        let shot = drawn(
             3,
             40,
             b"\r\n\x1b[42mPID USER \x1b[46mCPU%\x1b[42m MEM%\x1b[m",
         )
         .snapshot();
-        assert_eq!(snap.highlights, vec![(2, "PID USER CPU% MEM%".to_string())]);
+        assert_eq!(shot.highlights, vec![(2, "PID USER CPU% MEM%".to_string())]);
 
-        let snap = drawn(
+        let shot = drawn(
             3,
             40,
             b"\r\n\x1b[44m[*]\x1b[m \x1b[44mb\x1b[m  \x1b[44mBeta\x1b[m",
         )
         .snapshot();
-        assert_eq!(snap.highlights, vec![(2, "[*] b  Beta".to_string())]);
+        assert_eq!(shot.highlights, vec![(2, "[*] b  Beta".to_string())]);
     }
 
     #[test]
     fn a_band_is_judged_whole() {
         // htop：一个绿色标签压在绿色表头的开头。两者相接处格子相同，但表头
         // 整体仍然突出——按整体命名，而不是从标签结束的地方开始。
-        let snap = drawn(
+        let shot = drawn(
             4,
             40,
             b"\r\n  \x1b[42m[Main]\x1b[m\r\n\x1b[42m  PID USER     COMMAND  \x1b[m",
         )
         .snapshot();
         assert_eq!(
-            snap.highlights,
+            shot.highlights,
             vec![(3, "PID USER     COMMAND".to_string())]
         );
     }
@@ -1317,19 +1317,19 @@ mod tests {
     fn a_border_between_two_colours_names_nothing() {
         // dialog：焦点按钮下面那条下边框，夹在按钮颜色和投影颜色之间，与
         // 两者都不同——但它没有模型能挑中的文字。
-        let mut s = Screen::new(3, 20);
-        s.feed(b"\x1b[47m \x1b[44m< OK >\x1b[47m \r\n");
-        s.feed(b"\x1b[47m\x1b(0mqqqqqqj\x1b(B\r\n");
-        s.feed(b"\x1b[40m        \x1b[m");
-        assert_eq!(s.snapshot().highlights, vec![(1, "< OK >".to_string())]);
+        let mut term = Screen::new(3, 20);
+        term.feed(b"\x1b[47m \x1b[44m< OK >\x1b[47m \r\n");
+        term.feed(b"\x1b[47m\x1b(0mqqqqqqj\x1b(B\r\n");
+        term.feed(b"\x1b[40m        \x1b[m");
+        assert_eq!(term.snapshot().highlights, vec![(1, "< OK >".to_string())]);
     }
 
     #[test]
     fn a_waiting_wrap_cursor_sits_on_the_last_column() {
         // 写到最后一列之后，光标在它外面“等着换行”；人会说它就在那一列，
         // 而不是屏幕之外的一列。
-        let snap = drawn(3, 5, b"abcde").snapshot();
-        assert_eq!(snap.cursor, (1, 5));
+        let shot = drawn(3, 5, b"abcde").snapshot();
+        assert_eq!(shot.cursor, (1, 5));
     }
 
     #[test]
@@ -1337,14 +1337,14 @@ mod tests {
         // btop 的每块文字都用 HVP（`CSI row;col f`）定位，从不用 CUP
         // （`CSI row;col H`）：同一条命令的另一个名字，`vt100` 却忽略它——
         // btop 的面板于是跨行挤在一起。
-        let mut s = small();
-        s.feed(b"\x1b[2;4fbtop\x1b[1;1fcpu");
-        assert_eq!(s.snapshot().rows, vec!["cpu", "   btop"]);
-        assert_eq!(s.snapshot().cursor, (1, 4));
+        let mut term = small();
+        term.feed(b"\x1b[2;4fbtop\x1b[1;1fcpu");
+        assert_eq!(term.snapshot().rows, vec!["cpu", "   btop"]);
+        assert_eq!(term.snapshot().cursor, (1, 4));
 
-        let mut s = small();
-        s.feed(b"x\x1b[3fy");
-        assert_eq!(s.snapshot().rows, vec!["x", "", "y"], "the column defaults");
+        let mut term = small();
+        term.feed(b"x\x1b[3fy");
+        assert_eq!(term.snapshot().rows, vec!["x", "", "y"], "the column defaults");
     }
 
     #[test]
@@ -1372,13 +1372,13 @@ mod tests {
     fn modes_1047_and_1048_reach_the_alternate_screen() {
         // 模式 1047（备用屏）和 1048（保存的光标）：有的程序逐个切换，
         // 而不是用 1049 一次完成。
-        let mut s = small();
-        s.feed(b"shell$ \x1b[?1048h\x1b[?1047h\x1b[Hfull screen");
-        assert!(s.snapshot().alternate);
-        s.feed(b"\x1b[?1047l\x1b[?1048lX");
-        let snap = s.snapshot();
-        assert!(!snap.alternate);
-        assert_eq!(snap.rows, vec!["shell$ X"], "the cursor restored");
+        let mut term = small();
+        term.feed(b"shell$ \x1b[?1048h\x1b[?1047h\x1b[Hfull screen");
+        assert!(term.snapshot().alternate);
+        term.feed(b"\x1b[?1047l\x1b[?1048lX");
+        let shot = term.snapshot();
+        assert!(!shot.alternate);
+        assert_eq!(shot.rows, vec!["shell$ X"], "the cursor restored");
     }
 
     #[test]
@@ -1387,9 +1387,9 @@ mod tests {
         // 光标也留在那一列——于是随后的擦除把 `m` 一并抹掉。ranger 就是
         // 这样写屏幕右下角那一格的。
         let stream = b"\x1b[?7labcdefghijklm\x1b[K\r\nnext\x1b[?7h\r\n0123456789wrap";
-        each_chunking(4, 10, stream, |s, size| {
+        each_chunking(4, 10, stream, |term, size| {
             assert_eq!(
-                s.snapshot().rows,
+                term.snapshot().rows,
                 vec!["abcdefghi", "next", "0123456789", "wrap"],
                 "chunks of {size}"
             );
@@ -1400,11 +1400,11 @@ mod tests {
     fn autowrap_off_keeps_repeats_and_wide_chars_on_the_row() {
         // 重复走到边界就停；没地方放的宽字符被丢掉，它后面的窄字符占据最后
         // 一列——压在宽字符的右半边上。
-        each_chunking(3, 10, b"\x1b[?7lab\x1b[20bZ\r\n", |s, size| {
-            assert_eq!(s.snapshot().rows, vec!["abbbbbbbbZ"], "chunks of {size}");
+        each_chunking(3, 10, b"\x1b[?7lab\x1b[20bZ\r\n", |term, size| {
+            assert_eq!(term.snapshot().rows, vec!["abbbbbbbbZ"], "chunks of {size}");
         });
-        each_chunking(3, 10, "\x1b[?7labcdefgh中文X".as_bytes(), |s, size| {
-            assert_eq!(s.snapshot().rows, vec!["abcdefgh X"], "chunks of {size}");
+        each_chunking(3, 10, "\x1b[?7labcdefgh中文X".as_bytes(), |term, size| {
+            assert_eq!(term.snapshot().rows, vec!["abcdefgh X"], "chunks of {size}");
         });
     }
 
@@ -1413,16 +1413,16 @@ mod tests {
         // HTS 在光标处设一个制表位，TBC 清掉光标处的那个（`CSI g`）或全部
         // （`CSI 3 g`）；走过最后一个制表位之后，制表停在最后一列。
         let stream = b"\x1b[3g\x1b[1;5H\x1bH\x1b[1;20H\x1bH\r\tA\tB\tC";
-        each_chunking(3, 40, stream, |s, size| {
+        each_chunking(3, 40, stream, |term, size| {
             assert_eq!(
-                s.snapshot().rows,
+                term.snapshot().rows,
                 vec![format!("{:4}A{:14}B{:19}C", "", "", "")],
                 "chunks of {size}"
             );
         });
-        each_chunking(3, 40, b"\x1b[1;9H\x1b[g\r\tX\tY", |s, size| {
+        each_chunking(3, 40, b"\x1b[1;9H\x1b[g\r\tX\tY", |term, size| {
             assert_eq!(
-                s.snapshot().rows,
+                term.snapshot().rows,
                 vec![format!("{:16}X{:7}Y", "", "")],
                 "chunks of {size}"
             );
@@ -1433,9 +1433,9 @@ mod tests {
     fn cbt_and_cht_move_by_tab_stops() {
         // CBT（`CSI n Z`）和 CHT（`CSI n I`）：从 `B` 之后往回两站落在 `A`，
         // 再往前三站落在第 33 列。
-        each_chunking(3, 40, b"\tA\tB\x1b[2ZC\x1b[3ID\x1b[9ZE", |s, size| {
+        each_chunking(3, 40, b"\tA\tB\x1b[2ZC\x1b[3ID\x1b[9ZE", |term, size| {
             assert_eq!(
-                s.snapshot().rows,
+                term.snapshot().rows,
                 vec![format!("E{:7}C{:7}B{:15}D", "", "", "")],
                 "chunks of {size}"
             );
@@ -1448,9 +1448,9 @@ mod tests {
             3,
             20,
             b"\x1b[3g\x1b[?7l\x1bc\tX\r\n0123456789012345678901",
-            |s, size| {
+            |term, size| {
                 assert_eq!(
-                    s.snapshot().rows,
+                    term.snapshot().rows,
                     vec![
                         format!("{:8}X", ""),
                         "01234567890123456789".to_string(),
@@ -1471,8 +1471,8 @@ mod tests {
             5,
             20,
             b"before\x1bkranger\x1b\\after\x1bkx\x07!",
-            |s, size| {
-                assert_eq!(s.snapshot().rows, vec!["beforeafter!"], "chunks of {size}");
+            |term, size| {
+                assert_eq!(term.snapshot().rows, vec!["beforeafter!"], "chunks of {size}");
             },
         );
     }
@@ -1481,27 +1481,27 @@ mod tests {
     fn the_cursor_line_carries_a_caret() {
         // nano 的保存提示，文件名已经填好：记号说输入接在它后面——看不见
         // 这一点的模型会再打一遍文件名，存成 `sysinfo.shsysinfo.sh`。
-        let mut s = wide();
-        s.feed(b"\x1b[7mFile Name to Write: sysinfo.sh\x1b[27m");
+        let mut term = wide();
+        term.feed(b"\x1b[7mFile Name to Write: sysinfo.sh\x1b[27m");
         assert_eq!(
-            s.snapshot().cursor_text.as_deref(),
+            term.snapshot().cursor_text.as_deref(),
             Some("File Name to Write: sysinfo.sh\u{2038}")
         );
         // vim 的普通模式：停在一个字符上，记号在它前面。
-        s.feed(b"\r\nalpha beta\x1b[2;7H");
+        term.feed(b"\r\nalpha beta\x1b[2;7H");
         assert_eq!(
-            s.snapshot().cursor_text.as_deref(),
+            term.snapshot().cursor_text.as_deref(),
             Some("alpha \u{2038}beta")
         );
     }
 
     #[test]
     fn a_long_cursor_line_is_windowed_around_the_cursor() {
-        let mut s = Screen::new(5, 120);
+        let mut term = Screen::new(5, 120);
         let line: String = ('a'..='z').cycle().take(110).collect();
-        s.feed(line.as_bytes());
-        s.feed(b"\x1b[1;61H");
-        let text = s.snapshot().cursor_text.expect("a cursor line");
+        term.feed(line.as_bytes());
+        term.feed(b"\x1b[1;61H");
+        let text = term.snapshot().cursor_text.expect("a cursor line");
         let (before, after) = text.split_once('\u{2038}').expect("the caret");
         assert_eq!(before, format!("\u{2026}{}", &line[20..60]), "forty before");
         assert_eq!(after, format!("{}\u{2026}", &line[60..80]), "twenty after");
@@ -1511,41 +1511,41 @@ mod tests {
     fn the_window_drops_padding_at_its_cuts() {
         // dialog 的按钮，在一行填了空白的宽行里：切口落在空白格上，它们
         // 挨着省略号什么也不说。
-        let mut s = Screen::new(5, 120);
+        let mut term = Screen::new(5, 120);
         let row = format!(
             "{}\u{2502}   <  OK  >      <Cancel>{}\u{2502}",
             " ".repeat(40),
             " ".repeat(15)
         );
-        s.feed(row.as_bytes());
-        s.feed(b"\x1b[1;48H");
+        term.feed(row.as_bytes());
+        term.feed(b"\x1b[1;48H");
         assert_eq!(
-            s.snapshot().cursor_text.as_deref(),
+            term.snapshot().cursor_text.as_deref(),
             Some("\u{2026}\u{2502}   <  \u{2038}OK  >      <Cancel>\u{2026}")
         );
     }
 
     #[test]
     fn a_blank_line_or_a_hidden_cursor_has_no_cursor_text() {
-        let mut s = wide();
-        s.feed(b"text\r\n   ");
-        assert_eq!(s.snapshot().cursor_text, None, "nothing on the line");
-        s.feed(b"\x1b[1;3H\x1b[?25l");
-        let snap = s.snapshot();
-        assert_eq!(snap.cursor_text, None, "no cursor to show");
-        assert!(snap.cursor_hidden, "htop, mc and whiptail hide theirs");
+        let mut term = wide();
+        term.feed(b"text\r\n   ");
+        assert_eq!(term.snapshot().cursor_text, None, "nothing on the line");
+        term.feed(b"\x1b[1;3H\x1b[?25l");
+        let shot = term.snapshot();
+        assert_eq!(shot.cursor_text, None, "no cursor to show");
+        assert!(shot.cursor_hidden, "htop, mc and whiptail hide theirs");
     }
 
     #[test]
     fn a_blank_alternate_screen_is_undrawn() {
-        let mut s = small();
-        assert!(!s.undrawn(), "the main screen, blank or not");
-        s.feed(b"\x1b[?1049h\x1b[?25l");
-        assert!(s.undrawn(), "switched to, nothing drawn yet");
-        s.feed(b"\x1b[44m\x1b[2J\x1b[5;1H   ");
-        assert!(s.undrawn(), "a coloured blank is nothing to read");
-        s.feed(b"\x1b[1;1HCPU");
-        assert!(!s.undrawn(), "drawn");
+        let mut term = small();
+        assert!(!term.undrawn(), "the main screen, blank or not");
+        term.feed(b"\x1b[?1049h\x1b[?25l");
+        assert!(term.undrawn(), "switched to, nothing drawn yet");
+        term.feed(b"\x1b[44m\x1b[2J\x1b[5;1H   ");
+        assert!(term.undrawn(), "a coloured blank is nothing to read");
+        term.feed(b"\x1b[1;1HCPU");
+        assert!(!term.undrawn(), "drawn");
     }
 
     #[test]
@@ -1558,9 +1558,9 @@ mod tests {
             40,
             "\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\\u{2502}Disk \x1b]0;t\x1b\\\u{e9}t\u{e9} \x1bP1$r0m\x1b\\\u{2502}D"
                 .as_bytes(),
-            |s, size| {
+            |term, size| {
                 assert_eq!(
-                    s.snapshot().rows,
+                    term.snapshot().rows,
                     vec!["link\u{2502}Disk \u{e9}t\u{e9} \u{2502}D"],
                     "chunks of {size}"
                 );
@@ -1572,14 +1572,14 @@ mod tests {
     fn a_control_inside_a_sequence_does_not_end_it() {
         // `CSI 4 h` 中间的一个 BEL：序列在它之后继续，结束序列的 `h` 不是
         // 打出来的字母——插入模式照样生效。
-        let snap = drawn(5, 20, b"world\r\x1b[4\x07hX").snapshot();
-        assert_eq!(snap.rows, vec!["Xworld"]);
+        let shot = drawn(5, 20, b"world\r\x1b[4\x07hX").snapshot();
+        assert_eq!(shot.rows, vec!["Xworld"]);
 
-        let mut s = small();
-        s.feed(b"\x1b(\x07");
-        s.feed(b"0qq");
+        let mut term = small();
+        term.feed(b"\x1b(\x07");
+        term.feed(b"0qq");
         assert_eq!(
-            s.snapshot().rows,
+            term.snapshot().rows,
             vec!["──"],
             "a designation split by a control"
         );
@@ -1608,11 +1608,11 @@ mod tests {
                 .map(|row| row.trim_end().to_string())
                 .collect();
             for size in [1, 2, 3, 7, stream.len()] {
-                let mut s = Screen::new(5, 40);
+                let mut term = Screen::new(5, 40);
                 for chunk in stream.chunks(size) {
-                    s.feed(chunk);
+                    term.feed(chunk);
                 }
-                let got: Vec<String> = s
+                let got: Vec<String> = term
                     .emulator
                     .screen()
                     .rows(0, 40)
@@ -1626,39 +1626,39 @@ mod tests {
     #[test]
     fn everything_else_reaches_the_emulator_byte_for_byte() {
         // 颜色、移动、标题、一个残缺的字符——改写器只动它实现了的部分。
-        let mut s = small();
-        s.feed("\x1b[1;31mred\x1b[m \x1b]0;title\x07\x1b[2;3Hé\u{2502}".as_bytes());
-        s.feed(b"\xe2\x94");
-        s.feed(b"\x80!");
-        assert_eq!(s.snapshot().rows, vec!["red", "  é│─!"]);
+        let mut term = small();
+        term.feed("\x1b[1;31mred\x1b[m \x1b]0;title\x07\x1b[2;3Hé\u{2502}".as_bytes());
+        term.feed(b"\xe2\x94");
+        term.feed(b"\x80!");
+        assert_eq!(term.snapshot().rows, vec!["red", "  é│─!"]);
     }
 
     #[test]
     fn a_prompt_leaves_the_cursor_past_the_first_column() {
-        let mut s = small();
-        assert!(!s.cursor_mid_line(), "a blank screen with the cursor home");
-        s.feed(b">>> ");
-        assert!(s.cursor_mid_line(), "a prompt");
-        s.feed(b"\r\n");
-        assert!(!s.cursor_mid_line(), "the start of a fresh line");
+        let mut term = small();
+        assert!(!term.cursor_mid_line(), "a blank screen with the cursor home");
+        term.feed(b">>> ");
+        assert!(term.cursor_mid_line(), "a prompt");
+        term.feed(b"\r\n");
+        assert!(!term.cursor_mid_line(), "the start of a fresh line");
         // 备用屏上也一样：全屏程序是否逐键读取，由终端的行模式说
         // （`pty::session`），不归屏幕管——`gh run watch` 画一个界面，
         // 却一个键也不读。
-        s.feed(b"\x1b[?1049h\x1b[HRefreshing run status\r\n");
-        assert!(!s.cursor_mid_line(), "a display, the cursor under its text");
-        s.feed(b"Name: ");
-        assert!(s.cursor_mid_line(), "a prompt on the alternate screen");
+        term.feed(b"\x1b[?1049h\x1b[HRefreshing run status\r\n");
+        assert!(!term.cursor_mid_line(), "a display, the cursor under its text");
+        term.feed(b"Name: ");
+        assert!(term.cursor_mid_line(), "a prompt on the alternate screen");
     }
 
     #[test]
     fn a_hidden_cursor_still_says_where_it_is() {
-        let mut s = small();
-        s.feed(b"\x1b[?25l omarchy   0.0 B  0.00 B/s --:-- [Co  o  o]   0%");
-        assert!(s.cursor_mid_line());
-        assert!(s.cursor_hidden());
+        let mut term = small();
+        term.feed(b"\x1b[?25l omarchy   0.0 B  0.00 B/term --:-- [Co  o  o]   0%");
+        assert!(term.cursor_mid_line());
+        assert!(term.cursor_hidden());
         // 进度检测归会话管，不靠光标几何。
-        s.feed(b"\r\x1b[KProceed? [Y/n] \x1b[?25h");
-        assert!(s.cursor_mid_line(), "a visible cursor at the next question");
-        assert!(!s.cursor_hidden());
+        term.feed(b"\r\x1b[KProceed? [Y/n] \x1b[?25h");
+        assert!(term.cursor_mid_line(), "a visible cursor at the next question");
+        assert!(!term.cursor_hidden());
     }
 }

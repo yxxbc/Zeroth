@@ -1118,19 +1118,19 @@ mod tests {
 
     #[test]
     fn answers_need_visible_text_after_the_keys() {
-        let mut t = read(b"Password: ");
-        t.new_input();
-        assert!(!t.answered());
+        let mut log = read(b"Password: ");
+        log.new_input();
+        assert!(!log.answered());
         // sudo 光秃秃的换行，以及什么也不画的转义。
-        t.feed(b"\r\n\x1b[0m\x1b[?25h\t ");
-        assert!(!t.answered());
-        t.feed(b"Sorry, try again.\r\n");
-        assert!(t.answered());
-        t.new_input();
-        assert!(!t.answered(), "new keys wait for an answer of their own");
+        log.feed(b"\r\n\x1b[0m\x1b[?25h\t ");
+        assert!(!log.answered());
+        log.feed(b"Sorry, try again.\r\n");
+        assert!(log.answered());
+        log.new_input();
+        assert!(!log.answered(), "new keys wait for an answer of their own");
         // 全屏程序画的东西也算回答。
-        t.feed(b"\x1b[?1049hq");
-        assert!(t.answered());
+        log.feed(b"\x1b[?1049hq");
+        assert!(log.answered());
     }
 
     #[test]
@@ -1142,14 +1142,14 @@ mod tests {
     fn a_pipe_line_feed_returns_to_the_left_edge() {
         // 后台跑的 `python3 -m http.server`：没有终端把它的 `\n` 变成
         // `\r\n`，若按终端的换行来读，每一行都从上一行结束的地方开始。
-        let mut t = Transcript::for_pipe();
-        t.feed(b"\"GET / HTTP/1.1\" 200 -\nServing HTTP ...\n\nexiting.\n");
+        let mut log = Transcript::for_pipe();
+        log.feed(b"\"GET / HTTP/1.1\" 200 -\nServing HTTP ...\n\nexiting.\n");
         assert_eq!(
-            t.take_update().text,
+            log.take_update().text,
             "\"GET / HTTP/1.1\" 200 -\nServing HTTP ...\n\nexiting."
         );
-        t.feed(b"a\x0bb\x0cc\r\n");
-        assert_eq!(t.take_update().text, "a\nb\nc", "VT and FF feed lines too");
+        log.feed(b"a\x0bb\x0cc\r\n");
+        assert_eq!(log.take_update().text, "a\nb\nc", "VT and FF feed lines too");
         // 终端的换行照旧保留列。
         assert_eq!(look(b"ab\ncd\r\n"), "ab\n  cd");
     }
@@ -1257,61 +1257,61 @@ mod tests {
 
     #[test]
     fn a_character_split_between_chunks_survives() {
-        let mut t = Transcript::new();
-        t.feed(b"\xe6\x97");
-        t.feed(b"\xa5\r\n");
-        assert_eq!(t.take_update().text, "日");
+        let mut log = Transcript::new();
+        log.feed(b"\xe6\x97");
+        log.feed(b"\xa5\r\n");
+        assert_eq!(log.take_update().text, "日");
     }
 
     #[test]
     fn an_escape_sequence_split_between_chunks_survives() {
-        let mut t = Transcript::new();
-        t.feed(b"red\x1b[3");
-        t.feed(b"1m text\r\n");
-        assert_eq!(t.take_update().text, "red text");
+        let mut log = Transcript::new();
+        log.feed(b"red\x1b[3");
+        log.feed(b"1m text\r\n");
+        assert_eq!(log.take_update().text, "red text");
     }
 
     #[test]
     fn a_look_starts_where_the_previous_look_ended() {
         // 模型回答过的提示符会带着回显一起回来——这是终端记录，不是碎片。
-        let mut t = read(b"Python 3.11\r\n>>> ");
-        assert_eq!(t.take_update().text, "Python 3.11\n>>>");
-        t.feed(b"print(1)\r\n1\r\n>>> ");
-        assert_eq!(t.take_update().text, ">>> print(1)\n1\n>>>");
+        let mut log = read(b"Python 3.11\r\n>>> ");
+        assert_eq!(log.take_update().text, "Python 3.11\n>>>");
+        log.feed(b"print(1)\r\n1\r\n>>> ");
+        assert_eq!(log.take_update().text, ">>> print(1)\n1\n>>>");
     }
 
     #[test]
     fn a_look_with_nothing_new_is_empty() {
-        let mut t = read(b"$ ");
-        assert_eq!(t.take_update().text, "$");
-        assert_eq!(t.take_update(), Update::default(), "nothing changed");
+        let mut log = read(b"$ ");
+        assert_eq!(log.take_update().text, "$");
+        assert_eq!(log.take_update(), Update::default(), "nothing changed");
     }
 
     #[test]
     fn a_finished_line_is_not_repeated() {
-        let mut t = read(b"one\r\n");
-        assert_eq!(t.take_update().text, "one");
-        t.feed(b"two\r\n");
-        assert_eq!(t.take_update().text, "two");
+        let mut log = read(b"one\r\n");
+        assert_eq!(log.take_update().text, "one");
+        log.feed(b"two\r\n");
+        assert_eq!(log.take_update().text, "two");
     }
 
     #[test]
     fn a_look_repeats_only_changed_lines() {
         // pacman 的下载条：完成的停在那里，光标停在还在动的那条上原地重画。
-        let mut t = read(b" core     100%\r\n extra      10%\r\n multilib 100%\r\n");
+        let mut log = read(b" core     100%\r\n extra      10%\r\n multilib 100%\r\n");
         assert_eq!(
-            t.take_update().text,
+            log.take_update().text,
             " core     100%\n extra      10%\n multilib 100%"
         );
-        t.feed(b"\x1b[2F extra      50%\r");
+        log.feed(b"\x1b[2F extra      50%\r");
         assert_eq!(
-            t.take_update().text,
+            log.take_update().text,
             " extra      50%",
             "the bar above the previous look's cursor, and only it"
         );
-        t.feed(b" extra     100%\r");
+        log.feed(b" extra     100%\r");
         assert_eq!(
-            t.take_update().text,
+            log.take_update().text,
             " extra     100%",
             "not the unchanged bar below the cursor"
         );
@@ -1319,10 +1319,10 @@ mod tests {
 
     #[test]
     fn an_unchanged_repaint_is_not_repeated() {
-        let mut t = read(b"$ ");
-        assert_eq!(t.take_update().text, "$");
-        t.feed(b"\r\x1b[K$ ");
-        assert_eq!(t.take_update(), Update::default());
+        let mut log = read(b"$ ");
+        assert_eq!(log.take_update().text, "$");
+        log.feed(b"\r\x1b[K$ ");
+        assert_eq!(log.take_update(), Update::default());
     }
 
     #[test]
@@ -1330,51 +1330,51 @@ mod tests {
         // Node 的 REPL，在它的提示符处输入：它回显的那一行（连同灰色的
         // 提示）是这一行自己的；Enter 那个光秃秃的换行不算回答。调用方
         // 认的是“结果 + 提示符”。
-        let mut t = read(b"> ");
-        t.hold_line();
-        assert!(t.line_held());
-        t.feed(b"aw\x1b[90mait\x1b[39m\x1b[5G\x1b[0Kait x\r\r\n");
-        assert!(t.line_held(), "the echo and the Enter's line break");
-        t.feed(b"\x1b[J\x1b[0m\t ");
-        assert!(t.line_held(), "escapes and blanks that draw nothing");
-        t.feed(b"\x1b[90mundefined\x1b[39m\r\n> ");
-        assert!(t.line_held());
-        assert!(!t.cursor_on_held_line());
-        assert_eq!(t.cursor_prefix(), "> ");
-        assert_eq!(t.previous_line().as_deref(), Some("         undefined"));
-        t.release_line();
-        assert!(!t.line_held());
+        let mut log = read(b"> ");
+        log.hold_line();
+        assert!(log.line_held());
+        log.feed(b"aw\x1b[90mait\x1b[39m\x1b[5G\x1b[0Kait x\r\r\n");
+        assert!(log.line_held(), "the echo and the Enter's line break");
+        log.feed(b"\x1b[J\x1b[0m\t ");
+        assert!(log.line_held(), "escapes and blanks that draw nothing");
+        log.feed(b"\x1b[90mundefined\x1b[39m\r\n> ");
+        assert!(log.line_held());
+        assert!(!log.cursor_on_held_line());
+        assert_eq!(log.cursor_prefix(), "> ");
+        assert_eq!(log.previous_line().as_deref(), Some("         undefined"));
+        log.release_line();
+        assert!(!log.line_held());
         // 备用屏上的文字也算回答——程序把屏幕接管了。
-        let mut t = read(b"> ");
-        t.hold_line();
-        t.feed(b"vim x\r\n\x1b[?1049hx");
-        assert!(!t.line_held());
+        let mut log = read(b"> ");
+        log.hold_line();
+        log.feed(b"vim x\r\n\x1b[?1049hx");
+        assert!(!log.line_held());
         // 绝对定位之后画的文字也算，哪怕落在这一行自己的行上。
-        let mut t = read(b"> ");
-        t.hold_line();
-        t.feed(b"ls\r\n\x1b[1A\x1b[1;1H");
-        assert!(t.line_held(), "moved, drew nothing");
-        t.feed(b"x");
-        assert!(!t.line_held());
+        let mut log = read(b"> ");
+        log.hold_line();
+        log.feed(b"ls\r\n\x1b[1A\x1b[1;1H");
+        assert!(log.line_held(), "moved, drew nothing");
+        log.feed(b"x");
+        assert!(!log.line_held());
     }
 
     #[test]
     fn logs_do_not_settle_a_held_line() {
-        let mut t = read(b"> ");
-        t.hold_line();
-        t.feed(b"await x\r\r\nstarting\r\ntick\r\n");
-        assert!(t.line_held(), "ordinary logs do not settle an evaluation");
+        let mut log = read(b"> ");
+        log.hold_line();
+        log.feed(b"await x\r\r\nstarting\r\ntick\r\n");
+        assert!(log.line_held(), "ordinary logs do not settle an evaluation");
     }
 
     #[test]
     fn absolute_or_scrolling_controls_address_a_held_line() {
         for control in b"drSTLM" {
-            let mut t = read(b"> ");
-            t.hold_line();
-            t.feed(&[0x1b, b'[', b'1', *control]);
-            assert!(t.line_held(), "moving alone draws no answer");
-            t.feed(b"screen");
-            assert!(!t.line_held(), "screen takeover after {control}");
+            let mut log = read(b"> ");
+            log.hold_line();
+            log.feed(&[0x1b, b'[', b'1', *control]);
+            assert!(log.line_held(), "moving alone draws no answer");
+            log.feed(b"screen");
+            assert!(!log.line_held(), "screen takeover after {control}");
         }
     }
 
@@ -1382,44 +1382,44 @@ mod tests {
     fn a_redrawn_block_below_an_erase_repeats_only_changes() {
         // 方向键菜单回答一个键：退回选项上方，清掉下面，带着移动的高亮
         // 重画一遍。
-        let mut t = read(b"? Pick one\r\n> Apple\r\n  Banana\r\n  Cherry\r\n");
-        let _ = t.take_update();
-        t.feed(b"\x1b[3F\x1b[J  Apple\r\n> Banana\r\n  Cherry\r\n");
-        assert_eq!(t.take_update().text, "  Apple\n> Banana");
+        let mut log = read(b"? Pick one\r\n> Apple\r\n  Banana\r\n  Cherry\r\n");
+        let _ = log.take_update();
+        log.feed(b"\x1b[3F\x1b[J  Apple\r\n> Banana\r\n  Cherry\r\n");
+        assert_eq!(log.take_update().text, "  Apple\n> Banana");
     }
 
     #[test]
     fn blank_lines_inside_stay_but_none_lead() {
         assert_eq!(look(b"a\r\n\r\nb\r\n"), "a\n\nb");
-        let mut t = read(b"one\r\n");
-        let _ = t.take_update();
-        t.feed(b"\r\n\r\ntwo\r\n");
-        assert_eq!(t.take_update().text, "two");
+        let mut log = read(b"one\r\n");
+        let _ = log.take_update();
+        log.feed(b"\r\n\r\ntwo\r\n");
+        assert_eq!(log.take_update().text, "two");
     }
 
     #[test]
     fn the_stream_settles_what_scrolled_away() {
         // 三行高的屏幕：光标最多回退两行，再往上就定稿了——流一次、追加——
         // 而范围内的内容还可能重画，整块替换。
-        let mut t = Transcript::with_reach(3);
-        t.feed(b"one\r\ntwo\r\n");
+        let mut log = Transcript::with_reach(3);
+        log.feed(b"one\r\ntwo\r\n");
         assert_eq!(
-            split_stream(&mut t),
+            split_stream(&mut log),
             (String::new(), "one\ntwo".to_string())
         );
-        t.feed(b"three\r\nfour\r\n");
+        log.feed(b"three\r\nfour\r\n");
         assert_eq!(
-            split_stream(&mut t),
+            split_stream(&mut log),
             ("one\ntwo\n".to_string(), "three\nfour".to_string())
         );
         // 范围内的重画只改 live。
-        t.feed(b"\x1b[1F four!\r\n");
+        log.feed(b"\x1b[1F four!\r\n");
         assert_eq!(
-            split_stream(&mut t),
+            split_stream(&mut log),
             (String::new(), "three\n four!".to_string())
         );
         assert_eq!(
-            split_stream(&mut t),
+            split_stream(&mut log),
             (String::new(), "three\n four!".to_string())
         );
     }
@@ -1428,20 +1428,20 @@ mod tests {
     fn the_stream_carries_only_what_was_drawn_since_the_look() {
         // pacman 的下载条：查看把三条都交给了模型；之后流只显示 pacman
         // 重画的那条，没碰过的不出现。
-        let mut t = read(b" core     100%\r\n extra      10%\r\n multilib 100%\r\n");
-        let _ = t.take_update();
-        assert_eq!(split_stream(&mut t), (String::new(), String::new()));
-        t.feed(b"\x1b[2F extra      50%\r");
+        let mut log = read(b" core     100%\r\n extra      10%\r\n multilib 100%\r\n");
+        let _ = log.take_update();
+        assert_eq!(split_stream(&mut log), (String::new(), String::new()));
+        log.feed(b"\x1b[2F extra      50%\r");
         assert_eq!(
-            split_stream(&mut t),
+            split_stream(&mut log),
             (String::new(), " extra      50%".to_string())
         );
-        t.feed(b" extra     100%\r");
+        log.feed(b" extra     100%\r");
         assert_eq!(
-            split_stream(&mut t),
+            split_stream(&mut log),
             (String::new(), " extra     100%".to_string())
         );
-        assert_eq!(t.take_update().text, " extra     100%");
+        assert_eq!(log.take_update().text, " extra     100%");
     }
 
     #[test]
@@ -1450,18 +1450,18 @@ mod tests {
         // 那个字形——转回模型那次查看拿到的帧。程序还在画这一行：把它当
         // 旧闻丢掉会让运行中的格子每个周期空一次，闪回 `Running…`，盒子
         // 上下各挪一行。
-        let mut t = read("installing\r\n⠙".as_bytes());
-        let _ = t.take_update();
-        t.feed("\x1b[1G\x1b[0K⠹".as_bytes());
-        assert_eq!(split_stream(&mut t), (String::new(), "⠹".to_string()));
-        t.feed("\x1b[1G\x1b[0K⠙".as_bytes());
+        let mut log = read("installing\r\n⠙".as_bytes());
+        let _ = log.take_update();
+        log.feed("\x1b[1G\x1b[0K⠹".as_bytes());
+        assert_eq!(split_stream(&mut log), (String::new(), "⠹".to_string()));
+        log.feed("\x1b[1G\x1b[0K⠙".as_bytes());
         assert_eq!(
-            split_stream(&mut t),
+            split_stream(&mut log),
             (String::new(), "⠙".to_string()),
             "the frame the look saw is still the line being drawn"
         );
         assert_eq!(
-            t.take_update().text,
+            log.take_update().text,
             "",
             "the model is still not told twice: its look carries what changed"
         );
@@ -1469,17 +1469,17 @@ mod tests {
 
     #[test]
     fn a_settled_line_is_never_streamed_twice() {
-        let mut t = Transcript::with_reach(2);
-        t.feed(b"\r\na\r\nb\r\nc\r\n");
-        let (settled, live) = split_stream(&mut t);
+        let mut log = Transcript::with_reach(2);
+        log.feed(b"\r\na\r\nb\r\nc\r\n");
+        let (settled, live) = split_stream(&mut log);
         assert_eq!(settled, "a\nb\n", "no blank line leads the stream");
         assert_eq!(live, "c");
-        t.feed(b"d\r\n");
-        assert_eq!(split_stream(&mut t), ("c\n".to_string(), "d".to_string()));
-        assert_eq!(t.take_update().text, "a\nb\nc\nd");
-        t.feed(b"e\r\n");
+        log.feed(b"d\r\n");
+        assert_eq!(split_stream(&mut log), ("c\n".to_string(), "d".to_string()));
+        assert_eq!(log.take_update().text, "a\nb\nc\nd");
+        log.feed(b"e\r\n");
         assert_eq!(
-            split_stream(&mut t),
+            split_stream(&mut log),
             (String::new(), "e".to_string()),
             "the look delivered `d`: settling it later streams nothing"
         );
@@ -1487,98 +1487,98 @@ mod tests {
 
     #[test]
     fn two_bursts_redrawing_a_line_make_it_animated() {
-        let mut t = read(b" 10% [#---] ");
-        assert!(!t.cursor_line_animated(), "a fresh line");
-        t.new_burst();
-        t.feed(b"\r 20% [##--] ");
-        assert!(!t.cursor_line_animated(), "one redraw is no pattern yet");
-        t.new_burst();
-        t.feed(b"\r 30% [###-] ");
-        assert!(t.cursor_line_animated());
-        t.new_burst();
-        t.feed(b"\r\nContinue? [Y/n] ");
-        assert!(!t.cursor_line_animated(), "a fresh line after it is not");
+        let mut log = read(b" 10% [#---] ");
+        assert!(!log.cursor_line_animated(), "a fresh line");
+        log.new_burst();
+        log.feed(b"\r 20% [##--] ");
+        assert!(!log.cursor_line_animated(), "one redraw is no pattern yet");
+        log.new_burst();
+        log.feed(b"\r 30% [###-] ");
+        assert!(log.cursor_line_animated());
+        log.new_burst();
+        log.feed(b"\r\nContinue? [Y/n] ");
+        assert!(!log.cursor_line_animated(), "a fresh line after it is not");
     }
 
     #[test]
     fn a_line_growing_across_bursts_is_animated() {
-        let mut t = read(b"Downloading .");
+        let mut log = read(b"Downloading .");
         for _ in 0..2 {
-            t.new_burst();
-            t.feed(b".");
+            log.new_burst();
+            log.feed(b".");
         }
-        assert!(t.cursor_line_animated());
+        assert!(log.cursor_line_animated());
     }
 
     #[test]
     fn one_burst_or_unchanged_repaints_are_not_animation() {
-        let mut t = Transcript::new();
-        t.feed(b"Na");
-        t.feed(b"me? ");
-        t.feed(b"\rName? ");
-        assert!(!t.cursor_line_animated(), "one burst, however many writes");
+        let mut log = Transcript::new();
+        log.feed(b"Na");
+        log.feed(b"me? ");
+        log.feed(b"\rName? ");
+        assert!(!log.cursor_line_animated(), "one burst, however many writes");
         for _ in 0..3 {
-            t.new_burst();
-            t.feed(b"\r\x1b[KName? ");
+            log.new_burst();
+            log.feed(b"\r\x1b[KName? ");
         }
-        assert!(!t.cursor_line_animated(), "repainted, never changed");
+        assert!(!log.cursor_line_animated(), "repainted, never changed");
     }
 
     #[test]
     fn typing_restarts_the_redraw_count() {
         // 菜单每收到一个键就挪一次高亮：只有没人要的重画才算动画。
-        let mut t = read(b"? Pick: Apple");
+        let mut log = read(b"? Pick: Apple");
         for fruit in ["Banana", "Cherry"] {
-            t.new_burst();
-            t.feed(format!("\r? Pick: {fruit}").as_bytes());
+            log.new_burst();
+            log.feed(format!("\r? Pick: {fruit}").as_bytes());
         }
-        assert!(t.cursor_line_animated());
-        t.new_input();
-        t.feed(b"\r? Pick: Durian");
-        assert!(!t.cursor_line_animated(), "one redraw since the key");
+        assert!(log.cursor_line_animated());
+        log.new_input();
+        log.feed(b"\r? Pick: Durian");
+        assert!(!log.cursor_line_animated(), "one redraw since the key");
     }
 
     #[test]
     fn the_alternate_screen_belongs_to_the_screen_view() {
-        let mut t = read(b"before\r\n\x1b[?1049h\x1b[H\x1b[2Jvim stuff");
-        assert!(t.in_alt_screen());
-        t.feed(b"\x1b[?1049lafter\r\n");
-        assert!(!t.in_alt_screen());
-        assert_eq!(t.take_update().text, "before\nafter");
+        let mut log = read(b"before\r\n\x1b[?1049h\x1b[H\x1b[2Jvim stuff");
+        assert!(log.in_alt_screen());
+        log.feed(b"\x1b[?1049lafter\r\n");
+        assert!(!log.in_alt_screen());
+        assert_eq!(log.take_update().text, "before\nafter");
     }
 
     #[test]
     fn absolute_addressing_is_noticed_until_the_next_look() {
-        let mut t = read(b"plain\r\n");
-        assert!(!t.screen_addressed());
-        t.feed(b"\x1b[5;10Hx");
-        assert!(t.screen_addressed());
-        let _ = t.take_update();
-        assert!(!t.screen_addressed(), "a look resets it");
-        t.feed(b"\x1b[H\x1b[2J");
-        assert!(t.screen_addressed(), "clearing the display counts");
-        let _ = t.take_update();
-        t.feed(b"\x1b[3;20r");
-        assert!(t.screen_addressed(), "a scroll region counts");
-        let _ = t.take_update();
-        t.feed(b"\x1b[?1049h\x1b[5;10Hx\x1b[?1049l");
+        let mut log = read(b"plain\r\n");
+        assert!(!log.screen_addressed());
+        log.feed(b"\x1b[5;10Hx");
+        assert!(log.screen_addressed());
+        let _ = log.take_update();
+        assert!(!log.screen_addressed(), "a look resets it");
+        log.feed(b"\x1b[H\x1b[2J");
+        assert!(log.screen_addressed(), "clearing the display counts");
+        let _ = log.take_update();
+        log.feed(b"\x1b[3;20r");
+        assert!(log.screen_addressed(), "a scroll region counts");
+        let _ = log.take_update();
+        log.feed(b"\x1b[?1049h\x1b[5;10Hx\x1b[?1049l");
         assert!(
-            !t.screen_addressed(),
+            !log.screen_addressed(),
             "the alternate screen's own addressing is the screen view's business"
         );
     }
 
     #[test]
     fn in_place_edits_are_noticed_until_the_next_look() {
-        let mut t = read(b"plain lines\r\n\tand a tab\r\n");
+        let mut log = read(b"plain lines\r\n\tand a tab\r\n");
         assert!(
-            !t.edited_in_place(),
+            !log.edited_in_place(),
             "writing, returns and line feeds are plain"
         );
-        t.feed(b"abc\x08x");
-        assert!(t.edited_in_place(), "a backspace moves back over the text");
-        let _ = t.take_update();
-        assert!(!t.edited_in_place(), "a look resets it");
+        log.feed(b"abc\x08x");
+        assert!(log.edited_in_place(), "a backspace moves back over the text");
+        let _ = log.take_update();
+        assert!(!log.edited_in_place(), "a look resets it");
         for edit in [
             &b"\x1b[3D"[..],
             b"\x1b[2A",
@@ -1589,42 +1589,42 @@ mod tests {
             b"\x1b7",
             b"\x1bM",
         ] {
-            t.feed(edit);
-            assert!(t.edited_in_place(), "{edit:?}");
-            let _ = t.take_update();
+            log.feed(edit);
+            assert!(log.edited_in_place(), "{edit:?}");
+            let _ = log.take_update();
         }
-        t.feed(b"\rDownloading 50%\x1b[K\r\n");
+        log.feed(b"\rDownloading 50%\x1b[K\r\n");
         assert!(
-            !t.edited_in_place(),
+            !log.edited_in_place(),
             "a return and an erase are a progress bar's own"
         );
     }
 
     #[test]
     fn the_stream_takes_each_line_once_the_cursor_leaves_it() {
-        let mut t = read(b"one\r\ntwo");
-        assert_eq!(t.take_committed(), "one\n");
-        assert_eq!(t.take_committed(), "", "nothing new has been left");
-        t.feed(b"\r\nthree\r\n>>> ");
-        assert_eq!(t.take_committed(), "two\nthree\n");
-        assert_eq!(t.take_rest(), ">>>\n");
-        assert_eq!(t.take_rest(), "", "the rest is taken once");
+        let mut log = read(b"one\r\ntwo");
+        assert_eq!(log.take_committed(), "one\n");
+        assert_eq!(log.take_committed(), "", "nothing new has been left");
+        log.feed(b"\r\nthree\r\n>>> ");
+        assert_eq!(log.take_committed(), "two\nthree\n");
+        assert_eq!(log.take_rest(), ">>>\n");
+        assert_eq!(log.take_rest(), "", "the rest is taken once");
     }
 
     #[test]
     fn the_two_readers_do_not_disturb_each_other() {
-        let mut t = read(b"a\r\nb\r\n");
-        assert_eq!(t.take_committed(), "a\nb\n");
-        assert_eq!(t.take_update().text, "a\nb", "the model still sees it all");
+        let mut log = read(b"a\r\nb\r\n");
+        assert_eq!(log.take_committed(), "a\nb\n");
+        assert_eq!(log.take_update().text, "a\nb", "the model still sees it all");
     }
 
     #[test]
     fn lines_past_the_cap_are_counted_not_kept() {
-        let mut t = Transcript::new();
+        let mut log = Transcript::new();
         for i in 0..(MAX_RETAINED_LINES + 500) {
-            t.feed(format!("line {i}\r\n").as_bytes());
+            log.feed(format!("line {i}\r\n").as_bytes());
         }
-        let update = t.take_update();
+        let update = log.take_update();
         assert!(update.omitted_lines >= 500, "{}", update.omitted_lines);
         assert!(
             update
@@ -1641,11 +1641,11 @@ mod tests {
 
     #[test]
     fn an_endless_line_stops_growing() {
-        let mut t = Transcript::new();
+        let mut log = Transcript::new();
         let chunk = vec![b'x'; 4096];
         for _ in 0..8 {
-            t.feed(&chunk);
+            log.feed(&chunk);
         }
-        assert_eq!(t.take_update().text.len(), MAX_LINE_CHARS);
+        assert_eq!(log.take_update().text.len(), MAX_LINE_CHARS);
     }
 }
