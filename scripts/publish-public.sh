@@ -10,7 +10,6 @@ MODE="${1:-sync}"
 build_public_branch() {
   local tmp_dir
   tmp_dir="$(mktemp -d)"
-  trap 'rm -rf "$tmp_dir"' EXIT
 
   git worktree add --detach "$tmp_dir" HEAD >/dev/null
   (
@@ -27,9 +26,9 @@ build_public_branch() {
 
     git add -A
     git commit -m "docs: publish public showcase without source code" >/dev/null
-    git branch -f public-showcase HEAD
   )
   git worktree remove --force "$tmp_dir" >/dev/null 2>&1 || true
+  rm -rf "$tmp_dir"
   echo "已生成无源码公开分支: public-showcase"
   echo "如需推送到远端主分支，请执行: git push origin public-showcase:main --force"
 }
