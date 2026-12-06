@@ -1,22 +1,23 @@
-//! 为**模型**而缩图——不是为屏幕。
+//! 给**模型**缩图，而不是给屏幕。
 //!
-//! `/settings` 里的 **Auto-resize images** 管的是请求，不是终端：一张 1200 万像素的
-//! 手机照片或一张 retina 截图，base64 之后是好几兆，provider 不是直接拒绝就是按整份
-//! 计费，而模型看着 2000 像素宽的同一张图也读不出更多东西。所以两条上传像素的路径——
-//! `read` 工具的图片分支、Ctrl+V 附件——都先把字节送进这里。
+//! `/settings` 里的 **Auto-resize images** 作用于请求：一张手机原图或 retina 截图，
+//! base64 后动辄数兆，provider 要么拒收，要么整份计费；而模型即使拿到 2000 像素宽
+//! 的同一张图，也读不出额外信息。两条上传图片的路径——`read` 工具的图片分支和
+//! Ctrl+V——都先经过这里。
 //!
-//! 有两件事让它不再是过去那个内存尖峰（`docs/architecture/memory.md`）：
+//! 过去这里会产生一次内存尖峰，现在靠两处改动压住了
+//! （`docs/architecture/memory.md`）：
 //!
-//! - 缩小本身走 [`super::fitted`]：PNG 按**行流式**做面积平均，文件自己的像素数从
-//!   不整体落到堆上；其余格式走 thumbnail，不做重采样器那一趟 `f32`，超过
-//!   [`super::WHOLE_DECODE_MAX_PIXELS`] 直接整张拒绝。
-//! - 结果**留在磁盘上**：每张图一个 sidecar，放在会话临时根下的
-//!   [`set_payload_cache_dir`]，键取文件路径、大小、mtime 与上限——因为一个附件会
-//!   随后续上下文在**之后每一个回合**重发，而从前每个回合都要重新解码、重新缩小一次
-//!   原图。现在新回合直接读一个小文件（[`cached_downscale`]），对原图只做一次 `stat`。
+//! - 缩小交给 [`super::fitted`]：PNG 一边读行一边做面积平均，不会把整张源图放上堆；
+//!   其他格式用 thumbnail，绕开 `f32` 重采样缓冲，源图像素数超过
+//!   [`super::WHOLE_DECODE_MAX_PIXELS`] 时直接拒绝。
+//! - 缩好的结果**落到磁盘**：每张图一个 sidecar，位置在会话临时根下的
+//!   [`set_payload_cache_dir`]，键由路径、大小、mtime 和上限一起算出。附件会随着
+//!   后续上下文在**每一个回合**重发；以前每回合都重新解码、重新缩原图，现在新回合
+//!   只读一个小文件（[`cached_downscale`]），对原图最多 `stat` 一次。
 //!
-//! 边界代码（解码、重编码、写盘）；它坐在其上的键与“只缩不放”的尺寸计算是纯函数、
-//! 单独测过。
+//! 这个模块负责边界工作（解码、重编码、写盘）。它依赖的缓存键和“不放大”的尺寸
+//! 计算都是纯函数，另有单元测试。
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -28,45 +29,45 @@ use image::{DynamicImage, ImageFormat};
 use super::fitted::{decode_png_fitted, whole_decode_fits};
 use super::{AUTO_RESIZE_MAX_PIXELS, auto_resizing, resize_target};
 
-/// 缩小的照片重编码成 JPEG 时的质量：参考实现用的 80，这个尺寸下与原件肉眼无差，
-/// 体积只有同一张图 PNG 的一小部分。
+/// 缩小的照片重编码为 JPEG 时用的质量。80 与参考实现一致：在这个尺寸下肉眼看不出
+/// 与原件的差别，体积却远低于同图的 PNG。
 const JPEG_QUALITY: u8 = 80;
 
-/// 缩图最多解码这么多**源字节**——用于那些光看像素数并不足以界定工作量的形状（层数
-/// 极深的 PNG、动画）。相对“一次图片 read 最多上传约 3.75 MB”已经很宽。
+/// 单次缩图允许解码的**源字节**上限。有些图仅凭像素数看不出来工作量（层数很深的
+/// PNG、动画），所以再加一道字节闸。相对“一次图片 read 约 3.75 MB”已经很宽松。
 const MAX_DECODE_BYTES: usize = 64 * 1024 * 1024;
 
-/// 一个会话在磁盘上最多留多少缩图载荷，超过就丢最旧的。缓存存在的理由是让重发的附件
-/// 不必解码第二次（`docs/architecture/memory.md`），不是为了让一个长会话粘贴四十张
-/// 截图之后永远留着它们的每一份缩小副本。`0` 表示不设上限。
+/// 一个会话在磁盘上最多保留多少缩图载荷，超出后从最旧的开始删。缓存的意义是让重发
+/// 的附件不用解码第二次（`docs/architecture/memory.md`），而不是让长会话粘贴几十张
+/// 截图后永远留着全部副本。值为 `0` 表示不限制。
 pub const PAYLOAD_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-/// 一张重编码到足够小的图。
+/// 一张重编码后足够小的图片。
 pub struct Downscaled {
-    /// 重编码后的字节。
+    /// 重编码得到的字节。
     pub bytes: Vec<u8>,
-    /// 它们现在是什么格式——JPEG 还是 JPEG；其余都变成 PNG，这是本构建既能读又能
-    /// 写的唯一无损格式。
+    /// 字节现在的格式：JPEG 仍是 JPEG，其他格式统一变成 PNG——本构建既能读又能写
+    /// 的无损格式只有它。
     pub format: ImageFormat,
-    /// 新的像素尺寸。
+    /// 重编码后的像素尺寸。
     pub size: (u32, u32),
 }
 
-/// `bytes` 缩到每条边最多 [`AUTO_RESIZE_MAX_PIXELS`]；不需要改时返回 `None`——本来
-/// 就够小、设置关着、字节解不开，或者重编码之后并不比原文更小（照片重编码成 PNG 很
-/// 容易更大，而“为了省字节反而上传更多”是笔做反了的交易）。
+/// 把 `bytes` 缩到最长边不超过 [`AUTO_RESIZE_MAX_PIXELS`]；不需要处理时给 `None`。
+///
+/// 返回 `None` 的几种情况：本来就不大、设置关着、字节解不开，或者重编码后反而更大。
+/// 最后一条很重要——照片转 PNG 经常变大，为了省字节却上传更多是一笔亏本买卖。
 #[must_use]
 pub fn downscale_for_model(bytes: &[u8], format: ImageFormat) -> Option<Downscaled> {
-    if !auto_resizing() {
-        return None;
-    }
-    downscale_to(bytes, format, AUTO_RESIZE_MAX_PIXELS)
+    auto_resizing().then(|| downscale_to(bytes, format, AUTO_RESIZE_MAX_PIXELS))?
 }
 
-/// [`downscale_for_model`] 针对**磁盘上 `path` 那张图**，走磁盘缓存：早先回合建好的
-/// 载荷直接读回，这一回合建好的写下来给下一个。`bytes` 是文件内容，调用方本来就有
-/// （`read` 工具为它的说明行读过，请求构造器为回退到原件也读过）。返回 `None` 的情形
-/// 与不带缓存的版本相同；缓存从不改变**发什么**，只改变它的代价。
+/// 与 [`downscale_for_model`] 相同，但针对**磁盘上 `path` 那张图**，并经过磁盘缓存：
+/// 之前回合留下的载荷直接读回，本回合生成的则写下来给后面用。
+///
+/// `bytes` 是文件内容，调用方手里本来就有（`read` 工具为了说明行读过，请求构造器为了
+/// 回退到原件也读过）。缓存只影响代价，不影响**发什么**；返回 `None` 的条件与不带
+/// 缓存的版本完全一样。
 #[must_use]
 pub fn downscale_for_model_at(
     path: &Path,
@@ -76,273 +77,294 @@ pub fn downscale_for_model_at(
     if !auto_resizing() {
         return None;
     }
-    if let Some(hit) = cached_downscale(path, format) {
-        return Some(hit);
+    match cached_downscale(path, format) {
+        Some(hit) => Some(hit),
+        None => {
+            let fresh = downscale_to(bytes, format, AUTO_RESIZE_MAX_PIXELS)?;
+            if let Some(file) = sidecar(path, format, AUTO_RESIZE_MAX_PIXELS) {
+                remember(&file, &fresh.bytes);
+            }
+            Some(fresh)
+        }
     }
-    let small = downscale_to(bytes, format, AUTO_RESIZE_MAX_PIXELS)?;
-    if let Some(sidecar) = sidecar(path, format, AUTO_RESIZE_MAX_PIXELS) {
-        remember(&sidecar, &small.bytes);
-    }
-    Some(small)
 }
 
-/// 这张图**此刻**已经建好的载荷，如果本会话的缓存里有——大小与 mtime 都对得上，且设置
-/// 开着。什么也不解码：读 sidecar，只问它的头要尺寸。返回 `None` 的意思是“去建一份”，
-/// 从不是错误。
+/// 本会话缓存里**此刻**已经建好的这张图的载荷，条件是大小时刻对得上且设置开着。
+/// 不解码任何像素：读 sidecar，只从文件头取尺寸。`None` 表示“还没建，去建一份”，
+/// 不是错误。
 #[must_use]
 pub fn cached_downscale(path: &Path, format: ImageFormat) -> Option<Downscaled> {
     if !auto_resizing() {
         return None;
     }
-    let sidecar = sidecar(path, format, AUTO_RESIZE_MAX_PIXELS)?;
-    let bytes = std::fs::read(&sidecar).ok()?;
+    let file = sidecar(path, format, AUTO_RESIZE_MAX_PIXELS)?;
+    let bytes = std::fs::read(file).ok()?;
     let format = payload_format(format);
-    let size = image::ImageReader::with_format(Cursor::new(&bytes), format)
-        .into_dimensions()
-        .ok()?;
+    let size = pixel_size(&bytes, format)?;
     Some(Downscaled {
-        bytes,
         format,
         size,
+        bytes,
     })
 }
 
-/// 把上限摆明了的 [`downscale_for_model`]——可测的那一半，不看策略也不看缓存。
+/// 把最大边长明确传进来的 [`downscale_for_model`]——可测的那一半，不碰策略和缓存。
 #[must_use]
 pub fn downscale_to(bytes: &[u8], format: ImageFormat, max: u32) -> Option<Downscaled> {
     if bytes.len() > MAX_DECODE_BYTES {
         return None;
     }
-    // 先问文件头要尺寸再解码任何一个像素：那次读取只有几百字节，而正是它挡住“为了
-    // 发现一张图荒谬而先把它整个装进内存”。
-    let px = image::ImageReader::with_format(Cursor::new(bytes), format)
-        .into_dimensions()
-        .ok()?;
+    // 先只读文件头拿尺寸，再决定要不要解码。读头只需几百字节，正是它避免“为了
+    // 发现一张图大得离谱，先把它整张塞进内存”。
+    let px = pixel_size(bytes, format)?;
     let (width, height) = resize_target(px, max)?;
     let resized = shrink(bytes, format, px, (width, height))?;
     let size = (resized.width(), resized.height());
     let (encoded, format) = encode(&resized, format)?;
-    // 重编码不更小就当没缩：多传字节去换少传字节，方向反了。
-    (encoded.len() < bytes.len()).then_some(Downscaled {
+    // 编码结果不比原来小就当作没缩：多传字节换少传字节，方向反了。
+    if encoded.len() >= bytes.len() {
+        return None;
+    }
+    Some(Downscaled {
         bytes: encoded,
         format,
         size,
     })
 }
 
-/// 把 `bytes` 解到 `target` 尺寸。
+/// 从图片头里读出 `(宽, 高)`；读不出来给 `None`。
+fn pixel_size(bytes: &[u8], format: ImageFormat) -> Option<(u32, u32)> {
+    image::ImageReader::with_format(Cursor::new(bytes), format)
+        .into_dimensions()
+        .ok()
+}
+
+/// 把 `bytes` 解码并缩到 `target` 尺寸。
 ///
-/// PNG 走流式适配解码器——它只持有目标图和一行，而不是整张图；其余格式（或者流式解码
-/// 器不接的 PNG）整张解码后 thumbnail：一个盒式滤波，能保住截图里细的笔画（最近邻会
-/// 丢掉它们），而且与 `resize` 不同，它不需要源图的一份 `f32` 工作副本。
+/// PNG 优先走流式适配解码器：它同时只持有一行源像素和目标图，而非整张源图。其余
+/// 格式（以及流式解码器接不了的 PNG）整张解码后 `thumbnail`。`thumbnail` 是盒式
+/// 滤波，截图里的细笔画还能保住（最近邻会丢掉），而且不像 `resize` 那样需要一份
+/// `f32` 的源图副本。
 fn shrink(
     bytes: &[u8],
     format: ImageFormat,
     px: (u32, u32),
     target: (u32, u32),
 ) -> Option<DynamicImage> {
-    if format == ImageFormat::Png
-        && let Ok(image) = decode_png_fitted(Cursor::new(bytes), |_| target)
-    {
-        return Some(image);
+    if format == ImageFormat::Png {
+        match decode_png_fitted(Cursor::new(bytes), |_| target) {
+            Ok(streamed) => return Some(streamed),
+            // 隔行、16 位截断以外的怪图，以及流式解码器接不了的形状，
+            // 都落到下面整张解码的那条路。
+            Err(_) => {}
+        }
     }
-    if !whole_decode_fits(px) {
-        return None;
+    if whole_decode_fits(px) {
+        let whole = image::load_from_memory_with_format(bytes, format).ok()?;
+        return Some(whole.thumbnail_exact(target.0, target.1));
     }
-    let image = image::load_from_memory_with_format(bytes, format).ok()?;
-    Some(image.thumbnail_exact(target.0, target.1))
+    None
 }
 
-/// 这张图已经建好的载荷**文件**（文件看的是此刻的样子、设置开着），以及它被重编码成
-/// 的格式——请求层于是可以直接流那几字节，既不开原图也不解码。`None` 是“没有缓存的
-/// 载荷”，从不是错误。
+/// 这张图在磁盘上已建好的载荷**文件**，连同它被重编码成的格式（前提是文件仍是
+/// 当前状态、设置开着）。请求层可以直接流这个文件，既不开原图也不解码。
+/// `None` 表示“没有缓存的载荷”，不是错误。
 #[must_use]
 pub fn cached_payload_file(path: &Path, format: ImageFormat) -> Option<(PathBuf, ImageFormat)> {
     if !auto_resizing() {
         return None;
     }
-    let sidecar = sidecar(path, format, AUTO_RESIZE_MAX_PIXELS)?;
-    sidecar.is_file().then(|| (sidecar, payload_format(format)))
+    let file = sidecar(path, format, AUTO_RESIZE_MAX_PIXELS)?;
+    if !file.is_file() {
+        return None;
+    }
+    Some((file, payload_format(format)))
 }
 
-/// 缩图载荷发送时用的 MIME——重编码器写的那两种格式。
+/// 缩图载荷上传时使用的 MIME，也就是重编码器可能产出的两种格式。
 #[must_use]
 pub fn payload_mime(format: ImageFormat) -> &'static str {
-    match format {
-        ImageFormat::Jpeg => "image/jpeg",
-        _ => "image/png",
-    }
-}
-
-/// 源格式 `format` 会被重编码成什么：JPEG 仍是 JPEG（照片存成 PNG 会长），其余——PNG、
-/// GIF、WebP——变成 PNG，本构建有编码器的另一种格式。
-fn payload_format(source: ImageFormat) -> ImageFormat {
-    if source == ImageFormat::Jpeg {
-        ImageFormat::Jpeg
+    if format == ImageFormat::Jpeg {
+        "image/jpeg"
     } else {
-        ImageFormat::Png
+        "image/png"
     }
 }
 
-/// 按 [`payload_format`] 重编码 `image`。
+/// 源格式 `format` 在重编码后会变成什么。JPEG 保持 JPEG（照片存成 PNG 会更大）；
+/// 其余格式——PNG、GIF、WebP——一律转成 PNG，因为那是本构建有编码器的另一种格式。
+fn payload_format(source: ImageFormat) -> ImageFormat {
+    match source {
+        ImageFormat::Jpeg => ImageFormat::Jpeg,
+        _ => ImageFormat::Png,
+    }
+}
+
+/// 按 [`payload_format`] 的决定重编码 `image`。
 fn encode(image: &DynamicImage, source: ImageFormat) -> Option<(Vec<u8>, ImageFormat)> {
     let format = payload_format(source);
     let mut out = Cursor::new(Vec::new());
-    if format == ImageFormat::Jpeg {
-        // JPEG 没有 alpha 通道，把 RGBA 交给编码器就是错误。
-        image
-            .to_rgb8()
-            .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
-                &mut out,
-                JPEG_QUALITY,
-            ))
-            .ok()?;
-    } else {
-        image.write_to(&mut out, ImageFormat::Png).ok()?;
+    match format {
+        ImageFormat::Jpeg => {
+            // JPEG 没有 alpha 通道，直接把 RGBA 交给编码器会报错。
+            let encoder =
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY);
+            image.to_rgb8().write_with_encoder(encoder).ok()?;
+        }
+        _ => image.write_to(&mut out, ImageFormat::Png).ok()?,
     }
     Some((out.into_inner(), format))
 }
 
 // ===== 磁盘缓存 =====
 
-/// 一个文件的大小与修改时间（纪元以来的纳秒）——本模块里每个图片缓存都拿这两样做键：
-/// 这里的载荷 sidecar、线上附件（[`super::attachment`]）、编码后的图（[`super::store`]）
-/// 都一样。文件变了就是另一个状态，所以陈旧的副本绝不会被端出去，而读它只是一次
-/// `stat`，从不是那几兆字节。
+/// 文件的大小与修改时间（自纪元起的纳秒）。本模块每个图片缓存都用这两样做键：这里的
+/// 载荷 sidecar、线上附件（[`super::attachment`]）、编码后的图（[`super::store`]）
+/// 都一样。文件一变就是新状态，陈旧副本不会被拿出去；而取它只是一次 `stat`，从不
+/// 读那几兆字节。
 pub(super) type FileState = (u64, u128);
 
-/// `path` 此刻的 [`FileState`]；描述不出来（没了、读不了）时 `None`。
+/// `path` 当前的状态；文件不存在或读不到元数据时给 `None`。
 pub(super) fn file_state(path: &Path) -> Option<FileState> {
     let meta = std::fs::metadata(path).ok()?;
-    let mtime = meta
+    let nanos = meta
         .modified()
         .ok()?
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_nanos();
-    Some((meta.len(), mtime))
+    Some((meta.len(), nanos))
 }
 
-/// 本会话把缩图载荷放在哪儿。进程内一个格子，边界层启动时写一次
-/// （`{session_root}/images`，也是在那里建的）；`None`（默认，也是所有单元测试）表示
-/// 每个回合现建载荷，与缓存出现之前一样。
+/// 本会话放缩图载荷的目录。进程内只有这一个格子，边界层启动时写入一次
+/// （`{session_root}/images`，目录也由它创建）。`None` 是默认值（所有单元测试都是
+/// 这样），意思是每回合现场生成，和缓存出现之前一样。
 fn cache_dir() -> &'static Mutex<Option<PathBuf>> {
     static DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
     DIR.get_or_init(|| Mutex::new(None))
 }
 
-/// 公布本会话的载荷缓存放哪儿——边界层的唯一一次写。
+/// 设置本会话载荷缓存的位置——边界层唯一的一次写入。
 pub fn set_payload_cache_dir(dir: Option<PathBuf>) {
     if let Ok(mut guard) = cache_dir().lock() {
         *guard = dir;
     }
 }
 
-/// 现在设的缓存目录。
+/// 读出当前配置的缓存目录。
 fn payload_cache_dir() -> Option<PathBuf> {
     cache_dir().lock().ok()?.clone()
 }
 
-/// `path` 在一个状态、一个上限下的 sidecar 文件名：四样东西一起做 SHA-256，取前 32 个
-/// 十六进制位。所以文件变了（大小或 mtime）或者上限变了就是另一个条目，陈旧载荷绝不
-/// 可能被端出去。纯函数，单独测过。
+/// `path` 在给定文件状态和上限下的 sidecar 文件名。把四项内容一起喂给 SHA-256，
+/// 取摘要前 16 字节转成 32 位十六进制。因此文件大小、mtime 或上限一变就是另一个
+/// 条目，旧载荷不会被端出去。纯函数，已单独测试。
 #[must_use]
 pub fn payload_cache_key(path: &Path, len: u64, mtime_nanos: u128, max: u32) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
-    hasher.update(path.as_os_str().as_encoded_bytes());
-    hasher.update(len.to_le_bytes());
-    hasher.update(mtime_nanos.to_le_bytes());
-    hasher.update(max.to_le_bytes());
-    hasher
-        .finalize()
-        .iter()
-        .take(16)
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    let len_bytes = len.to_le_bytes();
+    let mtime_bytes = mtime_nanos.to_le_bytes();
+    let max_bytes = max.to_le_bytes();
+    for chunk in [
+        path.as_os_str().as_encoded_bytes(),
+        &len_bytes[..],
+        &mtime_bytes[..],
+        &max_bytes[..],
+    ] {
+        hasher.update(chunk);
+    }
+    let digest = hasher.finalize();
+    let mut key = String::with_capacity(32);
+    for byte in digest.iter().take(16) {
+        use std::fmt::Write as _;
+        let _ = write!(key, "{byte:02x}");
+    }
+    key
 }
 
-/// `path` 的载荷放在哪儿——没有缓存目录、或者文件描述不出来时 `None`。
+/// `path` 对应的载荷文件路径；没有缓存目录或文件状态取不到时给 `None`。
 fn sidecar(path: &Path, format: ImageFormat, max: u32) -> Option<PathBuf> {
     let dir = payload_cache_dir()?;
     let (len, mtime) = file_state(path)?;
-    let ext = if payload_format(format) == ImageFormat::Jpeg {
-        "jpg"
-    } else {
-        "png"
+    let ext = match payload_format(format) {
+        ImageFormat::Jpeg => "jpg",
+        _ => "png",
     };
-    Some(dir.join(format!(
-        "{}.{ext}",
-        payload_cache_key(path, len, mtime, max)
-    )))
+    let name = format!("{}.{ext}", payload_cache_key(path, len, mtime, max));
+    Some(dir.join(name))
 }
 
-/// 该删哪些已缓存的载荷（最旧的先），好让 `incoming` 字节连同现有的东西装进 `cap`。
-/// `cap` 为 `0` 表示不限。
+/// 为了让 `incoming` 字节加上已有内容不超过 `cap`，应该删掉哪些缓存载荷（最旧的
+/// 优先）。`cap` 为 `0` 表示不设上限。
 ///
-/// 一个比整个上限还大的 `incoming` 会清空缓存然后停下——那份副本照样会写。上限约束的
-/// 是**保留什么**；拒绝缓存一张大图，等于它在上下文里待多久就要重新解码多少次，那正是
-/// 这个缓存要消除的代价。纯函数：边界层去 stat 目录、删这里点名的文件。
+/// 如果 `incoming` 本身比整个上限还大，就把已有条目全清掉然后停止——那份新副本照样
+/// 会写入。上限约束的是**保留什么**；拒绝缓存一张大图，等于它在上下文里待多久就要
+/// 重新解码多少次，而那正是缓存要消除的开销。这是纯函数：边界层去 stat 目录并按
+/// 返回的清单删文件。
 #[must_use]
 pub fn cache_eviction(
     entries: &[(PathBuf, u64, SystemTime)],
     incoming: u64,
     cap: u64,
 ) -> Vec<PathBuf> {
-    if cap == 0 {
+    let Some(limit) = (cap > 0).then_some(cap) else {
         return Vec::new();
+    };
+    let mut by_age: Vec<&(PathBuf, u64, SystemTime)> = entries.iter().collect();
+    by_age.sort_by_key(|(_, _, modified)| *modified);
+
+    let mut total = incoming;
+    for (_, bytes, _) in entries {
+        total = total.saturating_add(*bytes);
     }
-    let mut oldest: Vec<&(PathBuf, u64, SystemTime)> = entries.iter().collect();
-    oldest.sort_by_key(|(_, _, modified)| *modified);
-    let mut total = entries
-        .iter()
-        .map(|(_, bytes, _)| *bytes)
-        .sum::<u64>()
-        .saturating_add(incoming);
-    let mut doomed = Vec::new();
-    for (path, bytes, _) in oldest {
-        if total <= cap {
-            break;
-        }
+
+    let mut victims = Vec::new();
+    let mut next = 0;
+    while total > limit && next < by_age.len() {
+        let (path, bytes, _) = by_age[next];
         total = total.saturating_sub(*bytes);
-        doomed.push(path.clone());
+        victims.push(path.clone());
+        next += 1;
     }
-    doomed
+    victims
 }
 
-/// 删掉 `dir` 里最旧的 sidecar，按 [`PAYLOAD_CACHE_MAX_BYTES`] 给 `bytes` 腾地方
-/// （[`cache_eviction`]）。尽力而为，只做 stat。
+/// 按 [`PAYLOAD_CACHE_MAX_BYTES`] 的额度，从 `dir` 里删掉最旧的 sidecar，好给
+/// `bytes` 腾出空间（判断交给 [`cache_eviction`]）。尽力而为，只做 `stat`。
 fn evict_for(dir: &Path, bytes: u64) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let listed: Vec<(PathBuf, u64, SystemTime)> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let meta = entry.metadata().ok()?;
-            meta.is_file()
-                .then_some((entry.path(), meta.len(), meta.modified().ok()?))
-        })
-        .collect();
+    fn aged(entry: std::fs::DirEntry) -> Option<(PathBuf, u64, SystemTime)> {
+        let meta = entry.metadata().ok()?;
+        if meta.is_file() {
+            let when = meta.modified().ok()?;
+            Some((entry.path(), meta.len(), when))
+        } else {
+            None
+        }
+    }
+    let listed: Vec<_> = entries.filter_map(Result::ok).filter_map(aged).collect();
     for stale in cache_eviction(&listed, bytes, PAYLOAD_CACHE_MAX_BYTES) {
         let _ = std::fs::remove_file(stale);
     }
 }
 
-/// 把 `bytes` 写到 `sidecar`——经临时文件再 rename，于是另一个线程上的回合读缓存时
-/// 绝不会读到写了一半的载荷。尽力而为：写不进去只是下一回合重建一次。
+/// 把 `bytes` 写到 `sidecar`。先写临时文件再 rename，这样另一个线程上的回合读缓存
+/// 时不会看到写了一半的载荷。失败也无妨：下一回合重建一次而已。
 fn remember(sidecar: &Path, bytes: &[u8]) {
     let Some(dir) = sidecar.parent() else {
         return;
     };
     evict_for(dir, bytes.len() as u64);
-    let Ok(tmp) = tempfile::Builder::new()
-        .prefix(".payload-")
-        .tempfile_in(dir)
-    else {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".payload-");
+    let Ok(tmp) = builder.tempfile_in(dir) else {
         return;
     };
-    if std::fs::write(tmp.path(), bytes).is_ok() {
-        let _ = tmp.persist(sidecar);
+    if std::fs::write(tmp.path(), bytes).is_err() {
+        return;
     }
+    let _ = tmp.persist(sidecar);
 }

@@ -1,38 +1,42 @@
-//! The composer's editing seams around the [`TextArea`](zeroth_text::textarea::TextArea):
-//! bracketed-paste placeholders, Ctrl+V image attachments, and the `!` shell
-//! mode. See `docs/input/paste.md`, `docs/input/image-paste.md`, `docs/input/shell-command.md`.
+//! Editing seams of the composer that live next to
+//! [`TextArea`](zeroth_text::textarea::TextArea): placeholders for bracketed
+//! pastes, Ctrl+V image attachments, and the `!` shell mode. See
+//! `docs/input/paste.md`, `docs/input/image-paste.md` and
+//! `docs/input/shell-command.md`.
 
 use super::*;
 use crate::app::IMAGE_INPUT_TOKENS;
 
-/// The notice shown when Enter is pressed on a bare `!` (no command) —
-/// `Prefix a command with ! to run it locally`.
+/// Notice shown when Enter is pressed on a lone `!`, i.e.
+/// `Type a command after ! to run it locally (e.g. !ls)`.
 pub const SHELL_EMPTY_NOTICE: &str = "Type a command after ! to run it locally (e.g. !ls)";
 
-/// The shell command in `input`, if it is a **`!`-prefixed** line: a leading
-/// `!` followed by the rest of the line (spaces and all — unlike
-/// [`command_query`], a shell command obviously contains whitespace). `Some("")`
-/// for a lone `!`. This is what flips the composer into "shell mode" (the red
-/// footer hint) and, on Enter from an idle composer, runs the rest locally. A
-/// port of `is_bash_shell_command`; see `docs/input/shell-command.md`.
+/// The command in `input` when the line is **`!`-prefixed**: everything after
+/// a leading bang, spaces included (`command_query` is stricter because a
+/// shell command is full of whitespace). A bare `!` yields `Some("")`.
+///
+/// A `Some` is what puts the composer into "shell mode" (red footer hint) and
+/// what Enter, from an idle composer, runs locally. Ported from
+/// `is_bash_shell_command`; see `docs/input/shell-command.md`.
 #[must_use]
 pub fn shell_query(input: &str) -> Option<&str> {
     input.strip_prefix('!')
 }
 
-/// How many earlier occurrences of the placeholder at `span` precede it in
-/// `text` — the ordinal pairing a placeholder occurrence to its list entry
-/// (occurrences in text order correspond to `(placeholder, value)` pairs in
-/// list order; see `paste::distribute_images`).
+/// Which occurrence of the placeholder covering `span` this is — how many
+/// copies of the same string sit before it. That count is the ordinal tying a
+/// placeholder in the text to its `(placeholder, value)` entry in the list,
+/// because text order and list order agree (see
+/// `paste::distribute_images`).
 fn occurrence_ordinal(text: &str, span: &Range<usize>) -> usize {
     let placeholder = &text[span.clone()];
     text[..span.start].matches(placeholder).count()
 }
 
-/// The `(placeholder, ordinal)` of every placeholder occurrence lying fully
-/// inside `span`, **highest ordinal first** — so removing the pairs in order
-/// can never shift a later removal's ordinal (the occurrences before the span
-/// are what an ordinal counts, and those never move).
+/// Every `(placeholder, ordinal)` occurrence that `span` covers completely,
+/// returned **highest ordinal first**. Removing in that order keeps the
+/// remaining ordinals valid: an ordinal counts only occurrences ahead of it,
+/// and those are untouched by a later removal.
 fn swallowed_placeholders<T>(
     text: &str,
     span: &Range<usize>,
@@ -40,7 +44,7 @@ fn swallowed_placeholders<T>(
 ) -> Vec<(String, usize)> {
     let mut hits: Vec<(String, usize)> = zeroth_text::paste::placeholder_spans(text, pairs)
         .into_iter()
-        .filter(|ph| ph.start >= span.start && ph.end <= span.end)
+        .filter(|ph| span.start <= ph.start && ph.end <= span.end)
         .map(|ph| {
             let ordinal = occurrence_ordinal(text, &ph);
             (text[ph].to_string(), ordinal)
@@ -50,21 +54,27 @@ fn swallowed_placeholders<T>(
     hits
 }
 
-/// Remove and return the value of the pair backing the `ordinal`-th occurrence
-/// of `placeholder`; `None` when no pair sits at that ordinal (the occurrence
-/// was an unbacked marker recalled as plain text).
+/// Take the value backing the `ordinal`-th occurrence of `placeholder` out of
+/// `pairs`, or `None` if no pair sits at that ordinal (an unbacked marker that
+/// was recalled as ordinary text).
 fn remove_nth_pair<V>(
     pairs: &mut Vec<(String, V)>,
     placeholder: &str,
     ordinal: usize,
 ) -> Option<V> {
-    let pos = pairs
-        .iter()
-        .enumerate()
-        .filter(|(_, (ph, _))| ph == placeholder)
-        .map(|(i, _)| i)
-        .nth(ordinal)?;
-    Some(pairs.remove(pos).1)
+    let mut seen = 0;
+    let mut found = None;
+    for (i, (ph, _)) in pairs.iter().enumerate() {
+        if ph != placeholder {
+            continue;
+        }
+        if seen == ordinal {
+            found = Some(i);
+            break;
+        }
+        seen += 1;
+    }
+    found.map(|i| pairs.remove(i).1)
 }
 
 impl App {
@@ -73,89 +83,88 @@ impl App {
     /// Sending is disabled while a reply streams; quitting (Ctrl+C) and the
     /// tool-view toggle (Ctrl+O) always work, from either screen. Other keys are
     /// dispatched to the active [`View`].
-    /// Handle a bracketed-paste event. A paste over
-    /// [`zeroth_text::paste::LARGE_PASTE_CHAR_THRESHOLD`] characters is shown in the
-    /// composer as a compact `[Pasted Content N chars]` placeholder, with the
-    /// real text remembered in [`pasted`] for `take_input` to splice back in on
-    /// send; a smaller paste is inserted verbatim, indistinguishable from typing
-    /// it. The loop only calls this in the conversation view (the Ctrl+O overlay
-    /// has no composer, like typing there). See `docs/input/paste.md`.
+    /// Handle a bracketed-paste event.
+    ///
+    /// A paste longer than [`zeroth_text::paste::LARGE_PASTE_CHAR_THRESHOLD`]
+    /// characters becomes a compact `[Pasted Content N chars]` placeholder in
+    /// the composer, with the real text kept in [`pasted`] until `take_input`
+    /// splices it back on send. A shorter paste goes in verbatim, exactly as if
+    /// typed. The loop calls this only in the conversation view — the Ctrl+O
+    /// overlay has no composer. See `docs/input/paste.md`.
     ///
     /// [`pasted`]: App::pasted
     pub fn on_paste(&mut self, pasted: &str) {
         self.focus_workspace_composer();
-        // An open Ctrl+R search owns *every* key ([`on_key`] routes them all to
-        // on_key_search) — a bracketed paste is input too, so it extends the
-        // query (readline's paste-into-isearch) instead of editing the doomed
-        // preview underneath (the next rerun/cancel set_texts over the
-        // composer). Control characters would corrupt the single-row search
-        // line, so they flatten to spaces. See `docs/input/history-search.md`.
+        // While a Ctrl+R search is open it owns *every* key (see [`on_key`]),
+        // and a paste is input: it extends the query, readline-style, rather
+        // than editing the preview below (which the next rerun or cancel would
+        // overwrite anyway). Control characters would spoil the one-line
+        // search field, so they become spaces. See
+        // `docs/input/history-search.md`.
         //
         // [`on_key`]: App::on_key
         if self.overlays.history_search.is_some() {
-            let sanitised = pasted.replace(|c: char| c.is_control(), " ");
-            self.edit_search_query(|query| query.push_str(&sanitised));
+            let clean = pasted.replace(|c: char| c.is_control(), " ");
+            self.edit_search_query(|query| query.push_str(&clean));
             return;
         }
-        // The `/secrets` page owns a paste the way it owns every key: into
-        // its focused field, never the draft underneath — a pasted value
-        // must not land in a message (`docs/state/secrets.md`).
+        // The `/secrets` page takes a paste just as it takes every key: into
+        // its focused field, never into the draft beneath. A secret pasted by
+        // mistake must not become a message (`docs/state/secrets.md`).
         if self.nav.view == View::Conversation && self.secrets_page.is_some() {
             self.paste_into_secrets_page(pasted);
             return;
         }
-        // An edit may change the active /command, @token or $mention, like
-        // the Char arm.
-        let had_query = command_query(self.editor.input.text()).is_some();
-        let had_token = self.in_at_token();
-        let had_mention = self.in_skill_mention();
+        // Every edit re-derives the active /command, @token and $mention, so
+        // remember what was active before inserting.
+        let query_before = command_query(self.editor.input.text()).is_some();
+        let token_before = self.in_at_token();
+        let mention_before = self.in_skill_mention();
         self.insert_paste_at_cursor(pasted);
-        self.refresh_command_menu(had_query);
+        self.refresh_command_menu(query_before);
         self.sync_shell_mode();
-        self.refresh_file_search(had_token);
-        self.refresh_skill_picker(had_mention);
+        self.refresh_file_search(token_before);
+        self.refresh_skill_picker(mention_before);
     }
 
-    /// The paste insertion itself, shared by the composer and the ask modal's
-    /// entry fields (`docs/tools/ask.md`): normalise the line endings, then either
-    /// collapse an over-threshold paste to its `[Pasted Content N chars]`
-    /// placeholder (the real text recorded in [`pasted`](App::pasted)) or
-    /// insert the text verbatim, control characters sanitised.
+    /// The insertion itself, shared with the ask modal's entry fields
+    /// (`docs/tools/ask.md`). Line endings are normalised first; then the text
+    /// is either collapsed into a `[Pasted Content N chars]` placeholder (its
+    /// body stored in [`pasted`](App::pasted)) or inserted as-is with control
+    /// characters sanitised.
     pub(super) fn insert_paste_at_cursor(&mut self, pasted: &str) {
-        // Terminals such as iTerm2 send CR (or CRLF) for newlines in a paste;
-        // normalise to LF so the char count and stored text match the display.
+        // iTerm2 and friends send CR or CRLF for pasted newlines. Normalise
+        // to LF so the length and the stored text agree with the display.
         let pasted = pasted.replace("\r\n", "\n").replace('\r', "\n");
-        let char_count = pasted.chars().count();
-        if char_count > zeroth_text::paste::LARGE_PASTE_CHAR_THRESHOLD {
-            let placeholder = zeroth_text::paste::next_paste_placeholder(char_count, &self.pasted);
+        let chars = pasted.chars().count();
+        if chars > zeroth_text::paste::LARGE_PASTE_CHAR_THRESHOLD {
+            let placeholder = zeroth_text::paste::next_paste_placeholder(chars, &self.pasted);
             self.editor.input.insert_str(&placeholder);
             self.pasted.push((placeholder, pasted));
-        } else {
-            // Control characters other than '\n' (tabs above all) reach us only
-            // via a paste, and they break the cursor math: unicode-width counts
-            // '\t' as one column while ratatui renders zero cells, drifting the
-            // hardware cursor right of the text. Sanitise what the composer will
-            // actually render; the large-paste branch above keeps its payload
-            // verbatim since only the placeholder is displayed.
-            self.editor
-                .input
-                .insert_str(&pasted.replace(|c: char| c.is_control() && c != '\n', " "));
+            return;
         }
+        // Other control characters (tabs especially) arrive only through a
+        // paste, and they desynchronise the cursor: unicode-width gives '\t'
+        // one column while ratatui draws zero cells, so the hardware cursor
+        // drifts to the right of the text. Sanitise what the composer will
+        // render. The large-paste branch needs no cleaning: only its
+        // placeholder is displayed and its payload is kept verbatim.
+        let clean = pasted.replace(|c: char| c.is_control() && c != '\n', " ");
+        self.editor.input.insert_str(&clean);
     }
 
-    /// Take the composer draft, splicing every large-paste placeholder back to
-    /// its real text and clearing [`pasted`] (the composer is now empty). The one
-    /// choke point every send/queue path uses in place of a bare
-    /// `self.editor.input.take()`, so the model — and the committed record of what was
-    /// sent — receives the real content, never a `[Pasted Content N chars]`
-    /// placeholder. See `docs/input/paste.md`.
+    /// Consume the composer draft. Large-paste placeholders are spliced back
+    /// to their real text and [`pasted`] is emptied, since the composer is now
+    /// empty. Every send and queue path takes its text here rather than from a
+    /// bare `self.editor.input.take()`, so the model — and the record of what
+    /// was sent — sees real content, never a `[Pasted Content N chars]` marker.
+    /// See `docs/input/paste.md`.
     ///
-    /// …and never a stored secret's value: the spliced text comes back with
-    /// every value replaced by its placeholder ([`redact_typed`]), so what the
-    /// user types is what the conversation keeps — the bubble, ↑ recall, the
-    /// rollout and every request read the placeholder — and the secrets it
-    /// masked are noted for the toast that says so (`docs/state/secrets.md` *What
-    /// the user types*).
+    /// Stored secret values are replaced too: the spliced text comes back with
+    /// each one swapped for its placeholder ([`redact_typed`]), so the bubble,
+    /// ↑ recall, the rollout and every request all read the placeholder, and
+    /// the masked names are collected for the toast that reports them
+    /// (`docs/state/secrets.md`, *What the user types*).
     ///
     /// [`pasted`]: App::pasted
     /// [`redact_typed`]: App::redact_typed
@@ -165,19 +174,20 @@ impl App {
         text
     }
 
-    /// [`take_input`](App::take_input) without the announcement: the draft
-    /// spliced and masked all the same — no take of the composer ever holds
-    /// a value — with the secrets it masked handed back rather than noted.
-    /// For Ctrl+C's clear, a draft that is never sent.
+    /// [`take_input`](App::take_input) with no announcement: the draft is
+    /// spliced and masked in exactly the same way — no draft ever leaves the
+    /// composer holding a value — but the masked names are returned instead of
+    /// shown. Used by Ctrl+C's clear, where the draft will never be sent.
     pub(super) fn take_draft(&mut self) -> (String, Vec<String>) {
         let text = self.editor.input.take();
-        // Taking the draft consumes its attachments too (the idle submit and
-        // queue paths stage image paths out first); whatever is still attached
-        // here is a *drop* — record it so the boundary can remove the temp
-        // file. Image placeholders are *not* expanded — they stay in `text`,
-        // only the paths travel a separate channel. See `docs/input/image-paste.md`.
+        // Taking the draft also consumes its attachments; the idle submit and
+        // queue paths stage image paths out beforehand, so anything still
+        // attached now is *dropped*: remember it for the boundary to delete.
+        // Image placeholders are left in `text` — only paths travel the
+        // separate channel. See `docs/input/image-paste.md`.
         self.discard_attachments();
-        // Spliced first, so a value inside a large paste is redacted too.
+        // Splice before masking, so a value pasted wholesale is redacted as
+        // well.
         let text = if self.pasted.is_empty() {
             text
         } else {
@@ -188,15 +198,16 @@ impl App {
         self.mask_typed(text)
     }
 
-    /// If the cursor is on an atomic placeholder — a large-paste
-    /// `[Pasted Content N chars]` **or** a Ctrl+V `[Image #N]` — delete the
-    /// **whole** placeholder atomically (one keystroke removes it, not one
-    /// character) and drop its remembered text/path, returning `true`. Text
-    /// pastes are tried first, then images; both are matched by string.
-    /// `backward` is Backspace (vs Delete; see [`zeroth_text::paste::placeholder_to_delete`]
-    /// for the cursor rules). Returns `false` when the cursor isn't on a
-    /// placeholder, leaving the keypress to the normal per-grapheme edit. See
-    /// `docs/input/paste.md` and `docs/input/image-paste.md`.
+    /// When the cursor sits on an atomic placeholder — either a large-paste
+    /// `[Pasted Content N chars]` or a Ctrl+V `[Image #N]` — delete the
+    /// **whole** marker in one keystroke and forget its remembered text or
+    /// path, returning `true`. Text pastes are checked before images; both
+    /// match by string. `backward` selects Backspace rather than Delete (see
+    /// [`zeroth_text::paste::placeholder_to_delete`] for the cursor rules).
+    ///
+    /// Returns `false` when the cursor is not on a placeholder, letting the
+    /// ordinary per-grapheme edit have the key. See `docs/input/paste.md` and
+    /// `docs/input/image-paste.md`.
     pub(super) fn delete_placeholder(&mut self, backward: bool) -> bool {
         if let Some(span) = zeroth_text::paste::placeholder_to_delete(
             self.editor.input.text(),
@@ -217,12 +228,11 @@ impl App {
         ) {
             let ordinal = occurrence_ordinal(self.editor.input.text(), &span);
             let placeholder = self.delete_span(span);
-            // Only the deleted occurrence's own pair goes (occurrences in
-            // text order pair with list entries in order — the string-keyed
-            // scheme's convention): a merged batch's duplicate-named pairs
-            // keep backing their other occurrences. The dropped attachment's
-            // temp file is orphaned now — hand its path to the boundary for
-            // removal (docs/input/image-paste.md).
+            // Only this occurrence's own pair goes: text order pairs with
+            // list order, so a merged batch's same-named pairs still back
+            // their other occurrences. The deleted attachment's temp file is
+            // now orphaned; hand the path to the boundary (docs/input/
+            // image-paste.md).
             if let Some(path) = remove_nth_pair(&mut self.images, &placeholder, ordinal) {
                 self.discarded_images.push(path);
             }
@@ -231,45 +241,44 @@ impl App {
         false
     }
 
-    /// Splice the byte `span` out of the composer, returning the text it held —
-    /// the shared half of [`delete_placeholder`] across the text/image lists.
+    /// Cut the byte `span` out of the composer and return the text it held.
+    /// Shared by both halves of [`delete_placeholder`].
     fn delete_span(&mut self, span: Range<usize>) -> String {
         let removed = self.editor.input.text()[span.clone()].to_string();
         self.editor.input.replace_range(span, "");
         removed
     }
 
-    /// A kill key's deletion (Ctrl+W/U/K, Alt+D, Alt+Backspace — and the same
-    /// keys in the amend/ask entries): splice the byte `span` out of the
-    /// composer, first **widening** it over any pasted/image placeholder it
-    /// intersects — a kill must stay as atomic as Backspace on a placeholder
-    /// (`docs/input/paste.md`), never leaving half a `[Pasted Content N chars]`
-    /// behind backed by a live pair — and dropping the swallowed occurrences'
-    /// pairs like [`delete_placeholder`] does (a killed image's temp file goes
-    /// to `discarded_images` for the boundary to remove). The cursor lands at
-    /// the span's start.
+    /// A kill-key deletion (Ctrl+W/U/K, Alt+D, Alt+Backspace, and the same
+    /// keys inside the amend and ask fields). The span is first **widened** to
+    /// cover any paste or image placeholder it touches, so a kill stays as
+    /// atomic as Backspace on a placeholder (`docs/input/paste.md`) and never
+    /// leaves half a `[Pasted Content N chars]` backed by a live pair. The
+    /// pairs for swallowed occurrences are dropped as in
+    /// [`delete_placeholder`], and a killed image's temp file is queued in
+    /// `discarded_images`. The cursor ends at the start of the span.
     pub(super) fn kill_span(&mut self, span: Range<usize>) {
         let span = self.widen_over_placeholders(span);
         if span.start >= span.end {
             return;
         }
         let text = self.editor.input.text();
-        let killed_pastes = swallowed_placeholders(text, &span, &self.pasted);
-        let killed_images = swallowed_placeholders(text, &span, &self.images);
+        let pastes = swallowed_placeholders(text, &span, &self.pasted);
+        let images = swallowed_placeholders(text, &span, &self.images);
         self.editor.input.replace_range(span, "");
-        for (placeholder, ordinal) in killed_pastes {
+        for (placeholder, ordinal) in pastes {
             remove_nth_pair(&mut self.pasted, &placeholder, ordinal);
         }
-        for (placeholder, ordinal) in killed_images {
+        for (placeholder, ordinal) in images {
             if let Some(path) = remove_nth_pair(&mut self.images, &placeholder, ordinal) {
                 self.discarded_images.push(path);
             }
         }
     }
 
-    /// Grow `span` to fully cover every placeholder occurrence it intersects.
-    /// Placeholder spans are disjoint, so one ordered pass suffices: covering
-    /// one can never reach back over an earlier, already-checked span.
+    /// Expand `span` until it covers every placeholder occurrence it touches.
+    /// Placeholder spans never overlap, so a single ordered sweep is enough:
+    /// covering one span cannot reach back over an earlier one already checked.
     fn widen_over_placeholders(&self, mut span: Range<usize>) -> Range<usize> {
         let text = self.editor.input.text();
         let mut spans = zeroth_text::paste::placeholder_spans(text, &self.pasted);
@@ -284,112 +293,116 @@ impl App {
         span
     }
 
-    /// Attach a Ctrl+V-pasted image: insert an `[Image #N]` placeholder at the
-    /// cursor and remember its temp-PNG `path` in [`images`] (
-    /// `attach_image`). The placeholder stays in the message text on send; the
-    /// path is delivered separately (see [`take_submission_images`]). The loop
-    /// calls this at the I/O boundary after `zeroth_media::clipboard` reads the
-    /// image. See `docs/input/image-paste.md`.
+    /// Attach an image pasted with Ctrl+V: put an `[Image #N]` placeholder at
+    /// the cursor and record its temp-PNG `path` in [`images`] (`attach_image`).
+    /// The placeholder remains in the message text when sent; the path goes by
+    /// its own channel (see [`take_submission_images`]). The loop calls this at
+    /// the I/O boundary after `zeroth_media::clipboard` has read the image.
+    /// See `docs/input/image-paste.md`.
     ///
     /// [`images`]: App::images
     /// [`take_submission_images`]: App::take_submission_images
     pub fn attach_image(&mut self, path: PathBuf) {
         self.focus_workspace_composer();
-        // Like `on_paste`, an insert next to a `/command`, `@token` or
-        // `$mention` re-derives the same menu/shell/picker state every
-        // composer edit runs.
-        let had_query = command_query(self.editor.input.text()).is_some();
-        let had_token = self.in_at_token();
-        let had_mention = self.in_skill_mention();
+        // As with `on_paste`, inserting beside a `/command`, `@token` or
+        // `$mention` re-derives the menu, shell mode and picker exactly like
+        // any other composer edit.
+        let query_before = command_query(self.editor.input.text()).is_some();
+        let token_before = self.in_at_token();
+        let mention_before = self.in_skill_mention();
         let placeholder = zeroth_text::paste::next_image_placeholder(&self.images);
         self.editor.input.insert_str(&placeholder);
         self.images.push((placeholder, path));
-        self.refresh_command_menu(had_query);
+        self.refresh_command_menu(query_before);
         self.sync_shell_mode();
-        self.refresh_file_search(had_token);
-        self.refresh_skill_picker(had_mention);
+        self.refresh_file_search(token_before);
+        self.refresh_skill_picker(mention_before);
     }
 
-    /// Take the image attachments staged by the last idle submit (
-    /// `take_recent_submission_images`), as `(placeholder, path)` pairs: the
-    /// loop threads them into `start_turn`, which records each path onto the
-    /// message carrying its placeholder and hands the bare paths to
-    /// [`zeroth_kernel::stream::ReplySource::spawn`]. See `docs/input/image-paste.md`.
+    /// Take the image attachments staged by the last idle submit
+    /// (`take_recent_submission_images`) as `(placeholder, path)` pairs. The
+    /// loop passes them to `start_turn`, which notes each path on the message
+    /// that carries its placeholder and gives the bare paths to
+    /// [`zeroth_kernel::stream::ReplySource::spawn`]. See
+    /// `docs/input/image-paste.md`.
     pub fn take_submission_images(&mut self) -> Vec<(String, PathBuf)> {
         std::mem::take(&mut self.submission_images)
     }
 
-    /// Move every still-attached image into the discarded list — the shared
-    /// tail of the drop paths (a `take_input` with nothing staged out first).
+    /// Move all still-attached images to the discarded list — the common tail
+    /// of the drop paths (a `take_input` that staged nothing out first).
     pub(super) fn discard_attachments(&mut self) {
-        self.discarded_images
-            .extend(self.images.drain(..).map(|(_, path)| path));
+        let dropped: Vec<PathBuf> = self.images.drain(..).map(|(_, path)| path).collect();
+        self.discarded_images.extend(dropped);
     }
 
-    /// Drain the temp-PNG paths of attachments dropped since the last drain —
-    /// the boundary deletes these files after handling each key event (the
-    /// pure core records the drops, the file I/O stays in `main.rs`). See
+    /// Drain the temp-PNG paths of attachments dropped since the previous
+    /// drain: the boundary deletes those files after each key event. The pure
+    /// core only records drops; file I/O stays in `main.rs`. See
     /// `docs/input/image-paste.md`.
     pub fn take_discarded_images(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.discarded_images)
     }
 
-    /// Count `count` attached images into the live token tally as uploaded input
-    /// (arrow ↑), like [`count_user_input`] does for the text, so the status
-    /// reflects the images during the backend's pre-stream pause. No-op when no
-    /// turn is in flight. See `docs/input/image-paste.md`.
+    /// Charge `count` attached images to the live token tally as uploaded
+    /// input (arrow ↑), the way [`count_user_input`] does for text, so the
+    /// status includes them during the backend's pre-stream pause. Does
+    /// nothing when no turn is in flight. See `docs/input/image-paste.md`.
     ///
     /// [`count_user_input`]: App::count_user_input
     pub fn count_input_images(&mut self, count: usize) {
-        if let Some(status) = self.turn.status.as_mut() {
-            status.tokens += count * IMAGE_INPUT_TOKENS;
-            status.arrow = TokenArrow::Up;
-        }
+        let Some(status) = self.turn.status.as_mut() else {
+            return;
+        };
+        status.tokens += count * IMAGE_INPUT_TOKENS;
+        status.arrow = TokenArrow::Up;
     }
 
-    /// Absorb a leading `!` out of the textarea into [`shell_mode`] —
-    /// `sync_bash_mode_from_text`, run after every edit that could produce one:
-    /// the bang lives in the flag (rendered as the `! ` prompt), never in the
-    /// text. Only ever *enters* the mode; leaving it is an explicit gesture
-    /// (Backspace/Esc on empty, or submitting). No-op when already in the mode
-    /// or when the text doesn't start with `!`.
+    /// Move a leading `!` out of the textarea and into [`shell_mode`] —
+    /// `sync_bash_mode_from_text`, run after any edit that could produce one.
+    /// The bang lives in the flag (drawn as the `! ` prompt), never in the
+    /// text. The mode is only ever *entered* here; leaving it takes an
+    /// explicit gesture (Backspace or Esc on empty, or submitting). Does
+    /// nothing when already in the mode or when the text does not start with
+    /// `!`.
     ///
     /// [`shell_mode`]: App::shell_mode
     pub(super) fn sync_shell_mode(&mut self) {
         if self.shell_mode {
             return;
         }
-        // An agent session view has no `!` shell — the draft chats with the
-        // agent, so a leading bang is literal text (docs/agents/agent-tool.md).
+        // An agent session view has no `!` shell: the draft talks to the
+        // agent, so a leading bang is literal text
+        // (docs/agents/agent-tool.md).
         if self.overlays.agent_view.is_some() {
             return;
         }
-        if let Some(rest) = shell_query(self.editor.input.text()) {
-            let rest = rest.to_string();
-            self.shell_mode = true;
-            // Only the 1-byte bang leaves the text — keep the cursor where the
-            // user had it (shifted back past the removed prefix) instead of
-            // letting a plain set_text teleport it to the end.
-            let cursor = self.editor.input.cursor().saturating_sub(1);
-            self.editor.input.set_text_with_cursor(&rest, cursor);
-            self.command_menu = None; // the draft is a literal command now
-        }
+        let Some(rest) = shell_query(self.editor.input.text()) else {
+            return;
+        };
+        let rest = rest.to_string();
+        self.shell_mode = true;
+        // Only the one-byte bang leaves the text. Move the cursor back with
+        // it rather than letting a plain set_text jump to the end.
+        let cursor = self.editor.input.cursor().saturating_sub(1);
+        self.editor.input.set_text_with_cursor(&rest, cursor);
+        self.command_menu = None; // the draft is a literal command now
     }
 
-    /// Drop image pairs no longer anchored to a placeholder occurrence in the
-    /// composer (keeping at most one pair per occurrence, in order) — the
-    /// reconcile a search-snapshot restore needs when an async Ctrl+V
-    /// completion landed while the Ctrl+R search owned the composer: its
-    /// placeholder went with the preview text, so the pair must not linger
-    /// invisibly and ride the next submission. Orphaned temp files go to the
+    /// Forget image pairs that no longer have a placeholder occurrence in the
+    /// composer, keeping at most one pair per occurrence and preserving order.
+    /// A search-snapshot restore needs this when an async Ctrl+V completed
+    /// while the Ctrl+R search owned the composer: the placeholder vanished
+    /// with the preview text, and the lingering pair would otherwise ride
+    /// invisibly on the next submission. Orphaned temp files go to the
     /// boundary's discard list (docs/input/image-paste.md).
     pub(super) fn reconcile_images_with_input(&mut self) {
         let text = self.editor.input.text().to_string();
         let mut kept: Vec<(String, PathBuf)> = Vec::new();
         for (placeholder, path) in std::mem::take(&mut self.images) {
-            let occurrences = text.matches(placeholder.as_str()).count();
-            let backed = kept.iter().filter(|(ph, _)| *ph == placeholder).count();
-            if backed < occurrences {
+            let available = text.matches(placeholder.as_str()).count();
+            let already = kept.iter().filter(|(ph, _)| *ph == placeholder).count();
+            if already < available {
                 kept.push((placeholder, path));
             } else {
                 self.discarded_images.push(path);

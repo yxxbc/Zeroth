@@ -1,174 +1,198 @@
-//! 助手回复的纯 markdown 结构（`docs/ui/markdown.md`）。
+//! Structural markdown taken from assistant replies (`docs/ui/markdown.md`).
 //!
-//! 模型以流式输出 markdown；选择器/回滚渲染器（`ui`）需要把**围栏代码块**
-//! 与散文区别对待 —— 代码必须逐字保留其缩进（不换行、不折叠空白），
-//! 而散文按词换行。本模块是纯粹、经过单元测试的拆分：[`parse_blocks`]
-//! 一次遍历文本，将其归为 [`Block`]（散文段 vs 代码块），而
-//! [`heading_level`] 把单行散文归类为 ATX 标题。
+//! Replies arrive as a stream, and the selector/scrollback renderer (`ui`) has
+//! to tell **fenced code** apart from prose: code keeps its indentation exactly
+//! (no wrapping, no whitespace folding), prose wraps at word boundaries. This
+//! module holds the pure, unit-tested pieces. [`parse_blocks`] makes one pass
+//! over a text and sorts it into [`Block`]s (prose runs versus code), and
+//! [`heading_level`] classifies a single prose line as an ATX heading.
 //!
-//! **构造上前缀稳定（prefix-stable）。** 一行的块归属是它*之前*各行的纯函数
-//! （从左到右扫描围栏状态，不做前瞻）。追加文本永远不会重新归类更早的行 ——
-//! 这正是 `ui::StreamRender::commit` 能在回复流式到达时持续把已完成的行刷入
-//! 回滚的原因（CLAUDE.md 不变量 2）。一个**未终止**的围栏仍按代码渲染，
-//! 与已闭合的围栏完全一致，因此当闭合围栏最终到达时什么也不会改变。
+//! **Prefix stability is a construction property.** Which block a line belongs
+//! to is a pure function of the lines *before* it (a left-to-right fence-state
+//! scan, never a lookahead), so appending text can never reclassify a line
+//! that already exists. That is what lets `ui::StreamRender::commit` keep
+//! flushing finished lines into scrollback while a reply streams in
+//! (CLAUDE.md invariant 2). A fence that has not been closed still renders as
+//! code, identically to a closed one, so the eventual closing fence changes
+//! nothing on screen.
 
 use std::borrow::Cow;
+use std::ops::RangeInclusive;
 
-/// 助手回复中的一个结构块。
+/// One structural chunk of an assistant reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block {
-    /// 一段连续的非代码源文本行（可能包含 `'\n'`），由渲染器按散文换行。
+    /// A run of consecutive non-code source lines (joined with `'\n'`), which
+    /// the renderer wraps as prose.
     Prose(String),
-    /// 一个围栏代码块：info-string 语言（第一个 token，如果有）以及围栏之间
-    /// 逐字保留的源文本行（围栏本身被丢弃）。
+    /// A fenced code block: the info-string language (its first token, when
+    /// present) and the source lines between the fences, kept verbatim (the
+    /// fences themselves are not included).
     Code {
-        /// 围栏语言（`` ```rust `` → `Some("rust")`，裸 `` ``` `` → `None`）。
+        /// Fence language (`` ```rust `` → `Some("rust")`, a bare `` ``` `` →
+        /// `None`).
         lang: Option<String>,
-        /// 代码的源文本行，逐字节保留（缩进不变）。
+        /// The code's source lines, byte for byte (indentation intact).
         lines: Vec<String>,
     },
 }
 
-/// 把助手文本 `text` 拆分为散文、围栏代码和**缩进代码** [`Block`]。
+/// Split assistant text `text` into prose, fenced code and **indented-code**
+/// [`Block`]s.
 ///
-/// 当一行在至多 3 个前导空格之后以 3 个及以上 `` ` `` 或 `~` 开头时，它会
-/// 打开/关闭一个围栏。关闭围栏必须与开始字符相同、长度至少相同，且不带
-/// info string。文本末尾未终止的围栏仍会产生一个末尾的 [`Block::Code`]
-/// （见模块文档中关于前缀稳定性的说明）。
+/// A line opens or closes a fence when it starts with three or more `` ` ``
+/// or `~` after at most three leading spaces. A closing fence must use the
+/// same character, be at least as long, and carry no info string. A fence left
+/// unterminated at the end of the text still yields a trailing [`Block::Code`]
+/// (see the module note on prefix stability).
 ///
-/// 一段每行缩进 ≥4 个空格（或前导制表符）的行是 CommonMark 的**缩进代码块**
-/// （`lang: None`），但仅当它*不*打断段落时 —— 它前面必须是空行或文本开头
-/// （`prev_blank`）。该段内部的空行仍属于它；第一个非空、非缩进的行结束它。
-/// 这与 的 `CodeBlockKind::Indented` 一致（后者去掉 4 空格标记后再加回
-/// 4 空格前缀 —— 净效果即源缩进，我们逐字保留）。
+/// A run of lines indented by four or more spaces (or starting with a tab) is
+/// CommonMark **indented code** (`lang: None`) — but only where it does not
+/// interrupt a paragraph: it must follow a blank line or the start of the text
+/// (`prev_blank`). Blank lines inside the run stay part of it, and the first
+/// non-blank line that is not indented ends it. This matches
+/// `CodeBlockKind::Indented` from pulldown-cmark, which strips a four-space
+/// marker and adds a four-space prefix again — a net no-op, since we keep the
+/// source indentation as written.
 #[must_use]
 pub fn parse_blocks(text: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
-    let mut prose: Vec<&str> = Vec::new();
-    let mut code: Vec<String> = Vec::new();
+    let mut paragraph: Vec<&str> = Vec::new();
+    let mut body: Vec<String> = Vec::new();
     let mut lang: Option<String> = None;
-    let mut open: Option<(char, usize)> = None; // 围栏状态：(围栏字符, 围栏长度)
-    let mut in_indented = false; // 是否位于缩进（4 空格）代码块内
-    let mut prev_blank = true; // 文本开头视为空行边界
-
-    let flush_prose = |prose: &mut Vec<&str>, blocks: &mut Vec<Block>| {
-        if !prose.is_empty() {
-            blocks.push(Block::Prose(prose.join("\n")));
-            prose.clear();
-        }
-    };
+    let mut fence: Option<(char, usize)> = None;
+    let mut indented = false;
+    let mut after_blank = true; // start of text counts as a blank boundary
 
     for line in text.split('\n') {
-        // 在围栏块内：在匹配的关闭围栏之前一切都是代码。
-        if let Some((ch, len)) = open {
-            if is_closing_fence(line, ch, len) {
+        // Inside a fence: everything is code until the matching closer.
+        if let Some((marker, size)) = fence {
+            if closes_fence(line, marker, size) {
                 blocks.push(Block::Code {
                     lang: lang.take(),
-                    lines: std::mem::take(&mut code),
+                    lines: std::mem::take(&mut body),
                 });
-                open = None;
+                fence = None;
             } else {
-                code.push(line.to_string());
+                body.push(line.to_string());
             }
-            prev_blank = false;
+            after_blank = false;
             continue;
         }
         let blank = line.trim().is_empty();
-        // 在缩进块内：空行 + 仍缩进的行保持为代码；
-        // 第一个非空、非缩进的行结束它（并在下面重新归类）。
-        if in_indented {
+        // Inside an indented block: blank lines and still-indented lines stay
+        // code; the first non-blank, non-indented line closes it (and is
+        // reclassified just below).
+        if indented {
             if blank || is_indented_code_line(line) {
-                code.push(line.to_string());
-                prev_blank = blank;
+                body.push(line.to_string());
+                after_blank = blank;
                 continue;
             }
             blocks.push(Block::Code {
                 lang: None,
-                lines: std::mem::take(&mut code),
+                lines: std::mem::take(&mut body),
             });
-            in_indented = false;
+            indented = false;
         }
-        if let Some((ch, len, info)) = fence_marker(line) {
-            flush_prose(&mut prose, &mut blocks);
-            open = Some((ch, len));
+        if let Some((marker, size, info)) = fence_parts(line) {
+            flush_prose(&mut paragraph, &mut blocks);
+            fence = Some((marker, size));
             lang = fence_lang(info);
-            prev_blank = false;
-        } else if !blank && prev_blank && is_indented_code_line(line) && list_item(line).is_none() {
-            // 缩进代码块只能在空行之后/文本开头开始（它不能打断段落）——
-            // 并且绝不在列表标记行上开始：空行之后的 4 空格 `- x` 是松散列表的
-            // *嵌套项*，否则顶层缩进规则会把它吞掉（见 [`list_item`]）。
-            // 已打开的块内部的标记行仍会在上面延续该块。
-            flush_prose(&mut prose, &mut blocks);
-            in_indented = true;
-            code.push(line.to_string());
-            prev_blank = false;
+            after_blank = false;
+        } else if !blank
+            && after_blank
+            && is_indented_code_line(line)
+            && list_item(line).is_none()
+        {
+            // An indented code block may start only after a blank line or at
+            // the text start (it must not break a paragraph) — and never on a
+            // list-marker line: a four-space `- x` after a blank line is a
+            // *nested item* of a loose list, which the top-level indent rule
+            // would otherwise swallow (see [`list_item`]). Marker lines inside
+            // an already-open block keep extending it above.
+            flush_prose(&mut paragraph, &mut blocks);
+            indented = true;
+            body.push(line.to_string());
+            after_blank = false;
         } else {
-            prose.push(line);
-            prev_blank = blank;
+            paragraph.push(line);
+            after_blank = blank;
         }
     }
-    // 文本结束：把仍打开的内容刷出。未终止的围栏 —— 或末尾的缩进块 ——
-    // 仍按代码渲染（前缀稳定，见模块文档）。
-    if open.is_some() {
-        blocks.push(Block::Code {
-            lang: lang.take(),
-            lines: code,
-        });
-    } else if in_indented {
+    // End of text: flush whatever is still open. An unterminated fence — or a
+    // trailing indented block — still renders as code (prefix stability).
+    if fence.is_some() {
+        blocks.push(Block::Code { lang, lines: body });
+    } else if indented {
         blocks.push(Block::Code {
             lang: None,
-            lines: code,
+            lines: body,
         });
     } else {
-        flush_prose(&mut prose, &mut blocks);
+        flush_prose(&mut paragraph, &mut blocks);
     }
     blocks
 }
 
-/// [`BlockScanner`] 在回复流式到达时如何归类一行源文本。
+/// Emit the pending prose run, if any.
+fn flush_prose(lines: &mut Vec<&str>, out: &mut Vec<Block>) {
+    if lines.is_empty() {
+        return;
+    }
+    out.push(Block::Prose(lines.join("\n")));
+    lines.clear();
+}
+
+/// How [`BlockScanner`] sorts one source line while a reply streams in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LineKind {
-    /// 非代码行（散文或标题 —— 由渲染器决定是哪种）。
+    /// A non-code line (prose or heading; the renderer decides which).
     Prose,
-    /// 一个开始的围栏：该块的 info-string 语言（第一个 token，仅用于预置语法
-    /// 高亮）。渲染器不输出行 —— 围栏行及其语言标签被隐藏。
+    /// An opening fence, carrying its info-string language (first token, used
+    /// only to seed syntax highlighting). The renderer emits no line for it —
+    /// the fence line and its language label are hidden.
     CodeStart(Option<String>),
-    /// 一行逐字代码 —— 位于打开的围栏内，或**缩进**（4 空格）代码块内
-    /// （渲染器按语言高亮围栏代码，缩进代码按纯文本高亮）。
+    /// One verbatim code line — inside an open fence, or inside an
+    /// **indented** (four-space) code block (the renderer highlights fenced
+    /// code by language and indented code as plain text).
     Code,
-    /// 一个关闭围栏 —— 渲染为空（围栏被隐藏）。
+    /// A closing fence — rendered as nothing (the fence is hidden).
     CodeEnd,
 }
 
-/// [`parse_blocks`] 的**增量**对应物：一台从左到右的围栏状态机，每次归类一行
-/// 源文本。按顺序喂入相同的行，得到的散文/代码拆分与 [`parse_blocks`] 完全
-/// 一致，但无需重新扫描整条回复 —— 这正是流式渲染器每 chunk 保持 O(新行) 的
-/// 原因（`docs/ui/markdown.md`）。
+/// The **incremental** counterpart of [`parse_blocks`]: a left-to-right fence
+/// state machine that classifies one source line per call. Feeding the same
+/// lines in order produces exactly the prose/code split of [`parse_blocks`],
+/// without rescanning the whole reply — which is how the streaming renderer
+/// stays O(new lines) per chunk (`docs/ui/markdown.md`).
 ///
-/// 前缀稳定：一行的 [`LineKind`] 只取决于它之前的行，因此归类一旦做出就永不
-/// 改变。
+/// Prefix-stable: a line's [`LineKind`] depends only on earlier lines, so a
+/// classification never changes once made.
 ///
-/// `Clone` 让流式渲染器在不推进它将恢复的围栏状态的情况下，窥视一行进行中
-/// 文本的归类。
+/// `Clone` lets the streaming renderer peek at the classification of an
+/// in-progress line without advancing the fence state it will resume from.
 #[derive(Debug, Clone)]
 pub struct BlockScanner {
-    /// 打开的围栏的 `(标记字符, 连续长度)`，块外为 `None`。
-    open: Option<(char, usize)>,
-    /// 扫描器是否位于一个**缩进**（4 空格）代码块内。
-    in_indented: bool,
-    /// 前一行是否为空（或这是文本开头）—— 让缩进行能够*开始*一个代码块而
-    /// 不打断段落的闸门。与 [`parse_blocks`] 一致。
-    prev_blank: bool,
+    /// `(marker char, run length)` of the open fence, or `None` outside one.
+    fence: Option<(char, usize)>,
+    /// Whether the scanner is inside an **indented** (four-space) code block.
+    indented: bool,
+    /// Whether the previous line was blank (or this is the start of the text)
+    /// — the gate that lets an indented line *start* a code block without
+    /// interrupting a paragraph. Mirrors [`parse_blocks`].
+    after_blank: bool,
 }
 
 impl Default for BlockScanner {
     fn default() -> Self {
-        // `prev_blank` 初始为 true：在第一行之前扫描器处于块边界，
-        // 因此开头的一个缩进行会打开一个缩进代码块。
+        // `after_blank` starts true: before the first line the scanner sits on
+        // a block boundary, so an indented first line opens an indented code
+        // block.
         Self {
-            open: None,
-            in_indented: false,
-            prev_blank: true,
+            fence: None,
+            indented: false,
+            after_blank: true,
         }
     }
 }
@@ -179,111 +203,127 @@ impl BlockScanner {
         Self::default()
     }
 
-    /// 越过一行调用方已知是段落文本的内容 —— 某个任务项的文本，任何围栏或缩进
-    /// 都无法把它变成代码。
+    /// Skip a line the caller already knows is paragraph text — the text of a
+    /// task item, which no fence or indentation can turn into code.
     pub fn note_prose(&mut self, line: &str) {
-        self.in_indented = false;
-        self.prev_blank = line.trim().is_empty();
+        self.indented = false;
+        self.after_blank = line.trim().is_empty();
     }
 
-    /// 扫描器是否位于一个**缩进**（4 空格）代码块内 —— 处于该状态时，下一行
-    /// 若是空行或仍缩进，也属于代码。
+    /// Whether the scanner is inside an **indented** (four-space) code block —
+    /// while there, a following blank or still-indented line is code too.
     #[must_use]
     pub fn in_indented(&self) -> bool {
-        self.in_indented
+        self.indented
     }
 
-    /// 归类下一行源文本 `line`，推进围栏/缩进状态。一行的判定只取决于它之前
-    /// 的行（从左到右扫描），因此一旦做出就永不改变 —— 回滚提交所依赖的性质。
-    /// 逐行与 [`parse_blocks`] 一致。
+    /// Classify the next source line `line`, advancing the fence/indent state.
+    /// The verdict depends only on earlier lines (left-to-right scan), so it
+    /// never changes — the property scrollback commits rely on. Line by line
+    /// this agrees with [`parse_blocks`].
     pub fn classify(&mut self, line: &str) -> LineKind {
-        // 在围栏块内：在匹配的关闭围栏之前都是代码。
-        if let Some((ch, len)) = self.open {
-            self.prev_blank = false;
-            return if is_closing_fence(line, ch, len) {
-                self.open = None;
+        // Inside a fence: code until the matching closing fence.
+        if let Some((marker, size)) = self.fence {
+            self.after_blank = false;
+            return if closes_fence(line, marker, size) {
+                self.fence = None;
                 LineKind::CodeEnd
             } else {
                 LineKind::Code
             };
         }
         let blank = line.trim().is_empty();
-        // 在缩进块内：空行 + 仍缩进的行保持为代码。
-        if self.in_indented {
+        // Inside an indented block: blank and still-indented lines are code.
+        if self.indented {
             if blank || is_indented_code_line(line) {
-                self.prev_blank = blank;
+                self.after_blank = blank;
                 return LineKind::Code;
             }
-            self.in_indented = false; // 已结束 —— 在下面重新归类此行
+            self.indented = false; // it ended — reclassify this line below
         }
-        if let Some((ch, len, info)) = fence_marker(line) {
-            self.open = Some((ch, len));
-            self.prev_blank = false;
+        if let Some((marker, size, info)) = fence_parts(line) {
+            self.fence = Some((marker, size));
+            self.after_blank = false;
             LineKind::CodeStart(fence_lang(info))
         } else if !blank
-            && self.prev_blank
+            && self.after_blank
             && is_indented_code_line(line)
             && list_item(line).is_none()
         {
-            // 开始一个缩进代码块（其第一行就是代码内容，因此没有单独的
-            // `CodeStart` —— 渲染器按纯文本高亮它）。绝不在列表标记行上 ——
-            // 那是松散列表的嵌套项（见 [`list_item`]）；已打开的块内部的标记行
-            // 仍会在上面延续该块。与 [`parse_blocks`] 一致。
-            self.in_indented = true;
-            self.prev_blank = false;
+            // Start an indented code block (its first line is the code
+            // content, so there is no separate `CodeStart` — the renderer
+            // highlights it as plain text). Never on a list-marker line: that
+            // is a loose list's nested item (see [`list_item`]); a marker line
+            // inside an open block keeps extending it above. Agrees with
+            // [`parse_blocks`].
+            self.indented = true;
+            self.after_blank = false;
             LineKind::Code
         } else {
-            self.prev_blank = blank;
+            self.after_blank = blank;
             LineKind::Prose
         }
     }
 }
 
-/// `line` 是否关闭一个字符为 `ch`、长度为 `len` 的打开围栏 —— 同一族、
-/// 至少一样长，且不带 info string。
-fn is_closing_fence(line: &str, ch: char, len: usize) -> bool {
-    matches!(
-        fence_marker(line),
-        Some((c, l, info)) if c == ch && l >= len && info.trim().is_empty()
-    )
+/// Does `line` close an open fence with marker `marker` and length `size` —
+/// same family, at least as long, and carrying no info string?
+fn closes_fence(line: &str, marker: char, size: usize) -> bool {
+    match fence_parts(line) {
+        Some((found, run, info)) => found == marker && run >= size && info.trim().is_empty(),
+        None => false,
+    }
 }
 
-/// `line` 是否深到足以成为 CommonMark 的**缩进代码**行 —— 它以 4 个空格或
-/// 前导制表符开头（一个制表符算 ≥4 列）。它是否*实际上*是代码还取决于上下文
-/// （不能打断段落）；调用方（[`parse_blocks`] / [`BlockScanner`]）会应用那个
-/// `prev_blank` 闸门。
+/// Is `line` deeply enough indented to be CommonMark **indented code** — four
+/// spaces or a leading tab (a tab counts as at least four columns)? Whether it
+/// really *is* code still depends on context (it may not interrupt a
+/// paragraph); the caller ([`parse_blocks`] / [`BlockScanner`]) applies that
+/// `after_blank` gate.
 #[must_use]
 pub fn is_indented_code_line(line: &str) -> bool {
     line.starts_with("    ") || line.starts_with('\t')
 }
 
-/// 如果 `line` 是 CommonMark 的**主题分隔**（水平线）—— 在至多 3 个前导空格
-/// 之后，是 `-`、`*`、`_` 中*同一种*标记的 ≥3 个连续出现，其间可选地以空格/
-/// 制表符分隔，且没有其他内容 —— 返回该标记字符。标记对调用方很重要：`-`
-/// 规则与 setext `H2` 下划线有歧义，因此渲染器只在空行之后才承认它，而
-/// `*`/`_` 则无歧义。把其中任何一种渲染为 `———` 破折号规则
-/// （`markdown_render.rs` 的 `Event::Rule`）。
-#[must_use]
-pub fn thematic_break(line: &str) -> Option<char> {
-    thematic_marker_run(line).and_then(|(marker, count)| (count >= 3).then_some(marker))
+/// Strip at most three leading spaces; `None` once there are four or more
+/// (indented code, never a fence, heading or rule). The shared indentation
+/// gate of every line-prefix helper here.
+fn shallow(line: &str) -> Option<&str> {
+    let body = line.trim_start_matches(' ');
+    (line.len() - body.len() <= 3).then_some(body)
 }
 
-/// 一个候选主题分隔的单族标记连续段：在至多 3 个前导空格之后（前导制表符
-/// 算 ≥4 列 —— 是缩进代码，绝不是规则），一行只包含 `-`/`*`/`_` 之一加上空格/
-/// 制表符 —— 以 `(marker, count)` 返回。任何其他字符、混合家族，或只有空白时
-/// 返回 `None`。这是 [`thematic_break`]（≥3 个标记）和
-/// [`is_partial_thematic_break`]（目前 1–2 个）共读的唯一一次扫描。
-fn thematic_marker_run(line: &str) -> Option<(char, usize)> {
-    let trimmed = line.trim_start_matches(' ');
-    if line.len() - trimmed.len() > 3 || trimmed.starts_with('\t') {
+/// If `line` is a CommonMark **thematic break** (horizontal rule) — three or
+/// more of the *same* `-`/`*`/`_` marker after at most three leading spaces,
+/// optionally separated by spaces/tabs and nothing else — return the marker
+/// character. The marker matters to the caller: a `-` rule is ambiguous with a
+/// setext `H2` underline, so the renderer honours it only after a blank line,
+/// while `*`/`_` are unambiguous. Either kind renders as a `———` dash rule
+/// (`Event::Rule` in `markdown_render.rs`).
+#[must_use]
+pub fn thematic_break(line: &str) -> Option<char> {
+    let (marker, count) = marker_run(line)?;
+    (count >= 3).then_some(marker)
+}
+
+/// The single-family marker run of a candidate thematic break: after at most
+/// three leading spaces (a leading tab counts as four columns — indented code,
+/// never a rule), the line holds only one of `-`/`*`/`_` plus spaces/tabs.
+/// Returns `(marker, count)`, or `None` for any other character, a mixture of
+/// families, or nothing but whitespace. The one scan shared by
+/// [`thematic_break`] (three or more) and [`is_partial_thematic_break`] (one or
+/// two so far).
+fn marker_run(line: &str) -> Option<(char, usize)> {
+    let body = shallow(line)?;
+    if body.starts_with('\t') {
         return None;
     }
-    let marker = trimmed.chars().find(|c| !matches!(c, ' ' | '\t'))?;
+    let marker = body.chars().find(|c| !matches!(c, ' ' | '\t'))?;
     if !matches!(marker, '-' | '*' | '_') {
         return None;
     }
-    let mut count = 0usize;
-    for c in trimmed.chars() {
+    let mut count = 0;
+    for c in body.chars() {
         if c == marker {
             count += 1;
         } else if c != ' ' && c != '\t' {
@@ -293,853 +333,885 @@ fn thematic_marker_run(line: &str) -> Option<(char, usize)> {
     Some((marker, count))
 }
 
-/// `line` 是否是*不完整的*主题分隔连续段 —— 在至多 3 个前导空格之后，只有
-/// 单一家族（`-`/`*`/`_`）的标记字符和空格/制表符，且目前只有 **1–2** 个标记，
-/// 因此再追加一个标记就可能把它翻转成一条 `———` 规则。流式渲染器会整行扣留
-/// 这样的末尾行 —— 与 [`is_partial_fence`] 完全一样 —— 这样窄宽度换行就不会
-/// 提交一行散文、而完成的规则随后又改写它（差分测试覆盖宽度 3 起）。
-/// 刻意保守：它也覆盖像 `- ` 这样的列表标记开头（一旦到达非标记字符就会立即
-/// settle 为散文），对它们的短暂扣留无害 —— `ui::StreamRender::finish` 会把
-/// 它们刷出。
+/// Is `line` an *incomplete* thematic-break run — after at most three leading
+/// spaces, only one family (`-`/`*`/`_`) of marker characters and spaces/tabs,
+/// with just **one or two** markers so far, so one more marker could flip it
+/// into a `———` rule? The streaming renderer withholds such a trailing line
+/// whole — exactly like [`is_partial_fence`] — so that wrapping at a narrow
+/// width does not commit a prose line that the finished rule then rewrites (a
+/// differential test covers widths from 3 up). Deliberately conservative: it
+/// also covers list-marker starts like `- ` (which settle as prose as soon as
+/// a non-marker character arrives), and briefly withholding those is harmless —
+/// `ui::StreamRender::finish` flushes them.
 #[must_use]
 pub fn is_partial_thematic_break(line: &str) -> bool {
-    // 1–2 个标记且别无他物 → 第三个标记会打开一条规则。
-    thematic_marker_run(line).is_some_and(|(_, count)| (1..3).contains(&count))
+    // One or two markers and nothing else → a third would open a rule.
+    marker_run(line).is_some_and(|(_, count)| count == 1 || count == 2)
 }
 
-/// `line` 是否是*不完整的* ATX 标题 —— 在至多 3 个前导空格之后，只有 1–6 个
-/// `#` 的连续段，没有其他内容。这样的行已经是（N 级、空的）标题，但其**样式
-/// 尚未确定**：再一个 `#` 会加深级别（不同的修饰符集合），而第 7 个会把它翻转
-/// 为散文 —— 因此在比连续段更窄的宽度下，它换行后的行还不能进入回滚（这正是
-/// [`is_partial_fence`] 的情形）。`#` 之后的一个空格或文本会确定级别；任何其他
-/// 前导字符从来就不是标题。
+/// Is `line` an *incomplete* ATX heading — after at most three leading spaces,
+/// nothing but a run of 1–6 `#`? Such a line already is an (N-level, empty)
+/// heading, but its **style is not settled**: one more `#` deepens the level
+/// (a different modifier set), and a seventh flips it back to prose — so at a
+/// width narrower than the run, its wrapped rows cannot enter scrollback yet
+/// (the same situation as [`is_partial_fence`]). A space or text after the
+/// `#` run settles the level; any other leading character never was a heading.
 #[must_use]
 pub fn is_partial_heading(line: &str) -> bool {
-    let trimmed = line.trim_start_matches(' ');
-    if line.len() - trimmed.len() > 3 {
-        return false; // 4+ 空格缩进是缩进代码，绝不是标题
-    }
-    let hashes = trimmed.chars().take_while(|&c| c == '#').count();
-    (1..=6).contains(&hashes) && hashes == trimmed.len()
+    let Some(body) = shallow(line) else {
+        return false; // four-plus spaces of indent is indented code, never a heading
+    };
+    let hashes = body.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes) && hashes == body.len()
 }
 
-/// `line` 是否打开一个围栏代码块（一个围栏分隔符，其 info string 是反引号
-/// 围栏所允许的）—— 懒段落延续必须失败的那个测试，因为围栏会打断段落。
+/// Does `line` open a fenced code block (a fence delimiter whose info string
+/// is legal for a backtick fence) — the test lazy paragraph continuation must
+/// fail, because a fence interrupts a paragraph.
 #[must_use]
 pub fn is_fence_opener(line: &str) -> bool {
-    fence_marker(line).is_some()
+    fence_parts(line).is_some()
 }
 
-/// 如果 `line` 是围栏分隔符 —— 在至多 3 个前导空格之后，3 个及以上 `` ` `` 或
-/// `~` —— 返回 `(标记字符, 连续长度, info string)`。CommonMark：*反引号*围栏
-/// 的 info string 不得包含反引号（这样的行是行内代码，不是围栏 —— 把它当作
-/// 开始围栏会把回复剩余部分当作未终止块吞掉）；波浪号围栏的 info string 可以。
-fn fence_marker(line: &str) -> Option<(char, usize, &str)> {
-    let trimmed = line.trim_start_matches(' ');
-    if line.len() - trimmed.len() > 3 {
-        return None; // 4+ 空格缩进是缩进代码，不是围栏
-    }
+/// If `line` is a fence delimiter — three or more `` ` `` or `~` after at most
+/// three leading spaces — return `(marker char, run length, info string)`.
+/// CommonMark: a *backtick* fence's info string may not contain a backtick
+/// (such a line is inline code, not a fence — treating it as an opening fence
+/// would swallow the rest of the reply as an unterminated block); a tilde
+/// fence's info string may.
+fn fence_parts(line: &str) -> Option<(char, usize, &str)> {
+    let body = shallow(line)?;
     for marker in ['`', '~'] {
-        let len = trimmed.chars().take_while(|&c| c == marker).count();
-        if len >= 3 {
-            let info = &trimmed[len..];
-            if marker == '`' && info.contains('`') {
-                return None;
-            }
-            return Some((marker, len, info));
+        let size = body.bytes().take_while(|&b| b == marker as u8).count();
+        if size < 3 {
+            continue;
         }
+        let info = &body[size..];
+        if marker == '`' && info.contains('`') {
+            return None;
+        }
+        return Some((marker, size, info));
     }
     None
 }
 
-/// `line` 是否是一个*不完整的*围栏开始 —— 在至多 3 个前导空格之后，只有
-/// **一个或两个** `` ` `` 或 `~` 的连续段，没有其他内容 —— 因此再流式到达
-/// 第三个标记就会把它从散文翻转为 [`LineKind::CodeStart`]，把它换行后的散文
-/// 行折叠成一行暗淡的标签行。
+/// Is `line` an *incomplete* fence opener — after at most three leading
+/// spaces, nothing but a run of **one or two** `` ` `` or `~` — so that a
+/// third marker streaming in would flip it from prose to [`LineKind::CodeStart`]
+/// and fold its wrapped prose rows into a single dim label row?
 ///
-/// 这是唯一一行块归类*尚未确定*的非代码行：流式渲染器必须整行扣留这样的末尾
-/// 行（像代码内的行一样），否则在窄宽度下 —— 1–2 个标记字符会换行成 ≥2 行 ——
-/// 它可能提交一行散文，而第三个标记随后又改写它，破坏不可变回滚的不变量。
+/// This is the only non-code line whose block classification is *not yet
+/// settled*: the streaming renderer must withhold such a trailing line whole
+/// (like a line inside code), or at a narrow width — where one or two markers
+/// wrap onto two or more rows — it could commit a prose row that the third
+/// marker then rewrites, breaking the immutable-scrollback invariant.
 #[must_use]
 pub fn is_partial_fence(line: &str) -> bool {
-    let trimmed = line.trim_start_matches(' ');
-    if line.len() - trimmed.len() > 3 {
-        return false; // 4+ 空格缩进是缩进代码，绝不是围栏
-    }
-    for marker in ['`', '~'] {
-        let run = trimmed.chars().take_while(|&c| c == marker).count();
-        // 1–2 个标记*且*其后别无他物：第三个标记会打开一个围栏。
-        if (1..3).contains(&run) && run == trimmed.chars().count() {
-            return true;
-        }
-    }
-    false
+    let Some(body) = shallow(line) else {
+        return false; // four-plus spaces of indent is indented code, never a fence
+    };
+    ['`', '~'].iter().any(|&marker| {
+        let run = body.bytes().take_while(|&b| b == marker as u8).count();
+        // One or two markers *and* nothing after them: a third opens a fence.
+        (1..3).contains(&run) && run == body.len()
+    })
 }
 
-/// 围栏 info string 的语言：逗号/空格/制表符之前的第一个 token
-/// （`"rust,no_run"` → `"rust"`，`"rust title=x"` → `"rust"`），为空时为
-/// `None`。
+/// The language of a fence info string: the first token before a comma,
+/// space or tab (`"rust,no_run"` → `"rust"`, `"rust title=x"` → `"rust"`), or
+/// `None` when empty.
 #[must_use]
 pub fn fence_lang(info: &str) -> Option<String> {
-    info.trim()
-        .split([',', ' ', '\t'])
-        .next()
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    let first = info.trim().split([',', ' ', '\t']).next()?;
+    (!first.is_empty()).then(|| first.to_string())
 }
 
-/// 把单行（散文）归类为 ATX 标题：`Some((level, text))`，其中 `text` 是去掉
-/// 前导 `#` 及随后空格后的内容；当该行不是标题时（没有 `#`、`#` 后无空格、
-/// `#` 多于 6 个，或前导缩进超过 3 个空格）为 `None`。
+/// Classify a single (prose) line as an ATX heading: `Some((level, text))`
+/// where `text` is what follows the leading `#` run and its space; `None` when
+/// the line is not a heading (no `#`, no space after the `#` run, more than
+/// six `#`, or more than three spaces of leading indent).
 #[must_use]
 pub fn heading_level(line: &str) -> Option<(u8, &str)> {
-    let trimmed = line.trim_start_matches(' ');
-    if line.len() - trimmed.len() > 3 {
-        return None; // 4+ 空格缩进是缩进代码
-    }
-    let hashes = trimmed.chars().take_while(|&c| c == '#').count();
-    if hashes == 0 || hashes > 6 {
+    let body = shallow(line)?;
+    let depth = body.bytes().take_while(|&b| b == b'#').count();
+    if depth == 0 || depth > 6 {
         return None;
     }
-    let after = &trimmed[hashes..];
-    // ATX 标题在 `#` 之后需要空格（裸 `###` 是空标题）。
+    let after = &body[depth..];
+    // An ATX heading needs a space after `#` (a bare `###` is an empty heading).
     if after.is_empty() {
-        return Some((hashes as u8, ""));
+        return Some((depth as u8, ""));
     }
     if !after.starts_with(' ') {
         return None;
     }
-    // CommonMark 的可选结束序列：一段 `#` 若是全部内容或紧跟在一个空格之后，
-    // 就不是内容（`## Title ##` → `Title`）。
+    // CommonMark's optional closing sequence: a `#` run that is the whole
+    // content, or that follows a space, is not content (`## Title ##` →
+    // `Title`).
     let content = after.trim_start_matches(' ').trim_end();
-    let unclosed = content.trim_end_matches('#');
-    let content = if unclosed.is_empty() {
+    let without_hashes = content.trim_end_matches('#');
+    let content = if without_hashes.is_empty() {
         ""
-    } else if unclosed.ends_with(' ') {
-        unclosed.trim_end()
+    } else if without_hashes.ends_with(' ') {
+        without_hashes.trim_end()
     } else {
         content
     };
-    Some((hashes as u8, content))
+    Some((depth as u8, content))
 }
 
-// --- GFM 管道表格（`docs/ui/markdown.md`）。一个表格由表头行、
-// **分隔行**（`|---|:-:|`）和零或多行数据行组成 —— 全部以管道符分隔。
-// 检测需要一行前瞻（表头只有在下一行是分隔行时才是表头），而新行可以加宽
-// 已经输出的列，因此表格**不是**前缀稳定的：渲染器会整块缓冲一个表格，只在
-// 它关闭后才提交（`ui::AssistantRenderer`）。这些纯辅助函数做行/分隔行的
-// 解析。 ---
+// --- GFM pipe tables (`docs/ui/markdown.md`). A table is a header row, a
+// **delimiter row** (`|---|:-:|`) and zero or more data rows, all pipe-
+// separated. Detection needs one row of lookahead (a header is only a header
+// when the next row is a delimiter), and a new row can widen columns already
+// emitted, so tables are **not** prefix-stable: the renderer buffers a whole
+// table and commits it only once closed (`ui::AssistantRenderer`). The pure
+// helpers below parse rows and delimiter rows. ---
 
-/// 表格分隔行所声明的逐列文本对齐（GFM）：`:--` 左对齐，
-/// `:-:` 居中，`--:` 右对齐，`---` 未指定。
+/// The per-column text alignment a table delimiter row declares (GFM):
+/// `:--` left, `:-:` centre, `--:` right, `---` unspecified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Alignment {
-    /// 无冒号 —— 渲染器左对齐。
+    /// No colon — the renderer aligns left.
     None,
-    /// `:---` —— 显式左对齐。
+    /// `:---` — explicitly left.
     Left,
-    /// `:--:` —— 居中。
+    /// `:--:` — centred.
     Center,
-    /// `---:` —— 右对齐。
+    /// `---:` — right.
     Right,
 }
 
-/// 去掉至多 3 个前导空格后的行；当缩进 ≥4 列时为 `None`（前导制表符或 4 个
-/// 空格是缩进代码，绝不是表格）—— 此处每个表格辅助函数共用的缩进闸门，与
-/// [`fence_marker`] 一致。
-fn table_indent(line: &str) -> Option<&str> {
-    let trimmed = line.trim_start_matches(' ');
-    if line.len() - trimmed.len() > 3 || trimmed.starts_with('\t') {
+/// The line with up to three leading spaces removed and trailing whitespace
+/// trimmed; `None` at four or more columns of indent (a leading tab or four
+/// spaces is indented code, never a table). This is the indentation gate every
+/// table helper here shares, matching [`fence_parts`].
+fn table_body(line: &str) -> Option<&str> {
+    let body = shallow(line)?;
+    if body.starts_with('\t') {
         return None;
     }
-    Some(trimmed.trim_end())
+    Some(body.trim_end())
 }
 
-/// `s` 是否包含一个**未被**反斜杠转义的 `|` —— 标记候选表格行的单元格
-/// 分隔符。
-fn has_unescaped_pipe(s: &str) -> bool {
-    let mut esc = false;
-    for ch in s.chars() {
-        if esc {
-            esc = false;
+/// Does `s` contain a `|` that a backslash does **not** escape — the cell
+/// separator of a candidate table row?
+fn unescaped_pipe(s: &str) -> bool {
+    let mut escaped = false;
+    s.chars().any(|ch| {
+        if escaped {
+            escaped = false;
+            false
         } else if ch == '\\' {
-            esc = true;
-        } else if ch == '|' {
-            return true;
+            escaped = true;
+            false
+        } else {
+            ch == '|'
         }
-    }
-    false
+    })
 }
 
-/// `line` 是否是*候选*表格行 —— 在至多 3 个前导空格之后，它包含一个未转义的
-/// `|`。这只是候选：表头行只有在**下一**行是 [`table_delimiter`] 时才成为
-/// 真正的表格（渲染器通过缓冲解决的这一行前瞻 —— 见
-/// `docs/ui/markdown.md`）。
+/// Is `line` a *candidate* table row — after at most three leading spaces, it
+/// holds an unescaped `|`? Candidate only: a header row becomes a real table
+/// solely when the **next** row is a [`table_delimiter`] (the row of lookahead
+/// the renderer handles by buffering — see `docs/ui/markdown.md`).
 #[must_use]
 pub fn is_table_row(line: &str) -> bool {
-    table_indent(line).is_some_and(has_unescaped_pipe)
+    table_body(line).is_some_and(unescaped_pipe)
 }
 
-/// `line` 是否可能**打开**一个表格块 —— 候选表头行：一个表格行，并且（在
-/// 至多 3 个空格缩进之后）带有**前导管道符**。GFM 使前导管道符可选，但承认
-/// 无表头形式与流式写入不可变回滚不兼容：任何不断增长的散文行都可能在稍后
-/// 一个 `|` 流式到达的瞬间变成表头（`` `span`a `` → `` `span`a | b ``），
-/// 追溯性地把已经作为网格提交的行重新绘制。前导 `|` 改为在该行的**第一个**
-/// 字符处决定候选资格，因此普通散文会逐步提交且永远不会被重新塑形 —— 而且
-/// 它正是模型实际输出的形式。确认表格*内部*的数据行仍使用宽松的
-/// [`is_table_row`]，包括硬换行尾部的重新拼接
-/// （docs/ui/table-streaming.md）。
+/// Could `line` **open** a table block — a candidate header row that (after at
+/// most three spaces of indent) carries a **leading pipe**? GFM makes the
+/// leading pipe optional, but accepting the headerless form is incompatible
+/// with immutable scrollback while streaming: any growing prose line could
+/// become a header the moment a later `|` arrives (`` `span`a `` → `` `span`a | b ``),
+/// repainting rows already committed as a grid. A leading `|` instead decides
+/// candidacy at the line's **first** character, so ordinary prose commits as it
+/// grows and is never reshaped — and it is the form models actually emit. Data
+/// rows *inside* a confirmed table still use the lenient [`is_table_row`],
+/// including re-joining the tail of a hard break
+/// (docs/ui/table-streaming.md).
 #[must_use]
 pub fn is_table_header_candidate(line: &str) -> bool {
-    table_indent(line).is_some_and(|t| t.starts_with('|'))
+    table_body(line).is_some_and(|body| body.starts_with('|'))
 }
 
-/// 把一个表格行拆成其**去空白、去转义**的单元格文本。可选的前导和尾随管道符
-/// 被丢弃；内部空单元格（`a || b`）保留；`\|` 是单元格内的字面管道符，不是
-/// 分隔符。缩进代码行（绝不是表格行）返回空。
+/// Split a table row into its **whitespace-trimmed, unescaped** cell texts.
+/// An optional leading and trailing pipe is dropped; interior empty cells
+/// (`a || b`) are kept; `\|` is a literal pipe inside a cell, not a separator.
+/// An indented-code line (never a table row) yields nothing.
 #[must_use]
 pub fn table_cells(line: &str) -> Vec<String> {
-    match table_indent(line) {
-        Some(body) => split_cells(body),
+    match table_body(line) {
+        Some(body) => cell_texts(body),
         None => Vec::new(),
     }
 }
 
-/// 把已去除缩进的表格行主体拆成去空白、去转义的单元格。
-fn split_cells(body: &str) -> Vec<String> {
+/// Split an already de-indented table row body into trimmed, unescaped cells.
+fn cell_texts(body: &str) -> Vec<String> {
     let body = body.strip_prefix('|').unwrap_or(body);
     let mut cells: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut esc = false;
+    let mut current = String::new();
+    let mut after_backslash = false;
     for ch in body.chars() {
-        if esc {
-            // 只有管道符转义是表格自己的（GFM）：它让管道符留在其单元格内。
-            // 其他所有转义都属于单元格接下来遇到的行内解析器，因此这一对原样
-            // 通过 —— `\*x\*` 保持字面 `*x*`，绝不会变成斜体。
-            if ch != '|' {
-                cur.push('\\');
+        match (after_backslash, ch) {
+            // Only a pipe escape belongs to the table (GFM): it keeps the pipe
+            // inside its cell. Every other escape belongs to the inline parser
+            // the cell hits next, so the pair passes through untouched —
+            // `\*x\*` stays a literal `*x*` and never turns italic.
+            (true, '|') => {
+                current.push('|');
+                after_backslash = false;
             }
-            cur.push(ch);
-            esc = false;
-        } else if ch == '\\' {
-            esc = true;
-        } else if ch == '|' {
-            cells.push(cur.trim().to_string());
-            cur.clear();
-        } else {
-            cur.push(ch);
+            (true, other) => {
+                current.push('\\');
+                current.push(other);
+                after_backslash = false;
+            }
+            (false, '\\') => after_backslash = true,
+            (false, '|') => {
+                cells.push(current.trim().to_string());
+                current.clear();
+            }
+            (false, other) => current.push(other),
         }
     }
-    if esc {
-        cur.push('\\'); // 末尾孤立的反斜杠是字面字符
+    if after_backslash {
+        current.push('\\'); // a trailing lone backslash is literal
     }
-    // 压入最后一个单元格，除非它是尾随管道符（可选结束分隔符）留下的空余项。
-    // 不含管道符的单个单元格仍然算数。
-    if !cur.trim().is_empty() || cells.is_empty() {
-        cells.push(cur.trim().to_string());
+    // Push the last cell unless it is the empty remainder left by a trailing
+    // pipe (the optional closing separator). A single cell with no pipe still
+    // counts.
+    if !current.trim().is_empty() || cells.is_empty() {
+        cells.push(current.trim().to_string());
     }
     cells
 }
 
-/// 如果 `line` 是表格**分隔行** —— 在至多 3 个前导空格之后，一个未转义的
-/// 管道符加上每个都匹配 `:?-+:?` 的单元格（连字符及可选的对齐冒号）—— 返回
-/// 逐列 [`Alignment`]，否则返回 `None`。要求有管道符使裸 `---` 保持为
-/// [`thematic_break`]，而不是单列分隔行（渲染器只在候选表头之后才查询它，
-/// 因此列数由表头提供，且必须匹配）。
+/// If `line` is a table **delimiter row** — after at most three leading
+/// spaces, an unescaped pipe plus cells that each match `:?-+:?` (hyphens and
+/// optional alignment colons) — return the per-column [`Alignment`], else
+/// `None`. Requiring a pipe keeps a bare `---` a [`thematic_break`] rather
+/// than a one-column delimiter row (the renderer consults this only after a
+/// candidate header, so the header supplies the column count, which must
+/// match).
 #[must_use]
 pub fn table_delimiter(line: &str) -> Option<Vec<Alignment>> {
-    let body = table_indent(line)?;
-    if !has_unescaped_pipe(body) {
+    let body = table_body(line)?;
+    if !unescaped_pipe(body) {
         return None;
     }
-    let cells = split_cells(body);
+    let cells = cell_texts(body);
     if cells.is_empty() {
         return None;
     }
-    let mut aligns = Vec::with_capacity(cells.len());
-    for cell in &cells {
-        let left = cell.starts_with(':');
-        let right = cell.ends_with(':');
-        let dashes = cell.strip_prefix(':').unwrap_or(cell);
-        let dashes = dashes.strip_suffix(':').unwrap_or(dashes);
-        if dashes.is_empty() || !dashes.bytes().all(|b| b == b'-') {
-            return None;
-        }
-        aligns.push(match (left, right) {
-            (true, true) => Alignment::Center,
-            (true, false) => Alignment::Left,
-            (false, true) => Alignment::Right,
-            (false, false) => Alignment::None,
-        });
-    }
-    Some(aligns)
+    cells.iter().map(|cell| alignment_of(cell)).collect()
 }
 
-// --- 行内 markdown（`docs/ui/markdown.md`）。散文行中的强调（`*`/`_`，
-// `**`/`__`，以及两者同时）、`~~strike~~`、`` `code` ``、`[text](url)` /
-// `![alt](url)`、`<url>` 自动链接、反斜杠转义和 HTML 实体都会解析成
-// 一棵带样式的 span 树；`ui` 把每个节点映射为一个 `Style`。
-// 强调遵循 CommonMark 的**分隔符连续段算法** —— 侧翼规则、三的规则、
-// 一个闭合 `***` 在它所闭合的两个开始符之间拆分 —— 即 的
-// pulldown-cmark pass 所做的解析，并对 CJK 文本做一处放宽
-// （[`DelimRun::new`]）。它是**行内局部**的：未闭合的标记保持字面，因此
-// *完整*源文本行的样式是最终的（其冻结的行永不重新样式化）。带有未确定
-// 构造的*末尾不完整*行会被扣留、不进入回滚（[`has_open_inline`]，接入
-// `ui::StreamRender::commit`），直到它确定下来。 ---
+/// Read one delimiter cell as an [`Alignment`]; `None` unless it is colons
+/// around a non-empty hyphen run.
+fn alignment_of(cell: &str) -> Option<Alignment> {
+    let left = cell.starts_with(':');
+    let right = cell.ends_with(':');
+    let core = cell.strip_prefix(':').unwrap_or(cell);
+    let core = core.strip_suffix(':').unwrap_or(core);
+    if core.is_empty() || !core.bytes().all(|b| b == b'-') {
+        return None;
+    }
+    Some(match (left, right) {
+        (true, true) => Alignment::Center,
+        (true, false) => Alignment::Left,
+        (false, true) => Alignment::Right,
+        (false, false) => Alignment::None,
+    })
+}
 
-/// 散文行中的一个行内节点。`Bold`/`Italic`/`Strike`/`Link` 可嵌套（它们的内容
-/// 本身也会被解析），因此 `**bold _and italic_**` 是一个持有 `Italic` 的
-/// `Bold`；`Code`、`Image` 的 alt 文本和 `Url` 文本是字面的。
+// --- Inline markdown (`docs/ui/markdown.md`). Emphasis in prose (`*`/`_`,
+// `**`/`__`, and both at once), `~~strike~~`, `` `code` ``, `[text](url)` /
+// `![alt](url)`, `<url>` autolinks, backslash escapes and HTML entities all
+// parse into a tree of styled spans; `ui` maps each node to a `Style`.
+// Emphasis follows CommonMark's **delimiter-run algorithm** — flanking rules,
+// the rule of three, a closing `***` split between the two openers it closes —
+// which is what pulldown-cmark's pass does, with one relaxation for CJK text
+// ([`EmphasisRun::measure`]). Parsing is **inline-local**: unmatched markers
+// stay literal, so the styling of a *complete* source line is final (its
+// frozen rows are never restyled). A *trailing incomplete* line holding an
+// unsettled construct is withheld from scrollback ([`has_open_inline`], wired
+// into `ui::StreamRender::commit`) until it settles. ---
+
+/// One inline node of a prose line. `Bold`/`Italic`/`Strike`/`Link` nest (their
+/// contents are parsed too), so `**bold _and italic_**` is a `Bold` holding an
+/// `Italic`; `Code`, an `Image`'s alt text and a `Url`'s text are literal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Inline {
-    /// 字面文本（转义和实体已解析）。
+    /// Literal text (escapes and entities already resolved).
     Text(String),
-    /// `**bold**` / `__bold__`。
+    /// `**bold**` / `__bold__`.
     Bold(Vec<Inline>),
-    /// `*italic*` / `_italic_`。
+    /// `*italic*` / `_italic_`.
     Italic(Vec<Inline>),
-    /// `~~strikethrough~~`。
+    /// `~~strikethrough~~`.
     Strike(Vec<Inline>),
-    /// `` `inline code` `` —— 按字面渲染，使用代码颜色。
+    /// `` `inline code` `` — rendered literally, in the code colour.
     Code(String),
-    /// `[text](url)` —— 文本可嵌套，URL 显示在其后。
+    /// `[text](url)` — the text nests, the URL is shown after it.
     Link {
-        /// 链接的显示文本（为嵌套强调而解析）。
+        /// The link's display text (parsed, so nested emphasis works).
         text: Vec<Inline>,
-        /// 链接目标，渲染为文本之后的 ` (url)`。
+        /// The link target, rendered as ` (url)` after the text.
         url: String,
     },
-    /// `![alt](url)` —— 渲染为其 alt 文本（URL 被丢弃）。
+    /// `![alt](url)` — rendered as its alt text (the URL is discarded).
     Image {
-        /// 图片的 alt 文本。
+        /// The image's alt text.
         alt: String,
     },
-    /// 一个自动链接 —— `<https://…>` 或 `<me@example.com>` —— 显示为其裸文本，
-    /// 尖括号被丢弃，并链接到 `target`（地址会加上 `mailto:`）。
+    /// An autolink — `<https://…>` or `<me@example.com>` — shown as its bare
+    /// text with the angle brackets dropped, linking to `target` (an address
+    /// gains `mailto:`).
     Url {
-        /// 读者所见的：按原样书写的 URL 或地址。
+        /// What the reader sees: the URL or address as written.
         text: String,
-        /// 点击时打开的目标。
+        /// What a click opens.
         target: String,
     },
 }
 
-/// 把散文行 `line` 解析为行内节点（`docs/ui/markdown.md`）。从左到右、
-/// 行内局部：未闭合或不具侧翼资格的标记保持字面，因此**完整**行的结果是
-/// 最终的（行结束时即前缀稳定）。
+/// Parse the prose line `line` into inline nodes (`docs/ui/markdown.md`).
+/// Left to right and inline-local: unmatched or non-flanking markers stay
+/// literal, so the result for a **complete** line is final (end of line is
+/// prefix stability).
 #[must_use]
 pub fn parse_inline(text: &str) -> Vec<Inline> {
-    InlineScan::scan(text).into_inlines()
+    InlineParser::parse(text).into_nodes()
 }
 
-/// `text`（一行仍在增长的末尾行）是否持有一个**尚未确定**的行内构造，
-/// 后续字符仍可能解析它 —— 从而重新样式化已经输出的文本：尚无闭合符的
-/// 强调/删除线开始符、没有闭合连续段的代码 span、括号或圆括号仍打开的链接或
-/// 图片、仍在形成中的自动链接或实体。流式提交器会整行扣留这样的行（像代码内
-/// 的行一样），直到它确定下来，从而保持回滚不可变。不具侧翼资格的 `*`
-/// （`2 * 3`）、词内的 `_`（`foo_bar`）、转义标记，或已确定的字面 `[a]`，
-/// 都**不是**未确定的。
+/// Does `text` (a still-growing trailing line) hold an **unsettled** inline
+/// construct that later characters could still parse — restyling text already
+/// emitted: an emphasis/strike opener with no closer yet, a code span with no
+/// closing run, a link or image whose bracket or parenthesis is still open, an
+/// autolink or entity still forming. The stream committer withholds such a
+/// line whole (like a line inside code) until it settles, keeping scrollback
+/// immutable. A `*` that cannot flank (`2 * 3`), an intra-word `_`
+/// (`foo_bar`), an escaped marker, or a settled literal `[a]` are **not**
+/// unsettled.
 #[must_use]
 pub fn has_open_inline(text: &str) -> bool {
-    // 正在增长的行**最末尾**的标记是*未定的*，不是已定稿的：强调连续段的
-    // 侧翼资格 —— 它究竟是否开始 —— 由尚未流式到达的字符决定（"~~" + "s"
-    // 隐藏波浪号并给后面的内容加删除线；"~~" + " " 则让它们保持字面）；
-    // 若接下来落下一个 `[`，`!` 会成为图片开始符；末尾的反引号可能是下一个
-    // 字符会**延长**的闭合连续段（`` `x` `` + `` ` `` → `` `x`` `` —— 精确
-    // 连续段匹配被破坏，看似已定稿的 span 回退为字面）；`\` 转义下一个字符，
-    // `<` 可能打开一个自动链接，`&` 可能打开一个实体。无论哪种情况，已经换行
-    // 的文本都会被重新样式化，因此提交器必须扣留该行。完整行会自行确定这些
-    // （行尾意味着没有后继字符），这就是检查放在这里而不是 [`parse_inline`]
-    // 的原因。
-    if text
-        .chars()
-        .next_back()
-        .is_some_and(|c| matches!(c, '*' | '_' | '~' | '!' | '`' | '\\' | '<' | '&'))
-    {
+    // A marker at the **very end** of a growing line is *pending*, not final:
+    // an emphasis run's flanking verdict — whether it opens at all — depends
+    // on characters that have not streamed in yet (`~~` + `s` hides the tildes
+    // and strikes what follows; `~~` + ` ` leaves them literal); a `!` becomes
+    // an image opener if a `[` lands next; a trailing backtick may be a
+    // closing run the next character **extends** (`` `x` `` + `` ` `` →
+    // `` `x`` `` — exact-run matching breaks and the seemingly final span
+    // falls back to literal); `\` escapes the next character, `<` may open an
+    // autolink, and `&` may open an entity. Either way already-wrapped text
+    // would be restyled, so the committer has to withhold the line. A complete
+    // line settles these on its own (end of line means no successor), which is
+    // why the check lives here and not in [`parse_inline`].
+    if matches!(
+        text.chars().next_back(),
+        Some('*' | '_' | '~' | '!' | '`' | '\\' | '<' | '&')
+    ) {
         return true;
     }
-    InlineScan::scan(text).open
+    InlineParser::parse(text).unresolved
 }
 
-/// 一个分隔符连续段（`*`、`_`，或一对 `~~`）以及 CommonMark 的侧翼规则允许
-/// 它做什么。
+/// One delimiter run (`*`, `_`, or a `~~` pair) and what CommonMark's flanking
+/// rules let it do.
 #[derive(Debug, Clone, Copy)]
-struct DelimRun {
-    /// 标记字符。
-    ch: char,
-    /// 尚未被匹配消耗的标记数量。
-    len: usize,
-    /// 连续段的原始长度（三的规则会读取它）。
-    orig: usize,
-    /// 该连续段是否可以打开强调。
-    can_open: bool,
-    /// 该连续段是否可以关闭强调。
-    can_close: bool,
+struct EmphasisRun {
+    /// The marker character.
+    marker: char,
+    /// Markers not yet consumed by a match.
+    width: usize,
+    /// The run's original length (the rule of three reads it).
+    original: usize,
+    /// Whether the run may open emphasis.
+    opens: bool,
+    /// Whether the run may close emphasis.
+    closes: bool,
 }
 
-impl DelimRun {
-    /// 跨越 `text[start..end]` 的 `ch` 连续段，其能力由周围字符读出
-    /// （CommonMark 的左/右侧翼规则；行的两端视作空白）。`_` 还拒绝在词内
-    /// 打开或关闭，因此 `snake_case` 保持字面。
+impl EmphasisRun {
+    /// The `marker` run spanning `text[start..end]`, with its abilities read
+    /// from the surrounding characters (CommonMark's left/right flanking
+    /// rules; the ends of the line count as whitespace). `_` additionally
+    /// refuses to open or close inside a word, so `snake_case` stays literal.
     ///
-    /// 一处放宽：CJK 文本词与词之间不放空格，因此外侧邻居是 CJK 字符的连续段
-    /// 在该侧不受标点条款约束 —— `**标题：**内容`（在全角标点之后、CJK 字母
-    /// 之前关闭）和 `这是**“引用”**` 都仍然强调，而在严格 CommonMark 下这些
-    /// 标记会显示出来。
-    fn new(text: &str, start: usize, end: usize, ch: char) -> Self {
-        let prev = text[..start].chars().next_back();
-        let next = text[end..].chars().next();
-        let prev_ws = prev.is_none_or(char::is_whitespace);
-        let next_ws = next.is_none_or(char::is_whitespace);
-        let prev_punct = prev.is_some_and(is_inline_punct);
-        let next_punct = next.is_some_and(is_inline_punct);
-        let prev_cjk = prev.is_some_and(is_cjk);
-        let next_cjk = next.is_some_and(is_cjk);
-        let left = !next_ws && (!next_punct || prev_ws || prev_punct || prev_cjk);
-        let right = !prev_ws && (!prev_punct || next_ws || next_punct || next_cjk);
-        let (can_open, can_close) = if ch == '_' {
-            (
-                left && (!right || prev_punct),
-                right && (!left || next_punct),
-            )
+    /// The relaxation: CJK text does not put spaces between words, so a run
+    /// whose outer neighbour is a CJK character is exempt from the punctuation
+    /// clause on that side — `**标题：**内容` (closing after full-width
+    /// punctuation and before CJK letters) and `这是**“引用”**` both still
+    /// emphasise, where strict CommonMark would show the markers.
+    fn measure(text: &str, start: usize, end: usize, marker: char) -> Self {
+        let before = text[..start].chars().next_back();
+        let after = text[end..].chars().next();
+        let before_space = before.is_none_or(char::is_whitespace);
+        let after_space = after.is_none_or(char::is_whitespace);
+        let before_punct = before.is_some_and(is_inline_punct);
+        let after_punct = after.is_some_and(is_inline_punct);
+        let before_cjk = before.is_some_and(is_cjk);
+        let after_cjk = after.is_some_and(is_cjk);
+        let left = !after_space && (!after_punct || before_space || before_punct || before_cjk);
+        let right = !before_space && (!before_punct || after_space || after_punct || after_cjk);
+        let (opens, closes) = if marker == '_' {
+            (left && (!right || before_punct), right && (!left || after_punct))
         } else {
             (left, right)
         };
-        let len = end - start; // 标记是 ASCII：bytes == chars
+        let width = end - start; // markers are ASCII: bytes == chars
         Self {
-            ch,
-            len,
-            orig: len,
-            can_open,
-            can_close,
+            marker,
+            width,
+            original: width,
+            opens,
+            closes,
         }
     }
 }
 
-/// CommonMark 用于侧翼判定的标点类别：ASCII 标点，或任何其他既非字母数字也
-/// 非空白的字符（Unicode 标点和符号 —— `“`、`：`、一个 emoji）。
+/// CommonMark's punctuation class for flanking: ASCII punctuation, or any
+/// other character that is neither alphanumeric nor whitespace (Unicode
+/// punctuation and symbols — `“`, `：`, an emoji).
 fn is_inline_punct(c: char) -> bool {
     c.is_ascii_punctuation() || (!c.is_ascii() && !c.is_alphanumeric() && !c.is_whitespace())
 }
 
-/// `c` 是否是 CJK 字符 —— 表意文字、假名、谚文，以及 CJK 和全角标点块 ——
-/// 供 [`DelimRun::new`] 的放宽使用。
+/// Code-point ranges treated as CJK — ideographs, kana, hangul, and the CJK
+/// and full-width punctuation blocks — read by [`EmphasisRun::measure`]'s
+/// relaxation.
+const CJK_RANGES: &[RangeInclusive<u32>] = &[
+    0x30000..=0x3134F,
+    0x20000..=0x2FA1F,
+    0x4E00..=0x9FFF,
+    0x3400..=0x4DBF,
+    0xF900..=0xFAFF,
+    0x1100..=0x11FF,
+    0xA960..=0xA97F,
+    0xAC00..=0xD7FF,
+    0x3040..=0x30FF,
+    0x2E80..=0x2FDF,
+    0x31F0..=0x31FF,
+    0x2FF0..=0x2FFF,
+    0xFE30..=0xFE4F,
+    0xFF00..=0xFFEF,
+];
+
+/// Is `c` a CJK character (see [`CJK_RANGES`])?
 fn is_cjk(c: char) -> bool {
-    matches!(c as u32,
-        0x1100..=0x11FF
-            | 0x2E80..=0x2FDF
-            | 0x2FF0..=0x31FF
-            | 0x3200..=0x4DBF
-            | 0x4E00..=0x9FFF
-            | 0xA960..=0xA97F
-            | 0xAC00..=0xD7FF
-            | 0xF900..=0xFAFF
-            | 0xFE30..=0xFE4F
-            | 0xFF00..=0xFFEF
-            | 0x20000..=0x2FA1F
-            | 0x30000..=0x3134F)
+    let code = c as u32;
+    CJK_RANGES.iter().any(|range| range.contains(&code))
 }
 
-/// 正在被解析的行的一个片段：文本、已完成的节点、仍在等待匹配的分隔符连续段，
-/// 或被它清空的槽位。
+/// One piece of the line being parsed: text, a finished node, a delimiter run
+/// still waiting for a match, or the slot a match emptied.
 #[derive(Debug)]
-enum Piece {
+enum Chunk {
     Text(String),
     Node(Inline),
-    Delim(DelimRun),
-    Gone,
+    Delim(EmphasisRun),
+    Hole,
 }
 
-/// 一行的行内解析：其片段是建立在 arena 上的链表（因此包裹已匹配的 span 永不
-/// 移动索引）、CommonMark 算法的分隔符栈，以及是否仍有任何未确定的东西。
-struct InlineScan {
-    pieces: Vec<Piece>,
+/// Inline parse of one line: its chunks form an arena-backed linked list (so
+/// wrapping a matched span never moves indices), plus CommonMark's delimiter
+/// stack and whether anything is still unresolved.
+struct InlineParser {
+    chunks: Vec<Chunk>,
     prev: Vec<Option<usize>>,
     next: Vec<Option<usize>>,
     head: Option<usize>,
     tail: Option<usize>,
-    /// 按行顺序排列的分隔符片段的 arena id；移除后为 `None`。
-    stack: Vec<Option<usize>>,
-    /// 已见到未确定的构造（见 [`has_open_inline`]）。
-    open: bool,
+    /// Arena ids of delimiter chunks in line order; `None` once removed.
+    delims: Vec<Option<usize>>,
+    /// An unresolved construct has been seen (see [`has_open_inline`]).
+    unresolved: bool,
 }
 
-impl InlineScan {
-    /// 对 `text` 进行 token 化并解析其强调。
-    fn scan(text: &str) -> Self {
-        let mut scan = Self {
-            pieces: Vec::new(),
+impl InlineParser {
+    /// Tokenise `text` and resolve its emphasis.
+    fn parse(text: &str) -> Self {
+        let mut parser = Self {
+            chunks: Vec::new(),
             prev: Vec::new(),
             next: Vec::new(),
             head: None,
             tail: None,
-            stack: Vec::new(),
-            open: false,
+            delims: Vec::new(),
+            unresolved: false,
         };
-        let brackets = Brackets::new(text);
+        let pairs = PairIndex::new(text);
         let mut plain = String::new();
-        let mut i = 0;
-        while i < text.len() {
-            let rest = &text[i..];
-            let c = rest.chars().next().expect("i is a char boundary < len");
+        let mut at = 0;
+        while at < text.len() {
+            let rest = &text[at..];
+            let c = rest.chars().next().expect("at is a char boundary < len");
             match c {
                 '\\' => {
-                    // 反斜杠转义 ASCII 标点：该字符是字面的，从不是分隔符。
-                    // 其他任何情况都保留反斜杠。
+                    // A backslash escapes ASCII punctuation: the character is
+                    // literal and never a delimiter. Anything else keeps the
+                    // backslash.
                     match rest[1..].chars().next() {
-                        Some(n) if n.is_ascii_punctuation() => {
-                            plain.push(n);
-                            i += 1 + n.len_utf8();
+                        Some(next) if next.is_ascii_punctuation() => {
+                            plain.push(next);
+                            at += 1 + next.len_utf8();
                         }
                         _ => {
                             plain.push('\\');
-                            i += 1;
+                            at += 1;
                         }
                     }
                 }
                 '`' => {
-                    if let Some((node, next)) = code_at(text, i) {
-                        scan.push_text(&mut plain);
-                        scan.push(Piece::Node(node));
-                        i = next;
+                    if let Some((node, next)) = code_at(text, at) {
+                        parser.flush_text(&mut plain);
+                        parser.push(Chunk::Node(node));
+                        at = next;
                     } else {
-                        // 没有同长度的闭合连续段：该连续段目前是字面的，但闭合的
-                        // 仍可能到达。
+                        // No closing run of the same length: this run is
+                        // literal for now, but a closer may still arrive.
                         let run = rest.bytes().take_while(|&b| b == b'`').count();
                         plain.push_str(&rest[..run]);
-                        scan.open = true;
-                        i += run;
+                        parser.unresolved = true;
+                        at += run;
                     }
                 }
                 '!' if rest.starts_with("![") => {
-                    if let Some((node, next)) = image_at(text, i, &brackets) {
-                        scan.push_text(&mut plain);
-                        scan.push(Piece::Node(node));
-                        i = next;
+                    if let Some((node, next)) = image_at(text, at, &pairs) {
+                        parser.flush_text(&mut plain);
+                        parser.push(Chunk::Node(node));
+                        at = next;
                     } else {
-                        scan.open |= link_openable(text, i, &brackets);
+                        parser.unresolved |= link_openable(text, at, &pairs);
                         plain.push('!');
-                        i += 1;
+                        at += 1;
                     }
                 }
                 '[' => {
-                    if let Some((node, next)) = link_at(text, i, &brackets) {
-                        scan.push_text(&mut plain);
-                        scan.push(Piece::Node(node));
-                        i = next;
+                    if let Some((node, next)) = link_at(text, at, &pairs) {
+                        parser.flush_text(&mut plain);
+                        parser.push(Chunk::Node(node));
+                        at = next;
                     } else {
-                        scan.open |= link_openable(text, i, &brackets);
+                        parser.unresolved |= link_openable(text, at, &pairs);
                         plain.push('[');
-                        i += 1;
+                        at += 1;
                     }
                 }
                 '<' => {
-                    if let Some((node, next)) = autolink_at(text, i) {
-                        scan.push_text(&mut plain);
-                        scan.push(Piece::Node(node));
-                        i = next;
+                    if let Some((node, next)) = autolink_at(text, at) {
+                        parser.flush_text(&mut plain);
+                        parser.push(Chunk::Node(node));
+                        at = next;
                     } else {
-                        scan.open |= autolink_forming(&rest[1..]);
+                        parser.unresolved |= autolink_forming(&rest[1..]);
                         plain.push('<');
-                        i += 1;
+                        at += 1;
                     }
                 }
                 '&' => {
                     if let Some((decoded, len)) = entity_at(rest) {
                         plain.push_str(&decoded);
-                        i += len;
+                        at += len;
                     } else {
-                        scan.open |= entity_forming(&rest[1..]);
+                        parser.unresolved |= entity_forming(&rest[1..]);
                         plain.push('&');
-                        i += 1;
+                        at += 1;
                     }
                 }
                 '*' | '_' | '~' => {
                     let run = rest.bytes().take_while(|&b| b == c as u8).count();
-                    // 删除线是一对 `~~`；其他任何波浪号连续段都是文本。
+                    // Strikethrough is a `~~` pair; any other tilde run is text.
                     let delim = (c != '~' || run == 2)
-                        .then(|| DelimRun::new(text, i, i + run, c))
-                        .filter(|d| d.can_open || d.can_close);
+                        .then(|| EmphasisRun::measure(text, at, at + run, c))
+                        .filter(|run| run.opens || run.closes);
                     match delim {
-                        Some(d) => {
-                            scan.push_text(&mut plain);
-                            let id = scan.push(Piece::Delim(d));
-                            scan.stack.push(Some(id));
+                        Some(run) => {
+                            parser.flush_text(&mut plain);
+                            let id = parser.push(Chunk::Delim(run));
+                            parser.delims.push(Some(id));
                         }
                         None => plain.push_str(&rest[..run]),
                     }
-                    i += run;
+                    at += run;
                 }
                 _ => {
                     plain.push(c);
-                    i += c.len_utf8();
+                    at += c.len_utf8();
                 }
             }
         }
-        scan.push_text(&mut plain);
-        scan.process_emphasis();
-        // 仍能打开但未匹配的连续段，会等待一个可能稍后流式到达的闭合符。
-        scan.open |= scan
-            .stack
+        parser.flush_text(&mut plain);
+        parser.resolve_emphasis();
+        // Runs that could still open but found no match wait for a closer that
+        // may stream in later.
+        parser.unresolved |= parser
+            .delims
             .iter()
             .flatten()
-            .any(|&id| matches!(scan.pieces[id], Piece::Delim(d) if d.can_open && d.len > 0));
-        scan
+            .any(|&id| matches!(parser.chunks[id], Chunk::Delim(run) if run.opens && run.width > 0));
+        parser
     }
 
-    /// 在链表末尾追加一个片段，返回其 arena id。
-    fn push(&mut self, piece: Piece) -> usize {
-        let id = self.pieces.len();
-        self.pieces.push(piece);
+    /// Append a chunk at the end of the list, returning its arena id.
+    fn push(&mut self, chunk: Chunk) -> usize {
+        let id = self.chunks.len();
+        self.chunks.push(chunk);
         self.prev.push(self.tail);
         self.next.push(None);
         match self.tail {
-            Some(t) => self.next[t] = Some(id),
+            Some(tail) => self.next[tail] = Some(id),
             None => self.head = Some(id),
         }
         self.tail = Some(id);
         id
     }
 
-    /// 把累积的纯文本作为一个片段刷出（为空时什么也不做）。
-    fn push_text(&mut self, plain: &mut String) {
+    /// Flush the accumulated plain text as one chunk (no-op when empty).
+    fn flush_text(&mut self, plain: &mut String) {
         if !plain.is_empty() {
-            self.push(Piece::Text(std::mem::take(plain)));
+            self.push(Chunk::Text(std::mem::take(plain)));
         }
     }
 
-    /// arena id `id` 背后的分隔符连续段。
-    fn delim(&self, id: usize) -> DelimRun {
-        match self.pieces[id] {
-            Piece::Delim(d) => d,
-            _ => unreachable!("the stack holds only delimiter pieces"),
+    /// The delimiter run behind arena id `id`.
+    fn run(&self, id: usize) -> EmphasisRun {
+        match self.chunks[id] {
+            Chunk::Delim(run) => run,
+            _ => unreachable!("the stack holds only delimiter chunks"),
         }
     }
 
-    /// 在整个分隔符栈上执行 CommonMark 的 `process_emphasis`：每个闭合符从左
-    /// 到右取最近的可兼容开始符；两者之间的片段变成一个
-    /// `Bold`/`Italic`/`Strike` 节点。`openers_bottom` 按闭合符种类记住一次
-    /// 搜索已经空手而归到多远，这使满是未匹配标记的行保持线性。
-    fn process_emphasis(&mut self) {
+    /// Run CommonMark's `process_emphasis` across the whole delimiter stack:
+    /// each closer takes the nearest compatible opener to its left, and the
+    /// chunks between the two become a `Bold`/`Italic`/`Strike` node.
+    /// `openers_bottom` remembers per closer kind how far back a search
+    /// already came up empty, which keeps a line full of unmatched markers
+    /// linear.
+    fn resolve_emphasis(&mut self) {
         let mut openers_bottom: Vec<((char, bool, usize), usize)> = Vec::new();
         let mut pos = 0;
-        while pos < self.stack.len() {
-            let Some(cid) = self.stack[pos] else {
+        while pos < self.delims.len() {
+            let Some(closer_id) = self.delims[pos] else {
                 pos += 1;
                 continue;
             };
-            let closer = self.delim(cid);
-            if !closer.can_close || closer.len == 0 {
+            let closer = self.run(closer_id);
+            if !closer.closes || closer.width == 0 {
                 pos += 1;
                 continue;
             }
-            let key = (closer.ch, closer.can_open, closer.orig % 3);
+            let key = (closer.marker, closer.opens, closer.original % 3);
             let bottom = openers_bottom
                 .iter()
                 .find(|(k, _)| *k == key)
                 .map_or(0, |&(_, b)| b);
-            let found = (bottom..pos).rev().find(|&p| {
-                self.stack[p].is_some_and(|oid| {
-                    let opener = self.delim(oid);
-                    opener.ch == closer.ch
-                        && opener.can_open
-                        && opener.len > 0
-                        && !((opener.can_close || closer.can_open)
-                            && (opener.orig + closer.orig).is_multiple_of(3)
-                            && !(opener.orig.is_multiple_of(3) && closer.orig.is_multiple_of(3)))
-                })
+            let opener = (bottom..pos).rev().find_map(|slot| {
+                let id = self.delims[slot]?;
+                let run = self.run(id);
+                let compatible = run.marker == closer.marker && run.opens && run.width > 0;
+                let rule_of_three = (run.closes || closer.opens)
+                    && (run.original + closer.original) % 3 == 0
+                    && !(run.original % 3 == 0 && closer.original % 3 == 0);
+                (compatible && !rule_of_three).then_some((slot, id))
             });
-            let Some(op) = found else {
+            let Some((slot, opener_id)) = opener else {
                 match openers_bottom.iter_mut().find(|(k, _)| *k == key) {
                     Some((_, b)) => *b = pos,
                     None => openers_bottom.push((key, pos)),
                 }
-                if !closer.can_open {
-                    self.stack[pos] = None;
+                if !closer.opens {
+                    self.delims[pos] = None;
                 }
                 pos += 1;
                 continue;
             };
-            let oid = self.stack[op].expect("found on the stack");
-            let opener = self.delim(oid);
-            let used = if closer.ch == '~' || (opener.len >= 2 && closer.len >= 2) {
+            let opener = self.run(opener_id);
+            let used = if closer.marker == '~' || (opener.width >= 2 && closer.width >= 2) {
                 2
             } else {
                 1
             };
-            let children = self.take_between(oid, cid);
-            let node = match (closer.ch, used) {
+            let children = self.cut_between(opener_id, closer_id);
+            let node = match (closer.marker, used) {
                 ('~', _) => Inline::Strike(children),
                 (_, 2) => Inline::Bold(children),
                 _ => Inline::Italic(children),
             };
-            self.insert_between(oid, cid, Piece::Node(node));
-            for slot in &mut self.stack[op + 1..pos] {
-                *slot = None;
+            self.splice_between(opener_id, closer_id, Chunk::Node(node));
+            for hole in &mut self.delims[slot + 1..pos] {
+                *hole = None;
             }
-            if let Piece::Delim(d) = &mut self.pieces[oid] {
-                d.len -= used;
-                if d.len == 0 {
-                    self.stack[op] = None;
+            if let Chunk::Delim(run) = &mut self.chunks[opener_id] {
+                run.width -= used;
+                if run.width == 0 {
+                    self.delims[slot] = None;
                 }
             }
-            if let Piece::Delim(d) = &mut self.pieces[cid] {
-                d.len -= used;
-                if d.len == 0 {
-                    self.stack[pos] = None;
+            if let Chunk::Delim(run) = &mut self.chunks[closer_id] {
+                run.width -= used;
+                if run.width == 0 {
+                    self.delims[pos] = None;
                     pos += 1;
                 }
             }
         }
     }
 
-    /// 摘下 arena id `from` 与 `to` 之间（严格介于两者之间）的每个片段，把它
-    /// 们作为行内节点返回（它们之间未匹配的连续段此时是字面文本）。
-    fn take_between(&mut self, from: usize, to: usize) -> Vec<Inline> {
+    /// Detach every chunk strictly between arena ids `from` and `to` and
+    /// return them as inline nodes (unmatched runs among them are literal text
+    /// by now).
+    fn cut_between(&mut self, from: usize, to: usize) -> Vec<Inline> {
         let mut out = Vec::new();
-        let mut cur = self.next[from];
-        while let Some(id) = cur {
+        let mut current = self.next[from];
+        while let Some(id) = current {
             if id == to {
                 break;
             }
-            cur = self.next[id];
-            let piece = std::mem::replace(&mut self.pieces[id], Piece::Gone);
-            push_piece_inline(&mut out, piece);
+            current = self.next[id];
+            let chunk = std::mem::replace(&mut self.chunks[id], Chunk::Hole);
+            append_chunk(&mut out, chunk);
         }
         self.next[from] = Some(to);
         self.prev[to] = Some(from);
         out
     }
 
-    /// 在相邻 arena id `from` 与 `to` 之间链接一个新片段。
-    fn insert_between(&mut self, from: usize, to: usize, piece: Piece) {
-        let id = self.pieces.len();
-        self.pieces.push(piece);
+    /// Link a new chunk between adjacent arena ids `from` and `to`.
+    fn splice_between(&mut self, from: usize, to: usize, chunk: Chunk) {
+        let id = self.chunks.len();
+        self.chunks.push(chunk);
         self.prev.push(Some(from));
         self.next.push(Some(to));
         self.next[from] = Some(id);
         self.prev[to] = Some(id);
     }
 
-    /// 按行顺序排列的已完成节点，相邻文本已合并。
-    fn into_inlines(mut self) -> Vec<Inline> {
+    /// The finished nodes in line order, adjacent text merged.
+    fn into_nodes(mut self) -> Vec<Inline> {
         let mut out = Vec::new();
-        let mut cur = self.head;
-        while let Some(id) = cur {
-            cur = self.next[id];
-            let piece = std::mem::replace(&mut self.pieces[id], Piece::Gone);
-            push_piece_inline(&mut out, piece);
+        let mut current = self.head;
+        while let Some(id) = current {
+            current = self.next[id];
+            let chunk = std::mem::replace(&mut self.chunks[id], Chunk::Hole);
+            append_chunk(&mut out, chunk);
         }
         out
     }
 }
 
-/// 把 `piece` 作为行内节点追加到 `out`，将文本合并进前一个文本节点：
-/// 分隔符连续段中未被消耗的标记此时已是字面文本。
-fn push_piece_inline(out: &mut Vec<Inline>, piece: Piece) {
-    let text = match piece {
-        Piece::Text(t) => t,
-        Piece::Delim(d) if d.len > 0 => d.ch.to_string().repeat(d.len),
-        Piece::Delim(_) | Piece::Gone => return,
-        Piece::Node(node) => {
+/// Append `chunk` to `out` as an inline node, merging text into the previous
+/// text node: a delimiter run's unconsumed markers are literal text by now.
+fn append_chunk(out: &mut Vec<Inline>, chunk: Chunk) {
+    let text = match chunk {
+        Chunk::Text(text) => text,
+        Chunk::Delim(run) if run.width > 0 => run.marker.to_string().repeat(run.width),
+        Chunk::Delim(_) | Chunk::Hole => return,
+        Chunk::Node(node) => {
             out.push(node);
             return;
         }
     };
-    if let Some(Inline::Text(last)) = out.last_mut() {
-        last.push_str(&text);
-    } else {
-        out.push(Inline::Text(text));
+    match out.last_mut() {
+        Some(Inline::Text(last)) => last.push_str(&text),
+        _ => out.push(Inline::Text(text)),
     }
 }
 
-/// 解析字节 `i` 处以 `` ` `` 分隔的代码 span：N 个反引号的连续段由下一个
-/// **恰好** N 个的连续段闭合。按 CommonMark，去掉一个前导/尾随空格
-/// （除非内容全是空格）。
+/// Parse a code span delimited by backticks starting at byte `i`: a run of N
+/// backticks is closed by the next run of **exactly** N. Per CommonMark, one
+/// leading and trailing space is stripped (unless the content is all spaces).
 fn code_at(text: &str, i: usize) -> Option<(Inline, usize)> {
-    let run = text[i..].bytes().take_while(|&b| b == b'`').count();
-    let open_end = i + run;
+    let opening = text[i..].bytes().take_while(|&b| b == b'`').count();
+    let content_start = i + opening;
     let bytes = text.as_bytes();
-    let mut j = open_end;
-    while j < text.len() {
-        if bytes[j] == b'`' {
-            let rlen = text[j..].bytes().take_while(|&b| b == b'`').count();
-            if rlen == run {
-                return Some((Inline::Code(strip_code_span(&text[open_end..j])), j + rlen));
-            }
-            j += rlen;
-        } else {
-            j += 1;
+    let mut at = content_start;
+    while at < text.len() {
+        if bytes[at] != b'`' {
+            at += 1;
+            continue;
         }
+        let run = text[at..].bytes().take_while(|&b| b == b'`').count();
+        if run == opening {
+            let content = strip_code_span(&text[content_start..at]);
+            return Some((Inline::Code(content), at + run));
+        }
+        at += run;
     }
     None
 }
 
-/// 去掉代码 span 内容的一个前导和尾随空格，除非它全是空格（CommonMark），
-/// 因此 `` ` x ` `` → `x`。
+/// Strip one leading and trailing space from code-span content unless it is
+/// all spaces (CommonMark), so `` ` x ` `` → `x`.
 fn strip_code_span(content: &str) -> String {
-    if content.len() >= 2
-        && content.starts_with(' ')
-        && content.ends_with(' ')
-        && !content.trim().is_empty()
-    {
+    let padded = content.len() >= 2 && content.starts_with(' ') && content.ends_with(' ');
+    if padded && !content.trim().is_empty() {
         content[1..content.len() - 1].to_string()
     } else {
         content.to_string()
     }
 }
 
-/// 一行中所有 `[`…`]` 和 `(`…`)` 对，一次遍历完成匹配 —— 按种类跟踪深度，
-/// 反斜杠跳过其后的字节 —— 与从每个开始符向前扫描会找到的配对相同。以前，
-/// 一行未闭合的括号会为每个 `[` 重新扫描其余部分（两次：一次尝试链接，一次
-/// 询问它是否仍可能形成），使一行 25 KB 的 `![` 每次渲染耗时超过一秒。
-struct Brackets {
-    /// 已匹配的 `[`/`]` 对的 `(open, close)` 字节偏移，按 open 排序。
+/// Every matched `[`…`]` and `(`…`)` pair in a line, found in one pass — depth
+/// is tracked per kind and a backslash skips the byte after it — giving the
+/// same pairs a forward scan from each opener would. A line of unclosed
+/// brackets used to re-scan the rest for every `[` (twice: once to try a link,
+/// once to ask whether one could still form), making a 25 KB line of `![` take
+/// over a second per render.
+struct PairIndex {
+    /// `(open, close)` byte offsets of matched `[`/`]`, sorted by opener.
     square: Vec<(usize, usize)>,
-    /// `(`/`)` 的同上。
+    /// The same for `(`/`)`.
     round: Vec<(usize, usize)>,
 }
 
-impl Brackets {
+impl PairIndex {
     fn new(text: &str) -> Self {
         let bytes = text.as_bytes();
-        let (mut square, mut round) = (Vec::new(), Vec::new());
-        let (mut open_square, mut open_round) = (Vec::new(), Vec::new());
-        let mut j = 0;
-        while j < bytes.len() {
-            match bytes[j] {
+        let mut square = Vec::new();
+        let mut round = Vec::new();
+        let mut open_square = Vec::new();
+        let mut open_round = Vec::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            match bytes[at] {
                 b'\\' => {
-                    j += 2; // 跳过被转义的字节
+                    at += 2; // skip the escaped byte
                     continue;
                 }
-                b'[' => open_square.push(j),
+                b'[' => open_square.push(at),
                 b']' => {
                     if let Some(open) = open_square.pop() {
-                        square.push((open, j));
+                        square.push((open, at));
                     }
                 }
-                b'(' => open_round.push(j),
+                b'(' => open_round.push(at),
                 b')' => {
                     if let Some(open) = open_round.pop() {
-                        round.push((open, j));
+                        round.push((open, at));
                     }
                 }
                 _ => {}
             }
-            j += 1;
+            at += 1;
         }
         square.sort_unstable();
         round.sort_unstable();
         Self { square, round }
     }
 
-    /// 字节 `i` 处的 `[` 与其匹配的 `]` 之间的内容，以及刚过 `]` 的字节索引。
-    fn square<'a>(&self, text: &'a str, i: usize) -> Option<(&'a str, usize)> {
+    /// The content between the `[` at byte `i` and its matching `]`, plus the
+    /// byte index just past the `]`.
+    fn square_content<'a>(&self, text: &'a str, i: usize) -> Option<(&'a str, usize)> {
         Self::content(&self.square, text, i)
     }
 
-    /// 字节 `i` 处的 `(` 与其匹配的 `)` 之间的内容，以及刚过 `)` 的字节索引。
-    fn round<'a>(&self, text: &'a str, i: usize) -> Option<(&'a str, usize)> {
+    /// The content between the `(` at byte `i` and its matching `)`, plus the
+    /// byte index just past the `)`.
+    fn round_content<'a>(&self, text: &'a str, i: usize) -> Option<(&'a str, usize)> {
         Self::content(&self.round, text, i)
     }
 
@@ -1150,10 +1222,10 @@ impl Brackets {
     }
 }
 
-/// 解析字节 `i` 处的 `[text](url)` 链接（`text[i] == '['`）。
-fn link_at(text: &str, i: usize, brackets: &Brackets) -> Option<(Inline, usize)> {
-    let (label, after_label) = brackets.square(text, i)?;
-    let (url, next) = brackets.round(text, after_label)?;
+/// Parse a `[text](url)` link at byte `i` (`text[i] == '['`).
+fn link_at(text: &str, i: usize, pairs: &PairIndex) -> Option<(Inline, usize)> {
+    let (label, after_label) = pairs.square_content(text, i)?;
+    let (url, next) = pairs.round_content(text, after_label)?;
     Some((
         Inline::Link {
             text: parse_inline(label),
@@ -1163,10 +1235,10 @@ fn link_at(text: &str, i: usize, brackets: &Brackets) -> Option<(Inline, usize)>
     ))
 }
 
-/// 解析字节 `i` 处的 `![alt](url)` 图片（`text[i..]` 以 `![` 开头）。
-fn image_at(text: &str, i: usize, brackets: &Brackets) -> Option<(Inline, usize)> {
-    let (alt, after_alt) = brackets.square(text, i + 1)?;
-    let (_url, next) = brackets.round(text, after_alt)?;
+/// Parse an `![alt](url)` image at byte `i` (`text[i..]` starts with `![`).
+fn image_at(text: &str, i: usize, pairs: &PairIndex) -> Option<(Inline, usize)> {
+    let (alt, after_alt) = pairs.square_content(text, i + 1)?;
+    let (_url, next) = pairs.round_content(text, after_alt)?;
     Some((
         Inline::Image {
             alt: unescape_punct(alt),
@@ -1175,9 +1247,9 @@ fn image_at(text: &str, i: usize, brackets: &Brackets) -> Option<(Inline, usize)
     ))
 }
 
-/// 链接圆括号内的目标：一个 `<…>` 包裹的目标，否则直到第一个空格为止的一切
-/// —— 其后的可选 `"title"` 被丢弃，如同 的解析器丢弃它 —— 并解析
-/// 转义。
+/// The target inside a link's parentheses: a `<…>`-wrapped target, otherwise
+/// everything up to the first space — a following optional `"title"` is
+/// dropped, as pulldown-cmark's parser drops it — with escapes resolved.
 fn link_destination(paren: &str) -> String {
     let paren = paren.trim();
     let dest = match paren.strip_prefix('<').and_then(|p| p.split_once('>')) {
@@ -1187,17 +1259,17 @@ fn link_destination(paren: &str) -> String {
     unescape_punct(dest)
 }
 
-/// `s` 中去掉每个反斜杠转义的 ASCII 标点后的结果 —— 链接目标或 alt 文本
-/// 不保留其源文本所需的任何转义。
+/// `s` with every backslash-escaped ASCII punctuation removed — link targets
+/// and alt text keep no escapes their source text needed.
 fn unescape_punct(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\\'
-            && let Some(&n) = chars.peek()
-            && n.is_ascii_punctuation()
+            && let Some(&next) = chars.peek()
+            && next.is_ascii_punctuation()
         {
-            out.push(n);
+            out.push(next);
             chars.next();
         } else {
             out.push(c);
@@ -1206,28 +1278,29 @@ fn unescape_punct(s: &str) -> String {
     out
 }
 
-/// 字节 `i` 处的 `[`/`![` 是否仍可能成长为链接 —— 其括号未闭合，或已闭合
-/// 但 `(url)` 部分仍不完整（或仍可能开始）。`[a]` 后跟非 `(` 字符是已定稿的
-/// 字面文本，不可打开。
-fn link_openable(text: &str, i: usize, brackets: &Brackets) -> bool {
+/// Can the `[`/`![` at byte `i` still grow into a link — is its bracket
+/// unclosed, or closed with the `(url)` part still incomplete (or still
+/// startable)? Text `[a]` followed by anything but `(` is settled literal, not
+/// openable.
+fn link_openable(text: &str, i: usize, pairs: &PairIndex) -> bool {
     let open = if text[i..].starts_with('!') { i + 1 } else { i };
-    let Some((_, after_label)) = brackets.square(text, open) else {
-        return true; // 括号仍未闭合
+    let Some((_, after_label)) = pairs.square_content(text, open) else {
+        return true; // the bracket is still unclosed
     };
     match text[after_label..].chars().next() {
-        None => true, // 末尾的 `[label]` —— `(` 仍可能跟上
-        Some('(') => brackets.round(text, after_label).is_none(), // `(url` 未闭合
-        Some(_) => false, // `[label]x` —— 已定稿，不是链接
+        None => true, // a trailing `[label]` — `(` may still follow
+        Some('(') => pairs.round_content(text, after_label).is_none(), // `(url` unclosed
+        Some(_) => false, // `[label]x` — settled, not a link
     }
 }
 
-/// 解析字节 `i` 处的自动链接（`text[i] == '<'`）：一个 URL —— 2–32 个字符的
-/// scheme、一个 `:`，然后不含空格、`<` 或 `>` —— 或一个由 `>` 闭合的电子邮件
-/// 地址。其他任何内容（`<div>`、`a < b`）都不是。
+/// Parse an autolink at byte `i` (`text[i] == '<'`): a URL — a 2–32 character
+/// scheme, a `:`, then no space, `<` or `>` — or an email address closed by
+/// `>`. Anything else (`<div>`, `a < b`) is not one.
 fn autolink_at(text: &str, i: usize) -> Option<(Inline, usize)> {
     let rest = &text[i + 1..];
-    // 主体在自动链接不能包含的第一个字符处结束，该字符必须是闭合的 `>` ——
-    // 一次以一个词为边界的扫描。
+    // The body ends at the first character an autolink cannot hold, which must
+    // be the closing `>` — a scan bounded by one word.
     let end = rest.find(|c: char| c == '>' || c == '<' || c.is_whitespace() || c.is_control())?;
     let body = &rest[..end];
     if !rest[end..].starts_with('>') || body.is_empty() {
@@ -1249,13 +1322,18 @@ fn autolink_at(text: &str, i: usize) -> Option<(Inline, usize)> {
     Some((node, i + 1 + end + 1))
 }
 
-/// `body` 是否是 CommonMark 的绝对 URI：2–32 个字符的 scheme（一个字母，然后
-/// 字母、数字、`+`、`.` 或 `-`）、一个 `:`，然后是其余部分。
+/// Is `body` a CommonMark absolute URI: a 2–32 character scheme (a letter,
+/// then letters, digits, `+`, `.` or `-`), a `:`, then the rest?
 fn is_uri_autolink(body: &str) -> bool {
     let Some(colon) = body.find(':') else {
         return false;
     };
-    let scheme = &body[..colon];
+    scheme_ok(&body[..colon])
+}
+
+/// A CommonMark scheme: 2–32 characters, an ASCII letter first, then letters,
+/// digits, `+`, `.` or `-`.
+fn scheme_ok(scheme: &str) -> bool {
     (2..=32).contains(&scheme.len())
         && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
         && scheme
@@ -1263,13 +1341,13 @@ fn is_uri_autolink(body: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
 }
 
-/// `c` 是否可以出现在电子邮件自动链接的本地部分中。
+/// May `c` appear in the local part of an email autolink?
 fn is_email_local_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || ".!#$%&'*+/=?^_`{|}~-".contains(c)
 }
 
-/// `body` 是否是 CommonMark 的电子邮件自动链接：一个本地部分、`@`，然后是
-/// 由字母、数字和内部连字符组成的点分隔标签。
+/// Is `body` a CommonMark email autolink: a local part, `@`, then dot-separated
+/// labels of letters, digits and inner hyphens?
 fn is_email_autolink(body: &str) -> bool {
     let Some((local, domain)) = body.split_once('@') else {
         return false;
@@ -1277,17 +1355,21 @@ fn is_email_autolink(body: &str) -> bool {
     !local.is_empty()
         && local.chars().all(is_email_local_char)
         && !domain.is_empty()
-        && domain.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-        })
+        && domain.split('.').all(label_ok)
 }
 
-/// `rest` —— `<` 之后到行尾的一切 —— 是否仍可能成长为自动链接：尚无 `>`、
-/// 没有自动链接不能包含的内容，并且仍在通往 scheme 或地址的路上。
+/// Is one domain label of an email autolink well formed?
+fn label_ok(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+}
+
+/// Could `rest` — everything after a `<` to the end of the line — still grow
+/// into an autolink: no `>` yet, nothing an autolink cannot hold, and still on
+/// the way to a scheme or an address?
 fn autolink_forming(rest: &str) -> bool {
     if rest
         .chars()
@@ -1296,14 +1378,7 @@ fn autolink_forming(rest: &str) -> bool {
         return false;
     }
     let scheme_prefix = match rest.find(':') {
-        Some(colon) => {
-            let scheme = &rest[..colon];
-            (2..=32).contains(&scheme.len())
-                && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-                && scheme
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
-        }
+        Some(colon) => scheme_ok(&rest[..colon]),
         None => {
             rest.len() <= 32
                 && rest.chars().next().is_none_or(|c| c.is_ascii_alphabetic())
@@ -1325,70 +1400,32 @@ fn autolink_forming(rest: &str) -> bool {
     scheme_prefix || email_prefix
 }
 
-/// 散文中会解码的具名 HTML 实体 —— 模型实际会输出的那些。其他任何内容保持
-/// 字面，如同 CommonMark 中未知的 `&name;`。
+/// The named HTML entities that decode in prose — the ones models actually
+/// emit. Anything else stays literal, like an unknown `&name;` in CommonMark.
 const ENTITIES: &[(&str, &str)] = &[
-    ("amp", "&"),
-    ("lt", "<"),
-    ("gt", ">"),
-    ("quot", "\""),
-    ("apos", "'"),
-    ("nbsp", "\u{a0}"),
-    ("copy", "©"),
-    ("reg", "®"),
-    ("trade", "™"),
-    ("hellip", "…"),
-    ("mdash", "—"),
-    ("ndash", "–"),
-    ("lsquo", "‘"),
-    ("rsquo", "’"),
-    ("ldquo", "“"),
-    ("rdquo", "”"),
-    ("laquo", "«"),
-    ("raquo", "»"),
-    ("bull", "•"),
-    ("middot", "·"),
-    ("times", "×"),
-    ("divide", "÷"),
-    ("plusmn", "±"),
-    ("minus", "−"),
-    ("deg", "°"),
-    ("micro", "µ"),
-    ("para", "¶"),
-    ("sect", "§"),
-    ("cent", "¢"),
-    ("pound", "£"),
-    ("euro", "€"),
-    ("yen", "¥"),
-    ("larr", "←"),
-    ("rarr", "→"),
-    ("uarr", "↑"),
-    ("darr", "↓"),
-    ("harr", "↔"),
-    ("lArr", "⇐"),
-    ("rArr", "⇒"),
-    ("hArr", "⇔"),
-    ("le", "≤"),
-    ("ge", "≥"),
-    ("ne", "≠"),
-    ("asymp", "≈"),
-    ("infin", "∞"),
-    ("check", "✓"),
-    ("cross", "✗"),
-    ("star", "☆"),
-    ("hearts", "♥"),
-    ("zwj", "\u{200d}"),
-    ("zwnj", "\u{200c}"),
-    ("ensp", "\u{2002}"),
-    ("emsp", "\u{2003}"),
-    ("thinsp", "\u{2009}"),
+    ("amp", "&"),    ("lt", "<"),       ("gt", ">"),      ("quot", "\""),
+    ("apos", "'"),   ("nbsp", "\u{a0}"), ("copy", "©"),   ("reg", "®"),
+    ("trade", "™"),  ("hellip", "…"),   ("mdash", "—"),   ("ndash", "–"),
+    ("lsquo", "‘"),  ("rsquo", "’"),    ("ldquo", "“"),   ("rdquo", "”"),
+    ("laquo", "«"),  ("raquo", "»"),    ("bull", "•"),    ("middot", "·"),
+    ("times", "×"),  ("divide", "÷"),   ("plusmn", "±"),  ("minus", "−"),
+    ("deg", "°"),    ("micro", "µ"),    ("para", "¶"),    ("sect", "§"),
+    ("cent", "¢"),   ("pound", "£"),    ("euro", "€"),    ("yen", "¥"),
+    ("larr", "←"),   ("rarr", "→"),     ("uarr", "↑"),    ("darr", "↓"),
+    ("harr", "↔"),   ("lArr", "⇐"),     ("rArr", "⇒"),    ("hArr", "⇔"),
+    ("le", "≤"),     ("ge", "≥"),       ("ne", "≠"),      ("asymp", "≈"),
+    ("infin", "∞"),  ("check", "✓"),    ("cross", "✗"),   ("star", "☆"),
+    ("hearts", "♥"), ("zwj", "\u{200d}"), ("zwnj", "\u{200c}"), ("ensp", "\u{2002}"),
+    ("emsp", "\u{2003}"), ("thinsp", "\u{2009}"),
 ];
 
-/// 解析 `rest` 开头处的实体（`rest` 以 `&` 开头）：一个来自 [`ENTITIES`] 的
-/// 具名实体，或一个十进制（`&#169;`）/十六进制（`&#x2014;`）字符引用 ——
-/// 无效或零码点变成 U+FFFD，如 CommonMark 所述。返回文本和实体的字节长度。
+/// Parse an entity at the start of `rest` (`rest` starts with `&`): a named
+/// entity from [`ENTITIES`], or a decimal (`&#169;`) / hexadecimal
+/// (`&#x2014;`) character reference — an invalid or zero code point becomes
+/// U+FFFD, as CommonMark says. Returns the text and the entity's byte length.
 fn entity_at(rest: &str) -> Option<(String, usize)> {
-    // 实体名或数字很短且是 ASCII：限制前瞻，使一行 `&` 保持线性。
+    // Entity names and numbers are short and ASCII: cap the lookahead so a
+    // line of `&` stays linear.
     let body_len = rest[1..]
         .bytes()
         .take(33)
@@ -1398,30 +1435,35 @@ fn entity_at(rest: &str) -> Option<(String, usize)> {
         return None;
     }
     let body = &rest[1..1 + body_len];
-    let decoded = if let Some(num) = body.strip_prefix('#') {
-        let (digits, radix) = match num.strip_prefix(['x', 'X']) {
-            Some(hex) => (hex, 16),
-            None => (num, 10),
-        };
-        let max = if radix == 16 { 6 } else { 7 };
-        if digits.is_empty() || digits.len() > max || !digits.chars().all(|c| c.is_digit(radix)) {
-            return None;
-        }
-        let code = u32::from_str_radix(digits, radix).ok()?;
-        let c = char::from_u32(code)
-            .filter(|&c| c != '\0')
-            .unwrap_or('\u{fffd}');
-        c.to_string()
-    } else {
-        ENTITIES
+    let decoded = match body.strip_prefix('#') {
+        Some(number) => decode_reference(number)?,
+        None => ENTITIES
             .iter()
             .find(|(name, _)| *name == body)
-            .map(|(_, value)| (*value).to_string())?
+            .map(|(_, value)| (*value).to_string())?,
     };
     Some((decoded, body_len + 2))
 }
 
-/// `rest` —— `&` 之后到行尾的一切 —— 是否仍可能在 `;` 到达后成为实体。
+/// Decode the digits of a numeric character reference (`x2014`, `169`).
+fn decode_reference(number: &str) -> Option<String> {
+    let (digits, radix) = match number.strip_prefix(['x', 'X']) {
+        Some(hex) => (hex, 16),
+        None => (number, 10),
+    };
+    let limit = if radix == 16 { 6 } else { 7 };
+    if digits.is_empty() || digits.len() > limit || !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    let code = u32::from_str_radix(digits, radix).ok()?;
+    let decoded = char::from_u32(code)
+        .filter(|&c| c != '\0')
+        .unwrap_or('\u{fffd}');
+    Some(decoded.to_string())
+}
+
+/// Could `rest` — everything after `&` to the end of the line — still become
+/// an entity once a `;` arrives?
 fn entity_forming(rest: &str) -> bool {
     let body = rest
         .strip_prefix('#')
@@ -1429,186 +1471,212 @@ fn entity_forming(rest: &str) -> bool {
     rest.len() <= 32 && body.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
-// --- 列表项和块引用（`docs/ui/markdown.md`）。两者都是**行内局部**的
-// （由该行自己的前缀归类），因此完整行的渲染是最终的 —— 流式时前缀稳定，
-// 无需扣留。`ui` 为标记设置样式，并把换行后的续行悬挂在文本之下。 ---
+// --- List items and block quotes (`docs/ui/markdown.md`). Both are
+// **line-local** (classified from the line's own prefix), so once a full line
+// is rendered it is final — streaming never needs to withhold them. `ui`
+// styles the markers and hangs wrapped continuation lines under the text. ---
 
-/// 列表项的标记：`-`/`*`/`+` 项目符号，或有序的 `N.`/`N)` 编号。
+/// The marker of a list item: a `-`/`*`/`+` bullet, or an ordered `N.`/`N)`
+/// number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListMarker {
-    /// `-`、`*` 或 `+` —— 都渲染为同一个项目符号字形，但字符被保留：
-    /// CommonMark 在它变化时开始一个新列表。
+    /// `-`, `*` or `+` — all render as the same bullet glyph, but the
+    /// character is kept: CommonMark starts a new list when it changes.
     Bullet(char),
-    /// `N.` 或 `N)` —— 编号及其 `.`/`)` 分隔符。
+    /// `N.` or `N)` — the number and its `.`/`)` delimiter.
     Ordered(u64, char),
 }
 
-/// 一个已解析的列表项：其前导缩进（嵌套）、标记，以及标记之后的文本
-/// （已去掉前导空格）。
+/// One parsed list item: its leading indentation (nesting), its marker, and
+/// the text after the marker (leading space removed).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListItem<'a> {
-    /// 标记之前的前导空格 —— 嵌套缩进，渲染时保留。
+    /// Spaces before the marker — nesting depth, preserved when rendering.
     pub indent: usize,
-    /// 项目符号或有序标记。
+    /// The bullet or ordered marker.
     pub marker: ListMarker,
-    /// 项的内容（由渲染器做行内解析和悬挂换行）。
+    /// The item's content (the renderer parses it inline and hangs wraps).
     pub content: &'a str,
 }
 
-/// 如果 `line` 是列表项 —— 任意数量的前导空格，然后是一个 `-`/`*`/`+`
-/// 项目符号或 `N.`/`N)` 有序标记**后跟一个空格**（或什么都没有）—— 返回其
-/// 各部分。标记后没有空格（`-x`、`1.x`）的是散文；裸 `---` 是主题分隔
-/// （其标记并非以空格分隔）；**制表符**缩进是代码，绝不是列表。调用方先检查
-/// [`thematic_break`]，因此 `- - -` / `* * *` 保持为规则。
+/// If `line` is a list item — any number of leading spaces, then a `-`/`*`/`+`
+/// bullet or an `N.`/`N)` ordered marker **followed by a space** (or nothing)
+/// — return its parts. A marker with no space (`-x`, `1.x`) is prose; a bare
+/// `---` is a thematic break (its markers are not space-separated); a
+/// **tab**-indented line is code, never a list. Callers check
+/// [`thematic_break`] first, so `- - -` / `* * *` stay rules.
 ///
-/// 缩进刻意不设上限：CommonMark 的“4 个及以上空格是缩进代码”规则是*顶层*
-/// 规则 —— 在列表内部，4 空格缩进的标记是**嵌套项**，而行内局部的解析器
-/// 看不到外层列表。模型每层嵌套 2 或 4 个空格，因此上限设为 3 会把每第三层
-/// 塌缩到第 0 列（散文换行吞掉了缩进 —— 子项目符号渲染得比它自己的父项还
-/// *靠外*）。扫描器只豁免标记行来保持真正的缩进代码正常工作
-/// （[`parse_blocks`]/[`BlockScanner`]）。
+/// Indentation is deliberately unbounded: CommonMark's "four or more spaces is
+/// indented code" rule is a *top-level* rule — inside a list, a four-space
+/// indented marker is a **nested item**, and the line-local parser cannot see
+/// the outer list. Models nest 2 or 4 spaces per level, so capping at 3 would
+/// collapse every third level to column 0 (prose wrapping would eat the
+/// indentation — a sub-bullet would render *outside* its own parent). The
+/// scanner exempts only marker lines so genuine indented code still works
+/// ([`parse_blocks`]/[`BlockScanner`]).
 #[must_use]
 pub fn list_item(line: &str) -> Option<ListItem<'_>> {
-    let trimmed = line.trim_start_matches(' ');
-    let indent = line.len() - trimmed.len();
-    let first = trimmed.chars().next()?;
-    if matches!(first, '-' | '*' | '+') {
-        return list_content(&trimmed[1..]).map(|content| ListItem {
-            indent,
-            marker: ListMarker::Bullet(first),
-            content,
-        });
-    }
-    let digits: usize = trimmed.chars().take_while(char::is_ascii_digit).count();
-    if (1..=9).contains(&digits) {
-        let after = &trimmed[digits..];
-        let delim = after.chars().next()?;
-        if matches!(delim, '.' | ')') {
-            let num = trimmed[..digits].parse().ok()?;
-            return list_content(&after[1..]).map(|content| ListItem {
-                indent,
-                marker: ListMarker::Ordered(num, delim),
-                content,
-            });
-        }
-    }
-    None
+    let body = line.trim_start_matches(' ');
+    let indent = line.len() - body.len();
+    let (marker, after) = marker_and_rest(body)?;
+    let content = list_content(after)?;
+    Some(ListItem {
+        indent,
+        marker,
+        content,
+    })
 }
 
-/// 列表标记之后的内容：当后续为空或以空格开头（一个真正的标记）时为
-/// `Some(text)`，否则为 `None`（`-x` 是散文）。内容中的前导空格被去掉。
+/// Split a bullet or ordered marker off `body`, returning it with the text
+/// right after the marker.
+fn marker_and_rest(body: &str) -> Option<(ListMarker, &str)> {
+    let first = body.chars().next()?;
+    if matches!(first, '-' | '*' | '+') {
+        return Some((ListMarker::Bullet(first), &body[1..]));
+    }
+    let digits = body.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=9).contains(&digits) {
+        return None;
+    }
+    let after_digits = &body[digits..];
+    let delimiter = after_digits.chars().next()?;
+    if !matches!(delimiter, '.' | ')') {
+        return None;
+    }
+    let number = body[..digits].parse().ok()?;
+    Some((ListMarker::Ordered(number, delimiter), &after_digits[1..]))
+}
+
+/// The content after a list marker: `Some(text)` when what follows is empty or
+/// starts with a space (a real marker), `None` otherwise (`-x` is prose). One
+/// leading space is consumed, the rest are trimmed.
 fn list_content(after_marker: &str) -> Option<&str> {
     if after_marker.is_empty() {
         return Some("");
     }
-    after_marker
-        .strip_prefix(' ')
-        .map(|rest| rest.trim_start_matches(' '))
+    let body = after_marker.strip_prefix(' ')?;
+    Some(body.trim_start_matches(' '))
 }
 
-/// `line` 是否是*不完整的*列表标记 —— 前导空格，然后是一个后面尚无内容的
-/// 标记：1–9 个 ASCII 数字的裸连续段、由 `.`/`)` 闭合的同样连续段，或单独
-/// 的 `-`/`*`/`+`。接下来流式到达的内容决定该行是什么：一个空格使它成为
-/// 列表项 —— 一个为标记设置样式、把该项与多行兄弟项区分开、并缩进其后各行的
-/// 容器 —— 而其他任何内容都让它保持散文（`1.5`、`+x`），因此流式提交器会
-/// 扣留它，与 [`is_partial_heading`] 完全一样。缩进不设上限以匹配
-/// [`list_item`]：一个 `    5` 可以定稿为*嵌套的* `    5. …`。
+/// Is `line` an *incomplete* list marker — leading spaces, then a marker with
+/// nothing after it yet: a bare run of 1–9 ASCII digits, the same run closed
+/// by `.`/`)`, or a lone `-`/`*`/`+`. What streams in next decides what the
+/// line is: a space makes it a list item — a container that styles the marker,
+/// separates the item from its multi-line siblings, and indents its following
+/// lines — while anything else leaves it prose (`1.5`, `+x`), so the streaming
+/// committer withholds it, exactly like [`is_partial_heading`]. Indentation is
+/// unbounded to match [`list_item`]: a `    5` can settle into a *nested*
+/// `    5. …`.
 #[must_use]
 pub fn is_partial_list_marker(line: &str) -> bool {
-    let trimmed = line.trim_start_matches(' ');
-    if matches!(trimmed, "-" | "*" | "+") {
+    let body = line.trim_start_matches(' ');
+    if matches!(body, "-" | "*" | "+") {
         return true;
     }
-    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
-    (1..=9).contains(&digits) && matches!(&trimmed[digits..], "" | "." | ")")
+    let digits = body.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=9).contains(&digits) {
+        return false;
+    }
+    let tail = &body[digits..];
+    tail.is_empty() || tail == "." || tail == ")"
 }
 
-/// `line` 中**块前缀**（容器据此读取的缩进、引用标记和列表标记）内的制表符
-/// 按 CommonMark 的四列制表位展开为空格，的解析器也这样读取：
-/// `- parent` 下的 `\t- child` 会像 `    - child` 一样嵌套，而不是保持为会
-/// 显示其 `-` 的文本。前缀之后的制表符是内容，保留（代码会展开自己的）。
-/// 前缀中没有制表符时借用原行。
+/// Expand tabs to four-column stops inside `line`'s **block prefix** (the
+/// indentation, quote markers and list markers the container reads), the way
+/// CommonMark and pulldown-cmark read it: `\t- child` under `- parent` nests
+/// like `    - child` instead of remaining text that displays its `-`. A tab
+/// after the prefix is content and stays as written (code expands its own).
+/// Borrows the line when the prefix holds no tab.
 #[must_use]
 pub fn expand_prefix_tabs(line: &str) -> Cow<'_, str> {
-    let end = block_prefix_len(line);
-    if !line.as_bytes()[..end].contains(&b'\t') {
+    let prefix = block_prefix_len(line);
+    if !line.as_bytes()[..prefix].contains(&b'\t') {
         return Cow::Borrowed(line);
     }
-    let mut out = String::with_capacity(line.len() + 8);
-    let mut col = 0;
-    // 前缀是 ASCII（空格、制表符、`>`、标记），因此一个字节就是一列。
-    for b in line[..end].bytes() {
-        if b == b'\t' {
-            let stop = 4 - col % 4;
-            out.extend(std::iter::repeat_n(' ', stop));
-            col += stop;
+    let mut expanded = String::with_capacity(line.len() + 8);
+    let mut column = 0;
+    // The prefix is ASCII (spaces, tabs, `>`, markers), so one byte is one
+    // column.
+    for &byte in &line.as_bytes()[..prefix] {
+        if byte == b'\t' {
+            let pad = 4 - column % 4;
+            expanded.extend(std::iter::repeat_n(' ', pad));
+            column += pad;
         } else {
-            out.push(char::from(b));
-            col += 1;
+            expanded.push(char::from(byte));
+            column += 1;
         }
     }
-    out.push_str(&line[end..]);
-    Cow::Owned(out)
+    expanded.push_str(&line[prefix..]);
+    Cow::Owned(expanded)
 }
 
-/// `line` 块前缀的字节长度：空格和制表符的连续段、`>` 引用标记，以及后跟
-/// 空格、制表符或行尾的列表标记（`-`、`*`、`+`、`N.`、`N)`）。
+/// Byte length of `line`'s block prefix: runs of spaces and tabs, `>` quote
+/// markers, and list markers (`-`, `*`, `+`, `N.`, `N)`) followed by a space,
+/// a tab or end of line.
 fn block_prefix_len(line: &str) -> usize {
     let bytes = line.as_bytes();
-    let mut i = 0;
+    let mut at = 0;
     loop {
-        while bytes.get(i).is_some_and(|b| matches!(b, b' ' | b'\t')) {
-            i += 1;
+        while matches!(bytes.get(at), Some(b' ' | b'\t')) {
+            at += 1;
         }
-        let marker_end = match bytes.get(i) {
-            Some(b'>') => {
-                i += 1;
-                continue;
-            }
-            Some(b'-' | b'*' | b'+') => i + 1,
-            Some(_) => {
-                let digits = bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
-                if !(1..=9).contains(&digits) || !matches!(bytes.get(i + digits), Some(b'.' | b')'))
-                {
-                    return i;
-                }
-                i + digits + 1
-            }
-            None => return i,
+        let end = if bytes.get(at) == Some(&b'>') {
+            at += 1;
+            continue;
+        } else if matches!(bytes.get(at), Some(b'-' | b'*' | b'+')) {
+            at + 1
+        } else if let Some(size) = ordered_marker_at(bytes, at) {
+            at + size
+        } else {
+            return at;
         };
-        if !matches!(bytes.get(marker_end), None | Some(b' ' | b'\t')) {
-            return i;
+        if !matches!(bytes.get(end), None | Some(b' ' | b'\t')) {
+            return at;
         }
-        i = marker_end;
+        at = end;
     }
 }
 
-/// 仍在增长的末尾 `line` 是否有一个**块前缀**是下一个字符仍可能改变的 ——
-/// 不完整的列表标记、围栏、标题连续段或主题连续段 —— 位于顶层*或位于该行
-/// 已持有的引用标记和列表标记之后*（`> -`、`- 1`、`> > ##`）。渲染器会给
-/// 一行的容器前缀以结构（一个引用、它在其下缩进的一项、把块隔开的空行），
-/// 因此在前缀确定之前，该行的任何行都不得进入回滚。刻意保守：完整的主题
-/// 连续段（`---`）在末尾时仍算未确定，因为 `--- x` 会是散文，而过度扣留
-/// 只会延迟一次提交。
+/// Byte length of an ordered list marker (`N.`/`N)`, 1–9 digits) at `at`,
+/// including its delimiter.
+fn ordered_marker_at(bytes: &[u8], at: usize) -> Option<usize> {
+    let digits = bytes[at..].iter().take_while(|b| b.is_ascii_digit()).count();
+    if !(1..=9).contains(&digits) {
+        return None;
+    }
+    matches!(bytes.get(at + digits), Some(b'.' | b')')).then_some(digits + 1)
+}
+
+/// Does the still-growing trailing `line` have a **block prefix** whose next
+/// character could still change it — an incomplete list marker, fence,
+/// heading run or thematic run — at the top level *or behind the quote and
+/// list markers the line already carries* (`> -`, `- 1`, `> > ##`)? The
+/// renderer gives a line's container prefix structure (a quote, a lane
+/// indented under it, a blank line separating blocks), so no row of that line
+/// may enter scrollback before the prefix is decided. Deliberately
+/// conservative: a complete thematic run (`---`) at the end still counts as
+/// unsettled, because `--- x` would be prose — over-withholding only delays
+/// one commit.
 #[must_use]
 pub fn has_unsettled_block_prefix(line: &str) -> bool {
-    let line = expand_prefix_tabs(line);
-    let mut rest: &str = &line;
+    let expanded = expand_prefix_tabs(line);
+    let mut rest: &str = &expanded;
     loop {
-        let t = rest.trim_start_matches(' ');
-        if is_partial_list_marker(t)
-            || is_partial_fence(t)
-            || is_partial_heading(t)
-            || thematic_marker_run(t).is_some()
+        let body = rest.trim_start_matches(' ');
+        if is_partial_list_marker(body)
+            || is_partial_fence(body)
+            || is_partial_heading(body)
+            || marker_run(body).is_some()
         {
             return true;
         }
-        if let Some(inner) = t.strip_prefix('>') {
+        if let Some(inner) = body.strip_prefix('>') {
             rest = inner;
             continue;
         }
-        match list_item(t) {
-            // 任务框之后，该行是段落文本，无论它说什么。
+        match list_item(body) {
+            // After a task box the line is paragraph text, whatever it says.
             Some(item) if !item.content.is_empty() && task_box(item.content).0.is_none() => {
                 rest = item.content;
             }
@@ -1617,34 +1685,31 @@ pub fn has_unsettled_block_prefix(line: &str) -> bool {
     }
 }
 
-/// 从列表项的内容中拆出一个 GFM 任务框：`[ ]`、`[x]` 或 `[X]` 后跟空白
-/// —— 返回是否已勾选以及其后的文本。裸 `[x]` 后面什么都没有则不是任务框
-/// 。任务框之后的内容是该项的段落文本，绝不是另一个
-/// 块标记。
+/// Split a GFM task box off list-item content: `[ ]`, `[x]` or `[X]` followed
+/// by whitespace — returning whether it is checked and the text after it. A
+/// bare `[x]` with nothing after it is not a task box. What follows a task box
+/// is the item's paragraph text, never another block marker.
 #[must_use]
 pub fn task_box(content: &str) -> (Option<bool>, &str) {
-    let done = match content.get(..3) {
-        Some("[ ]") => false,
-        Some("[x]" | "[X]") => true,
+    let (done, after) = match content.get(..3) {
+        Some("[ ]") => (false, &content[3..]),
+        Some("[x]" | "[X]") => (true, &content[3..]),
         _ => return (None, content),
     };
-    match content[3..].strip_prefix([' ', '\t']) {
+    match after.strip_prefix([' ', '\t']) {
         Some(rest) => (Some(done), rest.trim_start_matches([' ', '\t'])),
         None => (None, content),
     }
 }
 
-/// 如果 `line` 是块引用 —— 在至多 3 个前导空格之后，一个 `>` —— 返回其
-/// 内部文本（去掉 `>` 之后的一个可选空格）。嵌套的 `> >` 产出内部的 `> …`，
-/// 渲染器将其显示为引用文本。
+/// If `line` is a block quote — after at most three leading spaces, a `>` —
+/// return its inner text (one optional space after `>` removed). Nested `> >`
+/// yields the inner `> …`, which the renderer shows as quoted text.
 #[must_use]
 pub fn block_quote(line: &str) -> Option<&str> {
-    let trimmed = line.trim_start_matches(' ');
-    if line.len() - trimmed.len() > 3 {
-        return None;
-    }
-    let rest = trimmed.strip_prefix('>')?;
-    Some(rest.strip_prefix(' ').unwrap_or(rest))
+    let body = shallow(line)?;
+    let inner = body.strip_prefix('>')?;
+    Some(inner.strip_prefix(' ').unwrap_or(inner))
 }
 
 #[cfg(test)]

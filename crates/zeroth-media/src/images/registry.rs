@@ -1,30 +1,24 @@
-//! The process-global render policy, the placement interner, and what the
-//! boundary found on disk.
+//! 进程级的绘制策略、预留块登记表，以及边界在磁盘上看到的结果。
 //!
-//! Three pieces of state that pure `ui` code has to be able to *read* while it
-//! builds lines, and that only the boundary ever *writes* — the same shape
-//! `crate::links`' URL interner has, and for the same reason: threading
-//! them through `conversation_lines`, `tool_commit_lines`,
-//! `transcript_item_lines` and every caller would put an argument on a dozen
-//! signatures to carry one session-wide fact.
+//! 有三样状态需要纯 `ui` 代码在建行时**读取**、而只有边界会**写入**。这和
+//! `crate::links` 里 URL 登记表的做法相同，理由也一样：如果把它们一层层传进
+//! `conversation_lines`、`tool_commit_lines`、`transcript_item_lines` 以及所有调用
+//! 者，就会有十几个签名凭空多出一个会话级参数。
 //!
-//! - The **policy** is the `/settings` rows plus what the terminal turned out
-//!   to be able to do. It starts unavailable, so a host that never called
-//!   [`set_policy`] (every unit test) reserves no rows at all and behaves
-//!   exactly as it did before images existed.
-//! - The **placements** are `(path, cols, rows)` triples interned to a small
-//!   id, because the id is all that fits in the per-cell carrier. Interning
-//!   on the *size* as well as the path is what makes a resize correct: a
-//!   narrower terminal produces a different id, so the boundary encodes a
-//!   fresh protocol instead of re-placing the old one at the wrong size.
-//! - The **sightings** are what the boundary found at each picture's path: a
-//!   paste's pixel size, which no fact line carries, or no picture at all —
-//!   a file gone since the conversation showed it, which reserves no rows.
+//! - **策略**由 `/settings` 的几行加上终端实际具备的能力组成。它初始不可用，因此
+//!   从未调用 [`set_policy`] 的宿主（所有单元测试都如此）不会预留任何行，行为与
+//!   图片功能出现之前完全一样。
+//! - **预留块**是 `(路径, 列, 行)` 三元组，被登记成一个小整数 id，因为每格承载标记
+//!   只放得下这个 id。把尺寸也算进登记键，才让终端缩放后仍然正确：窗口变窄会产生
+//!   另一个 id，边界于是按新尺寸重新编码协议，而不是把旧块硬塞在错误的位置。
+//! - **观察记录**是边界在每张图路径上看到的东西：粘贴图的像素尺寸（事实行不携带
+//!   它），或者根本没有图——会话显示它之后文件没了，于是不预留行。
 //!
-//! See `docs/ui/images.md`.
+//! 另见 `docs/ui/images.md`。
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 
@@ -33,26 +27,23 @@ use super::geometry::{
     image_cells,
 };
 
-/// What the session is doing about images: the two `/settings` display rows,
-/// the payload row, and the two facts only the terminal can supply.
+/// 会话对图片的处理方式：`/settings` 的三行显示/上传选项，加上只有终端能提供的两项
+/// 事实。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImagePolicy {
-    /// `/settings` **Show images** — render pictures inline at all.
+    /// **Show images**：是否在行内绘制图片。
     pub show: bool,
-    /// `/settings` **Image width**, in columns (see
-    /// [`IMAGE_WIDTH_CHOICES`](super::geometry::IMAGE_WIDTH_CHOICES)).
+    /// **Image width**，单位是列；可选值见
+    /// [`IMAGE_WIDTH_CHOICES`](super::geometry::IMAGE_WIDTH_CHOICES)。
     pub max_cols: u16,
-    /// `/settings` **Auto-resize images** — downscale a large picture before
-    /// it is sent to the model. Nothing to do with the display.
+    /// **Auto-resize images**：上传前先把过大的图缩小。与显示无关。
     pub auto_resize: bool,
-    /// The terminal's cell size in pixels, as the boundary detected it.
+    /// 终端一个格子的像素尺寸，由边界探测得到。
     pub font: FontSize,
-    /// Whether this host can draw a picture at all — a picker was built.
-    /// `false` before the boundary reports in, which is why a unit test that
-    /// never sets a policy sees the pre-image behaviour.
+    /// 这个宿主能否绘制图片——也就是是否建出了挑选器。边界上报之前是 `false`，
+    /// 所以从不设置策略的单元测试看到的是没有图片时的行为。
     pub available: bool,
-    /// Whether the detected protocol paints true-colour terminal graphics.
-    /// Half-block rendering remains the fallback for ordinary terminals.
+    /// 探测到的协议能否画真彩色终端图形。普通终端仍退回半块字符渲染。
     pub graphics: bool,
 }
 
@@ -70,217 +61,202 @@ impl Default for ImagePolicy {
 }
 
 fn policy_cell() -> &'static RwLock<ImagePolicy> {
-    static POLICY: OnceLock<RwLock<ImagePolicy>> = OnceLock::new();
-    POLICY.get_or_init(|| RwLock::new(ImagePolicy::default()))
+    static CELL: OnceLock<RwLock<ImagePolicy>> = OnceLock::new();
+    CELL.get_or_init(|| RwLock::new(ImagePolicy::default()))
 }
 
-/// Publish the session's image policy — the boundary's only write.
+/// 发布本会话的图片策略——边界唯一的一次写入。
 pub fn set_policy(policy: ImagePolicy) {
-    if let Ok(mut guard) = policy_cell().write() {
-        *guard = policy;
+    if let Ok(mut slot) = policy_cell().write() {
+        *slot = policy;
     }
 }
 
-/// The session's image policy.
+/// 当前会话的图片策略。
 #[must_use]
 pub fn policy() -> ImagePolicy {
-    policy_cell().read().map(|guard| *guard).unwrap_or_default()
+    policy_cell().read().map(|slot| *slot).unwrap_or_default()
 }
 
-/// Whether a picture would actually be drawn: the **Show images** row *and*
-/// a terminal that can draw one. The one place the two are combined
-/// (`SessionSettings::checkpoints_active`'s pattern).
+/// 是否真会画出图片：**Show images** 打开，且终端能画。两者只在这里合并
+/// （与 `SessionSettings::checkpoints_active` 是同一个写法）。
 #[must_use]
 pub fn showing() -> bool {
-    let policy = policy();
-    policy.show && policy.available
+    let current = policy();
+    current.show && current.available
 }
 
-/// Whether the active terminal supports a native graphics protocol.
+/// 当前终端是否支持某种原生图形协议。
 #[must_use]
 pub fn graphics_available() -> bool {
-    let policy = policy();
-    policy.show && policy.available && policy.graphics
+    let current = policy();
+    current.show && current.available && current.graphics
 }
 
+// 名片、吉祥物和欢迎页壁纸用的是同一种“会话内缓存路径”的传递方式。
 fn mascot_image_cell() -> &'static RwLock<Option<String>> {
-    static MASCOT_IMAGE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
-    MASCOT_IMAGE.get_or_init(|| RwLock::new(None))
-}
-
-fn work_dir_cell() -> &'static RwLock<Option<std::path::PathBuf>> {
-    static WORK_DIR: OnceLock<RwLock<Option<std::path::PathBuf>>> = OnceLock::new();
-    WORK_DIR.get_or_init(|| RwLock::new(None))
-}
-
-/// Publish the session's active working directory so relative image paths from
-/// `show_image` / `read` resolve against `/cd` as well as the process cwd.
-pub fn set_work_dir(dir: Option<std::path::PathBuf>) {
-    if let Ok(mut guard) = work_dir_cell().write() {
-        *guard = dir;
-    }
-}
-
-/// Resolve an image path for disk inspection/loading, anchoring relative paths
-/// against the active working directory when one has been published.
-#[must_use]
-pub fn resolve_image_path(path: &str) -> std::path::PathBuf {
-    let p = std::path::Path::new(path);
-    if p.is_absolute() {
-        return p.to_path_buf();
-    }
-    if let Ok(guard) = work_dir_cell().read()
-        && let Some(dir) = guard.as_ref()
-    {
-        return dir.join(p);
-    }
-    p.to_path_buf()
+    static MASCOT: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+    MASCOT.get_or_init(|| RwLock::new(None))
 }
 
 fn brand_image_cell() -> &'static RwLock<Option<String>> {
-    static BRAND_IMAGES: OnceLock<RwLock<Option<String>>> = OnceLock::new();
-    BRAND_IMAGES.get_or_init(|| RwLock::new(None))
+    static BRAND: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+    BRAND.get_or_init(|| RwLock::new(None))
 }
 
-/// Publish the directory the bundled brand logos were materialized into
-/// (`docs/brand-icons.md`), or `None` when the boundary did not materialize
-/// them (no config home) — the roomy surfaces then keep their glyph.
-pub fn set_brand_image_dir(path: Option<String>) {
-    if let Ok(mut guard) = brand_image_cell().write() {
-        *guard = path;
+fn welcome_image_cell() -> &'static RwLock<Option<String>> {
+    static WELCOME: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+    WELCOME.get_or_init(|| RwLock::new(None))
+}
+
+fn work_dir_cell() -> &'static RwLock<Option<PathBuf>> {
+    static WORK_DIR: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+    WORK_DIR.get_or_init(|| RwLock::new(None))
+}
+
+/// 发布会话当前的工作目录，让 `show_image` / `read` 里的相对图片路径和 `/cd` 一样
+/// 生效，而不只认进程 cwd。
+pub fn set_work_dir(dir: Option<PathBuf>) {
+    if let Ok(mut slot) = work_dir_cell().write() {
+        *slot = dir;
     }
 }
 
-/// The file a brand's tile lives at, when the boundary materialized the
-/// bundled logos: `<dir>/<Brand::logo()>`.
+/// 解析用于磁盘检查或加载的图片路径；如果发布过工作目录且路径是相对的，就锚定到
+/// 工作目录上。
+#[must_use]
+pub fn resolve_image_path(path: &str) -> PathBuf {
+    let relative = Path::new(path);
+    if relative.is_absolute() {
+        return relative.to_path_buf();
+    }
+    if let Ok(slot) = work_dir_cell().read()
+        && let Some(dir) = slot.as_ref()
+    {
+        return dir.join(relative);
+    }
+    relative.to_path_buf()
+}
+
+/// 发布内置品牌 logo 物化到的目录（`docs/brand-icons.md`）；边界没有物化时
+/// （例如没有配置目录）传 `None`，宽裕的位置就继续保留字形图标。
+pub fn set_brand_image_dir(path: Option<String>) {
+    if let Ok(mut slot) = brand_image_cell().write() {
+        *slot = path;
+    }
+}
+
+/// 当边界物化了内置 logo 时，某个品牌图块所在的文件：`<dir>/<Brand::logo()>`。
 #[must_use]
 pub fn brand_image_path(brand: zeroth_state::brand::Brand) -> Option<String> {
     let dir = brand_image_cell().read().ok()?.clone()?;
-    let name = brand.logo()?;
-    Some(format!("{}/{name}", dir.trim_end_matches('/')))
+    let logo = brand.logo()?;
+    Some(format!("{}/{logo}", dir.trim_end_matches('/')))
 }
 
-/// Publish the bundled mascot image's session-local cache path.
+/// 发布内置吉祥物的会话内缓存路径。
 pub fn set_mascot_image_path(path: Option<String>) {
-    if let Ok(mut guard) = mascot_image_cell().write() {
-        *guard = path;
+    if let Ok(mut slot) = mascot_image_cell().write() {
+        *slot = path;
     }
 }
 
-/// The bundled mascot image path, when the boundary has materialized it.
+/// 边界物化之后，内置吉祥物的图片路径。
 #[must_use]
 pub fn mascot_image_path() -> Option<String> {
     mascot_image_cell().read().ok()?.clone()
 }
 
-fn welcome_image_cell() -> &'static RwLock<Option<String>> {
-    static WELCOME_IMAGE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
-    WELCOME_IMAGE.get_or_init(|| RwLock::new(None))
-}
-
-/// 发布欢迎页壁纸的 session 缓存路径。
+/// 发布欢迎页壁纸的会话缓存路径。
 pub fn set_welcome_image_path(path: Option<String>) {
-    if let Ok(mut guard) = welcome_image_cell().write() {
-        *guard = path;
+    if let Ok(mut slot) = welcome_image_cell().write() {
+        *slot = path;
     }
 }
 
-/// 欢迎页壁纸的缓存路径；边界物化后才有。
+/// 欢迎页壁纸的缓存路径；只有边界物化过才有。
 #[must_use]
 pub fn welcome_image_path() -> Option<String> {
     welcome_image_cell().read().ok()?.clone()
 }
 
-/// Whether a large image is downscaled before it is sent to the model.
+/// 大图在上传模型之前是否先缩小。
 #[must_use]
 pub fn auto_resizing() -> bool {
     policy().auto_resize
 }
 
-/// One reserved block: which picture, at what size, under which id.
+/// 一个被预留的块：哪张图、多大、用哪个 id。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement {
-    /// The carrier id — what a reserved cell actually holds.
+    /// 承载标记里的 id——预留格子真正携带的值。
     pub id: u32,
-    /// The file the picture is read from.
+    /// 读取图片的文件。
     pub path: String,
-    /// The block's width in columns.
+    /// 块的宽度，按列算。
     pub cols: u16,
-    /// The block's height in rows.
+    /// 块的高度，按行算。
     pub rows: u16,
 }
 
-/// The placement interner: append-only, keyed on everything that decides what
-/// the encoder must produce. `placements[id - 1]` is the placement behind `id`.
+/// 预留块登记表：只追加，键包含所有决定编码结果的因素。`entries[id - 1]` 就是
+/// `id` 对应的块。
 struct Placements {
-    ids: HashMap<(String, u16, u16), u32>,
+    key_to_id: HashMap<(String, u16, u16), u32>,
     entries: Vec<Placement>,
 }
 
-/// Whether **any** placement has ever been reserved in this process.
+/// 这个进程里是否**曾经**预留过任何块。
 ///
-/// The paint boundary's stamp otherwise has to walk every cell of every frame
-/// looking for a carrier, and the overwhelmingly common session never shows a
-/// picture at all. An atomic set once on the first intern turns that walk
-/// into a single relaxed load.
+/// 否则绘制边界每帧都要走遍每个格子找承载标记，而绝大多数会话根本不显示图片。
+/// 第一次登记时把这个原子置上，那次遍历就退化成一次 relaxed load。
 static ANY_PLACEMENTS: AtomicBool = AtomicBool::new(false);
 
-/// Whether this process has ever reserved a block — the paint boundary's
-/// early-out, so a session that shows no picture never walks a frame looking
-/// for one.
+/// 本进程是否预留过块——绘制边界的提前退出，不显示图片的会话因此从不扫帧。
 #[must_use]
 pub fn any_placements() -> bool {
     ANY_PLACEMENTS.load(Ordering::Relaxed)
 }
 
-// A scope is per thread: the frame is composed on the draw thread, and a
-// worker that happens to build lines at the same moment must keep its
-// pictures (the unit tests run in parallel and would otherwise see each
-// other's scope).
+// 作用域是线程本地的：帧在绘制线程上组装，同时有 worker 在建行时不能把它的图片
+// 一起压掉（单元测试并行运行，否则也会互相看见对方的作用域）。
 thread_local! {
     static SCROLLING_FRAME: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Whether the rows being built land in a frame that **scrolls under the
-/// terminal's pictures** — the screen-owning mode (`docs/ui/full-screen.md`).
+/// 正在建的行是否落在一个会**从终端图片下面滚过去**的帧里——即接管屏幕的那种模式
+/// （`docs/ui/full-screen.md`）。
 ///
-/// A graphic is anchored to the screen's cells, not to the app's buffer: the
-/// full-screen frame rewrites those cells as the reader scrolls, and the
-/// protocols that place pixels rather than ordinary cells (sixel, iTerm2, a
-/// kitty virtual placement on a multiplexer that does not pass it through)
-/// can leave the old picture behind as ghost blocks — the reported "noise
-/// after scrolling". While this is set, [`place`] and [`place_in`] reserve
-/// nothing, so every line builder falls back to the text it already has (a
-/// `read`'s fact line names the picture; a link card keeps its head and
-/// description).
+/// 图形锚定在屏幕格子上，而不是应用的缓冲区：读者滚动时全屏帧会重写那些格子，而
+/// 按像素而非普通格子放置的协议（sixel、iTerm2，以及在不透传的复用器里使用的
+/// kitty 虚拟放置）会把旧图留在原处，变成幽灵块——也就是用户报告的“滚动之后的
+/// 噪点”。这个标志置上时，[`place`] 与 [`place_in`] 不做预留，所有建行代码退回
+/// 它本来就有的文字（`read` 的事实行会写出图片；链接卡片保留标题和描述）。
 ///
-/// It is a **scope around the frame's scrolling rows**, not a session
-/// setting: the sidebar's fixed-column mascot is built outside it and keeps
-/// its art, as does every inline paint and the Ctrl+O pager.
+/// 它圈的是**帧中滚动的那些行**，不是会话设置：侧栏固定列里的吉祥物在作用域外
+/// 构建，因此照常保留图形；所有行内绘制和 Ctrl+O 分页器也一样。
 #[must_use]
 pub fn in_scrolling_frame() -> bool {
-    SCROLLING_FRAME.try_with(Cell::get).unwrap_or(false)
+    SCROLLING_FRAME.try_with(|flag| flag.get()).unwrap_or(false)
 }
 
-/// Set this thread's scrolling-frame flag, returning the previous value.
+/// 改写本线程的滚动帧标志，返回旧值。
 fn swap_scrolling_frame(on: bool) -> bool {
     SCROLLING_FRAME
         .try_with(|flag| flag.replace(on))
         .unwrap_or(false)
 }
 
-/// Enter the scope, remembering what it was so a nesting caller restores it
-/// exactly.
+/// 进入作用域的守卫，记住进入前的状态，让嵌套调用者能原样恢复。
 pub struct ScrollingFrame {
     previous: bool,
 }
 
 impl ScrollingFrame {
-    /// Mark this thread's rows as belonging to a scrolling frame until the
-    /// guard drops.
+    /// 把本线程的行标记为属于滚动帧，直到守卫被丢弃。
     ///
-    /// A guard rather than two calls so a panic while building a frame cannot
-    /// leave pictures suppressed for the rest of the session.
+    /// 用守卫而不是两次调用，是为了帧构建过程中一旦 panic，图片不会整个会话都
+    /// 被压掉。
     pub fn new() -> Self {
         Self {
             previous: swap_scrolling_frame(true),
@@ -300,131 +276,125 @@ impl Drop for ScrollingFrame {
     }
 }
 
-/// Mark the rows built until the returned guard drops as belonging to a
-/// scrolling frame — the one call the screen-owning frame makes.
+/// 把直到守卫丢弃为止建的行标记为属于滚动帧——接管屏幕的帧只调这一个函数。
 pub fn scrolling_frame() -> ScrollingFrame {
     ScrollingFrame::new()
 }
 
 fn placements() -> &'static Mutex<Placements> {
-    static PLACEMENTS: OnceLock<Mutex<Placements>> = OnceLock::new();
-    PLACEMENTS.get_or_init(|| {
+    static TABLE: OnceLock<Mutex<Placements>> = OnceLock::new();
+    TABLE.get_or_init(|| {
         Mutex::new(Placements {
-            ids: HashMap::new(),
+            key_to_id: HashMap::new(),
             entries: Vec::new(),
         })
     })
 }
 
-/// Reserve a block for the image at `path` (whose pixel size is `px`) in a
-/// region `avail_cols` wide, returning the placement its cells will carry.
+/// 在 `avail_cols` 宽的区域里，为 `path` 的图（像素尺寸 `px`）预留一个块，返回这些
+/// 格子将要携带的预留块。
 ///
-/// `None` when images are off, the rows are being built for a frame that
-/// scrolls ([`in_scrolling_frame`]), the boundary found the picture's file gone
-/// ([`remember_missing`]), the terminal is too narrow, or the interner is
-/// full — in every case the caller simply reserves no rows and the cell above
-/// stands alone, exactly as before.
+/// 以下情况返回 `None`，调用者因此不预留行、上面的格子照旧独立存在：图片功能关着、
+/// 正在为会滚动的帧建行（[`in_scrolling_frame`]）、边界发现文件已经没了
+/// （[`remember_missing`]）、终端太窄，或者登记表满了。
 #[must_use]
 pub fn place(path: &str, px: (u32, u32), avail_cols: u16) -> Option<Placement> {
-    if !showing() || in_scrolling_frame() || known_missing(path) {
+    if suppressed(path) {
         return None;
     }
-    let policy = policy();
-    let (cols, rows) = image_cells(px, policy.font, policy.max_cols, avail_cols)?;
-    intern(path, cols, rows)
+    let current = policy();
+    let budget = image_cells(px, current.font, current.max_cols, avail_cols)?;
+    reserve(path, budget)
 }
 
-/// [`place`] inside a **box**: at most `avail_cols` wide and `max_rows` tall.
-/// The link card's cover uses this (`docs/ui/rich-links.md`): a wide page
-/// image fits a third of the card, not the terminal's full width, and a tall
-/// one never pushes the card past its row budget. Everything else — the
-/// policy, the scrolling-frame scope, the missing-file sighting, the interner
-/// — is [`place`]'s.
+/// [`place`]，但限制在一个**盒子**里：最宽 `avail_cols` 列、最高 `max_rows` 行。
+/// 链接卡片的封面用它（`docs/ui/rich-links.md`）：宽网页图只占卡片三分之一，而不是
+/// 终端整宽；竖长图也不会把卡片顶出行预算。其余条件——策略、滚动帧、找不到文件的
+/// 记录、登记表——都和 [`place`] 一样。
 #[must_use]
 pub fn place_in(path: &str, px: (u32, u32), avail_cols: u16, max_rows: u16) -> Option<Placement> {
-    if !showing() || in_scrolling_frame() || known_missing(path) || max_rows == 0 {
+    if max_rows == 0 || suppressed(path) {
         return None;
     }
-    let policy = policy();
-    let (cols, rows) = image_budget(policy.max_cols, avail_cols, policy.font)?;
-    let budget = (cols, rows.min(max_rows));
-    if budget.0 == 0 || budget.1 == 0 {
+    let current = policy();
+    let (cols, rows) = image_budget(current.max_cols, avail_cols, current.font)?;
+    let limit = (cols, rows.min(max_rows));
+    if limit.0 == 0 || limit.1 == 0 {
         return None;
     }
-    let (cols, rows) = fit_cells(px, policy.font, budget);
-    intern(path, cols, rows)
+    reserve(path, fit_cells(px, current.font, limit))
 }
 
-/// Intern one `(path, cols, rows)` placement, or hand back the existing id.
-fn intern(path: &str, cols: u16, rows: u16) -> Option<Placement> {
-    let key = (path.to_string(), cols, rows);
-    let mut guard = placements().lock().ok()?;
-    if let Some(&id) = guard.ids.get(&key) {
-        return guard.entries.get(id as usize - 1).cloned();
+/// 渲染层面的提前退出，[`place`] 与 [`place_in`] 共用。
+fn suppressed(path: &str) -> bool {
+    !showing() || in_scrolling_frame() || known_missing(path)
+}
+
+/// 登记一个 `(路径, 列, 行)` 尺寸，已有就交回原 id。
+fn reserve(path: &str, (cols, rows): (u16, u16)) -> Option<Placement> {
+    let key = (path.to_owned(), cols, rows);
+    let mut table = placements().lock().ok()?;
+    if let Some(id) = table.key_to_id.get(&key).copied() {
+        return table.entries.get(id as usize - 1).cloned();
     }
-    let id = u32::try_from(guard.entries.len()).ok()?.checked_add(1)?;
+    let id = u32::try_from(table.entries.len()).ok()?.checked_add(1)?;
     if id > IMAGE_ID_MAX {
         return None;
     }
-    let placement = Placement {
+    let block = Placement {
         id,
-        path: path.to_string(),
+        path: path.to_owned(),
         cols,
         rows,
     };
-    guard.entries.push(placement.clone());
-    guard.ids.insert(key, id);
+    table.entries.push(block.clone());
+    table.key_to_id.insert(key, id);
     ANY_PLACEMENTS.store(true, Ordering::Relaxed);
-    Some(placement)
+    Some(block)
 }
 
-/// The placement behind an interned id — [`place`]'s other half, and what the
-/// paint boundary looks up when it meets a carrier cell.
+/// 某个登记 id 对应的预留块——[`place`] 的另一半，也是绘制边界遇到承载格子时查的
+/// 东西。
 #[must_use]
 pub fn placement(id: u32) -> Option<Placement> {
     if id == 0 {
         return None;
     }
-    let guard = placements().lock().ok()?;
-    guard.entries.get(id as usize - 1).cloned()
+    let table = placements().lock().ok()?;
+    table.entries.get(id as usize - 1).cloned()
 }
 
-// --- What the boundary found on disk ---
+// --- 边界在磁盘上看到的东西 ---
 
-/// What the boundary last found at a picture's path.
+/// 边界最近一次在某张图路径上看到的结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sighting {
-    /// A picture of this pixel size.
+    /// 有图，尺寸如此。
     Found((u32, u32)),
-    /// No picture at all: the file is gone, or no longer an image.
-    Missing,
+    /// 完全没有图：文件没了，或者不再是图片。
+    Gone,
 }
 
-/// What the boundary has found at each picture's path.
+/// 边界在每张图路径上的观察结果。
 ///
-/// The `read` tool's own fact line carries the size of the picture it read
-/// ([`super::read_image_size`]), so an image read needs no size from here. A
-/// **Ctrl+V paste** has no such line — the composer shows `[Image #1]` and the
-/// message records only a path — so the boundary reads the header once when
-/// the paste lands and leaves the answer here for the line builders. A paste
-/// with no size simply isn't drawn.
+/// `read` 工具的事实行本身写着它读到的图片尺寸（[`super::read_image_size`]），
+/// 因此读过的图不需要这里提供尺寸。**Ctrl+V 粘贴**则没有那样一行——输入框只显示
+/// `[Image #1]`，消息里只记路径——所以粘贴落地时边界读一次图片头，把答案留在这里
+/// 给建行代码。没有尺寸的粘贴就不画。
 ///
-/// Either kind can also lose its file while the conversation that shows it
-/// lives on: a screenshot the agent saved under `/tmp` is gone after a
-/// reboot, and resuming the session reserved its rows from the fact line all
-/// the same — a screenful of blanks, with nothing left to draw into them. So
-/// the boundary looks again whenever it lays a conversation out from history
-/// ([`recheck_pictures`]), and a path it found nothing at is
-/// [`Missing`](Sighting::Missing): [`place`] reserves no rows for it. See
-/// `docs/ui/images.md`, *A picture whose file is gone*.
+/// 两种图都可能在显示它的对话还活着时失去文件：agent 存在 `/tmp` 的截图重启后
+/// 就没了，而恢复会话时仍按事实行预留了它的行——一屏空白，也没东西可画进去。
+/// 所以边界在每次从历史布局对话时再看一遍（[`recheck_pictures`]），什么也没找到
+/// 的路径标成 [`Gone`](Sighting::Gone)：[`place`] 不为它预留行。详见
+/// `docs/ui/images.md` 的 *A picture whose file is gone*。
 fn sightings() -> &'static Mutex<HashMap<String, Sighting>> {
-    static SIGHTINGS: OnceLock<Mutex<HashMap<String, Sighting>>> = OnceLock::new();
-    SIGHTINGS.get_or_init(|| Mutex::new(HashMap::new()))
+    static SEEN: OnceLock<Mutex<HashMap<String, Sighting>>> = OnceLock::new();
+    SEEN.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn record(path: &str, sighting: Sighting) {
-    if let Ok(mut guard) = sightings().lock() {
-        guard.insert(path.to_string(), sighting);
+fn record(path: &str, what: Sighting) {
+    if let Ok(mut seen) = sightings().lock() {
+        seen.insert(path.to_owned(), what);
     }
 }
 
@@ -432,53 +402,47 @@ fn sighting(path: &str) -> Option<Sighting> {
     sightings().lock().ok()?.get(path).copied()
 }
 
-/// Record the pixel size of the image at `path` — a paste landing, a `read`
-/// that found a picture there, a recheck that did. Overrides an earlier
-/// [`remember_missing`]: the picture is back.
+/// 记下 `path` 处图片的像素尺寸——粘贴落地、`read` 在那里读到图、重查又找到了，
+/// 都走这里。它会覆盖早先的 [`remember_missing`]：图片回来了。
 pub fn remember_size(path: &str, px: (u32, u32)) {
     record(path, Sighting::Found(px));
 }
 
-/// The recorded pixel size of the image at `path`, if the boundary read one
-/// and has not since found it gone.
+/// 边界读到过的 `path` 图片像素尺寸，前提是之后没有发现它消失。
 #[must_use]
 pub fn known_size(path: &str) -> Option<(u32, u32)> {
     match sighting(path)? {
         Sighting::Found(px) => Some(px),
-        Sighting::Missing => None,
+        Sighting::Gone => None,
     }
 }
 
-/// Record that the boundary looked for the picture at `path` and found none,
-/// so [`place`] reserves no rows for it until it is seen again.
+/// 记下边界找过 `path` 却没找到图片，[`place`] 在再次看到它之前不预留行。
 pub fn remember_missing(path: &str) {
-    record(path, Sighting::Missing);
+    record(path, Sighting::Gone);
 }
 
-/// Whether the boundary last found no picture at `path`. `false` for a path
-/// it never looked at — a live `read`'s picture is there by definition.
+/// 边界最近一次是否在 `path` 处没找到图片。从未看过的路径是 `false`——仍在进行
+/// 的 `read` 的图按定义就在那里。
 #[must_use]
 pub fn known_missing(path: &str) -> bool {
-    sighting(path) == Some(Sighting::Missing)
+    sighting(path) == Some(Sighting::Gone)
 }
 
-/// Look again for the picture at each of `paths`: `probe` is the boundary's
-/// header read, `Some` with the picture's pixel size or `None` when there is
-/// no picture there. A size found is recorded ([`remember_size`]) — which is
-/// how a loaded conversation's pastes get theirs back — and a picture not
-/// found is marked [`remember_missing`].
+/// 对 `paths` 里的每条路径重新找一次图：`probe` 是边界读文件头的操作，找到就给
+/// `Some(像素尺寸)`，没有图给 `None`。找到的尺寸会记下来（[`remember_size`]）——
+/// 载入的对话里粘贴图正是这样找回尺寸的；没找到的标为 [`remember_missing`]。
 ///
-/// The boundary runs it before every layout from history: a load and every
-/// purge rebuild, which drops the encoded pictures with the scrollback, so a
-/// picture whose file is gone could never be drawn into the rows it would
-/// otherwise reserve.
+/// 边界在每次从历史布局之前运行它：载入和每次清理重建都会连同回滚缓冲一起丢掉已
+/// 编码的图片，文件没了的图永远没法画进它本来要预留的那些行。
 pub fn recheck_pictures<S: AsRef<str>>(
     paths: impl IntoIterator<Item = S>,
     mut probe: impl FnMut(&str) -> Option<(u32, u32)>,
 ) {
     for path in paths {
         let path = path.as_ref();
-        match probe(path) {
+        let found = probe(path);
+        match found {
             Some(px) => remember_size(path, px),
             None => remember_missing(path),
         }

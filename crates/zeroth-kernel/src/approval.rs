@@ -600,11 +600,11 @@ mod tests {
     use super::*;
     use crate::hooks::NoHooks;
 
-    fn call(name: &str, args: &str) -> ToolCallRequest {
+    fn invoke(name: &str, payload: &str) -> ToolCallRequest {
         ToolCallRequest {
             id: "c".to_string(),
             name: name.to_string(),
-            arguments: args.to_string(),
+            arguments: payload.to_string(),
         }
     }
 
@@ -633,25 +633,25 @@ mod tests {
         // （`docs/state/agent-memory.md`）。
         assert!(
             permission_request(
-                &call("remember", r#"{"fact":"https://x.test/a"}"#),
+                &invoke("remember", r#"{"fact":"https://x.test/a"}"#),
                 None,
                 None
             )
             .is_none()
         );
-        assert!(permission_request(&call("remember", r#"{"fact":"   "}"#), None, None).is_none());
+        assert!(permission_request(&invoke("remember", r#"{"fact":"   "}"#), None, None).is_none());
     }
 
     #[test]
     fn a_read_never_asks() {
-        assert!(permission_request(&call("read", r#"{"path":"a.txt"}"#), None, None).is_none());
-        assert!(permission_request(&call("nonsense", "{}"), None, None).is_none());
+        assert!(permission_request(&invoke("read", r#"{"path":"a.txt"}"#), None, None).is_none());
+        assert!(permission_request(&invoke("nonsense", "{}"), None, None).is_none());
     }
 
     #[test]
     fn a_bash_call_carries_the_command_and_its_description() {
-        let request = permission_request(
-            &call(
+        let prompt = permission_request(
+            &invoke(
                 "bash",
                 r#"{"command":"python3 script.py","description":"Run it"}"#,
             ),
@@ -659,13 +659,13 @@ mod tests {
             None,
         )
         .expect("a command asks");
-        assert_eq!(request.kind, PermissionKind::Bash);
-        assert_eq!(request.target, "python3 script.py");
-        assert_eq!(request.detail.as_deref(), Some("Run it"));
-        assert!(request.body.is_empty(), "the command is its own body");
+        assert_eq!(prompt.kind, PermissionKind::Bash);
+        assert_eq!(prompt.target, "python3 script.py");
+        assert_eq!(prompt.detail.as_deref(), Some("Run it"));
+        assert!(prompt.body.is_empty(), "the command is its own body");
         // 空白说明等于没有说明。
         let bare = permission_request(
-            &call("bash", r#"{"command":"ls","description":"  "}"#),
+            &invoke("bash", r#"{"command":"ls","description":"  "}"#),
             Some("general-purpose"),
             None,
         )
@@ -676,35 +676,37 @@ mod tests {
 
     #[test]
     fn a_write_to_a_new_file_previews_its_numbered_contents() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("hello.py");
-        let args = serde_json::json!({
-            "path": path.to_str().unwrap(),
+        let scratch = tempfile::tempdir().unwrap();
+        let file_path = scratch.path().join("hello.py");
+        let payload = serde_json::json!({
+            "path": file_path.to_str().unwrap(),
             "content": "one\ntwo\n",
         });
-        let request = permission_request(&call("write", &args.to_string()), None, None).unwrap();
-        assert_eq!(request.kind, PermissionKind::Write);
-        assert_eq!(request.body, "1 one\n2 two");
-        assert!(!path.exists(), "asking must not write anything");
+        let prompt =
+            permission_request(&invoke("write", &payload.to_string()), None, None).unwrap();
+        assert_eq!(prompt.kind, PermissionKind::Write);
+        assert_eq!(prompt.body, "1 one\n2 two");
+        assert!(!file_path.exists(), "asking must not write anything");
     }
 
     #[test]
     fn a_write_over_an_existing_file_previews_the_diff_instead() {
         // 结果单元格会是一份 `Updated … (+A -D)` 的 diff，所以提示也展示同样的东西，
         // 而不是整个新文件。
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("hello.py");
-        std::fs::write(&path, "one\ntwo\n").unwrap();
-        let args = serde_json::json!({
-            "path": path.to_str().unwrap(),
+        let scratch = tempfile::tempdir().unwrap();
+        let file_path = scratch.path().join("hello.py");
+        std::fs::write(&file_path, "one\ntwo\n").unwrap();
+        let payload = serde_json::json!({
+            "path": file_path.to_str().unwrap(),
             "content": "one\nTWO\n",
         });
-        let request = permission_request(&call("write", &args.to_string()), None, None).unwrap();
-        assert_eq!(request.kind, PermissionKind::Edit);
-        assert!(request.body.contains("-two"), "got {}", request.body);
-        assert!(request.body.contains("+TWO"), "got {}", request.body);
+        let prompt =
+            permission_request(&invoke("write", &payload.to_string()), None, None).unwrap();
+        assert_eq!(prompt.kind, PermissionKind::Edit);
+        assert!(prompt.body.contains("-two"), "got {}", prompt.body);
+        assert!(prompt.body.contains("+TWO"), "got {}", prompt.body);
         assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
+            std::fs::read_to_string(&file_path).unwrap(),
             "one\ntwo\n",
             "asking must not change the file"
         );
@@ -712,20 +714,20 @@ mod tests {
 
     #[test]
     fn an_edit_previews_the_diff_it_would_apply() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("script.py");
-        std::fs::write(&path, "alpha\nbeta\ngamma\n").unwrap();
-        let args = serde_json::json!({
-            "path": path.to_str().unwrap(),
+        let scratch = tempfile::tempdir().unwrap();
+        let file_path = scratch.path().join("script.py");
+        std::fs::write(&file_path, "alpha\nbeta\ngamma\n").unwrap();
+        let payload = serde_json::json!({
+            "path": file_path.to_str().unwrap(),
             "old_string": "beta",
             "new_string": "BETA",
         });
-        let request = permission_request(&call("edit", &args.to_string()), None, None).unwrap();
-        assert_eq!(request.kind, PermissionKind::Edit);
-        assert!(request.body.contains("-beta"), "got {}", request.body);
-        assert!(request.body.contains("+BETA"), "got {}", request.body);
+        let prompt = permission_request(&invoke("edit", &payload.to_string()), None, None).unwrap();
+        assert_eq!(prompt.kind, PermissionKind::Edit);
+        assert!(prompt.body.contains("-beta"), "got {}", prompt.body);
+        assert!(prompt.body.contains("+BETA"), "got {}", prompt.body);
         assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
+            std::fs::read_to_string(&file_path).unwrap(),
             "alpha\nbeta\ngamma\n",
             "asking must not change the file"
         );
@@ -734,57 +736,57 @@ mod tests {
     #[test]
     fn an_edit_that_cannot_apply_is_not_worth_asking_about() {
         // 它会在不碰文件的情况下以可恢复错误失败，没什么可批的，也没有 diff 可展示。
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("script.py");
-        std::fs::write(&path, "alpha\n").unwrap();
-        let args = serde_json::json!({
-            "path": path.to_str().unwrap(),
+        let scratch = tempfile::tempdir().unwrap();
+        let file_path = scratch.path().join("script.py");
+        std::fs::write(&file_path, "alpha\n").unwrap();
+        let payload = serde_json::json!({
+            "path": file_path.to_str().unwrap(),
             "old_string": "nowhere",
             "new_string": "x",
         });
-        assert!(permission_request(&call("edit", &args.to_string()), None, None).is_none());
+        assert!(permission_request(&invoke("edit", &payload.to_string()), None, None).is_none());
         // 编辑一个不存在的文件同样如此。
         let missing = serde_json::json!({
-            "path": dir.path().join("gone.py").to_str().unwrap(),
+            "path": scratch.path().join("gone.py").to_str().unwrap(),
             "old_string": "a",
             "new_string": "b",
         });
-        assert!(permission_request(&call("edit", &missing.to_string()), None, None).is_none());
+        assert!(permission_request(&invoke("edit", &missing.to_string()), None, None).is_none());
     }
 
     #[test]
     fn no_gate_means_every_call_runs_as_before() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let approval = approve_call(
+        let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let answer = approve_call(
             None,
             None,
             None,
             &NoHooks,
             false,
-            &tx,
+            &outbox,
             &CancelToken::new(),
             None,
-            &call("bash", r#"{"command":"rm -rf /"}"#),
+            &invoke("bash", r#"{"command":"rm -rf /"}"#),
             None,
         );
-        assert_eq!(approval, Approval::Allow);
-        assert!(rx.try_recv().is_err(), "and nothing is asked");
+        assert_eq!(answer, Approval::Allow);
+        assert!(inbox.try_recv().is_err(), "and nothing is asked");
     }
 
     #[test]
     fn an_allow_listed_call_never_reaches_the_prompt() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let gate = PermissionGate::new();
-        let call = call("bash", r#"{"command":"cargo test"}"#);
-        gate.remember(&permission_request(&call, None, None).unwrap());
+        let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let door = PermissionGate::new();
+        let call = invoke("bash", r#"{"command":"cargo test"}"#);
+        door.remember(&permission_request(&call, None, None).unwrap());
         assert_eq!(
             approve_call(
-                Some(&gate),
+                Some(&door),
                 None,
                 None,
                 &NoHooks,
                 false,
-                &tx,
+                &outbox,
                 &CancelToken::new(),
                 None,
                 &call,
@@ -792,29 +794,30 @@ mod tests {
             ),
             Approval::Allow
         );
-        assert!(rx.try_recv().is_err(), "no request was raised");
+        assert!(inbox.try_recv().is_err(), "no prompt was raised");
     }
 
     #[test]
     fn a_file_write_in_manual_mode_still_asks() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let gate = gate_in(crate::permission::PermissionMode::Manual);
-        let cancel = CancelToken::new();
-        let call = call(
+        let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let door = door_with(crate::permission::PermissionMode::Manual);
+        let stop = CancelToken::new();
+        let call = invoke(
             "write",
             r#"{"path":"/home/user/proj/main.rs","content":"fn main() {}"}"#,
         );
-        let waiter = {
-            let (gate, tx, cancel, call) = (gate.clone(), tx.clone(), cancel.clone(), call.clone());
+        let handle = {
+            let (door, outbox, stop, call) =
+                (door.clone(), outbox.clone(), stop.clone(), call.clone());
             std::thread::spawn(move || {
                 approve_call(
-                    Some(&gate),
+                    Some(&door),
                     None,
                     None,
                     &NoHooks,
                     false,
-                    &tx,
-                    &cancel,
+                    &outbox,
+                    &stop,
                     None,
                     &call,
                     None,
@@ -822,64 +825,65 @@ mod tests {
             })
         };
         let event = loop {
-            if let Ok(event) = rx.try_recv() {
+            if let Ok(event) = inbox.try_recv() {
                 break event;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
-        let StreamEvent::Permission(request) = event else {
-            panic!("expected a permission request, got {event:?}");
+        let StreamEvent::Permission(prompt) = event else {
+            panic!("expected a permission prompt, got {event:?}");
         };
-        assert_eq!(request.target, "/home/user/proj/main.rs");
-        gate.resolve(&request.id, PermissionDecision::Approve);
-        assert_eq!(waiter.join().unwrap(), Approval::Allow);
+        assert_eq!(prompt.target, "/home/user/proj/main.rs");
+        door.resolve(&prompt.id, PermissionDecision::Approve);
+        assert_eq!(handle.join().unwrap(), Approval::Allow);
     }
 
     #[test]
     fn a_forced_ask_still_prompts_for_a_temporary_file_write() {
         // PreToolUse hook 的 `permissionDecision: "ask"` 意思是*由人决定*——它压过
         // 长期白名单（docs/tools/hooks.md）。
-        let path = std::env::temp_dir().join("notes.md");
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let gate = PermissionGate::new();
-        let cancel = CancelToken::new();
-        cancel.cancel(); // reap the wait at once — we only care that it waits
-        let approval = approve_call(
-            Some(&gate),
+        let file_path = std::env::temp_dir().join("notes.md");
+        let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let door = PermissionGate::new();
+        let stop = CancelToken::new();
+        stop.cancel(); // reap the wait at once — we only care that it waits
+        let answer = approve_call(
+            Some(&door),
             None,
             None,
             &NoHooks,
             true,
-            &tx,
-            &cancel,
+            &outbox,
+            &stop,
             None,
-            &call(
+            &invoke(
                 "write",
-                &serde_json::json!({"path": path, "content": "scratch"}).to_string(),
+                &serde_json::json!({"path": file_path, "content": "scratch"}).to_string(),
             ),
             None,
         );
-        assert!(matches!(approval, Approval::Reject { .. }), "{approval:?}");
-        assert!(rx.try_recv().is_ok(), "the prompt was raised");
+        assert!(matches!(answer, Approval::Reject { .. }), "{answer:?}");
+        assert!(inbox.try_recv().is_ok(), "the prompt was raised");
     }
 
     #[test]
     fn a_request_is_raised_and_the_posted_decision_comes_back() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let gate = PermissionGate::new();
-        let cancel = CancelToken::new();
-        let call = call("bash", r#"{"command":"python3 script.py"}"#);
-        let waiter = {
-            let (gate, tx, cancel, call) = (gate.clone(), tx.clone(), cancel.clone(), call.clone());
+        let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let door = PermissionGate::new();
+        let stop = CancelToken::new();
+        let call = invoke("bash", r#"{"command":"python3 script.py"}"#);
+        let handle = {
+            let (door, outbox, stop, call) =
+                (door.clone(), outbox.clone(), stop.clone(), call.clone());
             std::thread::spawn(move || {
                 approve_call(
-                    Some(&gate),
+                    Some(&door),
                     None,
                     None,
                     &NoHooks,
                     false,
-                    &tx,
-                    &cancel,
+                    &outbox,
+                    &stop,
                     None,
                     &call,
                     None,
@@ -888,27 +892,27 @@ mod tests {
         };
         // 事件里带着请求 id；按这个 id 作答就能解除阻塞。
         let event = loop {
-            if let Ok(event) = rx.try_recv() {
+            if let Ok(event) = inbox.try_recv() {
                 break event;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
-        let StreamEvent::Permission(request) = event else {
-            panic!("expected a permission request, got {event:?}");
+        let StreamEvent::Permission(prompt) = event else {
+            panic!("expected a permission prompt, got {event:?}");
         };
-        assert_eq!(request.target, "python3 script.py");
-        gate.resolve(&request.id, PermissionDecision::ApproveAlways);
-        assert_eq!(waiter.join().unwrap(), Approval::Allow);
+        assert_eq!(prompt.target, "python3 script.py");
+        door.resolve(&prompt.id, PermissionDecision::ApproveAlways);
+        assert_eq!(handle.join().unwrap(), Approval::Allow);
         // ……而选项 2 记住了这个范围，所以下一次完全相同的调用不再发问。
         assert_eq!(
             approve_call(
-                Some(&gate),
+                Some(&door),
                 None,
                 None,
                 &NoHooks,
                 false,
-                &tx,
-                &cancel,
+                &outbox,
+                &stop,
                 None,
                 &call,
                 None
@@ -921,28 +925,25 @@ mod tests {
     /// 并用固定脚本回答 `PermissionRequest`。它的通知器记录的是真正运行的时刻——
     /// 提示上屏之后——而不是被交出去的时候。
     #[derive(Debug, Default)]
-    struct PromptHooks {
-        request: Option<HookPermissionVerdict>,
+    struct LoggingHooks {
+        reply: Option<HookPermissionVerdict>,
         log: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
-    impl PromptHooks {
+    impl LoggingHooks {
         fn log(&self) -> Vec<String> {
             self.log.lock().expect("not poisoned").clone()
         }
     }
 
-    impl HookSink for PromptHooks {
+    impl HookSink for LoggingHooks {
         fn permission_request(
             &self,
             call: &ToolCallRequest,
             _cancel: &CancelToken,
         ) -> Option<HookPermissionVerdict> {
-            self.log
-                .lock()
-                .unwrap()
-                .push(format!("request {}", call.id));
-            self.request.clone()
+            self.log.lock().unwrap().push(format!("prompt {}", call.id));
+            self.reply.clone()
         }
 
         fn permission_prompt(
@@ -960,25 +961,25 @@ mod tests {
     fn a_permission_request_hooks_deny_is_a_hook_block() {
         // hook 代替用户作答（docs/tools/hooks.md）：这次拒绝属于 hook，没有问任何人
         // （docs/state/rollout-records.md）。
-        let call = call("bash", r#"{"command":"make deploy"}"#);
-        let deny = PromptHooks {
-            request: Some(HookPermissionVerdict::Deny {
+        let call = invoke("bash", r#"{"command":"make deploy"}"#);
+        let deny = LoggingHooks {
+            reply: Some(HookPermissionVerdict::Deny {
                 display: "Blocked by PermissionRequest hook: no deploys".to_string(),
                 result: "Blocked by PermissionRequest hook: no deploys".to_string(),
             }),
-            ..PromptHooks::default()
+            ..LoggingHooks::default()
         };
-        let (approval, prompted) = approve_with_hooks(&PermissionGate::new(), &deny, &call, true);
+        let (answer, prompted) = observe_prompt(&PermissionGate::new(), &deny, &call, true);
         assert!(!prompted);
         assert!(
             matches!(
-                approval,
+                answer,
                 Approval::Reject {
                     kind: crate::stream::ToolErrorKind::HookBlocked,
                     ..
                 }
             ),
-            "{approval:?}"
+            "{answer:?}"
         );
     }
 
@@ -986,67 +987,68 @@ mod tests {
     fn asking_for_an_explanation_instead_is_the_users_no() {
         // Ctrl+E 作答但不运行调用：它没跑，是因为用户没让它跑
         // （docs/state/permissions.md）。
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let gate = gate_in(crate::permission::PermissionMode::Manual);
-        let cancel = CancelToken::new();
-        let call = call("bash", r#"{"command":"make deploy"}"#);
-        let waiter = {
-            let (gate, tx, cancel, call) = (gate.clone(), tx.clone(), cancel.clone(), call.clone());
+        let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let door = door_with(crate::permission::PermissionMode::Manual);
+        let stop = CancelToken::new();
+        let call = invoke("bash", r#"{"command":"make deploy"}"#);
+        let handle = {
+            let (door, outbox, stop, call) =
+                (door.clone(), outbox.clone(), stop.clone(), call.clone());
             std::thread::spawn(move || {
                 approve_call(
-                    Some(&gate),
+                    Some(&door),
                     None,
                     None,
                     &NoHooks,
                     false,
-                    &tx,
-                    &cancel,
+                    &outbox,
+                    &stop,
                     None,
                     &call,
                     None,
                 )
             })
         };
-        let request = loop {
-            if let Ok(StreamEvent::Permission(request)) = rx.try_recv() {
-                break request;
+        let prompt = loop {
+            if let Ok(StreamEvent::Permission(prompt)) = inbox.try_recv() {
+                break prompt;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
-        gate.resolve(&request.id, PermissionDecision::Explain);
-        let approval = waiter.join().unwrap();
+        door.resolve(&prompt.id, PermissionDecision::Explain);
+        let answer = handle.join().unwrap();
         assert!(
             matches!(
-                approval,
+                answer,
                 Approval::Reject {
                     kind: crate::stream::ToolErrorKind::Rejected,
                     ..
                 }
             ),
-            "{approval:?}"
+            "{answer:?}"
         );
     }
 
-    /// 带着 `hooks` 把 `call` 交给 `gate`，一旦弹出提示就批准——`show` 为真时
+    /// 带着 `hooks` 把 `call` 交给 `door`，一旦弹出提示就批准——`show` 为真时
     /// 先像循环打开提示那样标记为上屏——返回批准结果以及是否弹过提示。
-    fn approve_with_hooks(
-        gate: &PermissionGate,
-        hooks: &PromptHooks,
+    fn observe_prompt(
+        door: &PermissionGate,
+        hooks: &LoggingHooks,
         call: &ToolCallRequest,
         show: bool,
     ) -> (Approval, bool) {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let cancel = CancelToken::new();
+        let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let stop = CancelToken::new();
         std::thread::scope(|scope| {
-            let waiter = scope.spawn(|| {
+            let handle = scope.spawn(|| {
                 approve_call(
-                    Some(gate),
+                    Some(door),
                     None,
                     None,
                     hooks,
                     false,
-                    &tx,
-                    &cancel,
+                    &outbox,
+                    &stop,
                     None,
                     call,
                     None,
@@ -1054,21 +1056,21 @@ mod tests {
             });
             let started = std::time::Instant::now();
             let mut prompted = false;
-            while !waiter.is_finished() {
-                if let Ok(StreamEvent::Permission(request)) = rx.try_recv() {
+            while !handle.is_finished() {
+                if let Ok(StreamEvent::Permission(prompt)) = inbox.try_recv() {
                     prompted = true;
                     if show {
-                        gate.mark_shown(&request.id);
+                        door.mark_shown(&prompt.id);
                     }
-                    gate.resolve(&request.id, PermissionDecision::Approve);
+                    door.resolve(&prompt.id, PermissionDecision::Approve);
                 }
                 assert!(
                     started.elapsed() < std::time::Duration::from_secs(5),
-                    "the approval never settled"
+                    "the answer never settled"
                 );
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            (waiter.join().unwrap(), prompted)
+            (handle.join().unwrap(), prompted)
         })
     }
 
@@ -1078,27 +1080,27 @@ mod tests {
         // 它在提示上屏之后才触发——此时 PermissionRequest 已经表过态——
         // 而 hook 或白名单决定的调用没有人被问，
         // 因此绝不触发（`docs/tools/hooks.md`）。
-        let call = call("bash", r#"{"command":"make deploy"}"#);
-        let asked = PromptHooks::default();
-        let (approval, prompted) = approve_with_hooks(&PermissionGate::new(), &asked, &call, true);
-        assert_eq!(approval, Approval::Allow);
+        let call = invoke("bash", r#"{"command":"make deploy"}"#);
+        let asked = LoggingHooks::default();
+        let (answer, prompted) = observe_prompt(&PermissionGate::new(), &asked, &call, true);
+        assert_eq!(answer, Approval::Allow);
         assert!(prompted);
-        assert_eq!(asked.log(), ["request c", "prompt c"]);
+        assert_eq!(asked.log(), ["prompt c", "prompt c"]);
 
-        let decided = PromptHooks {
-            request: Some(HookPermissionVerdict::Allow {
+        let decided = LoggingHooks {
+            reply: Some(HookPermissionVerdict::Allow {
                 note: "Allowed by hook".to_string(),
             }),
-            ..PromptHooks::default()
+            ..LoggingHooks::default()
         };
-        let (_, prompted) = approve_with_hooks(&PermissionGate::new(), &decided, &call, true);
+        let (_, prompted) = observe_prompt(&PermissionGate::new(), &decided, &call, true);
         assert!(!prompted);
-        assert_eq!(decided.log(), ["request c"], "nobody was asked");
+        assert_eq!(decided.log(), ["prompt c"], "nobody was asked");
 
-        let gate = PermissionGate::new();
-        gate.remember(&permission_request(&call, None, None).unwrap());
-        let covered = PromptHooks::default();
-        let (_, prompted) = approve_with_hooks(&gate, &covered, &call, true);
+        let door = PermissionGate::new();
+        door.remember(&permission_request(&call, None, None).unwrap());
+        let covered = LoggingHooks::default();
+        let (_, prompted) = observe_prompt(&door, &covered, &call, true);
         assert!(!prompted);
         assert!(covered.log().is_empty(), "{:?}", covered.log());
     }
@@ -1108,58 +1110,59 @@ mod tests {
         // 它在一个提示占着屏幕时排队，随后又从队列里被解决——新规则覆盖了它、
         // 它的代理被停、或一次 Esc——提示从未上屏，也就没人被问
         // （`docs/tools/hooks.md`）；此后门里也不为它留任何东西。
-        let call = call("bash", r#"{"command":"make deploy"}"#);
-        let queued = PromptHooks::default();
-        let gate = PermissionGate::new();
-        let (approval, prompted) = approve_with_hooks(&gate, &queued, &call, false);
-        assert_eq!(approval, Approval::Allow);
-        assert!(prompted, "the request was raised");
-        assert_eq!(queued.log(), ["request c"]);
-        gate.mark_shown("perm_0");
-        assert_eq!(queued.log(), ["request c"], "nothing was left to fire late");
+        let call = invoke("bash", r#"{"command":"make deploy"}"#);
+        let queued = LoggingHooks::default();
+        let door = PermissionGate::new();
+        let (answer, prompted) = observe_prompt(&door, &queued, &call, false);
+        assert_eq!(answer, Approval::Allow);
+        assert!(prompted, "the prompt was raised");
+        assert_eq!(queued.log(), ["prompt c"]);
+        door.mark_shown("perm_0");
+        assert_eq!(queued.log(), ["prompt c"], "nothing was left to fire late");
     }
 
     #[test]
     fn a_rejection_carries_the_short_cell_text_and_the_long_instruction() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let gate = gate_in(crate::permission::PermissionMode::Manual);
-        let cancel = CancelToken::new();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("hello.py");
-        let args = serde_json::json!({ "path": path.to_str().unwrap(), "content": "x\n" });
-        let call = call("write", &args.to_string());
-        let waiter = {
-            let (gate, tx, cancel, call) = (gate.clone(), tx.clone(), cancel.clone(), call.clone());
+        let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let door = door_with(crate::permission::PermissionMode::Manual);
+        let stop = CancelToken::new();
+        let scratch = tempfile::tempdir().unwrap();
+        let file_path = scratch.path().join("hello.py");
+        let payload = serde_json::json!({ "path": file_path.to_str().unwrap(), "content": "x\n" });
+        let call = invoke("write", &payload.to_string());
+        let handle = {
+            let (door, outbox, stop, call) =
+                (door.clone(), outbox.clone(), stop.clone(), call.clone());
             std::thread::spawn(move || {
                 approve_call(
-                    Some(&gate),
+                    Some(&door),
                     None,
                     None,
                     &NoHooks,
                     false,
-                    &tx,
-                    &cancel,
+                    &outbox,
+                    &stop,
                     None,
                     &call,
                     None,
                 )
             })
         };
-        let request = loop {
-            if let Ok(StreamEvent::Permission(request)) = rx.try_recv() {
-                break request;
+        let prompt = loop {
+            if let Ok(StreamEvent::Permission(prompt)) = inbox.try_recv() {
+                break prompt;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
-        gate.resolve(
-            &request.id,
+        door.resolve(
+            &prompt.id,
             PermissionDecision::Deny(Some("use pathlib".to_string())),
         );
         let Approval::Reject {
             display,
             result,
             kind,
-        } = waiter.join().unwrap()
+        } = handle.join().unwrap()
         else {
             panic!("expected a rejection");
         };
@@ -1179,8 +1182,8 @@ mod tests {
     #[test]
     fn typing_into_a_session_asks_with_its_command_beside_the_input() {
         let describe = |key: &str| (key == "b7x2k9m1q").then(|| "python3".to_string());
-        let request = permission_request(
-            &call(
+        let prompt = permission_request(
+            &invoke(
                 "bash_session",
                 r#"{"session_id":"b7x2k9m1q","input":"print(1)\n"}"#,
             ),
@@ -1188,15 +1191,15 @@ mod tests {
             Some(&describe),
         )
         .expect("typing asks");
-        assert_eq!(request.kind, PermissionKind::Session);
-        assert_eq!(request.target, "b7x2k9m1q");
-        assert_eq!(request.body, "print(1)⏎", "the input as the cell shows it");
-        assert_eq!(request.detail.as_deref(), Some("python3"));
-        assert_eq!(request.agent.as_deref(), Some("general-purpose"));
+        assert_eq!(prompt.kind, PermissionKind::Session);
+        assert_eq!(prompt.target, "b7x2k9m1q");
+        assert_eq!(prompt.body, "print(1)⏎", "the input as the cell shows it");
+        assert_eq!(prompt.detail.as_deref(), Some("python3"));
+        assert_eq!(prompt.agent.as_deref(), Some("general-purpose"));
         // 先键入再 kill：键入这一步仍然要问。
         assert!(
             permission_request(
-                &call(
+                &invoke(
                     "bash_session",
                     r#"{"session_id":"b7x2k9m1q","input":"q","kill":true}"#
                 ),
@@ -1213,15 +1216,16 @@ mod tests {
         // 单独的 Ctrl+C 只是中断——和 ↓ 管理器里的停止一样，
         // 都不问。
         let describe = |_: &str| Some("python3".to_string());
-        for args in [
+        for payload in [
             r#"{"session_id":"b1"}"#,
             r#"{"session_id":"b1","input":""}"#,
             r#"{"session_id":"b1","kill":true}"#,
             r#"{"session_id":"b1","input":"<C-c>"}"#,
         ] {
             assert!(
-                permission_request(&call("bash_session", args), None, Some(&describe)).is_none(),
-                "{args}"
+                permission_request(&invoke("bash_session", payload), None, Some(&describe))
+                    .is_none(),
+                "{payload}"
             );
         }
         // 没有会话响应这个 id 就没有可输入之处：
@@ -1229,7 +1233,7 @@ mod tests {
         let nobody = |_: &str| None;
         assert!(
             permission_request(
-                &call("bash_session", r#"{"session_id":"bnope","input":"y\n"}"#),
+                &invoke("bash_session", r#"{"session_id":"bnope","input":"y\n"}"#),
                 None,
                 Some(&nobody),
             )
@@ -1239,80 +1243,80 @@ mod tests {
 
     #[test]
     fn auto_mode_classifies_session_input() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let gate = gate_in(crate::permission::PermissionMode::Auto);
+        let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let door = door_with(crate::permission::PermissionMode::Auto);
         let describe = |_: &str| Some("bash -i".to_string());
-        let classify = |request: &PermissionRequest| {
-            assert_eq!(request.kind, PermissionKind::Session);
-            assert_eq!(request.body, "rm -rf ~⏎");
+        let classify = |prompt: &PermissionRequest| {
+            assert_eq!(prompt.kind, PermissionKind::Session);
+            assert_eq!(prompt.body, "rm -rf ~⏎");
             Ok(ClassifierVerdict {
                 allow: false,
                 reason: "deletes the home directory".to_string(),
             })
         };
-        let approval = approve_call(
-            Some(&gate),
+        let answer = approve_call(
+            Some(&door),
             Some(&classify),
             Some(&describe),
             &NoHooks,
             false,
-            &tx,
+            &outbox,
             &CancelToken::new(),
             None,
-            &call(
+            &invoke(
                 "bash_session",
                 r#"{"session_id":"b1","input":"rm -rf ~\n"}"#,
             ),
             None,
         );
         assert!(
-            matches!(approval, Approval::Reject { .. }),
-            "typed commands meet the classifier like run ones: {approval:?}"
+            matches!(answer, Approval::Reject { .. }),
+            "typed commands meet the classifier like run ones: {answer:?}"
         );
-        assert!(rx.try_recv().is_err(), "the user was never asked");
+        assert!(inbox.try_recv().is_err(), "the user was never asked");
     }
 
     // ===== 无人值守的门：无头运行（docs/cli/headless.md） =====
 
-    /// 在 `gate` 上对单次调用跑 `approve_call`。无人值守的门必须不等任何人就作答，
+    /// 在 `door` 上对单次调用跑 `approve_call`。无人值守的门必须不等任何人就作答，
     /// 所以一旦回归到弹提示就会卡住：看门狗在几秒后取消本轮，
     /// 把卡死变成一条失败的断言（`Interrupted by user`）。
-    fn decide(
-        gate: &PermissionGate,
+    fn settle(
+        door: &PermissionGate,
         classify: Option<&ClassifyCommand<'_>>,
         force_ask: bool,
         call: &ToolCallRequest,
     ) -> (Approval, bool) {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let cancel = CancelToken::new();
-        let watchdog = cancel.clone();
+        let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let stop = CancelToken::new();
+        let watchdog = stop.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(5));
             watchdog.cancel();
         });
-        let approval = approve_call(
-            Some(gate),
+        let answer = approve_call(
+            Some(door),
             classify,
             None,
             &NoHooks,
             force_ask,
-            &tx,
-            &cancel,
+            &outbox,
+            &stop,
             None,
             call,
             None,
         );
-        let raised = matches!(rx.try_recv(), Ok(StreamEvent::Permission(_)));
-        (approval, raised)
+        let raised = matches!(inbox.try_recv(), Ok(StreamEvent::Permission(_)));
+        (answer, raised)
     }
 
-    fn unattended(mode: crate::permission::PermissionMode) -> PermissionGate {
-        let gate = gate_in(mode);
-        gate.set_unattended();
-        gate
+    fn headless_gate(mode: crate::permission::PermissionMode) -> PermissionGate {
+        let door = door_with(mode);
+        door.set_unattended();
+        door
     }
 
-    fn refused() -> Approval {
+    fn refusal_approval() -> Approval {
         Approval::Reject {
             display: UNATTENDED_DISPLAY.to_string(),
             result: UNATTENDED_RESULT.to_string(),
@@ -1323,10 +1327,10 @@ mod tests {
 
     #[test]
     fn an_unattended_gate_refuses_what_it_would_ask_and_raises_no_prompt() {
-        let gate = unattended(crate::permission::PermissionMode::Manual);
-        let rm = call("bash", r#"{"command":"rm -rf build"}"#);
-        assert_eq!(decide(&gate, None, false, &rm), (refused(), false));
-        let refusals = gate.take_unattended_refusals();
+        let door = headless_gate(crate::permission::PermissionMode::Manual);
+        let rm = invoke("bash", r#"{"command":"rm -rf build"}"#);
+        assert_eq!(settle(&door, None, false, &rm), (refusal_approval(), false));
+        let refusals = door.take_unattended_refusals();
         assert_eq!(refusals.len(), 1, "{refusals:?}");
         assert_eq!(refusals[0].request.kind, PermissionKind::Bash);
         assert_eq!(refusals[0].request.target, "rm -rf build");
@@ -1340,23 +1344,23 @@ mod tests {
     fn an_unattended_gate_still_runs_what_needs_nobody() {
         use crate::permission::PermissionMode;
         // 交互式保存下来的规则。
-        let gate = unattended(PermissionMode::Manual);
-        gate.seed_commands(["cargo test".to_string()], std::iter::empty());
-        let test = call("bash", r#"{"command":"cargo test"}"#);
-        assert_eq!(decide(&gate, None, false, &test), (Approval::Allow, false));
+        let door = headless_gate(PermissionMode::Manual);
+        door.seed_commands(["cargo test".to_string()], std::iter::empty());
+        let test = invoke("bash", r#"{"command":"cargo test"}"#);
+        assert_eq!(settle(&door, None, false, &test), (Approval::Allow, false));
         // 自动模式的只读快路径，以及分类器的放行。
-        let gate = unattended(PermissionMode::Auto);
-        let ls = call("bash", r#"{"command":"ls"}"#);
-        assert_eq!(decide(&gate, None, false, &ls), (Approval::Allow, false));
+        let door = headless_gate(PermissionMode::Auto);
+        let ls = invoke("bash", r#"{"command":"ls"}"#);
+        assert_eq!(settle(&door, None, false, &ls), (Approval::Allow, false));
         let allow = |_: &PermissionRequest| {
             Ok(ClassifierVerdict {
                 allow: true,
                 reason: String::new(),
             })
         };
-        let make = call("bash", r#"{"command":"make"}"#);
+        let make = invoke("bash", r#"{"command":"make"}"#);
         assert_eq!(
-            decide(&gate, Some(&allow), false, &make),
+            settle(&door, Some(&allow), false, &make),
             (
                 Approval::AllowNoted {
                     note: CLASSIFIER_ALLOWED_NOTE.to_string()
@@ -1365,10 +1369,10 @@ mod tests {
             )
         );
         // Master 模式运行一切。
-        let gate = unattended(PermissionMode::Master);
-        let rm = call("bash", r#"{"command":"rm -rf build"}"#);
-        assert_eq!(decide(&gate, None, false, &rm), (Approval::Allow, false));
-        assert!(gate.take_unattended_refusals().is_empty());
+        let door = headless_gate(PermissionMode::Master);
+        let rm = invoke("bash", r#"{"command":"rm -rf build"}"#);
+        assert_eq!(settle(&door, None, false, &rm), (Approval::Allow, false));
+        assert!(door.take_unattended_refusals().is_empty());
     }
 
     #[test]
@@ -1378,15 +1382,18 @@ mod tests {
             CHECK_FAILED_RESULT, PermissionMode,
         };
         // hook 的 `ask` 意味着由人决定——而这里没有人。
-        let gate = unattended(PermissionMode::Manual);
-        gate.seed_commands(["cargo test".to_string()], std::iter::empty());
-        let test = call("bash", r#"{"command":"cargo test"}"#);
-        assert_eq!(decide(&gate, None, true, &test), (refused(), false));
+        let door = headless_gate(PermissionMode::Manual);
+        door.seed_commands(["cargo test".to_string()], std::iter::empty());
+        let test = invoke("bash", r#"{"command":"cargo test"}"#);
+        assert_eq!(
+            settle(&door, None, true, &test),
+            (refusal_approval(), false)
+        );
         // 检查失败不是判定：TUI 在这里退回发问，
         // 而模型可以重试一次……
-        let gate = unattended(PermissionMode::Auto);
+        let door = headless_gate(PermissionMode::Auto);
         let broken = |_: &PermissionRequest| Err("offline".to_string());
-        let make = call("bash", r#"{"command":"make"}"#);
+        let make = invoke("bash", r#"{"command":"make"}"#);
         let failed = |display: &str, result: &str| {
             (
                 Approval::Reject {
@@ -1398,70 +1405,70 @@ mod tests {
             )
         };
         assert_eq!(
-            decide(&gate, Some(&broken), false, &make),
+            settle(&door, Some(&broken), false, &make),
             failed(CHECK_FAILED_DISPLAY, CHECK_FAILED_RESULT)
         );
         // ……若检查再次失败就被告知停下，
         // 于是持续失败的检查永远不会把它困在循环里。
         for _ in 0..2 {
             assert_eq!(
-                decide(&gate, Some(&broken), false, &make),
+                settle(&door, Some(&broken), false, &make),
                 failed(CHECK_FAILED_AGAIN_DISPLAY, CHECK_FAILED_AGAIN_RESULT)
             );
         }
         // 另一条命令有自己的重试机会。
-        let test = call("bash", r#"{"command":"make test"}"#);
+        let test = invoke("bash", r#"{"command":"make test"}"#);
         assert_eq!(
-            decide(&gate, Some(&broken), false, &test),
+            settle(&door, Some(&broken), false, &test),
             failed(CHECK_FAILED_DISPLAY, CHECK_FAILED_RESULT)
         );
         // 每次尝试都报告成一次没有运行的调用。
-        assert_eq!(gate.take_unattended_refusals().len(), 4);
+        assert_eq!(door.take_unattended_refusals().len(), 4);
     }
 
     // ===== 自动模式分类器（docs/state/permissions.md） =====
 
     /// 预先设为 `mode` 的门，外加每个 approve 测试都要用的管道。
-    fn gate_in(mode: crate::permission::PermissionMode) -> PermissionGate {
-        let gate = PermissionGate::new();
-        gate.set_mode(mode);
-        gate
+    fn door_with(mode: crate::permission::PermissionMode) -> PermissionGate {
+        let door = PermissionGate::new();
+        door.set_mode(mode);
+        door
     }
 
     #[test]
     fn auto_mode_runs_a_classifier_allowed_command_with_the_note() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let gate = gate_in(crate::permission::PermissionMode::Auto);
-        let classify = |request: &PermissionRequest| {
-            assert_eq!(request.target, "cargo test");
-            assert_eq!(request.detail.as_deref(), Some("Run the tests"));
+        let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let door = door_with(crate::permission::PermissionMode::Auto);
+        let classify = |prompt: &PermissionRequest| {
+            assert_eq!(prompt.target, "cargo test");
+            assert_eq!(prompt.detail.as_deref(), Some("Run the tests"));
             Ok(ClassifierVerdict {
                 allow: true,
                 reason: "runs the project's tests".to_string(),
             })
         };
-        let approval = approve_call(
-            Some(&gate),
+        let answer = approve_call(
+            Some(&door),
             Some(&classify),
             None,
             &NoHooks,
             false,
-            &tx,
+            &outbox,
             &CancelToken::new(),
             None,
-            &call(
+            &invoke(
                 "bash",
                 r#"{"command":"cargo test","description":"Run the tests"}"#,
             ),
             None,
         );
         assert_eq!(
-            approval,
+            answer,
             Approval::AllowNoted {
                 note: CLASSIFIER_ALLOWED_NOTE.to_string(),
             }
         );
-        assert!(rx.try_recv().is_err(), "the user was never asked");
+        assert!(inbox.try_recv().is_err(), "the user was never asked");
     }
 
     #[test]
@@ -1469,8 +1476,8 @@ mod tests {
         // 的只读快路径（docs/state/permissions.md）：
         // 能证明只读的命令不需要机器审查器——不往返、不花 token——
         // 也不加提示，与 `read` 工具自己的姿态一致。
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let gate = gate_in(crate::permission::PermissionMode::Auto);
+        let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let door = door_with(crate::permission::PermissionMode::Auto);
         let classify = |_: &PermissionRequest| -> Result<ClassifierVerdict, String> {
             panic!("a read-only command must not reach the classifier")
         };
@@ -1480,28 +1487,28 @@ mod tests {
             "git status",
             "cat README.md | head -20",
         ] {
-            let args = serde_json::json!({ "command": command }).to_string();
-            let approval = approve_call(
-                Some(&gate),
+            let payload = serde_json::json!({ "command": command }).to_string();
+            let answer = approve_call(
+                Some(&door),
                 Some(&classify),
                 None,
                 &NoHooks,
                 false,
-                &tx,
+                &outbox,
                 &CancelToken::new(),
                 None,
-                &call("bash", &args),
+                &invoke("bash", &payload),
                 None,
             );
-            assert_eq!(approval, Approval::Allow, "{command}");
+            assert_eq!(answer, Approval::Allow, "{command}");
         }
-        assert!(rx.try_recv().is_err(), "the user was never asked");
+        assert!(inbox.try_recv().is_err(), "the user was never asked");
     }
 
     #[test]
     fn auto_mode_still_classifies_what_is_not_provably_read_only() {
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let gate = gate_in(crate::permission::PermissionMode::Auto);
+        let (outbox, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let door = door_with(crate::permission::PermissionMode::Auto);
         let consulted = std::cell::Cell::new(0);
         let classify = |_: &PermissionRequest| {
             consulted.set(consulted.get() + 1);
@@ -1516,17 +1523,17 @@ mod tests {
             "find . -delete",
             "cd x && git log",
         ] {
-            let args = serde_json::json!({ "command": command }).to_string();
+            let payload = serde_json::json!({ "command": command }).to_string();
             let _ = approve_call(
-                Some(&gate),
+                Some(&door),
                 Some(&classify),
                 None,
                 &NoHooks,
                 false,
-                &tx,
+                &outbox,
                 &CancelToken::new(),
                 None,
-                &call("bash", &args),
+                &invoke("bash", &payload),
                 None,
             );
         }
@@ -1541,69 +1548,69 @@ mod tests {
             crate::permission::PermissionMode::Manual,
             crate::permission::PermissionMode::Edit,
         ] {
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let gate = gate_in(mode);
-            let cancel = CancelToken::new();
-            let waiter = {
-                let (gate, tx, cancel) = (gate.clone(), tx.clone(), cancel.clone());
+            let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+            let door = door_with(mode);
+            let stop = CancelToken::new();
+            let handle = {
+                let (door, outbox, stop) = (door.clone(), outbox.clone(), stop.clone());
                 std::thread::spawn(move || {
                     approve_call(
-                        Some(&gate),
+                        Some(&door),
                         None,
                         None,
                         &NoHooks,
                         false,
-                        &tx,
-                        &cancel,
+                        &outbox,
+                        &stop,
                         None,
-                        &call("bash", r#"{"command":"ls -la"}"#),
+                        &invoke("bash", r#"{"command":"ls -la"}"#),
                         None,
                     )
                 })
             };
-            let request = loop {
-                if let Ok(StreamEvent::Permission(request)) = rx.try_recv() {
-                    break request;
+            let prompt = loop {
+                if let Ok(StreamEvent::Permission(prompt)) = inbox.try_recv() {
+                    break prompt;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             };
-            assert_eq!(request.target, "ls -la", "{mode:?} asked");
-            gate.resolve(&request.id, PermissionDecision::Approve);
-            assert_eq!(waiter.join().unwrap(), Approval::Allow);
+            assert_eq!(prompt.target, "ls -la", "{mode:?} asked");
+            door.resolve(&prompt.id, PermissionDecision::Approve);
+            assert_eq!(handle.join().unwrap(), Approval::Allow);
         }
     }
 
     #[test]
     fn a_forced_ask_outranks_the_read_only_fast_path() {
         // `PreToolUse` hook 的 `ask` 意味着由人决定（docs/tools/hooks.md）。
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let gate = gate_in(crate::permission::PermissionMode::Auto);
-        let cancel = CancelToken::new();
-        let waiter = {
-            let (gate, tx, cancel) = (gate.clone(), tx.clone(), cancel.clone());
+        let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let door = door_with(crate::permission::PermissionMode::Auto);
+        let stop = CancelToken::new();
+        let handle = {
+            let (door, outbox, stop) = (door.clone(), outbox.clone(), stop.clone());
             std::thread::spawn(move || {
                 approve_call(
-                    Some(&gate),
+                    Some(&door),
                     None,
                     None,
                     &NoHooks,
                     true,
-                    &tx,
-                    &cancel,
+                    &outbox,
+                    &stop,
                     None,
-                    &call("bash", r#"{"command":"ls -la"}"#),
+                    &invoke("bash", r#"{"command":"ls -la"}"#),
                     None,
                 )
             })
         };
-        let request = loop {
-            if let Ok(StreamEvent::Permission(request)) = rx.try_recv() {
-                break request;
+        let prompt = loop {
+            if let Ok(StreamEvent::Permission(prompt)) = inbox.try_recv() {
+                break prompt;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
-        gate.resolve(&request.id, PermissionDecision::Approve);
-        assert_eq!(waiter.join().unwrap(), Approval::Allow);
+        door.resolve(&prompt.id, PermissionDecision::Approve);
+        assert_eq!(handle.join().unwrap(), Approval::Allow);
     }
 
     #[test]
@@ -1639,33 +1646,33 @@ mod tests {
 
     #[test]
     fn auto_mode_rejects_a_classifier_denied_command_with_the_reason() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let gate = gate_in(crate::permission::PermissionMode::Auto);
+        let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let door = door_with(crate::permission::PermissionMode::Auto);
         let classify = |_: &PermissionRequest| {
             Ok(ClassifierVerdict {
                 allow: false,
                 reason: "privilege escalation".to_string(),
             })
         };
-        let approval = approve_call(
-            Some(&gate),
+        let answer = approve_call(
+            Some(&door),
             Some(&classify),
             None,
             &NoHooks,
             false,
-            &tx,
+            &outbox,
             &CancelToken::new(),
             None,
-            &call("bash", r#"{"command":"sudo rm -rf /"}"#),
+            &invoke("bash", r#"{"command":"sudo rm -rf /"}"#),
             None,
         );
         let Approval::Reject {
             display,
             result,
             kind,
-        } = approval
+        } = answer
         else {
-            panic!("a denied command must not run: {approval:?}");
+            panic!("a denied command must not run: {answer:?}");
         };
         assert_eq!(kind, crate::stream::ToolErrorKind::ClassifierDenied);
         assert_eq!(
@@ -1676,7 +1683,7 @@ mod tests {
             result.contains("privilege escalation") && result.contains("was not executed"),
             "the model reads the reason and the outcome: {result}"
         );
-        assert!(rx.try_recv().is_err(), "the user was never asked");
+        assert!(inbox.try_recv().is_err(), "the user was never asked");
     }
 
     #[test]
@@ -1684,41 +1691,41 @@ mod tests {
         // 文件由模式本身覆盖（edit 模式规则），
         // 白名单命令在分类器之前短路——两者都必须
         // 返回纯 Allow，且分类器一次都不被调用。
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let gate = gate_in(crate::permission::PermissionMode::Auto);
+        let (outbox, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let door = door_with(crate::permission::PermissionMode::Auto);
         let classify = |_: &PermissionRequest| -> Result<ClassifierVerdict, String> {
             panic!("the classifier must not be consulted")
         };
-        let dir = tempfile::tempdir().unwrap();
-        let args = serde_json::json!({
-            "path": dir.path().join("a.py").to_str().unwrap(),
+        let scratch = tempfile::tempdir().unwrap();
+        let payload = serde_json::json!({
+            "path": scratch.path().join("a.py").to_str().unwrap(),
             "content": "x\n",
         });
         assert_eq!(
             approve_call(
-                Some(&gate),
+                Some(&door),
                 Some(&classify),
                 None,
                 &NoHooks,
                 false,
-                &tx,
+                &outbox,
                 &CancelToken::new(),
                 None,
-                &call("write", &args.to_string()),
+                &invoke("write", &payload.to_string()),
                 None,
             ),
             Approval::Allow
         );
-        let listed = call("bash", r#"{"command":"cargo test"}"#);
-        gate.remember(&permission_request(&listed, None, None).unwrap());
+        let listed = invoke("bash", r#"{"command":"cargo test"}"#);
+        door.remember(&permission_request(&listed, None, None).unwrap());
         assert_eq!(
             approve_call(
-                Some(&gate),
+                Some(&door),
                 Some(&classify),
                 None,
                 &NoHooks,
                 false,
-                &tx,
+                &outbox,
                 &CancelToken::new(),
                 None,
                 &listed,
@@ -1736,73 +1743,73 @@ mod tests {
             crate::permission::PermissionMode::Manual,
             crate::permission::PermissionMode::Edit,
         ] {
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let gate = gate_in(mode);
-            let cancel = CancelToken::new();
+            let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+            let door = door_with(mode);
+            let stop = CancelToken::new();
             let classify = move |_: &PermissionRequest| -> Result<ClassifierVerdict, String> {
                 panic!("the classifier must not be consulted in {mode:?}")
             };
-            let waiter = {
-                let (gate, tx, cancel) = (gate.clone(), tx.clone(), cancel.clone());
+            let handle = {
+                let (door, outbox, stop) = (door.clone(), outbox.clone(), stop.clone());
                 std::thread::spawn(move || {
                     approve_call(
-                        Some(&gate),
+                        Some(&door),
                         Some(&classify),
                         None,
                         &NoHooks,
                         false,
-                        &tx,
-                        &cancel,
+                        &outbox,
+                        &stop,
                         None,
-                        &call("bash", r#"{"command":"python3 x.py"}"#),
+                        &invoke("bash", r#"{"command":"python3 x.py"}"#),
                         None,
                     )
                 })
             };
-            let request = loop {
-                if let Ok(StreamEvent::Permission(request)) = rx.try_recv() {
-                    break request;
+            let prompt = loop {
+                if let Ok(StreamEvent::Permission(prompt)) = inbox.try_recv() {
+                    break prompt;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             };
-            gate.resolve(&request.id, PermissionDecision::Approve);
-            assert_eq!(waiter.join().unwrap(), Approval::Allow);
+            door.resolve(&prompt.id, PermissionDecision::Approve);
+            assert_eq!(handle.join().unwrap(), Approval::Allow);
         }
     }
 
     #[test]
     fn master_mode_allows_everything_without_asking_or_classifying() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let gate = gate_in(crate::permission::PermissionMode::Master);
+        let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let door = door_with(crate::permission::PermissionMode::Master);
         let classify = |_: &PermissionRequest| -> Result<ClassifierVerdict, String> {
             panic!("master mode has no classifier")
         };
-        let dir = tempfile::tempdir().unwrap();
-        let args = serde_json::json!({
-            "path": dir.path().join("a.py").to_str().unwrap(),
+        let scratch = tempfile::tempdir().unwrap();
+        let payload = serde_json::json!({
+            "path": scratch.path().join("a.py").to_str().unwrap(),
             "content": "x\n",
         });
-        for request in [
-            call("bash", r#"{"command":"sudo rm -rf /"}"#),
-            call("write", &args.to_string()),
+        for prompt in [
+            invoke("bash", r#"{"command":"sudo rm -rf /"}"#),
+            invoke("write", &payload.to_string()),
         ] {
             assert_eq!(
                 approve_call(
-                    Some(&gate),
+                    Some(&door),
                     Some(&classify),
                     None,
                     &NoHooks,
                     false,
-                    &tx,
+                    &outbox,
                     &CancelToken::new(),
                     None,
-                    &request,
+                    &prompt,
                     None,
                 ),
                 Approval::Allow
             );
         }
-        assert!(rx.try_recv().is_err(), "nothing was ever asked");
+        assert!(inbox.try_recv().is_err(), "nothing was ever asked");
     }
 
     #[test]
@@ -1811,25 +1818,25 @@ mod tests {
         // 的 ask 连 bypassPermissions 都能压过。若改由
         // 自动模式的分类器作答，就等于用另一台自动化机器
         // 回应了 hook 要人判断的要求。
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let gate = gate_in(crate::permission::PermissionMode::Auto);
-        let cancel = CancelToken::new();
+        let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let door = door_with(crate::permission::PermissionMode::Auto);
+        let stop = CancelToken::new();
         let classify = |_: &PermissionRequest| -> Result<ClassifierVerdict, String> {
             panic!("the classifier must not answer a forced ask")
         };
-        let waiter = {
-            let (gate, tx, cancel) = (gate.clone(), tx.clone(), cancel.clone());
+        let handle = {
+            let (door, outbox, stop) = (door.clone(), outbox.clone(), stop.clone());
             std::thread::spawn(move || {
                 approve_call(
-                    Some(&gate),
+                    Some(&door),
                     Some(&classify),
                     None,
                     &NoHooks,
                     true,
-                    &tx,
-                    &cancel,
+                    &outbox,
+                    &stop,
                     None,
-                    &call("bash", r#"{"command":"ls"}"#),
+                    &invoke("bash", r#"{"command":"ls"}"#),
                     None,
                 )
             })
@@ -1837,57 +1844,57 @@ mod tests {
         // 设有超时：分类器咨询（红色状态）若出问题，
         // 会让测试以 panic 失败，而不是挂在一个
         // 永远不会出现的提示上。
-        let mut request = None;
+        let mut prompt = None;
         for _ in 0..400 {
-            if let Ok(StreamEvent::Permission(r)) = rx.try_recv() {
-                request = Some(r);
+            if let Ok(StreamEvent::Permission(r)) = inbox.try_recv() {
+                prompt = Some(r);
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let Some(request) = request else {
-            match waiter.join() {
+        let Some(prompt) = prompt else {
+            match handle.join() {
                 Err(panic) => std::panic::resume_unwind(panic),
-                Ok(approval) => panic!("no prompt was raised, got {approval:?}"),
+                Ok(answer) => panic!("no prompt was raised, got {answer:?}"),
             }
         };
-        gate.resolve(&request.id, PermissionDecision::Approve);
-        assert_eq!(waiter.join().unwrap(), Approval::Allow);
+        door.resolve(&prompt.id, PermissionDecision::Approve);
+        assert_eq!(handle.join().unwrap(), Approval::Allow);
     }
 
     #[test]
     fn a_classifier_failure_falls_back_to_the_prompt() {
         // 网络断了、判定解析不了——自动模式退化为问用户，
         // 绝不悄悄放行（也绝不卡死线程）。
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let gate = gate_in(crate::permission::PermissionMode::Auto);
-        let cancel = CancelToken::new();
+        let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let door = door_with(crate::permission::PermissionMode::Auto);
+        let stop = CancelToken::new();
         let classify = |_: &PermissionRequest| Err("boom".to_string());
-        let waiter = {
-            let (gate, tx, cancel) = (gate.clone(), tx.clone(), cancel.clone());
+        let handle = {
+            let (door, outbox, stop) = (door.clone(), outbox.clone(), stop.clone());
             std::thread::spawn(move || {
                 approve_call(
-                    Some(&gate),
+                    Some(&door),
                     Some(&classify),
                     None,
                     &NoHooks,
                     false,
-                    &tx,
-                    &cancel,
+                    &outbox,
+                    &stop,
                     None,
-                    &call("bash", r#"{"command":"python3 x.py"}"#),
+                    &invoke("bash", r#"{"command":"python3 x.py"}"#),
                     None,
                 )
             })
         };
-        let request = loop {
-            if let Ok(StreamEvent::Permission(request)) = rx.try_recv() {
-                break request;
+        let prompt = loop {
+            if let Ok(StreamEvent::Permission(prompt)) = inbox.try_recv() {
+                break prompt;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
-        gate.resolve(&request.id, PermissionDecision::Approve);
-        assert_eq!(waiter.join().unwrap(), Approval::Allow);
+        door.resolve(&prompt.id, PermissionDecision::Approve);
+        assert_eq!(handle.join().unwrap(), Approval::Allow);
     }
 
     #[test]
@@ -1895,83 +1902,84 @@ mod tests {
         // 分类请求在途时 Esc 落下：classify 调用报错（已取消），
         // 结局就是收割等待的拒绝——
         // 绝不能把提示弹进正在拆除的回合。
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let gate = gate_in(crate::permission::PermissionMode::Auto);
-        let cancel = CancelToken::new();
-        cancel.cancel();
+        let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let door = door_with(crate::permission::PermissionMode::Auto);
+        let stop = CancelToken::new();
+        stop.cancel();
         let classify = |_: &PermissionRequest| Err("cancelled".to_string());
-        let approval = approve_call(
-            Some(&gate),
+        let answer = approve_call(
+            Some(&door),
             Some(&classify),
             None,
             &NoHooks,
             false,
-            &tx,
-            &cancel,
+            &outbox,
+            &stop,
             None,
-            &call("bash", r#"{"command":"python3 x.py"}"#),
+            &invoke("bash", r#"{"command":"python3 x.py"}"#),
             None,
         );
         assert!(
-            matches!(approval, Approval::Reject { .. }),
-            "a cancelled classification never allows the call: {approval:?}"
+            matches!(answer, Approval::Reject { .. }),
+            "a cancelled classification never allows the call: {answer:?}"
         );
-        assert!(rx.try_recv().is_err(), "and no prompt was raised");
+        assert!(inbox.try_recv().is_err(), "and no prompt was raised");
     }
 
     #[test]
     fn auto_mode_without_a_classifier_falls_back_to_the_prompt() {
         // 没挂分类器的后端（dummy 走自己的路；
         // 嵌入方也一样）仍然发问，而不是放行或卡住。
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let gate = gate_in(crate::permission::PermissionMode::Auto);
-        let cancel = CancelToken::new();
-        let waiter = {
-            let (gate, tx, cancel) = (gate.clone(), tx.clone(), cancel.clone());
+        let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let door = door_with(crate::permission::PermissionMode::Auto);
+        let stop = CancelToken::new();
+        let handle = {
+            let (door, outbox, stop) = (door.clone(), outbox.clone(), stop.clone());
             std::thread::spawn(move || {
                 approve_call(
-                    Some(&gate),
+                    Some(&door),
                     None,
                     None,
                     &NoHooks,
                     false,
-                    &tx,
-                    &cancel,
+                    &outbox,
+                    &stop,
                     None,
-                    &call("bash", r#"{"command":"python3 x.py"}"#),
+                    &invoke("bash", r#"{"command":"python3 x.py"}"#),
                     None,
                 )
             })
         };
-        let request = loop {
-            if let Ok(StreamEvent::Permission(request)) = rx.try_recv() {
-                break request;
+        let prompt = loop {
+            if let Ok(StreamEvent::Permission(prompt)) = inbox.try_recv() {
+                break prompt;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
-        gate.resolve(&request.id, PermissionDecision::Approve);
-        assert_eq!(waiter.join().unwrap(), Approval::Allow);
+        door.resolve(&prompt.id, PermissionDecision::Approve);
+        assert_eq!(handle.join().unwrap(), Approval::Allow);
     }
 
     #[test]
     fn a_cancelled_turn_releases_the_waiting_call_without_running_it() {
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let gate = PermissionGate::new();
-        let cancel = CancelToken::new();
+        let (outbox, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let door = PermissionGate::new();
+        let stop = CancelToken::new();
         // 不是只读命令：门的默认模式是 auto，
         // 否则 `sleep 100` 会不问就执行（docs/state/permissions.md）。
-        let call = call("bash", r#"{"command":"python3 slow.py"}"#);
-        let waiter = {
-            let (gate, tx, cancel, call) = (gate.clone(), tx.clone(), cancel.clone(), call.clone());
+        let call = invoke("bash", r#"{"command":"python3 slow.py"}"#);
+        let handle = {
+            let (door, outbox, stop, call) =
+                (door.clone(), outbox.clone(), stop.clone(), call.clone());
             std::thread::spawn(move || {
                 approve_call(
-                    Some(&gate),
+                    Some(&door),
                     None,
                     None,
                     &NoHooks,
                     false,
-                    &tx,
-                    &cancel,
+                    &outbox,
+                    &stop,
                     None,
                     &call,
                     None,
@@ -1979,15 +1987,15 @@ mod tests {
             })
         };
         std::thread::sleep(std::time::Duration::from_millis(30));
-        cancel.cancel();
+        stop.cancel();
         assert!(
-            matches!(waiter.join().unwrap(), Approval::Reject { .. }),
+            matches!(handle.join().unwrap(), Approval::Reject { .. }),
             "a reaped wait never allows the call"
         );
     }
-    // ===== 密钥（docs/state/secrets.md） =====
+    // ===== 密钥（docs/state/secret_registry.md） =====
 
-    fn secrets() -> zeroth_model::secrets::SecretRegistry {
+    fn secret_registry() -> zeroth_model::secrets::SecretRegistry {
         let mut store = zeroth_model::secrets::SecretStore::new();
         for (name, value) in [
             ("ROOT_PASSWORD", "hunter22"),
@@ -2012,40 +2020,40 @@ mod tests {
         call: ToolCallRequest,
         decision: PermissionDecision,
     ) -> (PermissionRequest, Approval) {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let gate = gate_in(crate::permission::PermissionMode::Manual);
-        let cancel = CancelToken::new();
-        let secrets = secrets();
-        let waiter = {
-            let (gate, tx, cancel) = (gate.clone(), tx.clone(), cancel.clone());
+        let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let door = door_with(crate::permission::PermissionMode::Manual);
+        let stop = CancelToken::new();
+        let secret_registry = secret_registry();
+        let handle = {
+            let (door, outbox, stop) = (door.clone(), outbox.clone(), stop.clone());
             std::thread::spawn(move || {
                 approve_call(
-                    Some(&gate),
+                    Some(&door),
                     None,
                     None,
                     &NoHooks,
                     false,
-                    &tx,
-                    &cancel,
+                    &outbox,
+                    &stop,
                     None,
                     &call,
-                    Some(&secrets),
+                    Some(&secret_registry),
                 )
             })
         };
         let started = std::time::Instant::now();
-        let request = loop {
-            if let Ok(StreamEvent::Permission(request)) = rx.try_recv() {
-                break request;
+        let prompt = loop {
+            if let Ok(StreamEvent::Permission(prompt)) = inbox.try_recv() {
+                break prompt;
             }
             assert!(
-                !waiter.is_finished() && started.elapsed() < std::time::Duration::from_secs(5),
+                !handle.is_finished() && started.elapsed() < std::time::Duration::from_secs(5),
                 "no prompt was raised"
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
-        gate.resolve(&request.id, decision);
-        (request, waiter.join().unwrap())
+        door.resolve(&prompt.id, decision);
+        (prompt, handle.join().unwrap())
     }
 
     #[test]
@@ -2054,32 +2062,34 @@ mod tests {
         // 按模型写的样子预览，这次编辑根本应用不上——
         // 而预览不出来的编辑从不发问，
         // 展开后就会不问自跑。
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("server.env");
-        std::fs::write(&path, "HOST=db\nPASSWORD=hunter22\nPORT=5432\n").unwrap();
-        let args = serde_json::json!({
-            "path": path.to_str().unwrap(),
+        let scratch = tempfile::tempdir().unwrap();
+        let file_path = scratch.path().join("server.env");
+        std::fs::write(&file_path, "HOST=db\nPASSWORD=hunter22\nPORT=5432\n").unwrap();
+        let payload = serde_json::json!({
+            "path": file_path.to_str().unwrap(),
             "old_string": "PASSWORD=<secret:ROOT_PASSWORD>",
             "new_string": "PASSWORD=<secret:TOKEN>",
         });
-        let (request, approval) =
-            ask_with_secrets(call("edit", &args.to_string()), PermissionDecision::Approve);
-        assert_eq!(approval, Approval::Allow);
-        assert_eq!(request.kind, PermissionKind::Edit);
+        let (prompt, answer) = ask_with_secrets(
+            invoke("edit", &payload.to_string()),
+            PermissionDecision::Approve,
+        );
+        assert_eq!(answer, Approval::Allow);
+        assert_eq!(prompt.kind, PermissionKind::Edit);
         assert!(
-            request.body.contains("-PASSWORD=<secret:ROOT_PASSWORD>"),
+            prompt.body.contains("-PASSWORD=<secret:ROOT_PASSWORD>"),
             "{}",
-            request.body
+            prompt.body
         );
         assert!(
-            request.body.contains("+PASSWORD=<secret:TOKEN>"),
+            prompt.body.contains("+PASSWORD=<secret:TOKEN>"),
             "{}",
-            request.body
+            prompt.body
         );
-        assert!(!request.body.contains("hunter22"), "{}", request.body);
-        assert!(!request.body.contains("sk-live"), "{}", request.body);
+        assert!(!prompt.body.contains("hunter22"), "{}", prompt.body);
+        assert!(!prompt.body.contains("sk-live"), "{}", prompt.body);
         assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
+            std::fs::read_to_string(&file_path).unwrap(),
             "HOST=db\nPASSWORD=hunter22\nPORT=5432\n",
             "asking must not change the file"
         );
@@ -2087,24 +2097,24 @@ mod tests {
 
     #[test]
     fn a_write_over_a_file_holding_a_value_previews_it_redacted() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".env");
-        std::fs::write(&path, "TOKEN=sk-live-0123456789\n").unwrap();
-        let args = serde_json::json!({
-            "path": path.to_str().unwrap(),
+        let scratch = tempfile::tempdir().unwrap();
+        let file_path = scratch.path().join(".env");
+        std::fs::write(&file_path, "TOKEN=sk-live-0123456789\n").unwrap();
+        let payload = serde_json::json!({
+            "path": file_path.to_str().unwrap(),
             "content": "TOKEN=<secret:TOKEN>\nDEBUG=1\n",
         });
-        let (request, _) = ask_with_secrets(
-            call("write", &args.to_string()),
+        let (prompt, _) = ask_with_secrets(
+            invoke("write", &payload.to_string()),
             PermissionDecision::Approve,
         );
         assert!(
-            request.body.contains("TOKEN=<secret:TOKEN>"),
+            prompt.body.contains("TOKEN=<secret:TOKEN>"),
             "{}",
-            request.body
+            prompt.body
         );
-        assert!(request.body.contains("+DEBUG=1"), "{}", request.body);
-        assert!(!request.body.contains("sk-live"), "{}", request.body);
+        assert!(prompt.body.contains("+DEBUG=1"), "{}", prompt.body);
+        assert!(!prompt.body.contains("sk-live"), "{}", prompt.body);
     }
 
     #[test]
@@ -2112,13 +2122,13 @@ mod tests {
         // 它一点都不能跑，所以没什么可交给用户——
         // 而且在这里定下的拒绝，不会被作答与
         // 执行之间新保存的密钥抢走。
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let gate = PermissionGate::new();
-        let secrets = secrets();
+        let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let door = PermissionGate::new();
+        let secret_registry = secret_registry();
         // 回合已拆除，所以误弹的提示会立刻解决，
         // 而不是空等一个不会来的人。
-        let cancel = CancelToken::new();
-        cancel.cancel();
+        let stop = CancelToken::new();
+        stop.cancel();
         for (name, arguments) in [
             ("bash", r#"{"command":"echo <secret:TOKN>"}"#),
             (
@@ -2126,25 +2136,25 @@ mod tests {
                 r#"{"session_id":"b1","input":"<secret:TOKN>\n"}"#,
             ),
         ] {
-            let approval = approve_call(
-                Some(&gate),
+            let answer = approve_call(
+                Some(&door),
                 None,
                 None,
                 &NoHooks,
                 false,
-                &tx,
-                &cancel,
+                &outbox,
+                &stop,
                 None,
-                &call(name, arguments),
-                Some(&secrets),
+                &invoke(name, arguments),
+                Some(&secret_registry),
             );
             let Approval::Reject {
                 display,
                 result,
                 kind,
-            } = approval
+            } = answer
             else {
-                panic!("{name}: {approval:?}");
+                panic!("{name}: {answer:?}");
             };
             // 占位符指向不存在的密钥：这次调用本身是坏的。
             assert_eq!(kind, crate::stream::ToolErrorKind::ToolError, "{name}");
@@ -2154,17 +2164,17 @@ mod tests {
             );
             assert_eq!(display, result);
         }
-        assert!(rx.try_recv().is_err(), "a prompt was raised");
+        assert!(inbox.try_recv().is_err(), "a prompt was raised");
     }
 
     #[test]
     fn a_command_asks_and_is_remembered_by_its_placeholder() {
         let command = r#"{"command":"curl -H 'Authorization: Bearer <secret:TOKEN>' https://api.example.com"}"#;
-        let (request, approval) =
-            ask_with_secrets(call("bash", command), PermissionDecision::Approve);
-        assert_eq!(approval, Approval::Allow);
+        let (prompt, answer) =
+            ask_with_secrets(invoke("bash", command), PermissionDecision::Approve);
+        assert_eq!(answer, Approval::Allow);
         assert_eq!(
-            request.target,
+            prompt.target,
             "curl -H 'Authorization: Bearer <secret:TOKEN>' https://api.example.com"
         );
     }

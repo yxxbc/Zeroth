@@ -1,9 +1,10 @@
-//! Subagent definitions' boundary half (`docs/agents/subagents.md`): find the
-//! `agents/*.md` files on disk, and seed the built-in ones the first time.
+//! File-system side of subagent definitions (`docs/agents/subagents.md`):
+//! locate the `agents/*.md` files, and install the shipped defaults on first
+//! use.
 //!
-//! `zeroth_providers::skill`'s sibling — every rule lives in the pure
-//! [`crate::subagents`] module and this is the adapter that touches the
-//! filesystem.
+//! It is the counterpart of `zeroth_providers::skill`. All of the rules sit in
+//! the side-effect-free [`crate::subagents`] module; this file is only the
+//! adapter that reads and writes directories.
 
 use std::path::{Path, PathBuf};
 
@@ -11,18 +12,22 @@ use crate::subagents::{
     AGENT_FILE_EXT, AGENTS_DIR_NAME, AgentDefinition, AgentFileError, parse_agent,
 };
 
-/// The built-in types, embedded so they exist before anything is written to
-/// disk: the seeded files' own bytes ([`seed_default_agents`] writes exactly
-/// these), and the last-resort definitions when the walk finds no file of
-/// that name at all.
+/// Environment variable that relocates the whole agents search.
+const AGENTS_DIR_ENV: &str = "ZEROTH_AGENTS_DIR";
+
+/// The shipped kinds, compiled into the binary so they are available before
+/// anything has been written to disk. Both the seeded files and the fallback
+/// definitions (used when a walk finds no file bearing the same name) come
+/// from these bytes.
 ///
-/// Authored in `prompts/agents/`, beside every other `include_str!`'d markdown
-/// this crate embeds (`prompts/zeroth.md`, `prompts/subagent.md`, …) — the
-/// file a user edits lives in *their* agents directory, and this is only the
-/// copy the binary carries.
+/// The sources live in `prompts/agents/`, next to the other markdown this
+/// crate embeds (`prompts/zeroth.md`, `prompts/subagent.md`, and so on).
+/// Users edit the copy in their own agents directory; this array is merely
+/// what ships inside the executable.
 ///
-/// `general-purpose` first: it is the `agent` tool's schema default, so it is
-/// also the first row of the listing the model reads.
+/// `general-purpose` comes first because it is the schema default of the
+/// `agent` tool, which also makes it the first row in the listing shown to the
+/// model.
 const BUILTIN_FILES: [(&str, &str); 2] = [
     (
         "general-purpose.md",
@@ -34,23 +39,24 @@ const BUILTIN_FILES: [(&str, &str); 2] = [
     ),
 ];
 
-/// The agent-definition roots, in precedence order — the **first** root to
-/// claim a name wins, so a project can shadow a personal agent of the same
-/// name.
+/// Directories to search for definitions, most specific first. The first root
+/// that supplies a name owns it, letting a project shadow a personal agent of
+/// the same name.
 ///
-/// `override_dir` (`ZEROTH_AGENTS_DIR`) **replaces** the whole list, the
-/// convention every other `*_DIR` override here follows — and the only shape
-/// that gives a test run a hermetic set.
+/// `override_dir` (the `ZEROTH_AGENTS_DIR` variable) discards the computed
+/// list entirely. That matches the other `*_DIR` overrides in this tree, and
+/// it is the only way to give a test run a self-contained set of agents.
 ///
-/// `project_root` (the nearest `.git`) is searched **after** the cwd and
-/// skipped when it *is* the cwd: launching in `repo/src` must still find the
-/// repo's agents (the `AGENTS.md` walk-up) while the more specific directory
-/// keeps precedence.
+/// `project_root`, when known (the nearest `.git`), is searched after the
+/// working directory. It is skipped if it equals the cwd: starting a session
+/// in `repo/src` should still discover the repo's agents via the `AGENTS.md`
+/// walk-up, while the narrower directory keeps priority.
 ///
-/// Deliberately **no `.claude/agents`**, unlike [`super::skill::skill_roots`]:
-/// a `SKILL.md` is inert markdown, while an agent file names a model and a
-/// tool allowlist — silently inheriting another tool's agents would change
-/// which model a task runs on and what it may touch (`docs/agents/subagents.md`).
+/// There is deliberately no `.claude/agents` root, unlike
+/// [`super::skill::skill_roots`]. A `SKILL.md` is inert text, whereas an agent
+/// file chooses a model and a tool allowlist; quietly adopting another
+/// product's agents would alter which model a task uses and what it can touch
+/// (`docs/agents/subagents.md`).
 #[must_use]
 pub fn agent_roots(
     cwd: &Path,
@@ -62,209 +68,221 @@ pub fn agent_roots(
     if let Some(dir) = override_dir {
         return vec![dir.to_path_buf()];
     }
-    let mut roots = Vec::new();
-    // Home is never a project (the skills rule, `docs/state/project-config.md`):
-    // launched in `~`, the cwd rule would read the config home's `agents/`
-    // as project definitions.
-    if home.is_none_or(|home| home != cwd) {
-        roots.push(project_dir(cwd));
+    let is_home = |dir: &Path| home == Some(dir);
+    let mut roots = Vec::with_capacity(3);
+    // Home is not a project (same rule as skills, see
+    // `docs/state/project-config.md`). Without this guard, launching in `~`
+    // would read the config home's `agents/` twice, once as a project root.
+    if !is_home(cwd) {
+        roots.push(local_agents_dir(cwd));
     }
-    if let Some(root) =
-        project_root.filter(|root| *root != cwd && home.is_none_or(|home| home != *root))
-    {
-        roots.push(project_dir(root));
+    if let Some(root) = project_root {
+        if root != cwd && !is_home(root) {
+            roots.push(local_agents_dir(root));
+        }
     }
-    if let Some(config_home) = config_home {
-        roots.push(config_home.join(AGENTS_DIR_NAME));
-    }
+    roots.extend(config_home.map(|base| base.join(AGENTS_DIR_NAME)));
     roots
 }
 
-/// A directory's own agent root: `{dir}/.zeroth/agents`.
-fn project_dir(dir: &Path) -> PathBuf {
+/// A single project-style agent directory: `{dir}/.zeroth/agents`.
+fn local_agents_dir(dir: &Path) -> PathBuf {
     dir.join(".zeroth").join(AGENTS_DIR_NAME)
 }
 
-/// The roots this environment resolves to — [`agent_roots`] with the
-/// `ZEROTH_AGENTS_DIR` read and the `.git` walk-up applied. The **one**
-/// place those happen, so the seeding target and the walk can never disagree.
+/// The roots for the current process: [`agent_roots`] after reading
+/// `ZEROTH_AGENTS_DIR` and walking up to the nearest `.git`. Both the seeding
+/// target and the walk go through here, so they cannot disagree.
 #[must_use]
 pub fn resolved_agent_roots(
     cwd: &Path,
     config_home: Option<&Path>,
     home: Option<&Path>,
 ) -> Vec<PathBuf> {
+    let project = zeroth_fs::project_doc::find_project_root(cwd);
+    let override_dir = env_override();
     agent_roots(
         cwd,
-        zeroth_fs::project_doc::find_project_root(cwd).as_deref(),
+        project.as_deref(),
         config_home,
         home,
-        override_dir().as_deref(),
+        override_dir.as_deref(),
     )
 }
 
-/// The user-level root the built-in defaults are seeded into: the override
-/// when one is set (so a hermetic run seeds its own directory), else
+/// Where the shipped defaults get installed for the user: the override if one
+/// is set (a hermetic run seeds its own directory), otherwise
 /// `{config_home}/agents`.
 #[must_use]
 pub fn user_agents_dir(config_home: Option<&Path>) -> Option<PathBuf> {
-    override_dir().or_else(|| config_home.map(|home| home.join(AGENTS_DIR_NAME)))
+    env_override().or_else(|| config_home.map(|base| base.join(AGENTS_DIR_NAME)))
 }
 
-/// `ZEROTH_AGENTS_DIR`, empty read as unset.
-fn override_dir() -> Option<PathBuf> {
-    std::env::var_os("ZEROTH_AGENTS_DIR")
-        .map(PathBuf::from)
-        .filter(|dir| !dir.as_os_str().is_empty())
+/// Read `ZEROTH_AGENTS_DIR`; an empty value means "not set".
+fn env_override() -> Option<PathBuf> {
+    let value = std::env::var_os(AGENTS_DIR_ENV)?;
+    let path = PathBuf::from(value);
+    if path.as_os_str().is_empty() {
+        None
+    } else {
+        Some(path)
+    }
 }
 
-/// Write the built-in definitions into `dir`, skipping any that are already
-/// there — so a fresh install finds them on disk and can edit them, an
-/// **edited** default is never clobbered, and a release that adds a default
-/// gets it on the next launch (`docs/agents/subagents.md`).
+/// Put the shipped definitions into `dir`, leaving any file that already
+/// exists untouched. A fresh install therefore has editable copies on disk;
+/// an edited default is preserved; and a release that adds a default installs
+/// it on the following launch (`docs/agents/subagents.md`).
 ///
-/// Best-effort: a directory that cannot be created or a file that cannot be
-/// written is returned as an error for the startup toast, never a failed
-/// launch — the embedded copies still back the types up ([`with_builtins`]).
+/// Failures are returned rather than raised: an unwritable directory or file
+/// becomes a startup toast, never a failed launch. The compiled-in copies
+/// still back the types through [`with_builtins`].
 #[must_use]
 pub fn seed_default_agents(dir: &Path) -> Vec<AgentFileError> {
-    let mut errors = Vec::new();
     if let Err(err) = std::fs::create_dir_all(dir) {
-        errors.push(AgentFileError {
+        return vec![AgentFileError {
             path: dir.to_path_buf(),
             message: err.to_string(),
-        });
-        return errors;
+        }];
     }
-    for (name, contents) in BUILTIN_FILES {
-        let path = dir.join(name);
-        if path.exists() {
-            continue;
-        }
-        // Atomic for the same reason as the skill seeds: concurrent
-        // bootstraps in one process seed the same directory
-        // (`docs/architecture/multithread-core.md`).
-        if let Err(err) = zeroth_fs::fsutil::write_atomic(&path, contents) {
-            errors.push(AgentFileError {
-                path,
-                message: err.to_string(),
-            });
-        }
-    }
-    errors
-}
-
-/// The embedded definitions, parsed. They carry **no** path — nothing read
-/// them off disk, and a synthetic one would name a file that may not be
-/// there ([`AgentDefinition::is_builtin`]).
-#[must_use]
-pub fn builtin_agents() -> Vec<AgentDefinition> {
     BUILTIN_FILES
         .iter()
-        .filter_map(|(file, contents)| parse_agent(contents, &file_stem(Path::new(file))).ok())
+        .filter(|&&(name, _)| !dir.join(name).exists())
+        .filter_map(|&(name, contents)| {
+            let path = dir.join(name);
+            // Atomic like the skill seeds: several bootstraps in one process
+            // may target this directory at the same time
+            // (`docs/architecture/multithread-core.md`).
+            zeroth_fs::fsutil::write_atomic(&path, contents)
+                .err()
+                .map(|err| AgentFileError {
+                    path,
+                    message: err.to_string(),
+                })
+        })
         .collect()
 }
 
-/// A definition file's stem — the `name` a file that omits the frontmatter
-/// key takes.
-fn file_stem(path: &Path) -> String {
-    path.file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or_default()
-        .to_string()
+/// The compiled-in definitions, parsed. Their `path` stays empty: no file was
+/// read, and inventing one would point at a file that might not exist
+/// ([`AgentDefinition::is_builtin`]).
+#[must_use]
+pub fn builtin_agents() -> Vec<AgentDefinition> {
+    let mut agents = Vec::with_capacity(BUILTIN_FILES.len());
+    for (file, contents) in BUILTIN_FILES {
+        if let Ok(agent) = parse_agent(contents, &stem_of(Path::new(file))) {
+            agents.push(agent);
+        }
+    }
+    agents
 }
 
-/// Walk `roots` for `<root>/<name>.md`, parsing each one.
+/// The stem of a definition filename. When a file omits the frontmatter
+/// `name`, this is the name it gets.
+fn stem_of(path: &Path) -> String {
+    let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
+        return String::new();
+    };
+    stem.to_owned()
+}
+
+/// List the definition files directly inside `root`, sorted.
 ///
-/// Never fails a session: an unreadable root is skipped, and a file that will
-/// not parse is collected as an [`AgentFileError`] for the toast — going
-/// quiet is what makes "my agent type isn't there" unanswerable.
+/// `read_dir` returns entries in filesystem order; sorting keeps a session's
+/// listing — and therefore its prompt-cache prefix — stable between runs.
+fn definition_files(root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| is_definition_file(path))
+        .collect();
+    files.sort();
+    files
+}
+
+/// Whether `path` is a regular file with the agents extension (case aside).
+fn is_definition_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(AGENT_FILE_EXT))
+}
+
+/// Read and parse one definition, stamping it with the file it came from —
+/// the path errors name and a browser opens.
+fn read_definition(path: &Path) -> Result<AgentDefinition, AgentFileError> {
+    let file_error = |err: &dyn std::fmt::Display| AgentFileError {
+        path: path.to_path_buf(),
+        message: err.to_string(),
+    };
+    let contents = std::fs::read_to_string(path).map_err(|err| file_error(&err))?;
+    let mut agent = parse_agent(&contents, &stem_of(path)).map_err(|err| file_error(&err))?;
+    agent.path = Some(path.to_path_buf());
+    Ok(agent)
+}
+
+/// Split a name-collision test out of the walk for readability.
+fn already_named(agents: &[AgentDefinition], name: &str) -> bool {
+    agents.iter().any(|agent| agent.name == name)
+}
+
+/// Scan `roots` for `<root>/<name>.md` and parse every hit.
+///
+/// This never fails a session. An unreadable root is ignored, and a file that
+/// will not parse is gathered into an [`AgentFileError`] for the toast:
+/// staying silent would leave "why is my agent type missing?" unanswerable.
 #[must_use]
 pub fn discover_agents(roots: &[PathBuf]) -> (Vec<AgentDefinition>, Vec<AgentFileError>) {
     let mut agents: Vec<AgentDefinition> = Vec::new();
     let mut errors = Vec::new();
     for root in roots {
-        let Ok(entries) = std::fs::read_dir(root) else {
-            continue;
-        };
-        // `read_dir` order is filesystem-defined; sort so a session's listing
-        // (and so its prompt-cache prefix) is stable across runs.
-        let mut files: Vec<PathBuf> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.is_file()
-                    && path
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case(AGENT_FILE_EXT))
-            })
-            .collect();
-        files.sort();
-        for path in files {
-            let contents = match std::fs::read_to_string(&path) {
-                Ok(contents) => contents,
-                Err(err) => {
-                    errors.push(AgentFileError {
-                        path,
-                        message: err.to_string(),
-                    });
-                    continue;
-                }
-            };
-            match parse_agent(&contents, &file_stem(&path)) {
-                // First root wins: a later root's same-named type is
-                // shadowed, not a second row in the listing.
-                Ok(parsed) if agents.iter().any(|agent| agent.name == parsed.name) => {}
-                Ok(mut parsed) => {
-                    // The file this came off, stamped by the only code that
-                    // knows it — what an error names and a browser opens.
-                    parsed.path = Some(path);
-                    agents.push(parsed);
-                }
-                Err(err) => errors.push(AgentFileError {
-                    path,
-                    message: err.to_string(),
-                }),
+        for path in definition_files(root) {
+            match read_definition(&path) {
+                // The first root to claim a name wins; a later duplicate is
+                // shadowed rather than shown as a second row.
+                Ok(agent) if already_named(&agents, &agent.name) => {}
+                Ok(agent) => agents.push(agent),
+                Err(error) => errors.push(error),
             }
         }
     }
     (agents, errors)
 }
 
-/// Append the [`builtin_agents`] the walk did not find, at the **end** — the
-/// lowest precedence, so a file always wins over the copy in the binary.
+/// Add the [`builtin_agents`] the walk did not see, at the **end** — the
+/// lowest priority, so any file beats the copy compiled into the binary.
 ///
-/// The `agent` tool's schema names `general-purpose` as its default, so that
-/// type existing is a property the tool depends on: a read-only home, an
-/// `ZEROTH_AGENTS_DIR` pointed somewhere unwritable, or a deleted file
-/// mid-session must not leave the model with a default type that errors.
+/// `general-purpose` is the default type named by the `agent` tool's schema,
+/// and the tool relies on it existing. A read-only home, an unwritable
+/// `ZEROTH_AGENTS_DIR`, or a file deleted mid-session must not leave the model
+/// pointing at a default type that errors.
 #[must_use]
 pub fn with_builtins(
     found: (Vec<AgentDefinition>, Vec<AgentFileError>),
 ) -> (Vec<AgentDefinition>, Vec<AgentFileError>) {
     let (mut agents, errors) = found;
     for builtin in builtin_agents() {
-        if !agents.iter().any(|agent| agent.name == builtin.name) {
+        if !already_named(&agents, &builtin.name) {
             agents.push(builtin);
         }
     }
     (agents, errors)
 }
 
-/// The definitions this environment resolves to: the walk over
-/// [`resolved_agent_roots`], backed by the embedded defaults. What the
-/// bootstrap and the per-turn rescan both call.
+/// The definitions available in this environment: the walk over
+/// [`resolved_agent_roots`], topped up with the embedded defaults. Both the
+/// bootstrap and the per-turn rescan call this.
 #[must_use]
 pub fn load_agents(
     cwd: &Path,
     config_home: Option<&Path>,
     home: Option<&Path>,
 ) -> (Vec<AgentDefinition>, Vec<AgentFileError>) {
-    with_builtins(discover_agents(&resolved_agent_roots(
-        cwd,
-        config_home,
-        home,
-    )))
+    let roots = resolved_agent_roots(cwd, config_home, home);
+    with_builtins(discover_agents(&roots))
 }
 
 #[cfg(test)]
@@ -272,132 +290,142 @@ mod tests {
     use super::*;
     use crate::subagents::{AgentModel, AgentTools};
 
+    /// Call [`agent_roots`] with string literals and flatten the result into
+    /// display strings, which keeps the assertions compact.
+    fn resolve(
+        cwd: &str,
+        project: Option<&str>,
+        config: Option<&str>,
+        home: Option<&str>,
+        override_dir: Option<&str>,
+    ) -> Vec<String> {
+        agent_roots(
+            Path::new(cwd),
+            project.map(Path::new),
+            config.map(Path::new),
+            home.map(Path::new),
+            override_dir.map(Path::new),
+        )
+        .into_iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect()
+    }
+
+    /// Write a definition file under `dir`.
+    fn write_definition(dir: &Path, name: &str, contents: &str) {
+        std::fs::write(dir.join(name), contents).unwrap();
+    }
+
     #[test]
     fn the_roots_run_cwd_then_project_then_config_home() {
-        let roots = agent_roots(
-            std::path::Path::new("/repo/src"),
-            Some(std::path::Path::new("/repo")),
-            Some(std::path::Path::new("/home/u/.zeroth")),
-            None,
-            None,
-        );
         assert_eq!(
-            roots,
-            vec![
-                std::path::PathBuf::from("/repo/src/.zeroth/agents"),
-                std::path::PathBuf::from("/repo/.zeroth/agents"),
-                std::path::PathBuf::from("/home/u/.zeroth/agents"),
+            resolve(
+                "/repo/src",
+                Some("/repo"),
+                Some("/home/u/.zeroth"),
+                None,
+                None
+            ),
+            [
+                "/repo/src/.zeroth/agents",
+                "/repo/.zeroth/agents",
+                "/home/u/.zeroth/agents",
             ]
         );
     }
 
     #[test]
     fn the_home_directory_is_never_a_project_agent_root() {
-        let home = std::path::Path::new("/home/u");
-        let roots = agent_roots(
-            home,
-            Some(home),
-            Some(std::path::Path::new("/home/u/.zeroth")),
-            Some(home),
-            None,
-        );
         assert_eq!(
-            roots,
-            vec![std::path::PathBuf::from("/home/u/.zeroth/agents")]
+            resolve(
+                "/home/u",
+                Some("/home/u"),
+                Some("/home/u/.zeroth"),
+                Some("/home/u"),
+                None
+            ),
+            ["/home/u/.zeroth/agents"]
         );
     }
 
     #[test]
     fn the_project_root_is_skipped_when_it_is_the_cwd() {
-        let roots = agent_roots(
-            std::path::Path::new("/repo"),
-            Some(std::path::Path::new("/repo")),
-            None,
-            None,
-            None,
-        );
         assert_eq!(
-            roots,
-            vec![std::path::PathBuf::from("/repo/.zeroth/agents")]
+            resolve("/repo", Some("/repo"), None, None, None),
+            ["/repo/.zeroth/agents"]
         );
     }
 
     #[test]
     fn no_claude_agents_root_is_ever_searched() {
-        let roots = agent_roots(
-            std::path::Path::new("/repo"),
-            None,
-            Some(std::path::Path::new("/home/u/.zeroth")),
-            None,
-            None,
-        );
+        let searched = resolve("/repo", None, Some("/home/u/.zeroth"), None, None);
         assert!(
-            roots
-                .iter()
-                .all(|root| !root.to_string_lossy().contains(".claude")),
-            "{roots:?}"
+            searched.iter().all(|root| !root.contains(".claude")),
+            "{searched:?}"
         );
     }
 
     #[test]
     fn the_override_replaces_the_whole_list() {
-        let roots = agent_roots(
-            std::path::Path::new("/repo"),
-            Some(std::path::Path::new("/repo")),
-            Some(std::path::Path::new("/home/u/.zeroth")),
-            None,
-            Some(std::path::Path::new("/tmp/agents")),
+        assert_eq!(
+            resolve(
+                "/repo",
+                Some("/repo"),
+                Some("/home/u/.zeroth"),
+                None,
+                Some("/tmp/agents")
+            ),
+            ["/tmp/agents"]
         );
-        assert_eq!(roots, vec![std::path::PathBuf::from("/tmp/agents")]);
     }
 
     #[test]
     fn discovery_parses_each_file_and_the_first_root_wins_a_name() {
         let tmp = tempfile::tempdir().unwrap();
-        let first = tmp.path().join("first");
-        let second = tmp.path().join("second");
+        let (first, second) = (tmp.path().join("first"), tmp.path().join("second"));
         std::fs::create_dir_all(&first).unwrap();
         std::fs::create_dir_all(&second).unwrap();
-        std::fs::write(
-            first.join("explore.md"),
+        write_definition(
+            &first,
+            "explore.md",
             "---\ndescription: The project's own.\ntools: Read\n---\nbody\n",
-        )
-        .unwrap();
-        std::fs::write(
-            second.join("explore.md"),
+        );
+        write_definition(
+            &second,
+            "explore.md",
             "---\ndescription: The user's.\n---\n",
-        )
-        .unwrap();
-        std::fs::write(
-            second.join("reviewer.md"),
+        );
+        write_definition(
+            &second,
+            "reviewer.md",
             "---\ndescription: Reviews.\nmodel: kimi-k3\n---\n",
-        )
-        .unwrap();
-        // Not an agent file: a README beside them must not be parsed.
-        std::fs::write(second.join("README.txt"), "hello").unwrap();
+        );
+        // A README next to the definitions is not itself a definition.
+        write_definition(&second, "README.txt", "hello");
 
         let (agents, errors) = discover_agents(&[first.clone(), second]);
         assert!(errors.is_empty(), "{errors:?}");
+        let names: Vec<&str> = agents.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["explore", "reviewer"]);
+
+        let project_copy = &agents[0];
+        assert_eq!(project_copy.description, "The project's own.");
+        assert_eq!(project_copy.tools, AgentTools::parse("Read"));
         assert_eq!(
-            agents[0].path.as_deref(),
+            project_copy.path.as_deref(),
             Some(first.join("explore.md").as_path()),
             "the walk stamps the file it read"
         );
-        assert!(!agents[0].is_builtin());
-        assert_eq!(
-            agents.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
-            vec!["explore", "reviewer"]
-        );
-        assert_eq!(agents[0].description, "The project's own.");
-        assert_eq!(agents[0].tools, AgentTools::parse("Read"));
+        assert!(!project_copy.is_builtin());
         assert_eq!(agents[1].model, AgentModel::Named("kimi-k3".to_string()));
     }
 
     #[test]
     fn a_file_that_will_not_parse_is_collected_not_thrown() {
         let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("broken.md"), "no frontmatter here").unwrap();
-        std::fs::write(tmp.path().join("good.md"), "---\ndescription: ok\n---\n").unwrap();
+        write_definition(tmp.path(), "broken.md", "no frontmatter here");
+        write_definition(tmp.path(), "good.md", "---\ndescription: ok\n---\n");
+
         let (agents, errors) = discover_agents(&[tmp.path().to_path_buf()]);
         assert_eq!(agents.len(), 1, "the good one still loads");
         assert_eq!(errors.len(), 1);
@@ -407,7 +435,7 @@ mod tests {
 
     #[test]
     fn a_missing_root_is_skipped_silently() {
-        let (agents, errors) = discover_agents(&[std::path::PathBuf::from("/definitely/not/here")]);
+        let (agents, errors) = discover_agents(&[PathBuf::from("/definitely/not/here")]);
         assert!(agents.is_empty());
         assert!(errors.is_empty(), "an absent root is not an error");
     }
@@ -416,48 +444,53 @@ mod tests {
     fn seeding_writes_the_builtins_once_and_never_overwrites_an_edit() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("agents");
-        let errors = seed_default_agents(&dir);
-        assert!(errors.is_empty(), "{errors:?}");
-        assert!(dir.join("general-purpose.md").is_file());
-        assert!(dir.join("explore.md").is_file());
 
-        // An edited default is the user's now: a second launch must not
-        // clobber it.
-        std::fs::write(dir.join("explore.md"), "---\ndescription: Mine.\n---\n").unwrap();
-        let second = seed_default_agents(&dir);
-        assert!(second.is_empty(), "{second:?}");
+        let first_run = seed_default_agents(&dir);
+        assert!(first_run.is_empty(), "{first_run:?}");
+        assert!(dir.join("explore.md").is_file());
+        assert!(dir.join("general-purpose.md").is_file());
+
+        // After an edit the file belongs to the user; a second launch must
+        // leave it alone.
+        write_definition(&dir, "explore.md", "---\ndescription: Mine.\n---\n");
+        let second_run = seed_default_agents(&dir);
+        assert!(second_run.is_empty(), "{second_run:?}");
+
         let (agents, _) = discover_agents(&[dir]);
-        let explore = agents
-            .iter()
-            .find(|a| a.name == "explore")
-            .expect("explore");
+        let explore = agents.iter().find(|a| a.name == "explore").unwrap();
         assert_eq!(explore.description, "Mine.");
     }
 
     #[test]
     fn the_builtins_parse_and_carry_the_documented_shape() {
         let builtins = builtin_agents();
-        assert_eq!(
-            builtins.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
-            vec![crate::agents::GENERAL_PURPOSE, "explore"]
-        );
+        assert_eq!(builtins.len(), 2);
+        let names: Vec<&str> = builtins.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, [crate::agents::GENERAL_PURPOSE, "explore"]);
+
         let general = &builtins[0];
         assert!(
             general.is_builtin(),
             "no file backs a compiled-in definition"
         );
         assert_eq!(
+            general.model,
+            AgentModel::Inherit,
+            "general-purpose inherits the session's model"
+        );
+        assert_eq!(
             general.tools,
             AgentTools::All,
             "general-purpose gets every tool"
         );
-        assert_eq!(general.model, AgentModel::Inherit);
         assert_eq!(
             general.system_prompt, None,
             "no body: general-purpose keeps the session's persona"
         );
+
         let explore = &builtins[1];
-        assert!(explore.tools.allows("bash") && explore.tools.allows("read"));
+        assert!(explore.tools.allows("bash"));
+        assert!(explore.tools.allows("read"));
         assert!(
             !explore.tools.allows("write") && !explore.tools.allows("edit"),
             "explore is read-only"
@@ -472,15 +505,13 @@ mod tests {
     #[test]
     fn the_builtins_fill_in_for_a_type_the_walk_did_not_find() {
         let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(
-            tmp.path().join("explore.md"),
-            "---\ndescription: Mine.\n---\n",
-        )
-        .unwrap();
+        write_definition(tmp.path(), "explore.md", "---\ndescription: Mine.\n---\n");
+
         let (agents, _) = with_builtins(discover_agents(&[tmp.path().to_path_buf()]));
+        let names: Vec<&str> = agents.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(
-            agents.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
-            vec!["explore", crate::agents::GENERAL_PURPOSE],
+            names,
+            ["explore", crate::agents::GENERAL_PURPOSE],
             "the found one keeps precedence; the missing one is appended"
         );
         assert_eq!(agents[0].description, "Mine.");
