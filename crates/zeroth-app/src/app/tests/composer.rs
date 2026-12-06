@@ -1,11 +1,45 @@
-//! Composer editing: pastes, image attachments, and the `!` shell mode
-//! (`docs/input/paste.md`, `docs/input/image-paste.md`, `docs/input/shell-command.md`).
+//! Composer behaviours: inline and placeholder pastes, image attachments,
+//! shell (`!`) mode, and search-driven draft edits. Reference material lives
+//! in `docs/input/paste.md`, `docs/input/image-paste.md` and
+//! `docs/input/shell-command.md`.
 
 use super::*;
 
+/// Text one character longer than the inline-paste cutoff.
+const OVER_CUTOFF: usize = zeroth_text::paste::LARGE_PASTE_CHAR_THRESHOLD + 1;
+
+const FIRST_IMAGE: &str = "[Image #1]";
+
+/// A composer with no history, stream or overlays attached.
+fn fresh() -> App {
+    App::new()
+}
+
+/// Feeds a literal string through the key handler, character by character.
+fn type_in(app: &mut App, text: &str) {
+    for ch in text.chars() {
+        app.on_key(key(KeyCode::Char(ch)));
+    }
+}
+
+/// A run of `ch`, `extra` characters beyond the large-paste threshold.
+fn over_cutoff(ch: char, extra: usize) -> String {
+    ch.to_string()
+        .repeat(zeroth_text::paste::LARGE_PASTE_CHAR_THRESHOLD + extra)
+}
+
+fn ctrl_or_alt(ch: char) -> KeyEvent {
+    KeyEvent::new(
+        KeyCode::Char(ch),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    )
+}
+
+// ----- plain typing and rubout -----
+
 #[test]
 fn typing_appends_characters_to_input() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.on_key(key(KeyCode::Char('h')));
     app.on_key(key(KeyCode::Char('i')));
     assert_eq!(app.editor.input.text(), "hi");
@@ -13,7 +47,7 @@ fn typing_appends_characters_to_input() {
 
 #[test]
 fn backspace_removes_last_character() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.editor.input = TextArea::from_text("hi");
     app.on_key(key(KeyCode::Backspace));
     assert_eq!(app.editor.input.text(), "h");
@@ -21,26 +55,26 @@ fn backspace_removes_last_character() {
 
 #[test]
 fn backspace_on_empty_input_is_harmless() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.on_key(key(KeyCode::Backspace));
     assert_eq!(app.editor.input.text(), "");
 }
 
-// ===== large-paste placeholders (docs/input/paste.md) =====
+// ----- large pastes become placeholders (docs/input/paste.md) -----
 
 #[test]
 fn large_paste_shows_a_placeholder_not_the_raw_text() {
-    let mut app = App::new();
-    let big = "x".repeat(zeroth_text::paste::LARGE_PASTE_CHAR_THRESHOLD + 1);
-    app.on_paste(&big);
+    let mut app = fresh();
+    let payload = "x".repeat(OVER_CUTOFF);
+    app.on_paste(&payload);
     assert_eq!(app.editor.input.text(), "[Pasted Content 1001 chars]");
-    assert_eq!(app.pasted.len(), 1, "the real text is remembered");
-    assert_eq!(app.pasted[0].1, big);
+    assert_eq!(app.pasted.len(), 1, "the raw text is kept");
+    assert_eq!(app.pasted[0].1, payload);
 }
 
 #[test]
 fn small_paste_inserts_inline() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.on_paste("just a little");
     assert_eq!(app.editor.input.text(), "just a little");
     assert!(app.pasted.is_empty());
@@ -48,112 +82,107 @@ fn small_paste_inserts_inline() {
 
 #[test]
 fn paste_inserts_at_the_cursor() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.editor.input = TextArea::from_text("ab");
-    app.editor.input.move_left(); // cursor between a and b
+    app.editor.input.move_left(); // place the caret between a and b
     app.on_paste("XY");
     assert_eq!(app.editor.input.text(), "aXYb");
 }
 
 #[test]
 fn paste_normalises_crlf_newlines() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.on_paste("a\r\nb");
-    assert_eq!(app.editor.input.text(), "a\nb", "CRLF becomes LF");
+    assert_eq!(app.editor.input.text(), "a\nb", "a CRLF pair folds into LF");
 }
 
 #[test]
 fn paste_sanitises_tabs_to_spaces_in_the_composer() {
-    // unicode-width counts '\t' as one column but ratatui renders zero
-    // cells, so a tab in the composer drifts the hardware cursor one
-    // column right of the text. Pastes are the only way a tab can get in
-    // (the Tab key is intercepted); sanitise them to a space.
-    let mut app = App::new();
+    // The width table charges a tab one column while ratatui draws it with
+    // none, which would put the hardware cursor one cell past the text. The
+    // Tab key never reaches the draft, so only a paste can inject one.
+    let mut app = fresh();
     app.on_paste("ab\tcd");
     assert_eq!(app.editor.input.text(), "ab cd");
 }
 
 #[test]
 fn paste_sanitises_other_control_characters_too() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.on_paste("a\u{7f}b\u{1b}c");
     assert_eq!(
         app.editor.input.text(),
         "a b c",
-        "DEL and ESC become spaces"
+        "both DEL and ESC are replaced by a space"
     );
 }
 
 #[test]
 fn paste_keeps_newlines_while_sanitising() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.on_paste("a\t\nb");
     assert_eq!(
         app.editor.input.text(),
         "a \nb",
-        "'\\n' is the one control kept"
+        "the line break is the sole control character retained"
     );
 }
 
 #[test]
 fn large_paste_stores_the_raw_text_but_sends_it_verbatim() {
-    // The placeholder path never renders the payload in the composer, so
-    // the stored text keeps its tabs for send fidelity.
-    let mut app = App::new();
-    let big = format!(
-        "x\t{}",
-        "y".repeat(zeroth_text::paste::LARGE_PASTE_CHAR_THRESHOLD)
-    );
-    app.on_paste(&big);
-    assert_eq!(app.pasted[0].1, big, "the remembered text is untouched");
-    let action = app.on_key(key(KeyCode::Enter));
-    assert_eq!(action, Action::Submit(big), "expanded with the tab intact");
+    // A placeholder is never painted with its payload, so the stored text
+    // can keep tabs and still round-trip exactly on send.
+    let mut app = fresh();
+    let payload = format!("x\t{}", "y".repeat(zeroth_text::paste::LARGE_PASTE_CHAR_THRESHOLD));
+    app.on_paste(&payload);
+    assert_eq!(app.pasted[0].1, payload, "the stored copy is unmodified");
+    let outcome = app.on_key(key(KeyCode::Enter));
+    assert_eq!(outcome, Action::Submit(payload), "sent with the tab inside");
 }
 
 #[test]
 fn large_paste_expands_to_full_text_on_submit() {
-    let mut app = App::new();
-    let big = "y".repeat(zeroth_text::paste::LARGE_PASTE_CHAR_THRESHOLD + 5);
-    app.on_paste(&big);
+    let mut app = fresh();
+    let payload = over_cutoff('y', 5);
+    app.on_paste(&payload);
     assert!(
         app.editor.input.text().starts_with("[Pasted Content"),
-        "the composer shows the placeholder"
+        "the draft displays only a placeholder"
     );
-    let action = app.on_key(key(KeyCode::Enter));
-    assert_eq!(action, Action::Submit(big), "but the full text is sent");
-    assert!(app.pasted.is_empty(), "consumed on submit");
+    let outcome = app.on_key(key(KeyCode::Enter));
+    assert_eq!(outcome, Action::Submit(payload), "the payload itself is sent");
+    assert!(app.pasted.is_empty(), "the pair is spent by the submit");
 }
 
 #[test]
 fn two_large_pastes_both_expand_on_submit() {
-    let mut app = App::new();
-    let a = "a".repeat(zeroth_text::paste::LARGE_PASTE_CHAR_THRESHOLD + 1);
-    let b = "b".repeat(zeroth_text::paste::LARGE_PASTE_CHAR_THRESHOLD + 2);
-    app.on_paste(&a);
+    let mut app = fresh();
+    let first = over_cutoff('a', 1);
+    let second = over_cutoff('b', 2);
+    app.on_paste(&first);
     app.on_key(key(KeyCode::Char(' ')));
-    app.on_paste(&b);
-    let action = app.on_key(key(KeyCode::Enter));
-    assert_eq!(action, Action::Submit(format!("{a} {b}")));
+    app.on_paste(&second);
+    let outcome = app.on_key(key(KeyCode::Enter));
+    assert_eq!(outcome, Action::Submit(format!("{first} {second}")));
 }
 
 #[test]
 fn backspace_removes_a_whole_placeholder_atomically() {
-    let mut app = App::new();
-    let big = "z".repeat(zeroth_text::paste::LARGE_PASTE_CHAR_THRESHOLD + 1);
-    app.on_paste(&big);
+    let mut app = fresh();
+    let payload = over_cutoff('z', 1);
+    app.on_paste(&payload);
     assert_eq!(app.editor.input.text(), "[Pasted Content 1001 chars]");
-    // A single Backspace removes the entire placeholder, not one character.
+    // One Backspace consumes the placeholder in one go, never a character.
     app.on_key(key(KeyCode::Backspace));
     assert_eq!(app.editor.input.text(), "");
-    assert!(app.pasted.is_empty(), "the remembered paste is dropped too");
+    assert!(app.pasted.is_empty(), "its stored text goes as well");
 }
 
 #[test]
 fn delete_removes_a_whole_placeholder_atomically() {
-    let mut app = App::new();
-    let big = "z".repeat(zeroth_text::paste::LARGE_PASTE_CHAR_THRESHOLD + 1);
-    app.on_paste(&big);
-    app.on_key(key(KeyCode::Home)); // cursor to the placeholder's start
+    let mut app = fresh();
+    app.on_paste(&over_cutoff('z', 1));
+    app.on_key(key(KeyCode::Home)); // park the caret before the placeholder
     app.on_key(key(KeyCode::Delete));
     assert_eq!(app.editor.input.text(), "");
     assert!(app.pasted.is_empty());
@@ -161,40 +190,37 @@ fn delete_removes_a_whole_placeholder_atomically() {
 
 #[test]
 fn backspace_before_a_placeholder_deletes_only_the_preceding_char() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.on_key(key(KeyCode::Char('x')));
-    let big = "z".repeat(zeroth_text::paste::LARGE_PASTE_CHAR_THRESHOLD + 1);
-    app.on_paste(&big); // input: "x[Pasted Content 1001 chars]", cursor at end
+    app.on_paste(&over_cutoff('z', 1)); // "x[Pasted Content 1001 chars]"
     app.on_key(key(KeyCode::Home));
-    app.on_key(key(KeyCode::Right)); // between 'x' and the placeholder
-    app.on_key(key(KeyCode::Backspace)); // deletes 'x', placeholder intact
+    app.on_key(key(KeyCode::Right)); // caret sits between 'x' and the atom
+    app.on_key(key(KeyCode::Backspace)); // removes the 'x' alone
     assert_eq!(app.editor.input.text(), "[Pasted Content 1001 chars]");
-    assert_eq!(app.pasted.len(), 1, "the placeholder and its paste survive");
+    assert_eq!(app.pasted.len(), 1, "the atom and its payload survive");
 }
 
-// ===== the kill keys stay placeholder-atomic (docs/input/textarea.md) =====
+// ----- kill commands treat placeholders as atoms (docs/input/textarea.md) -----
 
 #[test]
 fn ctrl_w_swallows_a_placeholder_whole() {
-    // The placeholder text contains spaces, so a naive unix-word rubout from
-    // its end would kill only "chars]" and leave half a placeholder backed by
-    // a live pair. The kill widens over the occurrence instead.
-    let mut app = App::new();
-    let big = "z".repeat(zeroth_text::paste::LARGE_PASTE_CHAR_THRESHOLD + 1);
-    app.on_paste(&big);
+    // The placeholder contains spaces; a plain unix-word rubout from its tail
+    // would stop at "chars]" and leave a half atom pointing at a live pair.
+    // The kill therefore expands to cover the whole occurrence.
+    let mut app = fresh();
+    app.on_paste(&over_cutoff('z', 1));
     assert_eq!(app.editor.input.text(), "[Pasted Content 1001 chars]");
     app.on_key(ctrl('w'));
     assert_eq!(app.editor.input.text(), "");
-    assert!(app.pasted.is_empty(), "the remembered paste is dropped too");
+    assert!(app.pasted.is_empty(), "the stored payload is released too");
 }
 
 #[test]
 fn ctrl_u_swallows_every_placeholder_it_crosses() {
-    let mut app = App::new();
-    type_chars(&mut app, "see ");
-    let big = "z".repeat(zeroth_text::paste::LARGE_PASTE_CHAR_THRESHOLD + 1);
-    app.on_paste(&big);
-    type_chars(&mut app, " ok");
+    let mut app = fresh();
+    type_in(&mut app, "see ");
+    app.on_paste(&over_cutoff('z', 1));
+    type_in(&mut app, " ok");
     app.on_key(ctrl('u'));
     assert_eq!(app.editor.input.text(), "");
     assert!(app.pasted.is_empty());
@@ -202,34 +228,34 @@ fn ctrl_u_swallows_every_placeholder_it_crosses() {
 
 #[test]
 fn a_kill_over_an_image_placeholder_discards_the_attachment() {
-    // The killed image's pair goes with its placeholder, and the orphaned
-    // temp file is handed to the boundary for removal — exactly what an
-    // atomic Backspace does (docs/input/image-paste.md).
-    let mut app = App::new();
+    // Killing an image atom releases its pair, and the now-orphaned temp file
+    // is queued for deletion — the same bookkeeping as an atomic Backspace
+    // (docs/input/image-paste.md).
+    let mut app = fresh();
     app.attach_image(PathBuf::from("/tmp/kill.png"));
-    assert_eq!(app.editor.input.text(), "[Image #1]");
+    assert_eq!(app.editor.input.text(), FIRST_IMAGE);
     app.on_key(ctrl('u'));
     assert_eq!(app.editor.input.text(), "");
-    assert!(app.images.is_empty(), "the pair is dropped");
+    assert!(app.images.is_empty(), "the pair is released");
     assert_eq!(
         app.take_discarded_images(),
         vec![PathBuf::from("/tmp/kill.png")],
-        "the temp file is queued for removal"
+        "the temp file joins the deletion queue"
     );
 }
 
 #[test]
 fn a_kill_leaves_placeholders_outside_its_span_backed() {
-    // Two images; a ctrl+w from the end reaches only the second — the first
-    // keeps its pair (and its temp file).
-    let mut app = App::new();
+    // Ctrl+W from the tail reaches the second image only; the first keeps
+    // both its pair and its temp file.
+    let mut app = fresh();
     app.attach_image(PathBuf::from("/tmp/a.png"));
-    type_chars(&mut app, " and ");
+    type_in(&mut app, " and ");
     app.attach_image(PathBuf::from("/tmp/b.png"));
     assert_eq!(app.editor.input.text(), "[Image #1] and [Image #2]");
     app.on_key(ctrl('w'));
     assert_eq!(app.editor.input.text(), "[Image #1] and ");
-    assert_eq!(app.images.len(), 1, "only the killed pair went");
+    assert_eq!(app.images.len(), 1, "only the killed pair was released");
     assert_eq!(
         app.take_discarded_images(),
         vec![PathBuf::from("/tmp/b.png")]
@@ -238,25 +264,24 @@ fn a_kill_leaves_placeholders_outside_its_span_backed() {
 
 #[test]
 fn a_kill_over_duplicate_placeholders_drops_the_right_pairs() {
-    // A merged queue can leave two occurrences of the SAME placeholder text,
-    // each backed by its own pair (docs/input/image-paste.md). Killing the second
-    // occurrence must drop the second pair — and killing both must not trip
-    // over its own ordinal bookkeeping (pairs are removed highest ordinal
-    // first).
-    let mut app = App::new();
+    // A merged queue may hold two copies of the same placeholder text, each
+    // with its own pair (docs/input/image-paste.md). Killing the second copy
+    // must release the second pair, and a later kill of both must stay
+    // correct while pairs are removed highest-ordinal first.
+    let mut app = fresh();
     app.editor.input = TextArea::from_text("[Image #1] x [Image #1]");
     app.images = vec![
-        ("[Image #1]".to_string(), PathBuf::from("/tmp/first.png")),
-        ("[Image #1]".to_string(), PathBuf::from("/tmp/second.png")),
+        (FIRST_IMAGE.to_string(), PathBuf::from("/tmp/first.png")),
+        (FIRST_IMAGE.to_string(), PathBuf::from("/tmp/second.png")),
     ];
-    app.on_key(ctrl('w')); // kills the trailing occurrence
+    app.on_key(ctrl('w')); // the trailing occurrence goes
     assert_eq!(app.editor.input.text(), "[Image #1] x ");
     assert_eq!(
         app.take_discarded_images(),
         vec![PathBuf::from("/tmp/second.png")],
-        "the SECOND pair went, not the first"
+        "it is the SECOND pair that leaves"
     );
-    app.on_key(ctrl('u')); // kills the rest, first occurrence included
+    app.on_key(ctrl('u')); // the remainder, first occurrence included
     assert_eq!(app.editor.input.text(), "");
     assert!(app.images.is_empty());
     assert_eq!(
@@ -265,86 +290,83 @@ fn a_kill_over_duplicate_placeholders_drops_the_right_pairs() {
     );
 }
 
-// ===== Ctrl+V image paste (docs/input/image-paste.md) =====
+// ----- recording turns -----
 
 #[test]
 fn record_user_message_with_images_attaches_the_paths() {
-    // The submit path records the turn's attachments onto the user
-    // message so the conversation context re-sends them (docs/architecture/context.md).
-    let mut app = App::new();
+    // Submit-time recording copies the turn's attachments onto the user
+    // message so the context can resend them (docs/architecture/context.md).
+    let mut app = fresh();
     app.record_user_message_with_images("[Image #1] look", vec![PathBuf::from("/tmp/a.png")]);
-    let Some(HistoryItem::Message(message)) = app.conversation.history.last() else {
-        panic!("a user message was recorded");
+    let Some(HistoryItem::Message(recorded)) = app.conversation.history.last() else {
+        panic!("expected a recorded user message");
     };
-    assert_eq!(message.role, Role::User);
-    assert_eq!(message.text, "[Image #1] look");
-    assert_eq!(message.images, vec![PathBuf::from("/tmp/a.png")]);
+    assert_eq!(recorded.role, Role::User);
+    assert_eq!(recorded.text, "[Image #1] look");
+    assert_eq!(recorded.images, vec![PathBuf::from("/tmp/a.png")]);
 }
 
 #[test]
 fn record_user_message_records_no_images() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.record_user_message("plain");
-    let Some(HistoryItem::Message(message)) = app.conversation.history.last() else {
-        panic!("a user message was recorded");
+    let Some(HistoryItem::Message(recorded)) = app.conversation.history.last() else {
+        panic!("expected a recorded user message");
     };
-    assert!(message.images.is_empty());
+    assert!(recorded.images.is_empty());
 }
+
+// ----- Ctrl+V image paste (docs/input/image-paste.md) -----
 
 #[test]
 fn ctrl_v_requests_an_image_paste() {
-    let mut app = App::new();
+    let mut app = fresh();
     assert_eq!(app.on_key(ctrl('v')), Action::PasteImage);
 }
 
 #[test]
 fn ctrl_alt_v_also_requests_an_image_paste() {
-    // The WSL-friendly alias — binds both Ctrl+V and Ctrl+Alt+V.
-    let mut app = App::new();
-    let key = KeyEvent::new(
-        KeyCode::Char('v'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT,
-    );
-    assert_eq!(app.on_key(key), Action::PasteImage);
+    // The WSL-friendly alias binds both chords to the same action.
+    let mut app = fresh();
+    assert_eq!(app.on_key(ctrl_or_alt('v')), Action::PasteImage);
 }
 
 #[test]
 fn cmd_v_requests_an_image_paste_rather_than_typing_a_v() {
-    // macOS's Cmd+V does not reach us through a terminal (it is the
-    // emulator's own Paste menu, `docs/input/image-paste.md`), but a terminal that
-    // forwards SUPER anyway must not turn it into a literal `v` in the draft —
-    // the character arm excludes SUPER for exactly this reason.
-    let mut app = App::new();
-    let key = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::SUPER);
-    assert_eq!(app.on_key(key), Action::PasteImage);
-    assert_eq!(app.editor.input.text(), "", "the chord types nothing");
+    // Cmd+V normally never reaches us (the emulator owns it), but a terminal
+    // that forwards SUPER must still produce a paste, not a literal `v` —
+    // hence the character arm excludes SUPER.
+    let mut app = fresh();
+    let super_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::SUPER);
+    assert_eq!(app.on_key(super_v), Action::PasteImage);
+    assert_eq!(app.editor.input.text(), "", "the chord inserts nothing");
 }
 
 #[test]
 fn cmd_shift_v_also_requests_an_image_paste() {
-    // Cmd+Shift+V is the "paste and match style" chord some terminals map; it
-    // is the same intent and must not insert a capital `V` either.
-    let mut app = App::new();
-    let key = KeyEvent::new(
+    // Some terminals map "paste and match style" to Cmd+Shift+V; it means the
+    // same thing and must not type a capital `V`.
+    let mut app = fresh();
+    let chord = KeyEvent::new(
         KeyCode::Char('V'),
         KeyModifiers::SUPER | KeyModifiers::SHIFT,
     );
-    assert_eq!(app.on_key(key), Action::PasteImage);
-    assert_eq!(app.editor.input.text(), "", "the chord types nothing");
+    assert_eq!(app.on_key(chord), Action::PasteImage);
+    assert_eq!(app.editor.input.text(), "", "the chord inserts nothing");
 }
 
 #[test]
 fn attach_image_inserts_a_placeholder_and_records_the_path() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.attach_image(PathBuf::from("/tmp/a.png"));
-    assert_eq!(app.editor.input.text(), "[Image #1]");
+    assert_eq!(app.editor.input.text(), FIRST_IMAGE);
     assert_eq!(app.images.len(), 1);
     assert_eq!(app.images[0].1, PathBuf::from("/tmp/a.png"));
 }
 
 #[test]
 fn attach_image_numbers_each_attachment() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.attach_image(PathBuf::from("/tmp/a.png"));
     app.attach_image(PathBuf::from("/tmp/b.png"));
     assert_eq!(app.editor.input.text(), "[Image #1][Image #2]");
@@ -353,72 +375,67 @@ fn attach_image_numbers_each_attachment() {
 
 #[test]
 fn attach_image_inserts_at_the_cursor() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.editor.input = TextArea::from_text("ab");
-    app.editor.input.move_left(); // cursor between a and b
+    app.editor.input.move_left();
     app.attach_image(PathBuf::from("/tmp/a.png"));
     assert_eq!(app.editor.input.text(), "a[Image #1]b");
 }
 
 #[test]
 fn submitting_keeps_the_image_placeholder_and_surfaces_the_path() {
-    // Unlike a text paste (expanded on send), an image placeholder STAYS in
-    // the message text; the path travels the separate submission channel.
-    let mut app = App::new();
+    // Unlike a text paste, an image atom stays inside the message text; its
+    // path travels on a separate submission channel.
+    let mut app = fresh();
     app.attach_image(PathBuf::from("/tmp/a.png"));
-    for c in " describe".chars() {
-        app.on_key(key(KeyCode::Char(c)));
-    }
-    let action = app.on_key(key(KeyCode::Enter));
-    assert_eq!(action, Action::Submit("[Image #1] describe".to_string()));
+    type_in(&mut app, " describe");
+    let outcome = app.on_key(key(KeyCode::Enter));
+    assert_eq!(outcome, Action::Submit("[Image #1] describe".to_string()));
     assert_eq!(
         app.take_submission_images(),
-        vec![("[Image #1]".to_string(), PathBuf::from("/tmp/a.png"))]
+        vec![(FIRST_IMAGE.to_string(), PathBuf::from("/tmp/a.png"))]
     );
 }
 
 #[test]
 fn one_backspace_removes_the_whole_image_placeholder_and_drops_the_path() {
-    let mut app = App::new();
-    app.attach_image(PathBuf::from("/tmp/a.png")); // cursor at the end of it
+    let mut app = fresh();
+    app.attach_image(PathBuf::from("/tmp/a.png")); // caret trails the atom
     app.on_key(key(KeyCode::Backspace));
     assert_eq!(app.editor.input.text(), "");
-    assert!(
-        app.images.is_empty(),
-        "the path is dropped with the placeholder"
-    );
+    assert!(app.images.is_empty(), "the path leaves with the atom");
 }
 
 #[test]
 fn clearing_the_draft_with_ctrl_c_drops_attached_images() {
-    // Ctrl+C empties the composer; its attachments go too, so they can't leak
-    // onto a later submit.
-    let mut app = App::new();
+    // Ctrl+C empties the draft; attachments leave too, so none can surface
+    // on a later submit.
+    let mut app = fresh();
     app.attach_image(PathBuf::from("/tmp/a.png"));
     app.on_key(ctrl('c'));
     assert!(app.images.is_empty());
     assert!(app.take_submission_images().is_empty());
 }
 
-// ===== discarded temp-PNG bookkeeping (docs/input/image-paste.md: the boundary
-// deletes the files of attachments that will never be submitted) =====
+// ----- temp-PNG disposal (docs/input/image-paste.md: the boundary removes
+// files belonging to attachments that will never be submitted) -----
 
 #[test]
 fn deleting_an_image_placeholder_discards_its_temp_path() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.attach_image(PathBuf::from("/tmp/a.png"));
-    app.on_key(key(KeyCode::Backspace)); // atomic placeholder delete
+    app.on_key(key(KeyCode::Backspace));
     assert_eq!(
         app.take_discarded_images(),
         vec![PathBuf::from("/tmp/a.png")],
-        "the orphaned temp file is handed to the boundary to remove"
+        "the orphan reaches the boundary for removal"
     );
-    assert!(app.take_discarded_images().is_empty(), "drained once");
+    assert!(app.take_discarded_images().is_empty(), "only once");
 }
 
 #[test]
 fn ctrl_c_clearing_a_draft_discards_its_image_paths() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.attach_image(PathBuf::from("/tmp/a.png"));
     app.on_key(ctrl('c'));
     assert_eq!(
@@ -429,12 +446,12 @@ fn ctrl_c_clearing_a_draft_discards_its_image_paths() {
 
 #[test]
 fn clear_command_discards_the_queued_batches_image_paths() {
-    // /clear wipes the queued backlog; the images riding those batches
-    // will never dispatch, so their temp files must not leak.
-    let mut app = App::new();
+    // /clear wipes the queued backlog; batches that will never dispatch must
+    // not leave their temp files behind.
+    let mut app = fresh();
     app.begin_stream();
     app.attach_image(PathBuf::from("/tmp/q.png"));
-    app.on_key(key(KeyCode::Enter)); // queue the draft mid-turn
+    app.on_key(key(KeyCode::Enter)); // queue mid-turn
     type_str(&mut app, "/clear");
     app.on_key(key(KeyCode::Enter)); // run the highlighted /clear
     assert!(app.composer.queued.is_empty());
@@ -446,57 +463,55 @@ fn clear_command_discards_the_queued_batches_image_paths() {
 
 #[test]
 fn submitted_and_queued_images_are_never_discarded() {
-    // The idle submit stages its paths; a queued batch carries its own —
-    // neither is a drop, so no file may be deleted underneath them.
-    let mut app = App::new();
+    // Both the idle submit and a queued batch hand their paths onward; that
+    // is not a drop, so nothing may be deleted underneath them.
+    let mut app = fresh();
     app.attach_image(PathBuf::from("/tmp/sent.png"));
-    app.on_key(key(KeyCode::Enter)); // idle submit
+    app.on_key(key(KeyCode::Enter));
     assert!(app.take_discarded_images().is_empty());
     app.begin_stream();
     app.attach_image(PathBuf::from("/tmp/queued.png"));
-    app.on_key(key(KeyCode::Enter)); // queue mid-turn
+    app.on_key(key(KeyCode::Enter));
     assert!(app.drain_next_batch().is_some());
     assert!(app.take_discarded_images().is_empty());
 }
 
 #[test]
 fn count_input_images_adds_to_the_up_tally() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.begin_stream();
     app.count_input_images(2);
     let status = app.status().unwrap();
-    assert!(status.tokens > 0, "attached images are counted as input");
-    assert_eq!(status.arrow, TokenArrow::Up, "uploaded input → ↑");
+    assert!(status.tokens > 0, "images count toward the input total");
+    assert_eq!(status.arrow, TokenArrow::Up, "uploaded input reads as ↑");
 }
 
 #[test]
 fn record_error_message_appends_a_red_error_to_history() {
-    // The loop records a Ctrl+V clipboard failure here (so it repaints on a
-    // resize) before committing the red notice to scrollback.
-    let mut app = App::new();
+    // The loop parks a Ctrl+V clipboard failure here (so a resize repaints
+    // it) before flushing the red notice to scrollback.
+    let mut app = fresh();
     app.record_error_message("Failed to paste image: no image on the clipboard");
     match app.conversation.history.last() {
-        Some(HistoryItem::Message(m)) => {
-            assert_eq!(m.role, Role::Error);
-            assert!(m.text.starts_with("Failed to paste image"));
+        Some(HistoryItem::Message(item)) => {
+            assert_eq!(item.role, Role::Error);
+            assert!(item.text.starts_with("Failed to paste image"));
         }
-        other => panic!("expected an error message, got {other:?}"),
+        other => panic!("wanted an error history item, saw {other:?}"),
     }
 }
 
 #[test]
 fn interrupt_turn_undo_restores_the_submissions_image_attachments() {
-    // An undone submission's Ctrl+V attachments come back with it: the
-    // placeholders in the restored draft are backed again, so resubmitting
-    // sends the images (docs/architecture/context.md).
-    let mut app = App::new();
+    // Undoing a submission brings its Ctrl+V images back: the restored
+    // placeholders are backed again so a resubmit sends the files
+    // (docs/architecture/context.md).
+    let mut app = fresh();
     app.attach_image(PathBuf::from("/tmp/a.png"));
-    for c in " look".chars() {
-        app.on_key(key(KeyCode::Char(c)));
-    }
-    let action = app.on_key(key(KeyCode::Enter));
-    assert_eq!(action, Action::Submit("[Image #1] look".to_string()));
-    let paths = app
+    type_in(&mut app, " look");
+    let outcome = app.on_key(key(KeyCode::Enter));
+    assert_eq!(outcome, Action::Submit("[Image #1] look".to_string()));
+    let paths: Vec<PathBuf> = app
         .take_submission_images()
         .into_iter()
         .map(|(_, path)| path)
@@ -507,18 +522,18 @@ fn interrupt_turn_undo_restores_the_submissions_image_attachments() {
     assert_eq!(app.editor.input.text(), "[Image #1] look");
     assert_eq!(
         app.images,
-        vec![("[Image #1]".to_string(), PathBuf::from("/tmp/a.png"))],
-        "the placeholder is backed by its path again"
+        vec![(FIRST_IMAGE.to_string(), PathBuf::from("/tmp/a.png"))],
+        "the atom is paired with its path once more"
     );
 }
 
 #[test]
 fn interrupt_turn_undo_rekeys_a_batchs_duplicate_placeholders_per_message() {
-    // Placeholder numbering restarts per draft, so a merged batch can hold
-    // two "[Image #1]"s with different paths. Recording stores each path
-    // on its own message; the undo re-key zips per message, so neither
-    // path is dropped or swapped (the review's duplicate-placeholder bug).
-    let mut app = App::new();
+    // Numbering restarts for every draft, so a merged batch can contain two
+    // "[Image #1]" atoms with distinct paths. Each path is stored on its own
+    // message, and the undo re-keys per message — neither path is lost or
+    // exchanged (the duplicate-placeholder review bug).
+    let mut app = fresh();
     app.record_user_message_with_images("[Image #1] first", vec![PathBuf::from("/a.png")]);
     app.record_user_message_with_images("[Image #1] second", vec![PathBuf::from("/b.png")]);
     app.begin_stream();
@@ -530,129 +545,130 @@ fn interrupt_turn_undo_rekeys_a_batchs_duplicate_placeholders_per_message() {
     assert_eq!(
         app.images,
         vec![
-            ("[Image #1]".to_string(), PathBuf::from("/a.png")),
-            ("[Image #1]".to_string(), PathBuf::from("/b.png")),
+            (FIRST_IMAGE.to_string(), PathBuf::from("/a.png")),
+            (FIRST_IMAGE.to_string(), PathBuf::from("/b.png")),
         ],
-        "both duplicate-named pairs survive, in message order"
+        "both same-named pairs survive in message order"
     );
     assert!(
         app.take_discarded_images().is_empty(),
-        "nothing leaks to the discard list"
+        "nothing lands in the discard list"
     );
 }
 
 #[test]
 fn queueing_a_draft_mid_turn_carries_its_image_attachments() {
-    // A mid-turn Enter must not silently drop a Ctrl+V attachment: the
-    // (placeholder, path) pairs ride with the batch and dispatch when its
-    // turn comes (docs/input/image-paste.md).
-    let mut app = App::new();
+    // Enter mid-turn must not lose a Ctrl+V attachment: the pairs ride the
+    // batch and dispatch with it (docs/input/image-paste.md).
+    let mut app = fresh();
     app.begin_stream();
     app.attach_image(PathBuf::from("/tmp/img1.png"));
-    for c in " describe".chars() {
-        app.on_key(key(KeyCode::Char(c)));
-    }
+    type_in(&mut app, " describe");
     app.on_key(key(KeyCode::Enter));
-    assert!(app.images.is_empty(), "the attachment left the composer");
+    assert!(app.images.is_empty(), "the attachment left the draft");
     assert_eq!(
         app.drain_next_batch(),
         Some(QueuedTurn::Messages {
             texts: vec!["[Image #1] describe".to_string()],
-            images: vec![("[Image #1]".to_string(), PathBuf::from("/tmp/img1.png"))],
+            images: vec![(FIRST_IMAGE.to_string(), PathBuf::from("/tmp/img1.png"))],
         })
     );
 }
 
 #[test]
 fn a_tab_follow_up_batch_carries_its_images_too() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.begin_stream();
     app.attach_image(PathBuf::from("/tmp/pic.png"));
     app.on_key(key(KeyCode::Tab));
     assert_eq!(
         app.drain_next_batch(),
         Some(QueuedTurn::Messages {
-            texts: vec!["[Image #1]".to_string()],
-            images: vec![("[Image #1]".to_string(), PathBuf::from("/tmp/pic.png"))],
+            texts: vec![FIRST_IMAGE.to_string()],
+            images: vec![(FIRST_IMAGE.to_string(), PathBuf::from("/tmp/pic.png"))],
         })
     );
 }
 
 #[test]
 fn merging_enters_merges_their_images_in_order() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.begin_stream();
     app.attach_image(PathBuf::from("/a.png"));
-    app.on_key(key(KeyCode::Enter)); // batch 1, first message
+    app.on_key(key(KeyCode::Enter)); // first message of batch one
     app.attach_image(PathBuf::from("/b.png"));
-    app.on_key(key(KeyCode::Enter)); // appends to batch 1
+    app.on_key(key(KeyCode::Enter)); // appended to the same batch
     match app.drain_next_batch() {
         Some(QueuedTurn::Messages { texts, images }) => {
-            assert_eq!(texts.len(), 2, "one merged batch");
-            let paths: Vec<_> = images.into_iter().map(|(_, p)| p).collect();
+            assert_eq!(texts.len(), 2, "both messages share one batch");
+            let paths: Vec<PathBuf> = images.into_iter().map(|(_, path)| path).collect();
             assert_eq!(
                 paths,
                 vec![PathBuf::from("/a.png"), PathBuf::from("/b.png")]
             );
         }
-        other => panic!("expected the merged batch, got {other:?}"),
+        other => panic!("wanted the merged batch, saw {other:?}"),
     }
 }
 
 #[test]
 fn alt_up_restores_a_queued_batchs_images_to_the_composer() {
-    // The pull-back re-attaches the batch's images so the placeholders in
-    // the restored draft are backed again — an idle re-submit stages them.
-    let mut app = App::new();
+    // Pulling the batch back re-attaches its images, so the placeholders are
+    // backed again and an idle resubmit stages them.
+    let mut app = fresh();
     app.begin_stream();
     app.attach_image(PathBuf::from("/tmp/pic.png"));
     app.on_key(key(KeyCode::Enter)); // queue it
     app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
-    assert_eq!(app.editor.input.text(), "[Image #1]");
+    assert_eq!(app.editor.input.text(), FIRST_IMAGE);
     assert_eq!(
         app.images,
-        vec![("[Image #1]".to_string(), PathBuf::from("/tmp/pic.png"))]
+        vec![(FIRST_IMAGE.to_string(), PathBuf::from("/tmp/pic.png"))]
     );
     app.finish_stream();
-    app.end_turn(1); // the turn ends; the composer is idle again
+    app.end_turn(1); // turn over, composer idle again
     assert_eq!(
         app.on_key(key(KeyCode::Enter)),
-        Action::Submit("[Image #1]".to_string())
+        Action::Submit(FIRST_IMAGE.to_string())
     );
     assert_eq!(
         app.take_submission_images(),
-        vec![("[Image #1]".to_string(), PathBuf::from("/tmp/pic.png"))]
+        vec![(FIRST_IMAGE.to_string(), PathBuf::from("/tmp/pic.png"))]
     );
 }
 
+// ----- slash-command palette -----
+
 #[test]
 fn typing_filters_and_clamps_the_selection() {
-    // Seat the highlight on a NON-zero row first, then narrow the filter
-    // past it — the refresh must pull the selection back in bounds, or
-    // the highlight (and Enter) lands on nothing.
-    let mut app = App::new();
+    // Put the highlight on a NON-zero row, then narrow the filter past it;
+    // the refresh has to drag the selection back in range or Enter would
+    // target nothing.
+    let mut app = fresh();
     type_str(&mut app, "/c");
     assert_eq!(
         matching_commands(&app.commands(), "c").len(),
         5,
         "/cd, /clear, /copy, /compact, /context"
     );
-    app.on_key(key(KeyCode::Down)); // highlight /clear, one past /cd
-    app.on_key(key(KeyCode::Down)); // …and on to /copy (index 2)
+    app.on_key(key(KeyCode::Down)); // highlight /clear
+    app.on_key(key(KeyCode::Down)); // then /copy (index 2)
     assert_eq!(app.command_menu.as_ref().unwrap().selected(), 2);
-    type_str(&mut app, "l"); // "/cl" — only /clear matches now
+    type_str(&mut app, "l"); // "/cl" leaves only /clear
     assert_eq!(
         matching_commands(&app.commands(), "cl").len(),
         1,
-        "only /clear matches"
+        "a single command still matches"
     );
     assert_eq!(app.command_menu.as_ref().unwrap().selected(), 0, "clamped");
     assert_eq!(
         app.highlighted_command().map(|c| c.name.into_owned()),
         Some("clear".to_string()),
-        "the highlight lands on a real row, so Enter still runs something"
+        "the highlight rests on a row Enter can run"
     );
 }
+
+// ----- Ctrl+R history search -----
 
 #[test]
 fn typing_builds_the_query_and_previews_the_newest_match() {
@@ -662,14 +678,14 @@ fn typing_builds_the_query_and_previews_the_newest_match() {
     let search = app.overlays.history_search.as_ref().expect("search open");
     assert_eq!(search.query, "git");
     assert_eq!(search.state, SearchState::Match { selected: 0 });
-    assert_eq!(app.editor.input.text(), "git push", "newest match previews");
+    assert_eq!(app.editor.input.text(), "git push", "the newest hit previews");
 }
 
 #[test]
 fn a_paste_mid_search_extends_the_query_not_the_preview() {
-    // The search owns *every* key — a bracketed paste is input too, so it
-    // extends the query (readline's paste-into-isearch) instead of editing
-    // the previewed match, whose text the next rerun/cancel would discard.
+    // The search owns every key, bracketed paste included: it grows the
+    // query (readline's paste-into-isearch) rather than editing the preview,
+    // whose text the next rerun or cancel would throw away anyway.
     let mut app = searchable_app(&["git status", "git push"]);
     app.on_key(ctrl('r'));
     app.on_paste("git st");
@@ -680,24 +696,24 @@ fn a_paste_mid_search_extends_the_query_not_the_preview() {
         .expect("search stays open");
     assert_eq!(search.query, "git st");
     assert_eq!(search.state, SearchState::Match { selected: 0 });
-    assert_eq!(app.editor.input.text(), "git status", "the match previews");
+    assert_eq!(app.editor.input.text(), "git status", "its match previews");
 }
 
 #[test]
 fn a_paste_mid_search_never_flips_shell_mode() {
-    // begin_history_search suspends shell mode; a pasted `!` must not
+    // begin_history_search suspends shell mode, and a pasted `!` must not
     // re-enter it through on_paste's sync_shell_mode while the search owns
     // the composer.
     let mut app = searchable_app(&["!ls"]);
     app.on_key(ctrl('r'));
     app.on_paste("!ls");
-    assert!(!app.shell_mode, "the search owns the composer");
+    assert!(!app.shell_mode, "the composer belongs to the search");
     let search = app.overlays.history_search.as_ref().expect("search open");
     assert_eq!(search.query, "!ls");
     assert_eq!(
         app.editor.input.text(),
         "!ls",
-        "previewed raw, bang and all"
+        "previewed verbatim, bang included"
     );
 }
 
@@ -708,7 +724,7 @@ fn a_paste_mid_search_never_opens_the_file_picker() {
     app.on_paste("@src");
     assert!(
         app.overlays.file_search.is_none(),
-        "the search owns the band slot"
+        "the search keeps the band slot"
     );
 }
 
@@ -716,19 +732,18 @@ fn a_paste_mid_search_never_opens_the_file_picker() {
 fn a_large_paste_mid_search_leaves_no_orphaned_placeholder() {
     let mut app = searchable_app(&["hello"]);
     app.on_key(ctrl('r'));
-    let big = "z".repeat(zeroth_text::paste::LARGE_PASTE_CHAR_THRESHOLD + 1);
-    app.on_paste(&big);
+    app.on_paste(&"z".repeat(OVER_CUTOFF));
     assert!(app.pasted.is_empty(), "no placeholder pair is recorded");
     assert!(
         !app.editor.input.text().starts_with("[Pasted Content"),
-        "no placeholder lands in the preview"
+        "no atom reaches the preview"
     );
 }
 
 #[test]
 fn a_paste_mid_search_flattens_control_characters_into_the_query() {
-    // The query renders on a single footer row — a pasted newline or tab
-    // would corrupt it (and '\t' breaks the cursor math, like the composer).
+    // The query occupies one footer row, so a pasted newline or tab would
+    // corrupt it (and '\t' also upsets the cursor maths, as in the composer).
     let mut app = searchable_app(&["a b"]);
     app.on_key(ctrl('r'));
     app.on_paste("a\tb\nc");
@@ -736,23 +751,25 @@ fn a_paste_mid_search_flattens_control_characters_into_the_query() {
     assert_eq!(search.query, "a b c");
 }
 
+// ----- shell (`!`) mode -----
+
 #[test]
 fn typing_a_bang_into_an_empty_composer_enters_shell_mode() {
-    // absorbed prefix: the `!` flips the mode flag and is *not*
-    // inserted — the prompt renders it instead (`! pwd`, not `❯ !pwd`).
-    let mut app = App::new();
+    // The leading `!` flips the mode flag and is absorbed rather than
+    // inserted; the prompt itself paints it (`! pwd`, never `❯ !pwd`).
+    let mut app = fresh();
     type_query(&mut app, "!pwd");
     assert!(app.shell_mode);
     assert_eq!(
         app.editor.input.text(),
         "pwd",
-        "the bang is absorbed, not typed"
+        "the bang is consumed by the mode switch"
     );
 }
 
 #[test]
 fn a_bang_typed_mid_text_is_just_a_character() {
-    let mut app = App::new();
+    let mut app = fresh();
     type_query(&mut app, "hi!");
     assert!(!app.shell_mode);
     assert_eq!(app.editor.input.text(), "hi!");
@@ -760,22 +777,22 @@ fn a_bang_typed_mid_text_is_just_a_character() {
 
 #[test]
 fn backspace_on_an_empty_shell_composer_exits_shell_mode() {
-    let mut app = App::new();
+    let mut app = fresh();
     type_query(&mut app, "!");
     app.on_key(key(KeyCode::Backspace));
-    assert!(!app.shell_mode, "backspace deletes the absorbed bang");
+    assert!(!app.shell_mode, "rubbing out the absorbed bang exits the mode");
     assert_eq!(app.editor.input.text(), "");
 }
 
 #[test]
 fn an_empty_bang_posts_the_help_notice_and_stays_in_the_mode() {
-    let mut app = App::new();
+    let mut app = fresh();
     type_query(&mut app, "!");
     assert_eq!(
         app.on_key(key(KeyCode::Enter)),
         Action::Notice(SHELL_EMPTY_NOTICE.to_string())
     );
-    assert!(app.shell_mode, "keeps the mode open on the help notice");
+    assert!(app.shell_mode, "the mode stays open behind the help notice");
     type_query(&mut app, "   ");
     assert_eq!(
         app.on_key(key(KeyCode::Enter)),
@@ -783,13 +800,15 @@ fn an_empty_bang_posts_the_help_notice_and_stays_in_the_mode() {
     );
 }
 
+// ----- Esc-Esc backtracking with attachments -----
+
 #[test]
 fn enter_restores_the_rewound_messages_image_attachments() {
-    // The rewound message's Ctrl+V attachments come back with its text —
-    // the interrupt-undo dance — so resubmitting still sends the image;
-    // and the dropped *later* user message's attachment is orphaned, so
-    // its temp file is queued for deletion.
-    let mut app = App::new();
+    // Rewinding to an earlier message brings its Ctrl+V images back with the
+    // text (the interrupt-undo dance), so a resubmit sends them. The dropped
+    // later user message leaves its attachment unpaired, and that temp file
+    // is queued for deletion.
+    let mut app = fresh();
     app.record_user_message_with_images("[Image #1] look", vec![PathBuf::from("/a.png")]);
     app.begin_stream();
     app.push_chunk("a reply");
@@ -801,31 +820,33 @@ fn enter_restores_the_rewound_messages_image_attachments() {
     app.finish_stream();
     app.end_turn(1);
     app.on_key(key(KeyCode::Esc));
-    app.on_key(key(KeyCode::Esc)); // preview on the later message
-    app.on_key(key(KeyCode::Esc)); // step to the first
+    app.on_key(key(KeyCode::Esc)); // preview the later message
+    app.on_key(key(KeyCode::Esc)); // step back to the first
     app.on_key(key(KeyCode::Enter));
     assert_eq!(app.editor.input.text(), "[Image #1] look");
     assert_eq!(
         app.images,
-        vec![("[Image #1]".to_string(), PathBuf::from("/a.png"))],
-        "the placeholder is backed by its path again"
+        vec![(FIRST_IMAGE.to_string(), PathBuf::from("/a.png"))],
+        "the atom is paired with its path again"
     );
     assert_eq!(
         app.take_discarded_images(),
         vec![PathBuf::from("/b.png")],
-        "the dropped later message's temp file is queued for deletion"
+        "the later message's temp file is queued for deletion"
     );
 }
+
+// ----- /resume picker -----
 
 #[test]
 fn typing_filters_the_rows_and_reseats_the_selection() {
     let mut app = picker_app(&[("a", "wrap bug"), ("b", "shell fun"), ("c", "WRAP fix")]);
-    app.on_key(key(KeyCode::Down)); // move off the top first
+    app.on_key(key(KeyCode::Down)); // step off the top row first
     type_chars(&mut app, "wrap");
     let picker = app.overlays.resume_picker.as_ref().unwrap();
     assert_eq!(picker.query, "wrap");
-    assert_eq!(picker.selected, 0, "a query edit reseats the selection");
-    // Case-insensitive substring over the preview .
+    assert_eq!(picker.selected, 0, "editing the query reseats the highlight");
+    // Case-insensitive substring match over the preview text.
     let matches = picker.matches();
     assert_eq!(matches.len(), 2);
     assert_eq!(matches[0].preview, "wrap bug");
@@ -839,20 +860,20 @@ fn backspace_pops_the_query() {
     app.on_key(key(KeyCode::Backspace));
     let picker = app.overlays.resume_picker.as_ref().unwrap();
     assert_eq!(picker.query, "w");
-    assert_eq!(picker.matches().len(), 1, "the widened query matches again");
+    assert_eq!(picker.matches().len(), 1, "the wider query matches again");
 }
 
 #[test]
 fn a_paste_joins_the_picker_search_query_flattened() {
-    // normalizes a pasted search query: whitespace runs collapse to
-    // single spaces, a non-empty query gains a separating space, and a
-    // whitespace-only paste is ignored.
+    // Normalisation for a pasted query: whitespace runs collapse to one
+    // space, a non-empty query gains a separating space, and whitespace-only
+    // input is ignored outright.
     let mut app = picker_app(&[("a", "wrap bug"), ("b", "other")]);
     app.on_key(key(KeyCode::Down));
     app.paste_into_resume_search("wrap\n   bug");
     let picker = app.overlays.resume_picker.as_ref().unwrap();
     assert_eq!(picker.query, "wrap bug");
-    assert_eq!(picker.selected, 0, "a query edit reseats the selection");
+    assert_eq!(picker.selected, 0, "editing the query reseats the highlight");
     app.paste_into_resume_search("  \n ");
     assert_eq!(
         app.overlays.resume_picker.as_ref().unwrap().query,
@@ -865,6 +886,8 @@ fn a_paste_joins_the_picker_search_query_flattened() {
     );
 }
 
+// ----- /model picker -----
+
 #[test]
 fn typing_reseats_the_selection_to_the_top() {
     let mut app = model_app(&sample_models());
@@ -872,6 +895,8 @@ fn typing_reseats_the_selection_to_the_top() {
     type_chars(&mut app, "anthropic");
     assert_eq!(app.overlays.model_picker.as_ref().unwrap().selected, 0);
 }
+
+// ----- provider/key onboarding -----
 
 #[test]
 fn typing_filters_providers_case_insensitively() {
@@ -917,19 +942,21 @@ fn paste_into_the_provider_step_extends_the_filter() {
     );
 }
 
+// ----- duplicate placeholder names and search draft swaps -----
+
 #[test]
 fn deleting_one_duplicate_named_placeholder_keeps_the_other_pair() {
-    // An undone batch can hold two "[Image #1]"s with different paths
-    // (numbering restarts per draft). Backspacing over ONE occurrence
-    // must drop only its own pair — not every pair sharing the name,
-    // which deleted the temp file backing the occurrence still in the
-    // composer (docs/input/image-paste.md).
-    let mut app = App::new();
+    // An undone batch can contain two "[Image #1]" atoms with different
+    // paths because numbering restarts per draft. Backspacing one occurrence
+    // must release only its own pair, never every pair sharing the name —
+    // that would delete the temp file behind the atom still in the draft
+    // (docs/input/image-paste.md).
+    let mut app = fresh();
     app.record_user_message_with_images("[Image #1] first", vec![PathBuf::from("/a.png")]);
     app.record_user_message_with_images("[Image #1] second", vec![PathBuf::from("/b.png")]);
     app.begin_stream();
     assert_eq!(app.interrupt_turn(0), Some(InterruptedTurn::Undone));
-    // Seat the cursor right after the SECOND [Image #1] and Backspace it.
+    // Park the caret just past the SECOND atom and rub it out.
     let text = app.editor.input.text().to_string();
     let second_end = text.rfind("[Image #1]").unwrap() + "[Image #1]".len();
     app.editor.input.set_text_with_cursor(&text, second_end);
@@ -937,30 +964,30 @@ fn deleting_one_duplicate_named_placeholder_keeps_the_other_pair() {
     assert_eq!(app.editor.input.text(), "[Image #1] first\n second");
     assert_eq!(
         app.images,
-        vec![("[Image #1]".to_string(), PathBuf::from("/a.png"))],
-        "the first occurrence's pair survives"
+        vec![(FIRST_IMAGE.to_string(), PathBuf::from("/a.png"))],
+        "the first occurrence stays paired"
     );
     assert_eq!(
         app.take_discarded_images(),
         vec![PathBuf::from("/b.png")],
-        "only the deleted occurrence's temp file is discarded"
+        "only the removed occurrence's temp file is discarded"
     );
 }
 
 #[test]
 fn accepting_a_search_match_discards_the_replaced_drafts_attachments() {
-    // Enter on a Ctrl+R match replaces the pre-search draft; the pairs
-    // that backed it are unanchored and must be discarded — otherwise the
-    // stale attachment silently rides the next submission
-    // (paste::distribute_images parks unclaimed pairs on the first text).
-    let mut app = App::new();
+    // Enter on a Ctrl+R hit replaces the pre-search draft; its pairs are now
+    // unanchored and must be discarded, or the stale attachment would ride
+    // the next submission (paste::distribute_images parks unclaimed pairs on
+    // the first text).
+    let mut app = fresh();
     submit(&mut app, "old entry");
     app.attach_image(PathBuf::from("/tmp/img.png"));
     app.on_key(ctrl('r'));
     type_query(&mut app, "old");
-    app.on_key(key(KeyCode::Enter)); // accept the previewed match
+    app.on_key(key(KeyCode::Enter)); // accept the previewed hit
     assert_eq!(app.editor.input.text(), "old entry");
-    assert!(app.images.is_empty(), "no unanchored pairs survive");
+    assert!(app.images.is_empty(), "no unanchored pairs remain");
     assert_eq!(
         app.take_discarded_images(),
         vec![PathBuf::from("/tmp/img.png")]
@@ -969,15 +996,14 @@ fn accepting_a_search_match_discards_the_replaced_drafts_attachments() {
 
 #[test]
 fn cancelling_a_search_discards_an_image_attached_while_it_was_open() {
-    // A Ctrl+V decode finishing while the search owns the composer lands
-    // its placeholder in the preview text; the snapshot restore drops the
-    // text, so the pair must go too — not linger invisibly and ride the
-    // next submission.
-    let mut app = App::new();
+    // A Ctrl+V decode that finishes while the search owns the composer puts
+    // its atom in the preview text. Restoring the snapshot drops that text,
+    // so the pair must go as well rather than lingering invisibly.
+    let mut app = fresh();
     submit(&mut app, "old entry");
     app.on_key(ctrl('r'));
     app.attach_image(PathBuf::from("/tmp/late.png"));
-    app.on_key(key(KeyCode::Esc)); // cancel → snapshot (empty draft) restored
+    app.on_key(key(KeyCode::Esc)); // cancel, restoring the empty snapshot
     assert_eq!(app.editor.input.text(), "");
     assert!(app.images.is_empty());
     assert_eq!(
@@ -988,16 +1014,16 @@ fn cancelling_a_search_discards_an_image_attached_while_it_was_open() {
 
 #[test]
 fn cancelling_a_search_keeps_the_snapshot_drafts_attachments() {
-    let mut app = App::new();
+    let mut app = fresh();
     submit(&mut app, "old entry");
     app.attach_image(PathBuf::from("/tmp/keep.png"));
     app.on_key(ctrl('r'));
     app.on_key(key(KeyCode::Esc));
-    assert_eq!(app.editor.input.text(), "[Image #1]");
+    assert_eq!(app.editor.input.text(), FIRST_IMAGE);
     assert_eq!(
         app.images,
-        vec![("[Image #1]".to_string(), PathBuf::from("/tmp/keep.png"))],
-        "the restored draft's own pair stays backed"
+        vec![(FIRST_IMAGE.to_string(), PathBuf::from("/tmp/keep.png"))],
+        "the restored draft keeps its own pair backed"
     );
     assert!(app.take_discarded_images().is_empty());
 }

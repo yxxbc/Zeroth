@@ -1,12 +1,14 @@
-//! The `/settings` menu's pure model: which knobs the session exposes, what
-//! values each cycles through, and the `settings.json` format they persist in
-//! — **per working directory** ([`SettingsFile`], `docs/state/per-directory-state.md`).
+//! Pure model behind `/settings`: the knobs a session offers, the values each
+//! one steps through, and the on-disk `settings.json` layout. Settings are
+//! scoped **per working directory** ([`SettingsFile`],
+//! `docs/state/per-directory-state.md`).
 //!
-//! Everything here is data — no environment reads, no filesystem. The boundary
-//! (`tui::config`) reads the file, picks the cwd's entry and applies the
-//! `ZEROTH_*` overrides, and hands the resulting [`SessionSettings`] to
-//! `App`; the picker (`crate::app::SettingsPicker`) renders it and cycles it.
-//! See `docs/state/settings.md`.
+//! This module is data only: it never touches the environment or the
+//! filesystem. The boundary (`tui::config`) loads the file, selects the
+//! current directory's entry, applies `ZEROTH_*` overrides and passes the
+//! resulting [`SessionSettings`] to `App`; the picker
+//! (`crate::app::SettingsPicker`) draws and cycles it. More in
+//! `docs/state/settings.md`.
 
 use std::collections::BTreeMap;
 
@@ -15,43 +17,44 @@ use serde::{Deserialize, Serialize};
 use crate::images::{DEFAULT_IMAGE_WIDTH, IMAGE_WIDTH_CHOICES};
 use crate::permission::PermissionMode;
 
-/// The retry counts **Error retry** cycles through — 0 (never retry) up to a
-/// stubborn 10, with the historical [`crate::limits::MAX_RETRIES`] default
-/// in the middle.
+/// Retry counts available to **Error retry**: from `0` (no retry at all) to
+/// `10`, with the historic [`crate::limits::MAX_RETRIES`] sitting in between.
 pub const RETRY_CHOICES: &[u32] = &[0, 1, 2, 3, 5, 10];
 
-/// The tool-round ceilings **Max tool calls** cycles through. **`0` is no
-/// limit** — and the default: a cap that trips mid-task leaves the model's
-/// work half-done, and Esc already stops a turn. The rest are for those who
-/// want a hard ceiling; the agent loop's own ceiling is among them.
+/// Round caps offered by **Max tool calls**. `0` means "no limit" and is the
+/// default: tripping a cap halfway through leaves the model's task unfinished,
+/// and Esc can already stop a turn. The remaining values are for callers who
+/// want a firm ceiling; the agent loop's own limit is one of them.
 pub const TOOL_CALL_CHOICES: &[usize] = &[0, 5, 10, 20, 50, 100];
 
-/// The waits **Ask timeout** cycles through, in seconds: how long a question
-/// waits on an idle user before the agent goes on without an answer
-/// (`docs/tools/ask.md`). Ascending, with `0` — never — as the far end of them;
-/// the default is [`crate::ask::DEFAULT_ASK_TIMEOUT`].
+/// Waits offered by **Ask timeout**, in seconds: how long a question may sit
+/// unanswered before the agent continues without one (`docs/tools/ask.md`).
+/// Ascending, ending at `0` (wait forever); the default is
+/// [`crate::ask::DEFAULT_ASK_TIMEOUT`].
 pub const ASK_TIMEOUT_CHOICES: &[u64] = &[5 * 60, 10 * 60, 20 * 60, 30 * 60, 60 * 60, 0];
 
-/// What the **Ask timeout** row reads when no clock runs.
+/// Text shown by **Ask timeout** when no clock applies.
 pub const ASK_TIMEOUT_NEVER_LABEL: &str = "never";
 
-/// The sampling temperatures **Temperature** cycles through. `None` is
-/// `default` — send no `temperature` at all and leave it to the provider.
+/// Sampling temperatures offered by **Temperature**. `None` stands for
+/// `default`: omit the field and let the provider decide.
 pub const TEMPERATURE_CHOICES: &[Option<f32>] =
     &[None, Some(0.0), Some(0.3), Some(0.5), Some(0.7), Some(1.0)];
 
-/// The label a `default` (provider-chosen) temperature shows.
+/// Text shown for a provider-chosen (`default`) temperature.
 pub const TEMPERATURE_DEFAULT_LABEL: &str = "default";
 
-/// The suffix a row wears when the boundary says the feature can't run at all
-/// in this session (see [`SettingAvailability`]).
+/// Appended to a row when the boundary reports that this session cannot run
+/// the feature at all (see [`SettingAvailability`]).
 pub const UNAVAILABLE_SUFFIX: &str = " (unavailable)";
 
-/// What the **Permission mode** row reads when the session has no gate at all
-/// (`ZEROTH_PERMISSIONS=0`) — the mode is not `manual`, it is absent.
+/// Text of the **Permission mode** row when the session has no gate at all
+/// (`ZEROTH_PERMISSIONS=0`): the mode is absent rather than `manual`.
 pub const PERMISSIONS_DISABLED_LABEL: &str = "disabled";
 
-/// 界面语言偏好：默认 `Auto` 走环境变量/系统区域自检测，也可手动指定英文或简体中文。
+/// UI language preference. `Auto` (the default) derives the language from the
+/// environment or the system locale; English and Simplified Chinese can also
+/// be chosen explicitly.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LanguageSetting {
@@ -82,67 +85,73 @@ impl LanguageSetting {
 }
 
 fn is_auto_lang(lang: &LanguageSetting) -> bool {
-    *lang == LanguageSetting::Auto
+    matches!(lang, LanguageSetting::Auto)
 }
 
-/// One row of the `/settings` menu. The order here is the order they list.
+/// One `/settings` row. Declaration order is display order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingKey {
-    /// Hide the model's streamed chain-of-thought (`docs/ui/thinking-stream.md`).
+    /// Stop streaming the model's chain-of-thought (`docs/ui/thinking-stream.md`).
     HideThinking,
-    /// Show every read, search and listing as its own tool cell instead of
-    /// collapsing a run of them into one line (`docs/ui/tool-groups.md`).
+    /// Give every read, search and listing a cell of its own instead of
+    /// folding a run together (`docs/ui/tool-groups.md`).
     Verbose,
-    /// Render fenced code with **Catppuccin Mocha** whatever `/theme` is on.
+    /// Paint fenced code in **Catppuccin Mocha** regardless of `/theme`.
     MarkdownCatppuccin,
-    /// Draw pictures inline in the conversation (`docs/ui/images.md`).
+    /// Draw pictures inline in the transcript (`docs/ui/images.md`).
     ShowImages,
-    /// How wide, in columns, an inline picture may be (`docs/ui/images.md`).
+    /// Maximum inline picture width, in terminal columns (`docs/ui/images.md`).
     ImageWidth,
-    /// Downscale a large image before it is **sent to the model**
-    /// (`docs/ui/images.md`) — nothing to do with the display.
+    /// Shrink a large image before **sending it to the model**
+    /// (`docs/ui/images.md`); unrelated to display.
     AutoResizeImages,
-    /// How many times a failed request is retried (`llm::retry`); a lost
-    /// connection is waited for instead, and `0` turns both off
+    /// Attempts made for a failed request (`llm::retry`); a dropped connection
+    /// is retried by waiting, and `0` disables both
     /// (`docs/providers/offline.md`).
     ErrorRetry,
-    /// Offer `bash`/`read`/`write`/`edit`/`agent` to the model (`docs/tools/tools.md`).
+    /// Expose `bash`/`read`/`write`/`edit`/`agent` to the model
+    /// (`docs/tools/tools.md`).
     Tools,
-    /// The session's permission posture — Shift+Tab's cycle (`docs/state/permissions.md`).
+    /// The session's permission posture, also cycled by Shift+Tab
+    /// (`docs/state/permissions.md`).
     PermissionMode,
-    /// Per-turn working-directory snapshots (`docs/state/checkpoint.md`).
+    /// Working-directory snapshots taken each turn
+    /// (`docs/state/checkpoint.md`).
     Checkpoints,
-    /// Auto-run `/compact` past the context threshold (`docs/architecture/compact.md`).
+    /// Run `/compact` automatically beyond the context threshold
+    /// (`docs/architecture/compact.md`).
     AutoCompact,
-    /// Re-read the project's `AGENTS.md` each turn (`docs/state/project-doc.md`).
+    /// Reload the project's `AGENTS.md` every turn
+    /// (`docs/state/project-doc.md`).
     ProjectDocs,
-    /// Load agent memory and offer the model the `remember` tool
+    /// Load agent memory and expose the `remember` tool
     /// (`docs/state/agent-memory.md`).
     ProjectMemory,
-    /// Run the user's `hooks.json` lifecycle hooks (`docs/tools/hooks.md`).
+    /// Execute lifecycle hooks from `hooks.json` (`docs/tools/hooks.md`).
     Hooks,
-    /// Offer the `skill` tool and inject the skill listing (`docs/tools/skills.md`).
+    /// Expose the `skill` tool and inject the skill listing
+    /// (`docs/tools/skills.md`).
     Skills,
-    /// The sampling temperature every request carries.
+    /// Sampling temperature included in every request.
     Temperature,
-    /// How many rounds of tool calls one turn may run (`0` = no limit).
+    /// Tool-call rounds allowed per turn (`0` = unlimited).
     MaxToolCalls,
-    /// How long a question waits on an idle user before the agent goes on
-    /// without an answer (`docs/tools/ask.md`); `never` stops the clock.
+    /// How long a question waits for an idle user before the agent proceeds
+    /// without an answer (`docs/tools/ask.md`); `never` disables the clock.
     AskTimeout,
-    /// Hang a tip off the status line while a turn runs (`docs/ui/tips.md`).
-    /// Persists **per user** (`tips.json`), beside the walk's position.
+    /// Put a tip on the status line while a turn runs (`docs/ui/tips.md`).
+    /// Stored **per user** in `tips.json`, next to the walk position.
     Tips,
-    /// Ask the repository once a day whether a newer release is out and say
-    /// so under the banner (`docs/ops/update.md`). Persists **per user**
-    /// (`update.json`), like its neighbour.
+    /// Ask the repository once a day for a newer release and mention it below
+    /// the banner (`docs/ops/update.md`). Stored **per user** in
+    /// `update.json`, like its neighbour.
     UpdateCheck,
-    /// 手动切换界面语言（默认 `auto` 走自检测）。
+    /// Explicit UI language; `auto` keeps detection on.
     Language,
 }
 
 impl SettingKey {
-    /// Every setting, in menu order.
+    /// All settings, in menu order.
     pub const ALL: &'static [Self] = &[
         Self::HideThinking,
         Self::Verbose,
@@ -167,7 +176,7 @@ impl SettingKey {
         Self::UpdateCheck,
     ];
 
-    /// The name shown in the menu's left column.
+    /// Left-column name of the row.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -195,7 +204,7 @@ impl SettingKey {
         }
     }
 
-    /// The one-line explanation shown under the list for the highlighted row.
+    /// Single-line help shown beneath the list for the highlighted row.
     #[must_use]
     pub const fn description(self) -> &'static str {
         match self {
@@ -258,84 +267,82 @@ impl SettingKey {
     }
 }
 
-/// Whether a feature can run in this session **at all** — the boundary's
-/// verdict, injected at bootstrap (the `set_clock` pattern). A knob the host
-/// can't honour (no `git` for checkpoints, no config home) shows `false
-/// (unavailable)`, refuses to cycle, and is never persisted, so a session that
-/// happened to run somewhere unsuitable doesn't teach the file a lie.
+/// Host verdict on whether a feature can work in this session at all. Injected
+/// by the boundary at bootstrap (the `set_clock` pattern). A knob the host
+/// cannot honour (no `git`, hence no checkpoints; no config home) renders as
+/// `false (unavailable)`, refuses to cycle and is never written, so running
+/// once on an unsuitable host never teaches the file a lie.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettingAvailability {
-    /// Whether the checkpoint store is capable (root present, `git` on PATH,
-    /// cwd project-scoped — `checkpoint::CheckpointStore::is_enabled` at
+    /// Whether the checkpoint store is usable (root present, `git` on PATH,
+    /// project-scoped cwd — `checkpoint::CheckpointStore::is_enabled` at
     /// construction).
     pub checkpoints: bool,
-    /// Whether a `hooks.json` resolved **and** had something runnable in it
-    /// (`docs/tools/hooks.md`). Without one the row reports `false (unavailable)`
-    /// rather than offering a toggle that can never do anything.
+    /// Whether a `hooks.json` was found **and** contained something runnable
+    /// (`docs/tools/hooks.md`). Otherwise the row says `false (unavailable)`
+    /// instead of offering a toggle with no effect.
     pub hooks: bool,
-    /// Whether **any** skill loaded (`docs/tools/skills.md`). With none the row
-    /// reports `false (unavailable)` rather than offering a toggle over an
-    /// empty set.
+    /// Whether **at least one** skill loaded (`docs/tools/skills.md`). With
+    /// none, the row says `false (unavailable)` instead of toggling an empty
+    /// set.
     pub skills: bool,
-    /// Whether this terminal can draw a picture at all (`docs/ui/images.md`) —
-    /// the boundary's `ImageStore`. Without one the display rows report
-    /// `false (unavailable)`; **Auto-resize images** stays available either
-    /// way, since it is about the request, not the screen.
+    /// Whether this terminal can render pictures (`docs/ui/images.md`) — the
+    /// boundary's `ImageStore`. Without one the display rows read
+    /// `false (unavailable)`; **Auto-resize images** remains available either
+    /// way because it concerns the request, not the screen.
     pub images: bool,
-    /// Whether there is a config home to keep an install id in
-    /// Whether there is a config home to remember the day a check ran in
-    /// (`docs/ops/update.md`), and the environment did not forbid the check.
-    /// Without one the row reports `false (unavailable)`.
+    /// Whether a config home exists for remembering the day of a check
+    /// (`docs/ops/update.md`), and the environment has not forbidden checks.
+    /// Without one the row reads `false (unavailable)`.
     pub update_check: bool,
 }
 
 impl Default for SettingAvailability {
-    /// Everything available — the unit-test and pre-bootstrap default.
+    /// All features available: the pre-bootstrap (and unit-test) default.
     fn default() -> Self {
         Self {
-            checkpoints: true,
-            hooks: true,
-            skills: true,
-            images: true,
             update_check: true,
+            images: true,
+            skills: true,
+            hooks: true,
+            checkpoints: true,
         }
     }
 }
 
-/// The **Permission mode** row's availability isn't a host fact but a live
-/// one — `App::permission_mode()` is `None` exactly while the gate is off — so
-/// it rides in beside the blob rather than in [`SettingAvailability`]. That is
-/// also why [`SessionSettings::value_text`] and
-/// [`SessionSettings::is_available`] both take it: the posture deliberately
-/// lives on `App`, and this module never keeps a second copy to drift from it.
-type Mode = Option<PermissionMode>;
+/// Availability of **Permission mode** is live rather than a host fact:
+/// `App::permission_mode()` is `None` exactly while the gate is off. It is
+/// therefore passed alongside the blob instead of living in
+/// [`SettingAvailability`], and [`SessionSettings::value_text`] /
+/// [`SessionSettings::is_available`] both accept it. This module never keeps
+/// its own copy of the posture.
+type Gate = Option<PermissionMode>;
 
-/// The live values behind the `/settings` menu.
+/// Values behind the `/settings` menu.
 ///
-/// Serialized to `~/.zeroth/settings.json` with every field optional, so an
-/// old, partial, or future file still loads and a value left at its default
-/// stays off the wire. [`SettingAvailability`] is **not** persisted — it is a
-/// fact about the host, re-derived every run.
+/// Serialized into `~/.zeroth/settings.json` with every field optional, so a
+/// partial file from an old or newer version still loads, and defaults stay
+/// off the wire. [`SettingAvailability`] is **not** serialized: it describes
+/// the host and is recomputed every run.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionSettings {
-    /// Hide the streamed chain-of-thought (default `false` — it shows).
+    /// Stop streaming chain-of-thought (default `false`: it is shown).
     #[serde(skip_serializing_if = "is_false")]
     pub hide_thinking: bool,
-    /// Show every tool call as its own cell (default `false` — a run of
-    /// reads, searches and listings collapses into one line,
-    /// default, `docs/ui/tool-groups.md`).
+    /// Give every tool call its own cell (default `false`: consecutive reads,
+    /// searches and listings collapse to one line, `docs/ui/tool-groups.md`).
     #[serde(skip_serializing_if = "is_false")]
     pub verbose: bool,
-    /// Render fenced code with Catppuccin Mocha whatever `/theme` is on
+    /// Always render fenced code with Catppuccin Mocha, ignoring `/theme`
     /// (default `false`).
     #[serde(skip_serializing_if = "is_false")]
     pub markdown_catppuccin: bool,
-    /// Draw pictures inline (default `true` — a terminal that can't draw one
+    /// Draw pictures inline (default `true`; a terminal without image support
     /// reports the row unavailable anyway).
     #[serde(skip_serializing_if = "is_true")]
     pub show_images: bool,
-    /// An inline picture's width cap in columns (default
+    /// Width cap for an inline picture, in columns (default
     /// [`DEFAULT_IMAGE_WIDTH`]).
     #[serde(skip_serializing_if = "is_default_image_width")]
     pub image_width: u16,
@@ -343,68 +350,65 @@ pub struct SessionSettings {
     /// `true`).
     #[serde(skip_serializing_if = "is_true")]
     pub auto_resize_images: bool,
-    /// Retries per failed request (default 3).
+    /// Retry attempts per failed request (default 3).
     #[serde(skip_serializing_if = "is_default_retry")]
     pub error_retry: u32,
-    /// Offer tools to the model (default `true`).
+    /// Expose tools to the model (default `true`).
     #[serde(skip_serializing_if = "is_true")]
     pub tools: bool,
-    /// Per-turn checkpoints (default `false` — a directory opts in: the
-    /// session-start snapshot is a whole-cwd `git add -A` before the first
-    /// frame, `docs/state/checkpoint.md`).
+    /// Per-turn checkpoints (default `false`; a directory opts in — the
+    /// startup snapshot is a whole-cwd `git add -A` before the first frame,
+    /// `docs/state/checkpoint.md`).
     #[serde(skip_serializing_if = "is_false")]
     pub checkpoints: bool,
-    /// Auto-compaction past the context threshold (default `true`).
+    /// Automatic compaction past the context threshold (default `true`).
     #[serde(skip_serializing_if = "is_true")]
     pub auto_compact: bool,
-    /// Load `AGENTS.md` into the context (default `true`).
+    /// Put `AGENTS.md` into the context (default `true`).
     #[serde(skip_serializing_if = "is_true")]
     pub project_docs: bool,
-    /// Load agent memory and offer the `remember` tool (default `true` —
-    /// the agent writes what it learns itself; asking the user to summarise
-    /// costs them the effort the tool exists to save, `docs/state/agent-memory.md`).
+    /// Load agent memory and expose `remember` (default `true`: the agent
+    /// records what it learns; making the user summarize would cost the very
+    /// effort the tool saves, `docs/state/agent-memory.md`).
     #[serde(skip_serializing_if = "is_true")]
     pub project_memory: bool,
-    /// Run the lifecycle hooks (default `true` — every hook still runs only
-    /// once the user has trusted it in the startup review, answer
-    /// (`docs/state/config-review.md`); a directory turning them off is what its
-    /// entry records, and a session with no such file reports the row
-    /// unavailable either way).
+    /// Run lifecycle hooks (default `true`; each hook still runs only after
+    /// the user trusts it during the startup review, `docs/state/config-review.md`.
+    /// An entry turning them off records that choice, and a session with no
+    /// hooks file reports the row unavailable either way).
     #[serde(skip_serializing_if = "is_true")]
     pub hooks: bool,
-    /// Offer the `skill` tool and the listing (default `true` — a session
-    /// that found no skills has nothing to offer anyway, and the row reports
-    /// itself unavailable there).
+    /// Expose the `skill` tool and its listing (default `true`; a session that
+    /// loaded no skills has nothing to expose and marks the row unavailable).
     #[serde(skip_serializing_if = "is_true")]
     pub skills: bool,
-    /// The sampling temperature, or `None` for the provider's default.
+    /// Sampling temperature; `None` leaves it to the provider.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
-    /// Tool rounds allowed per turn; `0` (the default) is no limit.
+    /// Tool rounds permitted per turn; `0` (the default) means unlimited.
     #[serde(skip_serializing_if = "is_zero")]
     pub max_tool_calls: usize,
-    /// How long, in seconds, a question waits on an idle user before the
-    /// agent goes on without an answer (default
-    /// [`crate::ask::DEFAULT_ASK_TIMEOUT`]); `0` never times out.
+    /// Seconds a question waits on an idle user before the agent proceeds
+    /// (default [`crate::ask::DEFAULT_ASK_TIMEOUT`]); `0` means never.
     #[serde(skip_serializing_if = "is_default_ask_timeout")]
     pub ask_timeout_secs: u64,
-    /// Ask once a day whether a newer release is out (default `true` —
-    /// opt-out, `docs/ops/update.md`). **Never in `settings.json`** either: a
-    /// user preference kept in `update.json` beside the day of the last
-    /// check, seeded from there by the boundary.
+    /// Check once a day for a newer release (default `true`: opt-out,
+    /// `docs/ops/update.md`). **Not part of `settings.json`**: the preference
+    /// lives in `update.json` next to the last check's date, and the boundary
+    /// seeds it from there.
     #[serde(skip, default = "on")]
     pub update_check: bool,
-    /// Hang a tip off the status line while a turn runs (default `true` —
-    /// `spinnerTipsEnabled`, `docs/ui/tips.md`). **Never in
-    /// `settings.json`**: whether you want tips is yours, not a project's,
-    /// so the switch lives in `tips.json` beside the walk's position and the
-    /// boundary seeds it from there (the `update_check` pattern).
+    /// Show a tip on the status line during a turn (default `true`,
+    /// `spinnerTipsEnabled`, `docs/ui/tips.md`). **Not part of
+    /// `settings.json`**: the choice belongs to the user, not a project, so
+    /// it lives in `tips.json` beside the walk position and the boundary seeds
+    /// it from there (same pattern as `update_check`).
     #[serde(skip, default = "on")]
     pub tips: bool,
-    /// 手动选择的界面语言（默认 `auto` 走自检测）。
+    /// Explicit UI language (`auto` keeps detection on).
     #[serde(default, skip_serializing_if = "is_auto_lang")]
     pub language: LanguageSetting,
-    /// What this host can actually run — never persisted, never cycled.
+    /// What this host supports; never persisted and never cycled.
     #[serde(skip)]
     pub availability: SettingAvailability,
 }
@@ -412,94 +416,92 @@ pub struct SessionSettings {
 impl Default for SessionSettings {
     fn default() -> Self {
         Self {
-            hide_thinking: false,
-            verbose: false,
-            markdown_catppuccin: false,
-            show_images: true,
-            image_width: DEFAULT_IMAGE_WIDTH,
-            auto_resize_images: true,
-            error_retry: crate::limits::MAX_RETRIES,
-            tools: true,
-            checkpoints: false,
-            auto_compact: true,
-            project_docs: true,
-            project_memory: true,
-            hooks: true,
-            skills: true,
-            temperature: None,
-            max_tool_calls: 0,
-            ask_timeout_secs: crate::ask::DEFAULT_ASK_TIMEOUT.as_secs(),
-            update_check: true,
-            tips: true,
             language: LanguageSetting::Auto,
+            tips: true,
+            update_check: true,
+            ask_timeout_secs: crate::ask::DEFAULT_ASK_TIMEOUT.as_secs(),
+            max_tool_calls: 0,
+            temperature: None,
+            skills: true,
+            hooks: true,
+            project_memory: true,
+            project_docs: true,
+            auto_compact: true,
+            checkpoints: false,
+            tools: true,
+            error_retry: crate::limits::MAX_RETRIES,
+            auto_resize_images: true,
+            image_width: DEFAULT_IMAGE_WIDTH,
+            show_images: true,
+            markdown_catppuccin: false,
+            verbose: false,
+            hide_thinking: false,
             availability: SettingAvailability::default(),
         }
     }
 }
 
 impl SessionSettings {
-    /// Whether the model's thinking is **shown** — the inverse of the row, and
-    /// the phrasing every consumer wants (`docs/ui/thinking-stream.md`).
+    /// Whether thinking is **visible** — the inverse of the row's stored
+    /// value, and the form consumers want (`docs/ui/thinking-stream.md`).
     #[must_use]
     pub const fn show_thinking(&self) -> bool {
         !self.hide_thinking
     }
 
-    /// Whether a picture is actually drawn: the **Show images** row **and**
-    /// whether the terminal can draw one
-    /// ([`checkpoints_active`](Self::checkpoints_active)'s twin,
-    /// `docs/ui/images.md`).
+    /// Whether a picture really gets drawn: **Show images** is on **and** the
+    /// terminal can draw one (the twin of
+    /// [`checkpoints_active`](Self::checkpoints_active), `docs/ui/images.md`).
     #[must_use]
     pub const fn images_active(&self) -> bool {
         self.show_images && self.availability.images
     }
 
-    /// Whether per-turn checkpoints actually snapshot: the knob **and** the
-    /// host's verdict. The one place the two are combined.
+    /// Whether checkpoints really snapshot: the switch **and** the host's
+    /// verdict. The single place the two meet.
     #[must_use]
     pub const fn checkpoints_active(&self) -> bool {
         self.checkpoints && self.availability.checkpoints
     }
 
-    /// Whether lifecycle hooks actually run: the knob **and** whether there is
-    /// a `hooks.json` with anything in it. The one place the two are combined
+    /// Whether hooks really run: the switch **and** a `hooks.json` with
+    /// something in it. The single place the two meet
     /// ([`checkpoints_active`](Self::checkpoints_active)'s twin).
     #[must_use]
     pub const fn hooks_active(&self) -> bool {
         self.hooks && self.availability.hooks
     }
 
-    /// Whether skills are actually offered: the knob **and** whether any
-    /// loaded ([`hooks_active`](Self::hooks_active)'s twin).
+    /// Whether skills really get offered: the switch **and** at least one
+    /// loaded skill ([`hooks_active`](Self::hooks_active)'s twin).
     #[must_use]
     pub const fn skills_active(&self) -> bool {
         self.skills && self.availability.skills
     }
 
-    /// Whether the daily update check actually runs: the knob **and** a
-    /// config home to remember the day in (`docs/ops/update.md`).
+    /// Whether the daily update check really runs: the switch **and** a
+    /// config home that can remember the day (`docs/ops/update.md`).
     #[must_use]
     pub const fn update_check_active(&self) -> bool {
         self.update_check && self.availability.update_check
     }
 
-    /// Whether the `skill` tool actually reaches the wire:
-    /// [`skills_active`](Self::skills_active) **and** tools at all.
+    /// Whether the `skill` tool really reaches the wire:
+    /// [`skills_active`](Self::skills_active) **and** tools enabled.
     ///
-    /// The one gate the listing and the tool set must share. `with_skills`
-    /// already refuses without tools, so a listing gated on the Skills row
-    /// alone would leave the `<system-reminder>` advertising a tool the
-    /// request never carries — a dead end the model spends a round hunting
-    /// for. Distinct from `skills_active` on purpose: that is the
-    /// `/settings` **Skills** row's own value, which Tools must not rewrite.
-    /// See `docs/tools/skills.md`.
+    /// The listing and the tool set must share this one gate. `with_skills`
+    /// already refuses without tools, so gating only the listing on the Skills
+    /// row would leave a `<system-reminder>` advertising a tool the request
+    /// never carries — a dead end costing the model a whole round. Kept
+    /// distinct from `skills_active` on purpose: that is the **Skills** row's
+    /// own value, which Tools must not rewrite. See `docs/tools/skills.md`.
     #[must_use]
     pub const fn skills_offered(&self) -> bool {
         self.tools && self.skills_active()
     }
 
-    /// How long a question waits on an idle user before it resolves
-    /// unanswered (`docs/tools/ask.md`) — `None` when the row says `never`.
+    /// How long a question waits for an idle user before resolving unanswered
+    /// (`docs/tools/ask.md`) — `None` when the row says `never`.
     #[must_use]
     pub const fn ask_timeout(&self) -> Option<std::time::Duration> {
         if self.ask_timeout_secs == 0 {
@@ -509,33 +511,32 @@ impl SessionSettings {
         }
     }
 
-    /// Whether `key` can be cycled at all in this session: the host's verdict
-    /// ([`SettingAvailability`]) plus, for the permission row, whether there is
-    /// a gate to cycle.
+    /// Whether `key` can be cycled in this session: the host verdict
+    /// ([`SettingAvailability`]) plus, for the permission row, whether a gate
+    /// exists to cycle.
     #[must_use]
-    pub const fn is_available(&self, key: SettingKey, mode: Mode) -> bool {
+    pub const fn is_available(&self, key: SettingKey, mode: Gate) -> bool {
         match key {
-            SettingKey::Checkpoints => self.availability.checkpoints,
-            SettingKey::Hooks => self.availability.hooks,
-            SettingKey::Skills => self.availability.skills,
-            // The two display rows need a terminal that can draw; the payload
-            // row does not (`docs/ui/images.md`).
-            SettingKey::ShowImages | SettingKey::ImageWidth => self.availability.images,
-            SettingKey::PermissionMode => mode.is_some(),
-            // Nowhere to keep an install id = nothing to turn on.
-            // Nowhere to remember the day a check ran, or forbidden for the run.
+            // Nowhere to remember the day a check ran, or checks forbidden.
             SettingKey::UpdateCheck => self.availability.update_check,
+            // The permission row needs a gate.
+            SettingKey::PermissionMode => mode.is_some(),
+            // Both display rows need a drawing terminal; the payload row does
+            // not (`docs/ui/images.md`).
+            SettingKey::ShowImages | SettingKey::ImageWidth => self.availability.images,
+            SettingKey::Skills => self.availability.skills,
+            SettingKey::Hooks => self.availability.hooks,
+            SettingKey::Checkpoints => self.availability.checkpoints,
             _ => true,
         }
     }
 
-    /// The value column's text for `key` — the **effective** value, not
-    /// necessarily the stored preference: a session that can't run checkpoints
-    /// reads `false` however the file has it. An unavailable row wears
-    /// [`UNAVAILABLE_SUFFIX`] so the menu never advertises a toggle that does
-    /// nothing.
+    /// Text of the value column for `key` — the **effective** value rather than
+    /// the stored preference: a session that cannot run checkpoints reads
+    /// `false` whatever the file says. An unavailable row gains
+    /// [`UNAVAILABLE_SUFFIX`], so the menu never advertises a dead toggle.
     #[must_use]
-    pub fn value_text(&self, key: SettingKey, mode: Mode) -> String {
+    pub fn value_text(&self, key: SettingKey, mode: Gate) -> String {
         let text = match key {
             SettingKey::HideThinking => bool_text(self.hide_thinking),
             SettingKey::Verbose => bool_text(self.verbose),
@@ -569,107 +570,111 @@ impl SessionSettings {
         }
     }
 
-    /// Advance `key` to its next value, returning `true` when something moved.
+    /// Step `key` to its next value, returning `true` if anything moved.
     /// [`SettingKey::PermissionMode`] is **not** handled here — it lives on
-    /// `App` and the caller routes it through the existing Ctrl+A path — and an
-    /// unavailable setting refuses.
+    /// `App` and the caller routes it through the existing Ctrl+A path — and
+    /// unavailable settings refuse to move.
     pub fn cycle(&mut self, key: SettingKey) -> bool {
         if !self.is_available(key, Some(PermissionMode::default())) {
             return false;
         }
+        macro_rules! flip {
+            ($field:ident) => {
+                self.$field = !self.$field
+            };
+        }
         match key {
-            SettingKey::HideThinking => self.hide_thinking = !self.hide_thinking,
-            SettingKey::Verbose => self.verbose = !self.verbose,
-            SettingKey::MarkdownCatppuccin => {
-                self.markdown_catppuccin = !self.markdown_catppuccin;
-            }
-            SettingKey::ShowImages => self.show_images = !self.show_images,
-            SettingKey::ImageWidth => {
-                self.image_width = next_in(IMAGE_WIDTH_CHOICES, &self.image_width);
-            }
-            SettingKey::AutoResizeImages => self.auto_resize_images = !self.auto_resize_images,
-            SettingKey::ErrorRetry => self.error_retry = next_in(RETRY_CHOICES, &self.error_retry),
-            SettingKey::Tools => self.tools = !self.tools,
             SettingKey::PermissionMode => return false,
-            SettingKey::Checkpoints => self.checkpoints = !self.checkpoints,
-            SettingKey::AutoCompact => self.auto_compact = !self.auto_compact,
-            SettingKey::ProjectDocs => self.project_docs = !self.project_docs,
-            SettingKey::ProjectMemory => self.project_memory = !self.project_memory,
-            SettingKey::Hooks => self.hooks = !self.hooks,
-            SettingKey::Skills => self.skills = !self.skills,
-            SettingKey::Temperature => {
-                self.temperature = next_temperature(self.temperature);
+            SettingKey::Tips => flip!(tips),
+            SettingKey::UpdateCheck => flip!(update_check),
+            SettingKey::Language => self.language = self.language.next(),
+            SettingKey::AskTimeout => {
+                self.ask_timeout_secs = next_in(ASK_TIMEOUT_CHOICES, &self.ask_timeout_secs);
             }
             SettingKey::MaxToolCalls => {
                 self.max_tool_calls = next_in(TOOL_CALL_CHOICES, &self.max_tool_calls);
             }
-            SettingKey::AskTimeout => {
-                self.ask_timeout_secs = next_in(ASK_TIMEOUT_CHOICES, &self.ask_timeout_secs);
+            SettingKey::Temperature => {
+                self.temperature = next_temperature(self.temperature);
             }
-            SettingKey::Tips => self.tips = !self.tips,
-            SettingKey::UpdateCheck => self.update_check = !self.update_check,
-            SettingKey::Language => self.language = self.language.next(),
+            SettingKey::Skills => flip!(skills),
+            SettingKey::Hooks => flip!(hooks),
+            SettingKey::ProjectMemory => flip!(project_memory),
+            SettingKey::ProjectDocs => flip!(project_docs),
+            SettingKey::AutoCompact => flip!(auto_compact),
+            SettingKey::Checkpoints => flip!(checkpoints),
+            SettingKey::Tools => flip!(tools),
+            SettingKey::ErrorRetry => {
+                self.error_retry = next_in(RETRY_CHOICES, &self.error_retry);
+            }
+            SettingKey::AutoResizeImages => flip!(auto_resize_images),
+            SettingKey::ImageWidth => {
+                self.image_width = next_in(IMAGE_WIDTH_CHOICES, &self.image_width);
+            }
+            SettingKey::ShowImages => flip!(show_images),
+            SettingKey::MarkdownCatppuccin => flip!(markdown_catppuccin),
+            SettingKey::Verbose => flip!(verbose),
+            SettingKey::HideThinking => flip!(hide_thinking),
         }
         true
     }
 
-    /// Copy **one** setting's value out of `live` — the read-modify-write the
-    /// boundary saves through (`save_permissions`' pattern).
+    /// Copy **one** setting's value from `source` — the read-modify-write the
+    /// boundary saves through (same pattern as `save_permissions`).
     ///
-    /// This is what keeps an `ZEROTH_*` override from *sticking*: the
-    /// startup blob merges the environment over the file, so writing the whole
-    /// merged blob back would silently persist an override the user set for
-    /// one run. Instead the boundary keeps the file's own copy and moves
-    /// across only the key the user actually cycled. Availability is a host
-    /// fact and never travels.
-    pub fn copy_value(&mut self, key: SettingKey, live: &Self) {
+    /// This is what prevents a `ZEROTH_*` override from *sticking*: the startup
+    /// blob merges the environment over the file, so writing the whole merged
+    /// blob back would silently persist an override meant for one run. Instead
+    /// the boundary keeps the file's own copy and moves over only the key the
+    /// user actually cycled. Availability describes the host and never travels.
+    pub fn copy_value(&mut self, key: SettingKey, source: &Self) {
         match key {
-            SettingKey::HideThinking => self.hide_thinking = live.hide_thinking,
-            SettingKey::Verbose => self.verbose = live.verbose,
-            SettingKey::MarkdownCatppuccin => {
-                self.markdown_catppuccin = live.markdown_catppuccin;
-            }
-            SettingKey::ShowImages => self.show_images = live.show_images,
-            SettingKey::ImageWidth => self.image_width = live.image_width,
-            SettingKey::AutoResizeImages => self.auto_resize_images = live.auto_resize_images,
-            SettingKey::ErrorRetry => self.error_retry = live.error_retry,
-            SettingKey::Tools => self.tools = live.tools,
-            SettingKey::Checkpoints => self.checkpoints = live.checkpoints,
-            SettingKey::AutoCompact => self.auto_compact = live.auto_compact,
-            SettingKey::ProjectDocs => self.project_docs = live.project_docs,
-            SettingKey::ProjectMemory => self.project_memory = live.project_memory,
-            SettingKey::Hooks => self.hooks = live.hooks,
-            SettingKey::Skills => self.skills = live.skills,
-            SettingKey::Temperature => self.temperature = live.temperature,
-            SettingKey::MaxToolCalls => self.max_tool_calls = live.max_tool_calls,
-            SettingKey::AskTimeout => self.ask_timeout_secs = live.ask_timeout_secs,
-            SettingKey::Language => self.language = live.language,
-            // Not ours — the posture persists per project in permissions.json.
+            // Not here — the posture lives per project in permissions.json.
             SettingKey::PermissionMode => {}
-            // Nor this one — update.json (`docs/ops/update.md`).
+            // Nor here — update.json (`docs/ops/update.md`).
             SettingKey::UpdateCheck => {}
-            // …nor this one — tips.json (`docs/ui/tips.md`).
+            // …nor here — tips.json (`docs/ui/tips.md`).
             SettingKey::Tips => {}
+            SettingKey::Language => self.language = source.language,
+            SettingKey::AskTimeout => self.ask_timeout_secs = source.ask_timeout_secs,
+            SettingKey::MaxToolCalls => self.max_tool_calls = source.max_tool_calls,
+            SettingKey::Temperature => self.temperature = source.temperature,
+            SettingKey::Skills => self.skills = source.skills,
+            SettingKey::Hooks => self.hooks = source.hooks,
+            SettingKey::ProjectMemory => self.project_memory = source.project_memory,
+            SettingKey::ProjectDocs => self.project_docs = source.project_docs,
+            SettingKey::AutoCompact => self.auto_compact = source.auto_compact,
+            SettingKey::Checkpoints => self.checkpoints = source.checkpoints,
+            SettingKey::Tools => self.tools = source.tools,
+            SettingKey::ErrorRetry => self.error_retry = source.error_retry,
+            SettingKey::AutoResizeImages => self.auto_resize_images = source.auto_resize_images,
+            SettingKey::ImageWidth => self.image_width = source.image_width,
+            SettingKey::ShowImages => self.show_images = source.show_images,
+            SettingKey::MarkdownCatppuccin => {
+                self.markdown_catppuccin = source.markdown_catppuccin;
+            }
+            SettingKey::Verbose => self.verbose = source.verbose,
+            SettingKey::HideThinking => self.hide_thinking = source.hide_thinking,
         }
     }
 
-    /// Parse a `settings.json` body, best-effort: malformed or empty JSON
-    /// yields the defaults rather than an error, so a corrupt file never blocks
-    /// startup (`llm::Settings::parse`'s posture).
+    /// Best-effort parse of a `settings.json` body: malformed or empty JSON
+    /// yields the defaults instead of an error, so a corrupt file can never
+    /// block startup (the `llm::Settings::parse` posture).
     #[must_use]
     pub fn parse(text: &str) -> Self {
         serde_json::from_str(text).unwrap_or_default()
     }
 
-    /// Serialize to pretty JSON for writing back to `settings.json`.
+    /// Pretty JSON suitable for writing back to `settings.json`.
     #[must_use]
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string())
     }
 }
 
-/// The `settings.json` file: one [`SessionSettings`] entry per working
-/// directory over the **seed** a directory with no entry starts from
+/// Layout of `settings.json`: one [`SessionSettings`] per working directory,
+/// layered over the **seed** used by directories with no entry of their own
 /// (`docs/state/per-directory-state.md`).
 ///
 /// ```json
@@ -681,77 +686,82 @@ impl SessionSettings {
 /// }
 /// ```
 ///
-/// The top-level keys are the seed — and the whole of a file written before
-/// settings were per directory, so a saved `settings.json` keeps applying
-/// everywhere until a directory changes something of its own. Each entry is a
+/// Top-level keys form the seed — and are the entire content of a file written
+/// before settings became per directory, so an old file keeps applying
+/// everywhere until a directory changes something itself. Every entry is a
 /// **whole** blob (a diff from the defaults, like the seed), never a layer over
-/// the seed: the diff format cannot tell a `true` left at its default from one
-/// deliberately chosen, so layering would have no way to say "back to the
-/// default" in a directory whose seed says otherwise.
+/// the seed: the diff format cannot distinguish a `true` left at its default
+/// from one deliberately chosen, so layering could not express "back to the
+/// default" for a directory whose seed disagrees.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SettingsFile {
-    /// The knobs a directory with no entry of its own starts from. Never
-    /// rewritten by the app (edit it by hand to change what a new directory
-    /// starts with); a fresh install's is the defaults.
+    /// Values a directory with no entry starts from. The app never rewrites
+    /// this (edit it by hand to change what new directories inherit); a fresh
+    /// install has the defaults.
     #[serde(flatten)]
     pub seed: SessionSettings,
-    /// One entry per working directory (its absolute path). Omitted when
-    /// empty, so a file with no entries is byte-for-byte the old shape.
+    /// One entry per working directory, keyed by absolute path. Omitted when
+    /// empty, so a file without entries stays byte-for-byte the old shape.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<String, SessionSettings>,
 }
 
 impl SettingsFile {
-    /// Parse a `settings.json` body, best-effort: malformed or empty JSON
-    /// yields the defaults rather than an error, so a corrupt file never blocks
-    /// startup ([`SessionSettings::parse`]'s posture).
+    /// Best-effort parse of a `settings.json` body: malformed or empty JSON
+    /// yields the defaults rather than an error, so a corrupt file cannot block
+    /// startup (see [`SessionSettings::parse`]).
     #[must_use]
     pub fn parse(text: &str) -> Self {
         serde_json::from_str(text).unwrap_or_default()
     }
 
-    /// Serialize to pretty JSON for writing back.
+    /// Pretty JSON suitable for writing back.
     #[must_use]
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string())
     }
 
-    /// What a session in `project` starts with: the directory's own entry,
-    /// else the seed. Availability is a host fact the boundary injects after.
+    /// Starting values for a session in `project`: its own entry if present,
+    /// otherwise the seed. Availability is a host fact injected later by the
+    /// boundary.
     #[must_use]
     pub fn settings_for(&self, project: &str) -> SessionSettings {
         self.projects.get(project).copied().unwrap_or(self.seed)
     }
 
-    /// Record one cycled knob for `project`: take its entry (else the seed),
-    /// move across only `key`'s value from the `live` blob
-    /// ([`SessionSettings::copy_value`] — so an `ZEROTH_*` override merged
-    /// in at startup never sticks), and keep the result as the directory's own
-    /// entry. The entry stays even when it equals the defaults: dropping it
-    /// would let the seed back in, and a directory that cycled a knob back to
-    /// its default has chosen that default.
-    pub fn record_value(&mut self, project: &str, key: SettingKey, live: &SessionSettings) {
+    /// Record one cycled knob for `project`. Start from that directory's entry
+    /// (or the seed), copy across only `key`'s value from `source`
+    /// ([`SessionSettings::copy_value`], which keeps a `ZEROTH_*` override from
+    /// sticking), then store the result as the directory's own entry. Keeping
+    /// the entry even when it equals the defaults matters: removing it would
+    /// expose the seed, whereas cycling a knob back to its default is a choice.
+    pub fn record_value(&mut self, project: &str, key: SettingKey, source: &SessionSettings) {
         let mut entry = self.settings_for(project);
-        entry.copy_value(key, live);
+        entry.copy_value(key, source);
         self.projects.insert(project.to_string(), entry);
     }
 }
 
-/// `skip_serializing_if` predicates: a field still at its default stays off the
-/// wire, so the file only ever records what the user actually changed.
-#[allow(clippy::trivially_copy_pass_by_ref)] // serde hands these a reference
-fn is_false(v: &bool) -> bool {
-    !*v
+// `skip_serializing_if` predicates: a field left at its default stays off the
+// wire, so the file records only values the user actually changed.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(v: &usize) -> bool {
+    *v == 0
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde hands these a reference
 fn is_true(v: &bool) -> bool {
     *v
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
-fn is_default_retry(v: &u32) -> bool {
-    *v == crate::limits::MAX_RETRIES
+fn is_default_ask_timeout(v: &u64) -> bool {
+    *v == crate::ask::DEFAULT_ASK_TIMEOUT.as_secs()
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -760,28 +770,23 @@ fn is_default_image_width(v: &u16) -> bool {
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
-fn is_zero(v: &usize) -> bool {
-    *v == 0
+fn is_default_retry(v: &u32) -> bool {
+    *v == crate::limits::MAX_RETRIES
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
-fn is_default_ask_timeout(v: &u64) -> bool {
-    *v == crate::ask::DEFAULT_ASK_TIMEOUT.as_secs()
-}
-
-/// The deserialized value of a field the file never carries — `update_check`
-/// is `#[serde(skip)]`, so a plain `Default` would read it as `false` and a
-/// parsed blob would silently turn the ping off.
+/// Deserialized value for a field the file never carries: `update_check` is
+/// `#[serde(skip)]`, and a plain `Default` would read `false`, silently
+/// turning the ping off for any parsed blob.
 const fn on() -> bool {
     true
 }
 
-/// `true`/`false`, the value column's boolean spelling.
+/// The value column's boolean spelling: `true`/`false`.
 fn bool_text(on: bool) -> String {
     if on { "true" } else { "false" }.to_string()
 }
 
-/// An ask timeout's value text: the wait as a limit reads (`10m`, `1h`,
+/// Value text for an ask timeout: the wait rendered as a limit (`10m`, `1h`,
 /// `1m 30s` — [`crate::types::format_timeout`]), or `never` for `0`.
 fn ask_timeout_text(secs: u64) -> String {
     if secs == 0 {
@@ -791,35 +796,38 @@ fn ask_timeout_text(secs: u64) -> String {
     }
 }
 
-/// A temperature's value text: one decimal place, or `default` for `None`.
+/// Value text for a temperature: one decimal place, or `default` for `None`.
 fn temperature_text(t: Option<f32>) -> String {
-    t.map_or_else(
-        || TEMPERATURE_DEFAULT_LABEL.to_string(),
-        |t| format!("{t:.1}"),
-    )
+    match t {
+        Some(value) => format!("{value:.1}"),
+        None => TEMPERATURE_DEFAULT_LABEL.to_string(),
+    }
 }
 
-/// The entry after `current` in `choices`, wrapping — and starting from the
-/// front when `current` isn't one of them (a hand-edited file, or an
-/// `ZEROTH_*` override with a value the menu doesn't offer).
+/// The choice after `current` in `choices`, wrapping around. When `current`
+/// is absent from the list (hand-edited file, or an `ZEROTH_*` override with
+/// an unlisted value) the first choice is used.
 fn next_in<T: Copy + PartialEq>(choices: &[T], current: &T) -> T {
-    let next = choices
+    let slot = choices
         .iter()
         .position(|c| c == current)
         .map_or(0, |i| (i + 1) % choices.len());
-    choices[next]
+    choices[slot]
 }
 
-/// [`next_in`] for the temperature list, which can't derive `PartialEq`
-/// meaningfully on floats: compare within a hair so `0.30000001` from a
-/// round-tripped file still finds its slot.
+/// [`next_in`] for the temperature list, whose floats cannot be compared
+/// with `PartialEq` meaningfully: compare within an epsilon so a value like
+/// `0.30000001` from a round-tripped file still finds its slot.
 fn next_temperature(current: Option<f32>) -> Option<f32> {
-    let at = TEMPERATURE_CHOICES.iter().position(|c| match (c, current) {
-        (None, None) => true,
-        (Some(a), Some(b)) => (a - b).abs() < f32::EPSILON,
-        _ => false,
-    });
-    TEMPERATURE_CHOICES[at.map_or(0, |i| (i + 1) % TEMPERATURE_CHOICES.len())]
+    let slot = TEMPERATURE_CHOICES
+        .iter()
+        .position(|candidate| match (candidate, current) {
+            (None, None) => true,
+            (Some(a), Some(b)) => (a - b).abs() < f32::EPSILON,
+            _ => false,
+        })
+        .map_or(0, |i| (i + 1) % TEMPERATURE_CHOICES.len());
+    TEMPERATURE_CHOICES[slot]
 }
 
 #[cfg(test)]

@@ -74,15 +74,15 @@ impl Special {
     fn sequence(self) -> (u8, char) {
         match self {
             Self::Up => (1, 'A'),
-            Self::Down => (1, 'B'),
-            Self::Right => (1, 'C'),
             Self::Left => (1, 'D'),
             Self::Home => (1, 'H'),
             Self::End => (1, 'F'),
-            Self::PageUp => (5, '~'),
+            Self::Right => (1, 'C'),
+            Self::Down => (1, 'B'),
+            Self::Delete => (3, '~'),
             Self::PageDown => (6, '~'),
             Self::Insert => (2, '~'),
-            Self::Delete => (3, '~'),
+            Self::PageUp => (5, '~'),
             Self::F(n @ 1..=4) => (1, char::from(b'O' + n)),
             Self::F(n) => (function_code(n), '~'),
         }
@@ -163,30 +163,39 @@ const MAX_KEY_NAME: usize = 24;
 /// （[`Pace`]）。写入方会说明自己何时结束，实际几乎总是远早于此。
 #[must_use]
 pub fn typing_bound(chunks: &[InputChunk]) -> Duration {
-    chunks
-        .iter()
-        .map(|chunk| match chunk.then {
-            Pace::Last => Duration::ZERO,
-            Pace::Read => KEY_READ_WAIT + KEY_PAUSE,
-            Pace::Esc => KEY_READ_WAIT + KEY_PAUSE + ESC_PAUSE,
-        })
-        .sum()
+    let mut bound = Duration::ZERO;
+    for chunk in chunks {
+        bound += settle_time(chunk.then);
+    }
+    bound
+}
+
+/// 一次写入之后，写入方最多还要等多久。
+fn settle_time(pace: Pace) -> Duration {
+    match pace {
+        Pace::Esc => KEY_READ_WAIT + KEY_PAUSE + ESC_PAUSE,
+        Pace::Read => KEY_READ_WAIT + KEY_PAUSE,
+        Pace::Last => Duration::ZERO,
+    }
 }
 
 /// 解析 `input`：记法、HTML 转义、多转义一层、程序自述的 `^X`，按模块文档
 /// 的优先级依次尝试。
 #[must_use]
 pub fn parse_input(input: &str) -> Vec<InputPart> {
-    let unescaped = html_escaped(input).then(|| unescape_html(input));
-    let source = unescaped.as_deref().unwrap_or(input);
-    let parts = split_keys(source);
-    let notation = parts.iter().any(|part| matches!(part, InputPart::Key(_)));
-    let caret = (!notation).then(|| caret_keys(source)).flatten();
-    if let Some(keys) = caret {
+    let source = match html_escaped(input) {
+        true => unescape_html(input),
+        false => input.to_string(),
+    };
+    let parts = split_keys(&source);
+    if parts.iter().any(|part| matches!(part, InputPart::Key(_))) {
+        return without_layout_newlines(parts);
+    }
+    if let Some(keys) = caret_keys(&source) {
         return keys;
     }
-    match (!notation).then(|| undo_double_escape(source)).flatten() {
-        Some(text) => split_keys(&text),
+    match undo_double_escape(&source) {
+        Some(rewritten) => split_keys(&rewritten),
         None => without_layout_newlines(parts),
     }
 }
@@ -245,29 +254,28 @@ fn undo_double_escape(input: &str) -> Option<String> {
     if input.chars().any(char::is_control) {
         return None;
     }
-    let mut out = String::with_capacity(input.len());
-    let mut ends_on_control = false;
+    let mut restored = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            ends_on_control = false;
+    let mut last_was_control = false;
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            restored.push(ch);
+            last_was_control = false;
             continue;
         }
-        let Some((decoded, digits)) = decode_escape(&mut chars) else {
-            out.push('\\');
-            ends_on_control = false;
+        let Some((decoded, extra)) = decode_escape(&mut chars) else {
+            restored.push('\\');
+            last_was_control = false;
             continue;
         };
-        // 吃掉转义的字母，以及 `\x`/`\u` 后面的数字。
-        chars.next();
-        for _ in 0..digits {
-            chars.next();
+        chars.next(); // the escaped letter itself
+        for _ in 0..extra {
+            chars.next(); // hex digits after \x or \u
         }
-        out.push(decoded);
-        ends_on_control = decoded.is_control();
+        restored.push(decoded);
+        last_was_control = decoded.is_control();
     }
-    ends_on_control.then_some(out)
+    last_was_control.then_some(restored)
 }
 
 /// 反斜杠之后的那一个转义：解码出的字符与它消耗的十六进制位数。
@@ -289,11 +297,12 @@ fn decode_escape(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<(ch
 
 /// 读 `digits` 位十六进制并转成字符；位数不够或不是十六进制则为 `None`。
 fn hex_escape(chars: &mut impl Iterator<Item = char>, digits: usize) -> Option<char> {
-    let hex: String = chars.take(digits).collect();
-    if hex.len() != digits || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
+    let mut code = 0u32;
+    for _ in 0..digits {
+        let digit = chars.next()?.to_digit(16)?;
+        code = code.checked_mul(16)? + digit;
     }
-    char::from_u32(u32::from_str_radix(&hex, 16).ok()?)
+    char::from_u32(code)
 }
 
 /// 去掉模型在 `<Enter>` 后按 JSON 版式留下的换行：`line<Enter>\n` 里那个
@@ -369,46 +378,49 @@ pub fn html_escaped(input: &str) -> bool {
 
 /// 去掉一层 HTML 转义；`&amp;` 最后处理，于是 `&amp;lt;` 留作 `&lt;`。
 fn unescape_html(input: &str) -> String {
-    input
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
+    let mut decoded = input.to_string();
+    for (entity, symbol) in [
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&#39;", "'"),
+        ("&apos;", "'"),
+        ("&amp;", "&"),
+    ] {
+        decoded = decoded.replace(entity, symbol);
+    }
+    decoded
 }
 
 /// 记法这一遍：把文本按命名键切开。
 fn split_keys(input: &str) -> Vec<InputPart> {
-    let mut parts = Vec::new();
-    let mut text = String::new();
-    let mut rest = input;
-    while let Some(open) = rest.find('<') {
-        text.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        match named_at(after) {
-            Some((close, Named::Literal(c))) => {
-                text.push(c);
-                rest = &after[close + 1..];
-            }
-            Some((close, Named::Key(key))) => {
-                if !text.is_empty() {
-                    parts.push(InputPart::Text(std::mem::take(&mut text)));
+    let mut pieces = Vec::new();
+    let mut buffer = String::new();
+    let mut cursor = input;
+    while let Some(angle) = cursor.find('<') {
+        buffer.push_str(&cursor[..angle]);
+        let tail = &cursor[angle + 1..];
+        let Some((close, named)) = named_at(tail) else {
+            buffer.push('<');
+            cursor = tail;
+            continue;
+        };
+        match named {
+            Named::Literal(ch) => buffer.push(ch),
+            Named::Key(key) => {
+                if !buffer.is_empty() {
+                    pieces.push(InputPart::Text(std::mem::take(&mut buffer)));
                 }
-                parts.push(InputPart::Key(key));
-                rest = &after[close + 1..];
-            }
-            None => {
-                text.push('<');
-                rest = after;
+                pieces.push(InputPart::Key(key));
             }
         }
+        cursor = &tail[close + 1..];
     }
-    text.push_str(rest);
-    if !text.is_empty() {
-        parts.push(InputPart::Text(text));
+    buffer.push_str(cursor);
+    if !buffer.is_empty() {
+        pieces.push(InputPart::Text(buffer));
     }
-    parts
+    pieces
 }
 
 /// 尖括号内 `after` 的收尾位置与它代表的东西；不是一个键名则为 `None`。
@@ -438,37 +450,37 @@ fn lookup(name: &str) -> Option<Named> {
 
 /// 不需要修饰键就能写的键名与别名。
 const NAMED_KEYS: &[(&str, Key)] = &[
-    ("enter", Key::Enter),
-    ("return", Key::Enter),
-    ("cr", Key::Enter),
-    ("ret", Key::Enter),
-    ("tab", Key::Tab),
-    ("s-tab", Key::BackTab),
-    ("btab", Key::BackTab),
-    ("backtab", Key::BackTab),
-    ("esc", Key::Esc),
     ("escape", Key::Esc),
-    ("space", Key::Space),
+    ("esc", Key::Esc),
+    ("backtab", Key::BackTab),
+    ("btab", Key::BackTab),
+    ("s-tab", Key::BackTab),
+    ("tab", Key::Tab),
     ("spc", Key::Space),
-    ("bs", Key::Backspace),
+    ("space", Key::Space),
+    ("return", Key::Enter),
+    ("ret", Key::Enter),
+    ("cr", Key::Enter),
+    ("enter", Key::Enter),
+    ("insert", Key::Insert),
+    ("ins", Key::Insert),
+    ("delete", Key::Delete),
+    ("del", Key::Delete),
     ("backspace", Key::Backspace),
     ("bspace", Key::Backspace),
-    ("del", Key::Delete),
-    ("delete", Key::Delete),
-    ("ins", Key::Insert),
-    ("insert", Key::Insert),
-    ("up", Key::Up),
-    ("down", Key::Down),
-    ("left", Key::Left),
-    ("right", Key::Right),
+    ("bs", Key::Backspace),
     ("home", Key::Home),
     ("end", Key::End),
-    ("pageup", Key::PageUp),
-    ("pgup", Key::PageUp),
-    ("ppage", Key::PageUp),
-    ("pagedown", Key::PageDown),
-    ("pgdn", Key::PageDown),
+    ("right", Key::Right),
+    ("left", Key::Left),
+    ("down", Key::Down),
+    ("up", Key::Up),
     ("npage", Key::PageDown),
+    ("pgdn", Key::PageDown),
+    ("pagedown", Key::PageDown),
+    ("ppage", Key::PageUp),
+    ("pgup", Key::PageUp),
+    ("pageup", Key::PageUp),
 ];
 
 /// 修饰位，按 xterm 在按键序列里的编号（序列里写 `1 +` 这个值）。
@@ -478,19 +490,19 @@ const CTRL: u8 = 4;
 
 /// 键名前缀的写法与它代表的修饰位；顺序即剥离顺序。
 const MODIFIER_PREFIXES: [(&str, u8); 13] = [
-    ("shift+", SHIFT),
-    ("shift-", SHIFT),
-    ("s-", SHIFT),
-    ("ctrl+", CTRL),
-    ("ctrl-", CTRL),
-    ("c-", CTRL),
-    ("^", CTRL),
-    ("meta+", ALT),
-    ("meta-", ALT),
-    ("alt+", ALT),
-    ("alt-", ALT),
-    ("a-", ALT),
     ("m-", ALT),
+    ("meta-", ALT),
+    ("meta+", ALT),
+    ("a-", ALT),
+    ("alt-", ALT),
+    ("alt+", ALT),
+    ("^", CTRL),
+    ("c-", CTRL),
+    ("ctrl-", CTRL),
+    ("ctrl+", CTRL),
+    ("s-", SHIFT),
+    ("shift-", SHIFT),
+    ("shift+", SHIFT),
 ];
 
 /// 名字里带数字或修饰键的键：`F1`–`F12`，以及任意修饰前缀组合下的键或
@@ -568,28 +580,29 @@ fn function_number(lower: &str) -> Option<u8> {
 /// 小写 `name` 指的特殊键，供修饰键包裹。
 fn special_key(name: &str) -> Option<Special> {
     Some(match name {
-        "up" => Special::Up,
-        "down" => Special::Down,
-        "left" => Special::Left,
-        "right" => Special::Right,
         "home" => Special::Home,
         "end" => Special::End,
-        "pageup" | "pgup" | "ppage" => Special::PageUp,
-        "pagedown" | "pgdn" | "npage" => Special::PageDown,
+        "left" => Special::Left,
+        "right" => Special::Right,
+        "up" => Special::Up,
+        "down" => Special::Down,
         "ins" | "insert" => Special::Insert,
         "del" | "delete" => Special::Delete,
+        "pagedown" | "pgdn" | "npage" => Special::PageDown,
+        "pageup" | "pgup" | "ppage" => Special::PageUp,
         _ => return function_number(name).map(Special::F),
     })
 }
 
 /// 只发一个字节的基础键，按修饰位选出的字节。
 fn single_byte_key(base: &str, mods: u8) -> Option<char> {
+    let no_ctrl = mods & CTRL == 0;
     match base {
+        "esc" | "escape" => Some('\u{1b}'),
         "enter" | "return" | "cr" | "ret" => Some('\r'),
         "tab" => Some('\t'),
-        "bs" | "backspace" | "bspace" => Some(if mods & CTRL == 0 { '\u{7f}' } else { '\u{8}' }),
-        "esc" | "escape" => Some('\u{1b}'),
-        "space" | "spc" => Some(if mods & CTRL == 0 { ' ' } else { '\0' }),
+        "space" | "spc" => Some(if no_ctrl { ' ' } else { '\0' }),
+        "bs" | "backspace" | "bspace" => Some(if no_ctrl { '\u{7f}' } else { '\u{8}' }),
         _ => None,
     }
 }
@@ -600,27 +613,28 @@ fn control_byte(rest: &str) -> Option<u8> {
     if rest == "space" {
         return Some(0x00);
     }
-    let mut chars = rest.chars();
-    let c = chars.next()?;
-    if chars.next().is_some() {
+    let mut letters = rest.chars();
+    let letter = letters.next()?;
+    if letters.next().is_some() {
         return None;
     }
-    match c {
-        'a'..='z' => Some(c as u8 - b'a' + 1),
-        '@' => Some(0x00),
-        '[' => Some(0x1b),
-        '\\' => Some(0x1c),
-        ']' => Some(0x1d),
-        '^' => Some(0x1e),
-        '_' => Some(0x1f),
-        '?' => Some(0x7f),
-        _ => None,
-    }
+    let byte = match letter {
+        '@' => 0x00,
+        '[' => 0x1b,
+        '\\' => 0x1c,
+        ']' => 0x1d,
+        '^' => 0x1e,
+        '_' => 0x1f,
+        '?' => 0x7f,
+        'a'..='z' => letter as u8 - b'a' + 1,
+        _ => return None,
+    };
+    Some(byte)
 }
 
 /// 程序设置的、会改变按键字节形态的终端模式（[`encode`]）——从模拟屏幕上
 /// 读出来。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Modes {
     /// 光标键模式（DECCKM）：方向键与 Home/End 用 `ESC O x`。
     pub app_cursor: bool,
@@ -632,6 +646,19 @@ pub struct Modes {
     pub key_by_key: bool,
     /// 就会话所能判断的，谁在读。
     pub reader: Reader,
+}
+
+impl Default for Modes {
+    /// Every mode off, nobody identified as the reader.
+    fn default() -> Self {
+        Self {
+            reader: Reader::Unknown,
+            key_by_key: false,
+            full_screen: false,
+            bracketed_paste: false,
+            app_cursor: false,
+        }
+    }
 }
 
 /// 读终端的程序——前台程序——在多大程度上决定文本如何到达
@@ -653,32 +680,32 @@ impl Reader {
     #[must_use]
     pub fn of(program: &str) -> Self {
         const SHELLS: [&str; 20] = [
-            "sh", "bash", "dash", "zsh", "fish", "ksh", "ksh93", "mksh", "pdksh", "oksh", "yash",
-            "ash", "busybox", "tcsh", "csh", "nu", "elvish", "xonsh", "pwsh", "osh",
+            "zsh", "fish", "bash", "sh", "dash", "ash", "busybox", "csh", "tcsh", "ksh", "ksh93",
+            "mksh", "pdksh", "oksh", "yash", "nu", "elvish", "xonsh", "pwsh", "osh",
         ];
         const RELAYS: [&str; 22] = [
-            "sudo",
-            "su",
-            "doas",
-            "run0",
-            "pkexec",
-            "ssh",
-            "mosh-client",
-            "telnet",
-            "docker",
-            "podman",
-            "nerdctl",
-            "kubectl",
-            "oc",
-            "lxc",
-            "incus",
-            "machinectl",
-            "systemd-run",
-            "script",
             "tmux",
             "screen",
-            "socat",
             "expect",
+            "socat",
+            "script",
+            "systemd-run",
+            "machinectl",
+            "incus",
+            "lxc",
+            "oc",
+            "kubectl",
+            "nerdctl",
+            "podman",
+            "docker",
+            "telnet",
+            "mosh-client",
+            "ssh",
+            "pkexec",
+            "run0",
+            "doas",
+            "su",
+            "sudo",
         ];
         if program.is_empty() || RELAYS.contains(&program) {
             Self::Unknown
@@ -878,22 +905,22 @@ fn key_bytes(key: Key, app_cursor: bool) -> Vec<u8> {
         }
     };
     match key {
-        Key::Enter => b"\r".to_vec(),
         Key::Tab => b"\t".to_vec(),
-        Key::BackTab => b"\x1b[Z".to_vec(),
+        Key::Enter => b"\r".to_vec(),
         Key::Esc => b"\x1b".to_vec(),
+        Key::BackTab => b"\x1b[Z".to_vec(),
         Key::Space => b" ".to_vec(),
         Key::Backspace => b"\x7f".to_vec(),
-        Key::Delete => b"\x1b[3~".to_vec(),
         Key::Insert => b"\x1b[2~".to_vec(),
-        Key::Up => cursor(b'A'),
-        Key::Down => cursor(b'B'),
-        Key::Right => cursor(b'C'),
-        Key::Left => cursor(b'D'),
-        Key::Home => cursor(b'H'),
-        Key::End => cursor(b'F'),
-        Key::PageUp => b"\x1b[5~".to_vec(),
+        Key::Delete => b"\x1b[3~".to_vec(),
         Key::PageDown => b"\x1b[6~".to_vec(),
+        Key::PageUp => b"\x1b[5~".to_vec(),
+        Key::End => cursor(b'F'),
+        Key::Home => cursor(b'H'),
+        Key::Left => cursor(b'D'),
+        Key::Right => cursor(b'C'),
+        Key::Down => cursor(b'B'),
+        Key::Up => cursor(b'A'),
         Key::F(n @ 1..=4) => vec![0x1b, b'O', b'O' + n],
         Key::F(n) => format!("\x1b[{}~", function_code(n)).into_bytes(),
         Key::Ctrl(byte) => vec![byte],
@@ -1062,22 +1089,22 @@ fn push_display_text(out: &mut String, text: &str) {
 fn key_name(key: Key) -> String {
     let named = |name: &str| format!("<{name}>");
     match key {
-        Key::Enter => "⏎".to_string(),
         Key::Tab => "⇥".to_string(),
-        Key::BackTab => named("S-Tab"),
+        Key::Enter => "⏎".to_string(),
         Key::Esc => named("Esc"),
+        Key::BackTab => named("S-Tab"),
         Key::Space => named("Space"),
         Key::Backspace => named("BS"),
-        Key::Delete => named("Del"),
         Key::Insert => named("Insert"),
-        Key::Up => named("Up"),
-        Key::Down => named("Down"),
+        Key::Delete => named("Del"),
+        Key::PageDown => named("PageDown"),
+        Key::PageUp => named("PageUp"),
+        Key::End => named("End"),
+        Key::Home => named("Home"),
         Key::Left => named("Left"),
         Key::Right => named("Right"),
-        Key::Home => named("Home"),
-        Key::End => named("End"),
-        Key::PageUp => named("PageUp"),
-        Key::PageDown => named("PageDown"),
+        Key::Down => named("Down"),
+        Key::Up => named("Up"),
         Key::F(n) => named(&format!("F{n}")),
         Key::Ctrl(byte) => named(&format!("C-{}", control_name(byte))),
         Key::Alt(c) => match c {
@@ -1103,26 +1130,19 @@ fn key_name(key: Key) -> String {
 
 /// 一个控制字节是 Ctrl 加上什么——`0x03` 是 `c`，`0x00` 是 `@`。
 fn control_name(byte: u8) -> String {
-    match byte {
-        0x01..=0x1a => ((byte - 1 + b'a') as char).to_string(),
-        0x00 => "@".to_string(),
-        0x7f => "?".to_string(),
-        other => ((other + b'@') as char).to_string(),
-    }
+    let glyph = match byte {
+        0x00 => '@',
+        0x7f => '?',
+        0x01..=0x1a => (b'a' + byte - 1) as char,
+        other => (other + b'@') as char,
+    };
+    glyph.to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn literal(s: &str) -> InputPart {
-        InputPart::Text(s.to_string())
-    }
 
-    fn pressed(k: Key) -> InputPart {
-        InputPart::Key(k)
-    }
-
-    /// 什么都没设，读者不明。
     const PLAIN: Modes = Modes {
         app_cursor: false,
         bracketed_paste: false,
@@ -1131,8 +1151,9 @@ mod tests {
         reader: Reader::Unknown,
     };
 
-    const APP_CURSOR: Modes = Modes {
-        app_cursor: true,
+    const REPL: Modes = Modes {
+        reader: Reader::Program,
+        bracketed_paste: true,
         ..PLAIN
     };
 
@@ -1141,139 +1162,152 @@ mod tests {
         ..PLAIN
     };
 
-    /// 收粘贴的 REPL：具名程序，且不是 shell。
-    const REPL: Modes = Modes {
-        bracketed_paste: true,
-        reader: Reader::Program,
+    const APP_CURSOR: Modes = Modes {
+        app_cursor: true,
         ..PLAIN
     };
 
-    /// 写入计划：每次写什么、之后等什么。
-    fn plan(chunks: &[InputChunk]) -> Vec<(Vec<u8>, Pace)> {
-        chunks.iter().map(|c| (c.bytes.clone(), c.then)).collect()
+    fn txt(s: &str) -> InputPart {
+        InputPart::Text(s.to_string())
     }
 
-    fn step(bytes: &[u8], then: Pace) -> (Vec<u8>, Pace) {
+    fn tap(k: Key) -> InputPart {
+        InputPart::Key(k)
+    }
+
+    fn bytes_of(parts: &[InputPart], modes: Modes) -> Vec<u8> {
+        encode(parts, modes)
+            .iter()
+            .flat_map(|chunk| chunk.bytes.clone())
+            .collect()
+    }
+
+    fn writes_of(parts: &[InputPart], modes: Modes) -> Vec<(Vec<u8>, Pace)> {
+        encode(parts, modes)
+            .iter()
+            .map(|chunk| (chunk.bytes.clone(), chunk.then))
+            .collect()
+    }
+
+    fn one_step(bytes: &[u8], then: Pace) -> (Vec<u8>, Pace) {
         (bytes.to_vec(), then)
     }
 
-    fn encoded(chunks: &[InputChunk]) -> Vec<u8> {
-        chunks.iter().flat_map(|c| c.bytes.clone()).collect()
-    }
-
-    // --- HTML 转义 ---
+    // ----- HTML entities -----
 
     #[test]
-    fn html_escaped_input_is_read_as_the_keys_it_names() {
-        // 线上见过：有部署把工具参数里每个 `<`、`>` 都转义，`&lt;Esc&gt;`
-        // 被当成十一个字母打进 vim——插入模式没退出，文件没保存。
+    fn html_escapes_are_decoded_before_parsing() {
+        // A deployment was seen escaping every `<`/`>` in tool arguments, so
+        // `&lt;Esc&gt;` reached vim as eleven letters: insert mode never
+        // ended and the file was never saved.
         assert!(html_escaped("&lt;Esc&gt;:wq&lt;Enter&gt;"));
         assert_eq!(
             parse_input("&lt;Esc&gt;:wq&lt;Enter&gt;"),
-            vec![pressed(Key::Esc), literal(":wq"), pressed(Key::Enter)]
+            [tap(Key::Esc), txt(":wq"), tap(Key::Enter)]
         );
         assert_eq!(
             parse_input("if n &lt;= 1 &amp;&amp; m &gt; 0: pass&lt;Enter&gt;"),
-            vec![literal("if n <= 1 && m > 0: pass"), pressed(Key::Enter)]
+            [txt("if n <= 1 && m > 0: pass"), tap(Key::Enter)]
         );
     }
 
     #[test]
-    fn escaped_text_that_names_no_key_is_typed_as_written() {
-        // 在编辑器里输入 HTML：`&lt;` 就是作者要的字符。
-        for input in ["&lt;div&gt;", "a &lt; b", "&amp;lt;Esc&amp;gt;"] {
-            assert!(!html_escaped(input), "{input}");
-            assert_eq!(parse_input(input), vec![literal(input)], "{input}");
+    fn html_lookalikes_stay_literal() {
+        for raw in ["&lt;div&gt;", "a &lt; b", "&amp;lt;Esc&amp;gt;"] {
+            assert!(!html_escaped(raw), "{raw}");
+            assert_eq!(parse_input(raw), [txt(raw)], "{raw}");
         }
     }
 
-    // --- 粘贴 ---
+    // ----- bracket paste layout -----
 
     #[test]
-    fn indented_lines_reach_a_paste_taking_program_as_one_paste() {
-        // 线上见过：两个模型把 Python 函数打进 vim，自动缩进层层叠加，文件
-        // 成了阶梯。人是怎么做的：第一行照打（开头的 `i` 仍是命令），其后
-        // 的行一次粘贴，结尾的换行仍是一个 Enter。
-        let chunks = encode(&parse_input("def f():\n    return 1\n"), REPL);
+    fn indented_block_is_pasted_to_a_program_reader() {
+        // Two models typed Python into vim line by line; auto-indent stacked
+        // on every line and left a staircase. A person types the first line
+        // (the leading `i` is still a command), pastes the rest, and the
+        // final newline is one Enter.
         assert_eq!(
-            encoded(&chunks),
+            bytes_of(&parse_input("def f():\n    return 1\n"), REPL),
             b"def f():\x1b[200~\r    return 1\x1b[201~\r".to_vec()
         );
-        let chunks = encode(&parse_input("idef f():\n\treturn 1"), REPL);
         assert_eq!(
-            encoded(&chunks),
+            bytes_of(&parse_input("idef f():\n\treturn 1"), REPL),
             b"idef f():\x1b[200~\r\treturn 1\x1b[201~".to_vec(),
-            "结尾没有换行，就不补 Enter"
+            "no trailing newline, so no appended Enter"
         );
     }
 
     #[test]
-    fn lines_parted_by_enter_keys_paste_like_newlines() {
-        let as_keys = "def f():<Enter>    return 1<Enter>";
-        let as_newlines = "def f():\n    return 1\n";
+    fn enter_tags_match_newlines_in_paste_layout() {
+        let tagged = "def f():<Enter>    return 1<Enter>";
+        let newlines = "def f():\n    return 1\n";
         assert_eq!(
-            encoded(&encode(&parse_input(as_keys), REPL)),
-            encoded(&encode(&parse_input(as_newlines), REPL))
+            bytes_of(&parse_input(tagged), REPL),
+            bytes_of(&parse_input(newlines), REPL)
         );
         assert_eq!(
-            encoded(&encode(&parse_input(as_keys), Modes::default())),
+            bytes_of(&parse_input(tagged), Modes::default()),
             b"def f():\r    return 1\r".to_vec(),
-            "照打时，Enter 两种写法都是 Enter"
+            "typed character by character, both spellings are Enter"
         );
     }
 
     #[test]
-    fn a_blank_line_in_the_middle_goes_in_the_paste() {
-        let chunks = encode(
-            &parse_input("def f(n):\n    x = n\n\n    return x\n\n"),
-            REPL,
-        );
+    fn blank_lines_inside_a_block_join_the_paste() {
         assert_eq!(
-            encoded(&chunks),
+            bytes_of(
+                &parse_input("def f(n):\n    x = n\n\n    return x\n\n"),
+                REPL
+            ),
             b"def f(n):\x1b[200~\r    x = n\r\r    return x\r\x1b[201~\r".to_vec()
         );
     }
 
     #[test]
-    fn text_without_indented_lines_is_typed_even_where_pastes_are_taken() {
-        // vim 普通模式下的 `:%s/a/b/g` 与 `:wq`、提示的回答、shell 命令：
-        // 是要执行的按键，不是要插入的文本。
+    fn unindented_lines_are_never_pasted() {
+        // `:%s/a/b/g` and `:wq` in vim normal mode, answers at a prompt, shell
+        // commands: all are keystrokes to execute, not text to insert.
         for input in [":%s/a/b/g\n:wq\n", "y\nn\n", "ls\npwd\n", "    x = 1\n"] {
             assert_eq!(
-                encoded(&encode(&parse_input(input), REPL)),
-                encoded(&encode(&parse_input(input), Modes::default())),
+                bytes_of(&parse_input(input), REPL),
+                bytes_of(&parse_input(input), Modes::default()),
                 "{input:?}"
             );
         }
     }
 
     #[test]
-    fn a_shell_gets_indented_lines_typed_never_pasted() {
-        // 驱动交互 bash 时见过：`python3` 和它的循环一起作为粘贴送给 bash，
-        // bash 读掉了每一行，python3 没东西可读。shell 逐行运行输入，启动
-        // 程序的那一行之后的输入归那个程序读。
+    fn shell_reader_gets_no_bracket_paste() {
+        // Seen driving interactive bash: `python3` and its loop arrived as a
+        // paste, bash consumed every line, and python3 got nothing. A shell
+        // runs input line by line, so lines after the launcher are stdin for
+        // the program.
         let shell = Modes {
             reader: Reader::Shell,
             ..REPL
         };
-        let input = "python3\nfor i in range(3):\n    print(i * 7)\n\n";
         assert_eq!(
-            encoded(&encode(&parse_input(input), shell)),
+            bytes_of(
+                &parse_input("python3\nfor i in range(3):\n    print(i * 7)\n\n"),
+                shell
+            ),
             b"python3\rfor i in range(3):\r    print(i * 7)\r\r".to_vec()
         );
     }
 
     #[test]
-    fn an_unnamed_reader_gets_pastes_only_on_the_full_screen() {
-        // 中继之后（sudo、ssh），或没有进程表说明谁在读：全屏编辑器收粘贴，
-        // 主屏幕上的那一行可能是 shell——照打。
+    fn unknown_reader_pastes_only_in_full_screen() {
+        // After a relay (sudo, ssh), or without a process table saying who
+        // reads: a full-screen editor takes pastes; main-screen input may be
+        // a shell and gets typed.
         let input = "def f():\n    return 1\n";
         let main = Modes {
             bracketed_paste: true,
             ..PLAIN
         };
         assert_eq!(
-            encoded(&encode(&parse_input(input), main)),
+            bytes_of(&parse_input(input), main),
             b"def f():\r    return 1\r".to_vec()
         );
         let full = Modes {
@@ -1281,21 +1315,21 @@ mod tests {
             ..main
         };
         assert_eq!(
-            encoded(&encode(&parse_input(input), full)),
+            bytes_of(&parse_input(input), full),
             b"def f():\x1b[200~\r    return 1\x1b[201~\r".to_vec()
         );
     }
 
-    // --- 读者 ---
+    // ----- reader classification -----
 
     #[test]
-    fn a_reader_is_named_by_its_program() {
+    fn reader_classification_covers_shells_relays_and_programs() {
         for shell in [
             "bash", "sh", "dash", "zsh", "fish", "ksh", "mksh", "tcsh", "nu",
         ] {
             assert_eq!(Reader::of(shell), Reader::Shell, "{shell}");
         }
-        // 中继把按键转交给看不见的程序。
+        // A relay hands keystrokes to a program we cannot see.
         for relay in [
             "sudo", "su", "ssh", "docker", "podman", "kubectl", "script", "tmux",
         ] {
@@ -1316,54 +1350,57 @@ mod tests {
     }
 
     #[test]
-    fn short_text_is_typed_a_character_at_a_time_to_a_key_by_key_reader() {
-        // 驱动 top 时见过：一次写入的 `Mq` 被读成一次，top 不认识，既没排序
-        // 也没退出。原始模式的程序一次读一个键，主屏幕与全屏都一样。
+    fn key_by_key_reader_gets_one_character_per_write() {
+        // Seen driving top: a single write of `Mq` was read as one key, which
+        // top did not know, so it neither sorted nor quit. A raw-mode program
+        // reads one key at a time on both screens.
         let key_by_key = Modes {
             key_by_key: true,
             ..PLAIN
         };
         assert_eq!(
-            plan(&encode(&parse_input("Mq"), key_by_key)),
-            vec![step(b"M", Pace::Read), step(b"q", Pace::Last)]
+            writes_of(&parse_input("Mq"), key_by_key),
+            [one_step(b"M", Pace::Read), one_step(b"q", Pace::Last)]
         );
         assert_eq!(
-            plan(&encode(&parse_input("ls<Enter>"), PLAIN)),
-            vec![step(b"ls", Pace::Read), step(b"\r", Pace::Last)],
-            "整行读的输入整段写"
+            writes_of(&parse_input("ls<Enter>"), PLAIN),
+            [one_step(b"ls", Pace::Read), one_step(b"\r", Pace::Last)],
+            "line-oriented input goes in one write"
         );
     }
 
     #[test]
-    fn a_program_that_takes_no_pastes_gets_indented_lines_typed() {
-        let input = "def f():\n    return 1\n";
+    fn no_paste_support_means_line_by_line_typing() {
         assert_eq!(
-            encoded(&encode(&parse_input(input), Modes::default())),
+            bytes_of(&parse_input("def f():\n    return 1\n"), Modes::default()),
             b"def f():\r    return 1\r".to_vec()
         );
     }
 
-    // --- 丢弃输出码 ---
+    // ----- stripping terminal output -----
 
     #[test]
-    fn codes_a_terminal_writes_to_a_program_are_not_typed() {
-        // 线上见过：模型在 nano 里保存时带上 `\u000f<Enter>\u001b[?25h`——
-        // Ctrl+O、Enter，以及“显示光标”——nano 把 ESC 当按键，又把 `25h`
-        // 打进文件。没有键盘会发送这段代码。
+    fn output_only_codes_are_stripped() {
+        // A model saving in nano included `\u000f<Enter>\u001b[?25h` — Ctrl+O,
+        // Enter, and show-cursor. nano treated ESC as a key and typed `25h`
+        // into the file. No keyboard sends that sequence.
         let mut parts = parse_input("\u{f}<Enter>\u{1b}[?25h");
         let removed = strip_output_codes(&mut parts);
-        assert_eq!(parts, vec![literal("\u{f}"), pressed(Key::Enter)]);
-        assert_eq!(removed, vec!["\\e[?25h".to_string()]);
-        // 文本中间的颜色与擦除也去掉。
-        let mut parts = vec![literal("ls\u{1b}[0m -l\u{1b}[2J\u{1b}[K\r")];
-        let removed = strip_output_codes(&mut parts);
-        assert_eq!(parts, vec![literal("ls -l\r")]);
-        assert_eq!(removed, vec!["\\e[0m", "\\e[2J", "\\e[K"]);
+        assert_eq!(parts, [txt("\u{f}"), tap(Key::Enter)]);
+        assert_eq!(removed, ["\\e[?25h".to_string()]);
+        // Colour and erase codes inside text go too.
+        let mut parts = vec![txt("ls\u{1b}[0m -l\u{1b}[2J\u{1b}[K\r")];
+        assert_eq!(
+            strip_output_codes(&mut parts),
+            ["\\e[0m", "\\e[2J", "\\e[K"]
+        );
+        assert_eq!(parts, [txt("ls -l\r")]);
     }
 
     #[test]
-    fn keys_spelled_as_their_codes_are_kept() {
-        // 方向键、功能键、鼠标报告：终端确实会发送的代码。
+    fn real_key_codes_survive_the_stripper() {
+        // Arrows, function keys and mouse reports: sequences a terminal does
+        // send.
         for input in [
             "\u{1b}[A",
             "\u{1b}OB",
@@ -1373,42 +1410,42 @@ mod tests {
             "\u{1b}[H",
             "plain text",
         ] {
-            let mut parts = vec![literal(input)];
+            let mut parts = vec![txt(input)];
             assert!(strip_output_codes(&mut parts).is_empty(), "{input:?}");
-            assert_eq!(parts, vec![literal(input)], "{input:?}");
+            assert_eq!(parts, [txt(input)], "{input:?}");
         }
     }
 
     #[test]
-    fn input_that_was_only_output_codes_is_left_empty() {
-        let mut parts = vec![literal("\u{1b}[?1049h")];
-        assert_eq!(strip_output_codes(&mut parts), vec!["\\e[?1049h"]);
+    fn a_pure_output_sequence_empties_the_input() {
+        let mut parts = vec![txt("\u{1b}[?1049h")];
+        assert_eq!(strip_output_codes(&mut parts), ["\\e[?1049h"]);
         assert!(parts.is_empty());
     }
 
-    // --- 解析 ---
+    // ----- parsing -----
 
     #[test]
-    fn plain_text_is_one_text_part() {
-        assert_eq!(parse_input("print(1)"), vec![literal("print(1)")]);
-        assert_eq!(parse_input(""), Vec::<InputPart>::new());
+    fn plain_text_becomes_a_single_part() {
+        assert_eq!(parse_input("print(1)"), [txt("print(1)")]);
+        assert!(parse_input("").is_empty());
     }
 
     #[test]
-    fn named_keys_split_the_text_around_them() {
+    fn tags_alternate_with_text() {
         assert_eq!(
             parse_input("y<Enter><Down><Enter>"),
-            vec![
-                literal("y"),
-                pressed(Key::Enter),
-                pressed(Key::Down),
-                pressed(Key::Enter)
+            [
+                txt("y"),
+                tap(Key::Enter),
+                tap(Key::Down),
+                tap(Key::Enter)
             ]
         );
     }
 
     #[test]
-    fn key_names_are_case_insensitive_and_take_their_common_aliases() {
+    fn names_and_aliases_resolve_case_insensitively() {
         let cases = [
             ("<enter>", Key::Enter),
             ("<RETURN>", Key::Enter),
@@ -1437,17 +1474,21 @@ mod tests {
             ("<F1>", Key::F(1)),
             ("<f12>", Key::F(12)),
         ];
-        for (name, expected) in cases {
-            assert_eq!(parse_input(name), vec![pressed(expected)], "{name}");
+        for (spelling, expected) in cases {
+            assert_eq!(parse_input(spelling), [tap(expected)], "{spelling}");
         }
     }
 
     #[test]
-    fn control_keys_take_every_common_spelling() {
-        for name in ["<C-c>", "<c-C>", "<Ctrl-c>", "<Ctrl+C>", "<CTRL-c>", "<^C>"] {
-            assert_eq!(parse_input(name), vec![pressed(Key::Ctrl(0x03))], "{name}");
+    fn control_spellings_all_land_on_the_same_byte() {
+        for spelling in ["<C-c>", "<c-C>", "<Ctrl-c>", "<Ctrl+C>", "<CTRL-c>", "<^C>"] {
+            assert_eq!(
+                parse_input(spelling),
+                [tap(Key::Ctrl(0x03))],
+                "{spelling}"
+            );
         }
-        for (name, byte) in [
+        for (spelling, byte) in [
             ("<C-d>", 0x04),
             ("<C-z>", 0x1a),
             ("<C-@>", 0x00),
@@ -1457,21 +1498,29 @@ mod tests {
             ("<C-]>", 0x1d),
             ("<C-?>", 0x7f),
         ] {
-            assert_eq!(parse_input(name), vec![pressed(Key::Ctrl(byte))], "{name}");
+            assert_eq!(
+                parse_input(spelling),
+                [tap(Key::Ctrl(byte))],
+                "{spelling}"
+            );
         }
     }
 
     #[test]
-    fn alt_keys_are_esc_prefixed_characters() {
-        for name in ["<M-x>", "<Alt-x>", "<alt+x>", "<A-x>", "<Meta-x>"] {
-            assert_eq!(parse_input(name), vec![pressed(Key::Alt('x'))], "{name}");
+    fn alt_spellings_preserve_letter_case() {
+        for spelling in ["<M-x>", "<Alt-x>", "<alt+x>", "<A-x>", "<Meta-x>"] {
+            assert_eq!(
+                parse_input(spelling),
+                [tap(Key::Alt('x'))],
+                "{spelling}"
+            );
         }
-        // 这里大小写属于字符本身——Alt+X 不是 Alt+x。
-        assert_eq!(parse_input("<M-X>"), vec![pressed(Key::Alt('X'))]);
+        // Case here belongs to the character: Alt+X is not Alt+x.
+        assert_eq!(parse_input("<M-X>"), [tap(Key::Alt('X'))]);
     }
 
     #[test]
-    fn angle_brackets_that_name_no_key_are_typed_as_written() {
+    fn unknown_tags_remain_verbatim() {
         for input in [
             "a<b",
             "<div>hi</div>",
@@ -1481,28 +1530,29 @@ mod tests {
             "<C-cc>",
             "<F13>",
         ] {
-            assert_eq!(parse_input(input), vec![literal(input)], "{input}");
+            assert_eq!(parse_input(input), [txt(input)], "{input}");
         }
         assert_eq!(
             parse_input("<<Enter>"),
-            vec![literal("<"), pressed(Key::Enter)]
+            [txt("<"), tap(Key::Enter)],
+            "the first `<` is text; the tag starts at the second"
         );
     }
 
     #[test]
-    fn lt_is_a_literal_open_bracket() {
+    fn lt_escapes_an_angle_bracket() {
         assert_eq!(
             parse_input("<lt>Enter>"),
-            vec![literal("<Enter>")],
-            "把键名当字面文本输入的唯一写法"
+            [txt("<Enter>")],
+            "the only way to type a tag as literal text"
         );
     }
 
     #[test]
-    fn input_escaped_twice_is_read_as_the_keys_it_spells() {
-        // JSON 里的 `"Ada Lovelace\\n"`：模型转义了自己的转义，程序会收到
-        // 反斜杠、字母 n，没有 Enter——输入以转义的控制字符收尾才说明这一
-        // 点。
+    fn doubled_backslashes_decode_one_layer() {
+        // A model's JSON `"Ada Lovelace\\n"`: the model escaped its own
+        // escape, so the program would receive backslash + n and no Enter.
+        // Only an escaped control character at the end shows intent.
         for (raw, want) in [
             (r"Ada Lovelace\n", "Ada Lovelace\n"),
             (r"y\r", "y\r"),
@@ -1512,91 +1562,93 @@ mod tests {
             (r"\u0003", "\u{3}"),
             (r"\e", "\u{1b}"),
         ] {
-            assert_eq!(parse_input(raw), vec![literal(want)], "{raw}");
+            assert_eq!(parse_input(raw), [txt(want)], "{raw}");
         }
-        // 只还原一层：模型在文本*内部*转义的内容保持原样。
+        // One layer only: escapes *inside* the text stay as written.
         assert_eq!(
             parse_input(r#"print(\"a\\nb\")\n"#),
-            vec![literal("print(\"a\\nb\")\n")]
+            [txt("print(\"a\\nb\")\n")]
         );
-        assert_eq!(parse_input(r"a\qb\n"), vec![literal("a\\qb\n")], "未知转义");
+        assert_eq!(parse_input(r"a\qb\n"), [txt("a\\qb\n")], "unknown escape");
     }
 
     #[test]
-    fn a_programs_own_caret_names_alone_are_the_keys_they_name() {
-        // nano 的帮助栏写着 `^O Write Out`、`^X Exit`：模型把 `"^O"` 当输入
-        // 发来，nano 插入了两个字符。只由这类名字组成的输入就是按键。
-        assert_eq!(parse_input("^O"), vec![pressed(Key::Ctrl(0x0f))]);
-        assert_eq!(parse_input("^X"), vec![pressed(Key::Ctrl(0x18))]);
+    fn caret_notation_alone_means_keys() {
+        // nano's help bar says `^O Write Out`, `^X Exit`; a model sent `"^O"`
+        // as input and nano inserted two characters. A string made only of
+        // these names is keystrokes.
+        assert_eq!(parse_input("^O"), [tap(Key::Ctrl(0x0f))]);
+        assert_eq!(parse_input("^X"), [tap(Key::Ctrl(0x18))]);
         assert_eq!(
             parse_input("^X^C"),
-            vec![pressed(Key::Ctrl(0x18)), pressed(Key::Ctrl(0x03))],
-            "emacs 的两键退出"
+            [tap(Key::Ctrl(0x18)), tap(Key::Ctrl(0x03))],
+            "emacs' two-key exit"
         );
         assert_eq!(
             parse_input(" ^\\ "),
-            vec![pressed(Key::Ctrl(0x1c))],
-            "nano 的 ^\\ Replace"
+            [tap(Key::Ctrl(0x1c))],
+            "nano's ^\\ Replace"
         );
-        assert!(is_interrupt(&parse_input("^C")), "单独的 ^C 是中断");
+        assert!(is_interrupt(&parse_input("^C")), "a bare ^C interrupts");
     }
 
     #[test]
-    fn a_caret_among_other_text_is_typed_as_written() {
-        // 正则、表达式、小写名字——是文本，不是按键。
+    fn caret_in_mixed_text_is_literal() {
         for input in ["^foo$", "2^O", "^o", "^O^"] {
-            assert_eq!(parse_input(input), vec![literal(input)], "{input}");
+            assert_eq!(parse_input(input), [txt(input)], "{input}");
         }
         assert_eq!(
             parse_input("^O<Enter>"),
-            vec![literal("^O"), pressed(Key::Enter)],
-            "用了记法：caret 是文本"
+            [txt("^O"), tap(Key::Enter)],
+            "a tag elsewhere makes the caret plain text"
         );
     }
 
     #[test]
-    fn newlines_laid_out_after_each_enter_are_not_enters_of_their_own() {
-        // 模型按 JSON 版式在每行写成 `line<Enter>\n`——那个换行是排版，不是
-        // 第二次回车——文件于是成了双倍行距。
+    fn layout_newline_after_enter_is_ignored() {
+        // Models lay JSON out as one line per entry, `line<Enter>\n`; that
+        // newline is formatting, not a second Enter — the file otherwise
+        // came out double-spaced.
         assert_eq!(
             parse_input("#!/bin/bash<Enter>\necho hi<Enter>\n"),
-            vec![
-                literal("#!/bin/bash"),
-                pressed(Key::Enter),
-                literal("echo hi"),
-                pressed(Key::Enter),
+            [
+                txt("#!/bin/bash"),
+                tap(Key::Enter),
+                txt("echo hi"),
+                tap(Key::Enter)
             ]
         );
         assert_eq!(
             parse_input("y<Enter>\r\n"),
-            vec![literal("y"), pressed(Key::Enter)]
+            [txt("y"), tap(Key::Enter)]
         );
     }
 
     #[test]
-    fn newlines_of_their_own_beside_enter_are_kept() {
-        // 用空行收尾的 Python 块：文本后面的换行是行，其后的 `<Enter>` 才是
-        // 那个空行。
+    fn intentional_newlines_around_enter_survive() {
+        // A Python block ending on a blank line: the newline after the text
+        // is a line, and the following `<Enter>` is the blank one.
         assert_eq!(
             parse_input("def f():\n    return 1\n<Enter>"),
-            vec![literal("def f():\n    return 1\n"), pressed(Key::Enter)]
+            [txt("def f():\n    return 1\n"), tap(Key::Enter)]
         );
         assert_eq!(
             parse_input("a<Enter>\nb\nc"),
-            vec![literal("a"), pressed(Key::Enter), literal("\nb\nc")]
+            [txt("a"), tap(Key::Enter), txt("\nb\nc")]
         );
         assert_eq!(
             parse_input("x<Enter>\n\n"),
-            vec![literal("x"), pressed(Key::Enter), literal("\n\n")],
-            "故意留的空行"
+            [txt("x"), tap(Key::Enter), txt("\n\n")],
+            "deliberate blank lines"
         );
     }
 
     #[test]
-    fn a_key_name_no_one_types_as_a_word_is_a_bare_key() {
-        // 模型用裸 `F3`、`Esc`、`F10` 驱动 htop，结果打出了 F、3……并搜索了
-        // 十九次一个找不到的进程（会话只在全屏上认这些）。
-        for (name, want) in [
+    fn bare_key_accepts_only_unambiguous_names() {
+        // A model drove htop with bare `F3`, `Esc`, `F10`; it got F, 3, … and
+        // searched nineteen times for a process that was not there (only
+        // full-screen sessions accept these).
+        for (spelling, want) in [
             ("F3", Key::F(3)),
             ("F10", Key::F(10)),
             (" Esc ", Key::Esc),
@@ -1605,50 +1657,54 @@ mod tests {
             ("Ctrl+C", Key::Ctrl(0x03)),
             ("ctrl-x", Key::Ctrl(0x18)),
         ] {
-            assert_eq!(bare_key(name), Some(want), "{name}");
+            assert_eq!(bare_key(spelling), Some(want), "{spelling}");
         }
-        // 全屏编辑器可能真要输入的字：`end`、`return`、vim 的 `f3`。
+        // Words a full-screen editor might genuinely receive.
         for word in [
             "end", "End", "return", "Enter", "tab", "up", "Down", "home", "insert", "delete",
             "space", "f3", "c-x", "a-b", "s-x",
         ] {
-            assert_eq!(bare_key(word), None, "{word:?} 是一个词");
+            assert_eq!(bare_key(word), None, "{word:?} is a word");
         }
         for text in ["q", "M", "sleep 4242", "F99", "lt", "<Esc>", "Esc Esc", ""] {
-            assert_eq!(bare_key(text), None, "{text:?} 是文本");
+            assert_eq!(bare_key(text), None, "{text:?} is text");
         }
     }
 
     #[test]
-    fn a_backslash_that_is_not_a_doubled_escape_is_typed_as_written() {
-        // 结尾没有转义的控制字符：这个反斜杠是模型本来就要的。
+    fn lone_backslash_is_not_an_escape() {
+        // No escaped control character at the end: the backslash is wanted.
         assert_eq!(
             parse_input(r#"print("a\nb")"#),
-            vec![literal(r#"print("a\nb")"#)]
+            [txt(r#"print("a\nb")"#)]
         );
-        assert_eq!(parse_input(r"C:\\"), vec![literal(r"C:\\")]);
-        assert_eq!(parse_input(r"trailing\"), vec![literal(r"trailing\")]);
-        // 真的换行或命名键说明模型用了记法。
-        assert_eq!(parse_input("a\\nb\n"), vec![literal("a\\nb\n")]);
+        assert_eq!(parse_input(r"C:\\"), [txt(r"C:\\")]);
+        assert_eq!(parse_input(r"trailing\"), [txt(r"trailing\")]);
+        // A real newline or a named key shows the model used the notation.
+        assert_eq!(parse_input("a\\nb\n"), [txt("a\\nb\n")]);
         assert_eq!(
             parse_input(r"x\n<Enter>"),
-            vec![literal(r"x\n"), pressed(Key::Enter)]
+            [txt(r"x\n"), tap(Key::Enter)]
         );
     }
 
-    // --- 编码 ---
+    // ----- encoding -----
 
     #[test]
-    fn a_newline_in_text_is_sent_as_the_enter_key_byte() {
-        let chunks = encode(&parse_input("print(1)\n"), Modes::default());
-        assert_eq!(encoded(&chunks), b"print(1)\r");
-        // CRLF 是一个 Enter，不是两个。
-        let chunks = encode(&parse_input("a\r\nb\n"), Modes::default());
-        assert_eq!(encoded(&chunks), b"a\rb\r");
+    fn embedded_newline_sends_carriage_return() {
+        assert_eq!(
+            bytes_of(&parse_input("print(1)\n"), Modes::default()),
+            b"print(1)\r"
+        );
+        // CRLF is one Enter, not two.
+        assert_eq!(
+            bytes_of(&parse_input("a\r\nb\n"), Modes::default()),
+            b"a\rb\r"
+        );
     }
 
     #[test]
-    fn keys_encode_to_the_bytes_a_terminal_sends() {
+    fn every_key_has_its_terminal_byte_sequence() {
         let cases: &[(Key, &[u8])] = &[
             (Key::Enter, b"\r"),
             (Key::Tab, b"\t"),
@@ -1669,14 +1725,15 @@ mod tests {
             (Key::F(4), b"\x1bOS"),
             (Key::F(5), b"\x1b[15~"),
             (Key::F(12), b"\x1b[24~"),
-            // 枚举是公开的：编号越界也按同一公式编码，不 panic。
+            // The enum is public: an out-of-range number still follows the
+            // formula instead of panicking.
             (Key::F(13), b"\x1b[25~"),
             (Key::Ctrl(0x03), b"\x03"),
             (Key::Alt('x'), b"\x1bx"),
         ];
         for (k, expected) in cases {
             assert_eq!(
-                encoded(&encode(&[pressed(*k)], Modes::default())),
+                bytes_of(&[tap(*k)], Modes::default()),
                 *expected,
                 "{k:?}"
             );
@@ -1684,7 +1741,7 @@ mod tests {
     }
 
     #[test]
-    fn application_cursor_mode_changes_the_arrows_and_home_end() {
+    fn application_cursor_changes_only_navigation() {
         for (k, expected) in [
             (Key::Up, b"\x1bOA".as_slice()),
             (Key::Down, b"\x1bOB"),
@@ -1693,124 +1750,119 @@ mod tests {
             (Key::Home, b"\x1bOH"),
             (Key::End, b"\x1bOF"),
         ] {
-            assert_eq!(
-                encoded(&encode(&[pressed(k)], APP_CURSOR)),
-                expected,
-                "{k:?}"
-            );
+            assert_eq!(bytes_of(&[tap(k)], APP_CURSOR), expected, "{k:?}");
         }
-        // 其余键两种模式相同。
-        assert_eq!(encoded(&encode(&[pressed(Key::Enter)], APP_CURSOR)), b"\r");
+        // Every other key is the same in both modes.
+        assert_eq!(bytes_of(&[tap(Key::Enter)], APP_CURSOR), b"\r");
     }
 
     #[test]
-    fn every_key_is_written_on_its_own_a_moment_after_the_last() {
-        // 驱动 btop 时见过：一次读到的内容被当成一次按键，一起写入的
-        // `<Down><Down>` 成了不认识的键；人的两次按下从不同时到达。
-        let chunks = encode(&parse_input("ab<Down><Down><Enter>"), Modes::default());
+    fn each_key_gets_its_own_paced_write() {
+        // Seen driving btop: two keys read in one go became an unknown single
+        // key, so `<Down><Down>` written together did nothing; a person's two
+        // presses never arrive at once.
         assert_eq!(
-            plan(&chunks),
-            vec![
-                step(b"ab", Pace::Read),
-                step(b"\x1b[B", Pace::Read),
-                step(b"\x1b[B", Pace::Read),
-                step(b"\r", Pace::Last),
+            writes_of(&parse_input("ab<Down><Down><Enter>"), Modes::default()),
+            [
+                one_step(b"ab", Pace::Read),
+                one_step(b"\x1b[B", Pace::Read),
+                one_step(b"\x1b[B", Pace::Read),
+                one_step(b"\r", Pace::Last),
             ]
         );
     }
 
     #[test]
-    fn short_text_is_typed_a_character_at_a_time_into_a_full_screen_program() {
-        // btop 的过滤框把一次写入的 `bash` 当成一个不认识的键丢掉了；一个
-        // 字母一个字母地打，就能过滤。
-        let chunks = encode(&parse_input("fbash"), FULL);
+    fn full_screen_typing_is_per_character() {
+        // btop's filter box discarded a single write of `bash` as an unknown
+        // key; one letter at a time makes the filter work.
         assert_eq!(
-            plan(&chunks),
-            vec![
-                step(b"f", Pace::Read),
-                step(b"b", Pace::Read),
-                step(b"a", Pace::Read),
-                step(b"s", Pace::Read),
-                step(b"h", Pace::Last),
+            writes_of(&parse_input("fbash"), FULL),
+            [
+                one_step(b"f", Pace::Read),
+                one_step(b"b", Pace::Read),
+                one_step(b"a", Pace::Read),
+                one_step(b"s", Pace::Read),
+                one_step(b"h", Pace::Last),
             ]
         );
-        // 字符永不拆开，CRLF 仍是一个 Enter。
-        let chunks = encode(&parse_input("\u{e9}\r\n"), FULL);
+        // A character is never split; CRLF remains one Enter.
         assert_eq!(
-            plan(&chunks),
-            vec![
-                step("\u{e9}".as_bytes(), Pace::Read),
-                step(b"\r", Pace::Last)
+            writes_of(&parse_input("\u{e9}\r\n"), FULL),
+            [
+                one_step("\u{e9}".as_bytes(), Pace::Read),
+                one_step(b"\r", Pace::Last)
             ]
         );
     }
 
     #[test]
-    fn long_text_and_text_at_a_line_prompt_go_in_one_write() {
-        // 打进编辑器的代码是输入，不是按键，逐字符写要好几秒；shell 与
-        // REPL 反正按行读。
-        let long = "x".repeat(TYPED_TEXT_MAX + 1);
-        assert_eq!(encode(&parse_input(&long), FULL).len(), 1);
+    fn long_text_and_line_prompts_use_one_write() {
+        // Code going into an editor is text, not keystrokes; writing it per
+        // character would take seconds, and shells/REPLs read by line anyway.
         assert_eq!(
-            plan(&encode(&parse_input("print(6*7)<Enter>"), Modes::default())),
-            vec![step(b"print(6*7)", Pace::Read), step(b"\r", Pace::Last)]
+            encode(&parse_input(&"x".repeat(TYPED_TEXT_MAX + 1)), FULL).len(),
+            1
         );
-        // 粘贴无论去哪都是一次写入。
+        assert_eq!(
+            writes_of(&parse_input("print(6*7)<Enter>"), Modes::default()),
+            [
+                one_step(b"print(6*7)", Pace::Read),
+                one_step(b"\r", Pace::Last)
+            ]
+        );
+        // A paste is one write wherever it goes.
         let pastes = Modes {
             full_screen: true,
             ..REPL
         };
-        assert_eq!(
-            encode(&parse_input("def f():\n    return 1\n"), pastes).len(),
-            1
-        );
+        assert_eq!(encode(&parse_input("def f():\n    return 1\n"), pastes).len(), 1);
     }
 
     #[test]
-    fn typing_is_bounded_by_every_wait_the_writer_may_make() {
-        // 每次按节奏的写入都可能等程序读它、再加间隔，Esc 还要加上自己的
-        // 停顿：这是按键最多能花的时间，写入方会说自己何时结束。
+    fn typing_bound_counts_waits_and_pauses() {
+        // Every paced write may wait for the program to read it and then wait
+        // out the gap; Esc adds its own pause. This is the worst-case time
+        // for the keys, and the writer reports when it is done.
         let chunks = encode(&parse_input("ab<Esc>:q<Enter>"), Modes::default());
         assert_eq!(
             typing_bound(&chunks),
             (KEY_READ_WAIT + KEY_PAUSE) * 3 + ESC_PAUSE
         );
-        assert_eq!(typing_bound(&[]), Duration::ZERO);
+        assert!(typing_bound(&[]).is_zero());
     }
 
     #[test]
-    fn a_lone_esc_followed_by_more_input_pauses_after_itself() {
-        // vim 会在超时内把 `ESC :` 读成 Alt+:——停顿让它变成一个按键加一个
-        // 命令行冒号。
-        let chunks = encode(&parse_input("hello<Esc>:wq<Enter>"), Modes::default());
+    fn esc_gets_a_pause_before_later_input() {
+        // vim reads `ESC :` within its timeout as Alt+:; the pause keeps it
+        // one Escape plus a command-line colon.
         assert_eq!(
-            plan(&chunks),
-            vec![
-                step(b"hello", Pace::Read),
-                step(b"\x1b", Pace::Esc),
-                step(b":wq", Pace::Read),
-                step(b"\r", Pace::Last),
+            writes_of(&parse_input("hello<Esc>:wq<Enter>"), Modes::default()),
+            [
+                one_step(b"hello", Pace::Read),
+                one_step(b"\x1b", Pace::Esc),
+                one_step(b":wq", Pace::Read),
+                one_step(b"\r", Pace::Last),
             ]
         );
-        // 结尾的 Esc 没有可混淆的对象。
-        let chunks = encode(&parse_input("x<Esc>"), Modes::default());
+        // A trailing Esc has nothing to be confused with.
         assert_eq!(
-            plan(&chunks),
-            vec![step(b"x", Pace::Read), step(b"\x1b", Pace::Last)]
+            writes_of(&parse_input("x<Esc>"), Modes::default()),
+            [one_step(b"x", Pace::Read), one_step(b"\x1b", Pace::Last)]
         );
     }
 
     #[test]
-    fn empty_input_encodes_to_nothing() {
+    fn nothing_in_nothing_out() {
         assert!(encode(&[], Modes::default()).is_empty());
     }
 
-    // --- 判定 ---
+    // ----- verdicts -----
 
     #[test]
-    fn only_a_lone_ctrl_c_is_an_interrupt() {
+    fn lone_ctrl_c_is_the_only_interrupt() {
         assert!(is_interrupt(&parse_input("<C-c>")));
-        assert!(is_interrupt(&parse_input("\u{3}")), "原始字节也算");
+        assert!(is_interrupt(&parse_input("\u{3}")), "raw bytes count too");
         assert!(!is_interrupt(&parse_input("<C-c><Enter>")));
         assert!(!is_interrupt(&parse_input("<C-d>")));
         assert!(!is_interrupt(&parse_input("")));
@@ -1818,40 +1870,46 @@ mod tests {
     }
 
     #[test]
-    fn input_that_ends_on_typed_text_leaves_its_line_unsubmitted() {
+    fn trailing_text_leaves_the_line_open() {
         for open in ["Ada Lovelace", "<Up>ls -la"] {
             assert!(leaves_line_open(&parse_input(open)), "{open}");
         }
         for submitted in ["Ada Lovelace\n", "y\r", "y<Enter>", r"y\n"] {
-            assert!(!leaves_line_open(&parse_input(submitted)), "{submitted:?}");
+            assert!(
+                !leaves_line_open(&parse_input(submitted)),
+                "{submitted:?}"
+            );
         }
-        // 按键是自己的动作——菜单的方向键、中断。
+        // A key is an action in itself: menu arrows, an interrupt.
         for action in ["<Down>", "abc<C-d>", ""] {
-            assert!(!leaves_line_open(&parse_input(action)), "{action:?}");
+            assert!(
+                !leaves_line_open(&parse_input(action)),
+                "{action:?}"
+            );
         }
     }
 
     #[test]
-    fn only_an_enter_or_a_signal_key_reaches_a_program_reading_a_line() {
-        let reaches = |input: &str| {
+    fn line_reader_sees_enter_or_signal() {
+        let arrives = |input: &str| {
             encode(&parse_input(input), Modes::default())
                 .iter()
                 .any(|chunk| reaches_line_reader(&chunk.bytes))
         };
-        for arrives in ["hunter2\n", "hunter2<Enter>", "<C-j>"] {
-            assert!(reaches(arrives), "{arrives}");
+        for submitted in ["hunter2\n", "hunter2<Enter>", "<C-j>"] {
+            assert!(arrives(submitted), "{submitted}");
         }
         for signal in ["<C-c>", "<C-d>", "<C-z>", r"<C-\>"] {
-            assert!(reaches(signal), "{signal} 立即动作");
+            assert!(arrives(signal), "{signal} acts immediately");
         }
-        // 正在编辑的行把其余一切留到 Enter。
+        // An edited line holds everything back until Enter.
         for held in ["hunter2", "pässwörd", "abc<BS><Left><Up><M-x>", ""] {
-            assert!(!reaches(held), "{held:?}");
+            assert!(!arrives(held), "{held:?}");
         }
     }
 
     #[test]
-    fn an_enter_submits_the_line_being_edited() {
+    fn enter_submits_the_edited_line() {
         let submits = |input: &str| {
             encode(&parse_input(input), Modes::default())
                 .iter()
@@ -1866,23 +1924,23 @@ mod tests {
     }
 
     #[test]
-    fn the_typed_tail_is_the_last_line_typed_after_the_last_enter() {
+    fn typed_tail_is_the_last_partial_line() {
         assert_eq!(typed_tail(&parse_input("abc")), Some("abc"));
         assert_eq!(
             typed_tail(&parse_input("def f():\n    x\n\nprint(1)")),
             Some("print(1)"),
-            "只有正在编辑的那一行"
+            "only the line being edited"
         );
         assert_eq!(typed_tail(&parse_input("abc   ")), Some("abc"));
         assert_eq!(typed_tail(&parse_input("x<Enter>")), None);
         assert_eq!(typed_tail(&parse_input("<Up>")), None);
-        assert_eq!(typed_tail(&parse_input("   ")), None, "没有可看的");
+        assert!(typed_tail(&parse_input("   ")).is_none(), "nothing visible");
     }
 
     #[test]
-    fn keys_held_with_modifiers_send_what_xterm_sends() {
-        // 线上见过：`<M-F7>`——Alt+F7——不被记法认识，mc 的命令行于是收到
-        // 了六个字符 `<M-F7>`。
+    fn modifier_keys_emit_xterm_sequences() {
+        // Seen in the field: `<M-F7>` — Alt+F7 — was not understood, so mc's
+        // command line received the six literal characters `<M-F7>`.
         let cases: &[(&str, &[u8])] = &[
             ("<C-Left>", b"\x1b[1;5D"),
             ("<S-Up>", b"\x1b[1;2A"),
@@ -1898,36 +1956,34 @@ mod tests {
             ("<M-BS>", b"\x1b\x7f"),
             ("<C-M-x>", b"\x1b\x18"),
             ("<M-S-a>", b"\x1bA"),
-            // 终端为这些发送的字节：修饰键没有对应的字节。
+            // The bytes terminals send for these: modifiers have no byte of
+            // their own.
             ("<S-Enter>", b"\r"),
             ("<C-Tab>", b"\t"),
             ("<C-BS>", b"\x08"),
         ];
         for (input, expected) in cases {
             let parts = parse_input(input);
-            assert!(
-                matches!(parts.as_slice(), [InputPart::Key(_)]),
-                "{input}: {parts:?}"
-            );
+            assert!(matches!(parts.as_slice(), [InputPart::Key(_)]), "{input}: {parts:?}");
             assert_eq!(
-                encoded(&encode(&parts, Modes::default())),
+                bytes_of(&parts, Modes::default()),
                 *expected,
                 "{input}"
             );
         }
-        // 光标键模式只改裸方向键。
+        // Cursor mode changes only bare arrows.
         assert_eq!(
-            encoded(&encode(&parse_input("<C-Left>"), APP_CURSOR)),
+            bytes_of(&parse_input("<C-Left>"), APP_CURSOR),
             b"\x1b[1;5D"
         );
-        // 修饰键托不住的东西，或根本没有修饰键：文本。
+        // Things the modifier cannot carry, or no modifier at all: text.
         for input in ["<S-foo>", "<C-Left-x>", "<X-Up>", "<S-a>"] {
-            assert_eq!(parse_input(input), vec![literal(input)], "{input}");
+            assert_eq!(parse_input(input), [txt(input)], "{input}");
         }
     }
 
     #[test]
-    fn display_puts_the_input_on_one_readable_line() {
+    fn display_is_a_single_readable_line() {
         for (input, shown) in [
             ("print(1)\n", "print(1)⏎"),
             ("a\tb", "a⇥b"),
