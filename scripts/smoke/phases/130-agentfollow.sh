@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# smoke: tags=serial
 # Phase 130 — the lead WORKS ITS AGENT: wait, follow up, wait, list
 
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
@@ -16,9 +17,9 @@ smoke_begin
 SESSION="${S}_agentfollow"
 launch "$SESSION" 120 50
 submit "$SESSION" "send an agent a follow-up"
-DEMO_PANE="$(wait_pane 40 "$SESSION" -F "$SETTLED_REPLY")" ||
+DEMO_PANE="$(wait_pane 60 "$SESSION" -F "$SETTLED_REPLY")" ||
 	fail "the follow-up demo never finished its turn"
-SETTLED_PANE="$(wait_settled 10 "$SESSION" -E "^$SUMMARY_RE")" ||
+SETTLED_PANE="$(wait_settled 30 "$SESSION" -E "^$SUMMARY_RE")" ||
 	fail "the follow-up demo's turn never settled"
 FULL_TRANSCRIPT="$(pane "$SESSION" -S -200)"
 dump "the lead's transcript" "$FULL_TRANSCRIPT"
@@ -42,14 +43,16 @@ $(pane "$SESSION")"
 done
 dump "Ctrl+D — the reports the model read" "$CONTEXT"
 keys "$SESSION" C-d
-sleep 0.3
+# 上下文视图关上、输入框回来，才往下走：视图还开着时 Down 只是滚它，
+# 花名册根本不会被选中（负载高时尤其如此）。
+wait_for 15 "$SESSION" -E '^❯' || fail "the context view did not close"
 # ↓ 到花名册，↓ 到 agent，Enter：进入它自己的会话。
 keys "$SESSION" Down
 sleep 0.2
 keys "$SESSION" Down
 sleep 0.2
 keys "$SESSION" Enter
-VIEW="$(wait_pane 5 "$SESSION" -F "Read CHANGELOG.md")" ||
+VIEW="$(wait_pane 30 "$SESSION" -F "Read CHANGELOG.md")" ||
 	fail "the agent's session view did not open"
 VIEW="$(pane "$SESSION" -S -200)"
 dump "the agent's own session" "$VIEW"
@@ -60,10 +63,10 @@ dump "the agent's own session" "$VIEW"
 # 它会继续以为 agent 已经结束（docs/agents/agent-tools.md *A resume is news when it
 # starts*）。
 submit "$SESSION" "thanks, keep it short"
-wait_pane 15 "$SESSION" -F "this reply is its next turn" >/dev/null ||
+wait_pane 30 "$SESSION" -F "this reply is its next turn" >/dev/null ||
 	fail "the agent never answered the user's message"
 keys "$SESSION" Escape
-wait_pane 15 "$SESSION" -F 'Agent "Read the release notes" finished' >/dev/null ||
+wait_pane 30 "$SESSION" -F 'Agent "Read the release notes" finished' >/dev/null ||
 	fail "the user's conversation with the agent was never noticed to the lead"
 wait_settled 30 "$SESSION" -E "^$SUMMARY_RE" >/dev/null ||
 	fail "the follow-up turn the notice started never settled"
@@ -72,7 +75,7 @@ dump "the lead's transcript after the user's chat" "$BACK_PANE"
 keys "$SESSION" C-d
 sleep 0.5
 keys "$SESSION" End
-TOLD="$(wait_pane 5 "$SESSION" -F "The user messaged this agent directly")"
+TOLD="$(wait_pane 30 "$SESSION" -F "The user messaged this agent directly")"
 # 恢复的通知就位于回答通知的上方；无论后续回合的回复多长，往上翻一页都能
 # 够到它。
 keys "$SESSION" PageUp
