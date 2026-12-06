@@ -4,39 +4,42 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# Fast mode is a per-tier palette command (docs/providers/fast-mode.md): every
-# speed tier the active model's listing names becomes a row of its own —
-# `/fast`, `/ultrafast`, whatever a record lists — spliced in after /model,
-# and nothing about a tier is hardcoded. The offline dummy lists no tier, so
-# it must show NO such row: typing `/fast` matches nothing, Enter is
-# swallowed rather than sent as a message, and nothing claims a tier that was
-# never listed — no footer word, no `Speed:` toast.
-
-# ---- half one: a model listing no tier lists no tier command ----
+# Speed tiers are per-model (docs/providers/fast-mode.md): every tier the active
+# model's listing names becomes a palette row of its own — `/fast`,
+# `/ultrafast`, whatever the record says — spliced in right after `/model`.
+# Nothing about a tier is hardcoded. The offline dummy lists none, so it must
+# show no such row at all: `/fast` matches nothing, Enter is swallowed rather
+# than sent, and nothing claims a tier that was never listed.
 S117="${S}_fast"
 launch "$S117" 80 24
+
+# --- the palette offers nothing ---------------------------------------------
 type_text "$S117" "/fast"
 sleep 0.4
-none_palette="$(tmux capture-pane -t "$S117" -p)"
-dump "the dummy's palette on /fast" "$none_palette"
-expect_has "$none_palette" -F "No matching commands" "the dummy's palette offered something for /fast"
-expect_lacks "$none_palette" -E "${PALETTE_ROW}fast" "the palette lists a /fast row on a model that lists no tier"
-expect_lacks "$none_palette" -F "increased usage" "the palette describes a tier the model never listed"
+palette="$(pane "$S117")"
+dump "the dummy's palette on /fast" "$palette"
+expect_has "$palette" -F "No matching commands" "the dummy's palette offered something for /fast"
+expect_lacks "$palette" -E "${PALETTE_ROW}fast" "the palette lists a /fast row on a model that lists no tier"
+expect_lacks "$palette" -F "increased usage" "the palette describes a tier the model never listed"
+
+# --- Enter is swallowed, not sent -------------------------------------------
 keys "$S117" Enter
 sleep 0.6
-none_enter="$(tmux capture-pane -t "$S117" -p)"
-dump "Enter on the unmatched /fast" "$none_enter"
-expect_has "$none_enter" -F "❯ /fast" "the unmatched draft did not stay in the composer"
-expect_lacks "$none_enter" -F "esc to interrupt" "/fast was sent to the model as a message"
-expect_lacks "$none_enter" -F "Speed:" "a tier was reported switched on a model that lists none"
-expect_lacks "$none_enter" -F "dummy_model_name fast" "the footer wears a tier the model does not list"
-# The draft stays, so the band stays open (`No matching commands`) and, as
-# every band does, displaces the footer; Esc closes it and the footer is
-# back, wearing no tier word.
+after_enter="$(pane "$S117")"
+dump "Enter on the unmatched /fast" "$after_enter"
+expect_has "$after_enter" -F "❯ /fast" "the unmatched draft did not stay in the composer"
+expect_lacks "$after_enter" -F "esc to interrupt" "/fast was sent to the model as a message"
+expect_lacks "$after_enter" -F "Speed:" "a tier was reported switched on a model that lists none"
+expect_lacks "$after_enter" -F "dummy_model_name fast" "the footer wears a tier the model does not list"
+
+# --- the band closes and the footer is back, wearing no tier ----------------
+# The draft survived, so the band stayed open — and an open band displaces the
+# footer. Esc closes it.
 keys "$S117" Escape
 sleep 0.4
-none_footer="$(tmux capture-pane -t "$S117" -p)"
-dump "the footer after the band closes" "$none_footer"
-expect_has "$none_footer" -F "dummy_model_name ·" "the footer is gone"
-expect_lacks "$none_footer" -F "dummy_model_name fast" "the footer wears a tier the model does not list"
+footer="$(pane "$S117")"
+dump "the footer after the band closes" "$footer"
+expect_has "$footer" -F "dummy_model_name ·" "the footer is gone"
+expect_lacks "$footer" -F "dummy_model_name fast" "the footer wears a tier the model does not list"
+
 tmux kill-session -t "$S117" 2>/dev/null
