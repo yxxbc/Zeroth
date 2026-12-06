@@ -51,11 +51,12 @@ launch -c "$tx_imgdir" "$tx_sess" 100 30 "env $tx_env $BIN_ABS"
 tmux pipe-pane -t "$tx_sess" -o "cat >> $tx_raw"
 sleep 0.3
 
-# Load the seeded session through the resume picker.
+# Load the seeded session through the resume picker. Wait on the picker's own
+# title and on the loaded session rather than sleeping past them: the runner's
+# Linux CI starts the app a good deal slower than a laptop does.
 type_text "$tx_sess" "/resume"
-sleep 0.3
 keys "$tx_sess" Enter
-sleep 1.2
+wait_for 8 "$tx_sess" -- -F "R E S U M E" || fail "precondition — /resume never showed its picker"
 keys "$tx_sess" Enter
 
 # Did the session actually load? Its Read result is the marker.

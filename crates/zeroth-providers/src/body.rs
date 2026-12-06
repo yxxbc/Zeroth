@@ -198,8 +198,8 @@ impl serde_json::ser::Formatter for StreamingFormatter {
     }
 }
 
-/// 在已激活流式附件作用域时通过 [`StreamingFormatter`] 写出 JSON（按 48 KiB
-/// 磁盘分块直出 base64），否则退回普通 `serde_json::to_writer`。
+/// 在已激活流式附件作用域时写出一份分块的 JSON（48 KiB 的附件按块直出
+/// base64），否则退回普通 `serde_json::to_writer`。
 pub fn write_json_streaming<T: serde::Serialize + ?Sized>(
     out: &mut dyn Write,
     value: &T,
