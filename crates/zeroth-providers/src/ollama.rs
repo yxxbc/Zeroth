@@ -17,15 +17,16 @@
 //!
 //! - **The stream is NDJSON** — one JSON object per line, not SSE.
 //! - **A tool call arrives whole** on one frame, its `arguments` a JSON
-//!   **object**; sending it back as a JSON string is a 400.
-//! - **An image is bare base64** in an `images` array on the message, not a
-//!   `data:` URL part.
-//! - **Thinking is a field** (`message.thinking`), and the request-side
-//!   `think` is a bool — or, for gpt-oss, a level string.
-//! - **A tool result names its tool** (`tool_name`), beside the call id.
+//!   sent as JSON text.
+//! - Pictures travel as raw base64 in a message's `images` array; there is
+//!   no `data:` URL part here.
+//! - Reasoning shows up as `message.thinking`, while the request's `think`
+//!   is a switch — a level string only for gpt-oss.
+//! - A result message identifies its tool by name in `tool_name`, next to
+//!   the id of the call it answers.
 //!
-//! Pure and unit-tested — the HTTP lives in [`super::openai`] (the chat
-//! stream) and [`super::models`] (the catalog fetch).
+//! All translation is pure and covered by tests; [`super::openai`] owns the
+//! chat HTTP and [`super::models`] the catalog fetch.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -43,24 +44,24 @@ use crate::thinking::{ChatStreamResult, ThinkingSplitter};
 use zeroth_model::events::{TokenUsage, ToolCallFragment};
 use zeroth_model::tools::ToolCallRequest;
 
-/// Where a local server listens when nothing says otherwise — Ollama's own
-/// default, and what the `/login` host field offers.
+/// The address a local server uses by default, and the one `/login`
+/// pre-fills.
 pub const DEFAULT_HOST: &str = "http://127.0.0.1:11434";
 
-/// Ollama's default port, for a host given without one.
+/// The port assumed when a host names none.
 const DEFAULT_PORT: &str = "11434";
 
-/// The most `options.num_ctx` a request asks for when nothing names a
-/// window — neither a Modelfile `num_ctx` nor `OLLAMA_CONTEXT_LENGTH` —
-/// clamped to what the model can hold. A bare install serves 4096, which
-/// an agentic turn overflows on its first file read; the model's own
-/// maximum (128K, 256K) is what OOMs a GPU. 32K is Ollama's own middle
-/// VRAM tier and Cline's default, and it is raised by
-/// `ZEROTH_CONTEXT_WINDOW`. See `docs/providers/ollama.md`.
+/// The `options.num_ctx` ceiling for a request when neither a Modelfile
+/// `num_ctx` nor `OLLAMA_CONTEXT_LENGTH` names a window, and always
+/// clamped to the model's capacity. A bare server offers 4096, too small
+/// for one agentic turn with a file read; the model's true maximum (128K,
+/// 256K) exhausts a GPU. 32K matches Ollama's middle VRAM tier and Cline's
+/// default; `ZEROTH_CONTEXT_WINDOW` raises it. See
+/// `docs/providers/ollama.md`.
 pub const DEFAULT_NUM_CTX_CAP: u64 = 32_768;
 
-/// The server-side default's own variable, read from this process's
-/// environment as a mirror of what `ollama serve` was started with.
+/// The variable holding the server's own default; this process reads it
+/// as a mirror of how `ollama serve` was launched.
 pub const CONTEXT_LENGTH_ENV: &str = "OLLAMA_CONTEXT_LENGTH";
 
 /// The model family whose thinking takes a **level** rather than a switch.
@@ -71,7 +72,7 @@ const LEVELLED_FAMILY: &str = "gptoss";
 // ---------------------------------------------------------------------------
 
 /// Split `raw` into scheme, the scheme's own default port, and the remainder.
-fn split_scheme(raw: &str) -> (&str, &'static str, &str) {
+fn scheme_parts(raw: &str) -> (&str, &'static str, &str) {
     match raw.split_once("://") {
         Some(("http", rest)) => ("http", "80", rest),
         Some(("https", rest)) => ("https", "443", rest),
@@ -84,8 +85,8 @@ fn split_scheme(raw: &str) -> (&str, &'static str, &str) {
 
 /// Split an authority into usable host and port strings, falling back to the
 /// given default port whenever the port is absent or out of range.
-fn host_and_port(hostport: &str, default_port: &str) -> (String, String) {
-    if let Some((host, port)) = split_host_port(hostport) {
+fn authority_parts(hostport: &str, default_port: &str) -> (String, String) {
+    if let Some((host, port)) = host_port_pair(hostport) {
         let valid = port
             .parse::<u32>()
             .ok()
@@ -104,32 +105,18 @@ fn host_and_port(hostport: &str, default_port: &str) -> (String, String) {
     (host, default_port.to_string())
 }
 
-/// A base URL out of an `OLLAMA_HOST`-style value, in Ollama's own grammar
-/// (`envconfig.Host()`): no scheme means `http`, no port means 11434 — but
-/// an explicit scheme brings its own default port — the bare `ollama.com`
-/// is the cloud over https, a path survives, an invalid port falls back to
-/// the default, and an unspecified bind address (`0.0.0.0`, `::`) becomes
-/// the loopback a client can actually connect to. Empty is the local
-/// default. A full URL comes out unchanged, so the file's own base takes
-/// the same road as an override.
+/// Interpret an `OLLAMA_HOST`-style value the way Ollama does. No scheme
+/// means `http`; no port means the scheme's default (11434 for http); a
+/// lone `ollama.com` becomes the cloud over https. Paths and explicit
+/// ports survive, a bad port falls back, and `0.0.0.0` or `::` becomes
+/// loopback. An empty value is the local default; a complete URL is
+/// returned untouched.
 #[must_use]
 pub fn host_url(raw: &str) -> String {
-    let (scheme, default_port, rest) = split_scheme(raw.trim());
-    let (hostport, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let (host, port) = host_and_port(hostport, default_port);
-    // A server binds `0.0.0.0` / `::`; a client that connects to those fails
-    // on some platforms, so the loopback stands in.
-    let host = match host.as_str() {
-        "0.0.0.0" => "127.0.0.1".to_string(),
-        "::" => "::1".to_string(),
-        _ => host,
-    };
-    // A bare IPv6 literal has to be bracketed inside a URL.
-    let host = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host
-    };
+    let (scheme, fallback_port, rest) = scheme_parts(raw.trim());
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let (host, port) = authority_parts(authority, fallback_port);
+    let host = connectable_host(&host);
     let path = path.trim_end_matches('/');
     if path.is_empty() {
         format!("{scheme}://{host}:{port}")
@@ -138,45 +125,62 @@ pub fn host_url(raw: &str) -> String {
     }
 }
 
-/// Go's `net.SplitHostPort`: `host:port`, or `[v6]:port`. `None` when there
-/// is no port to split off (or too many colons for an unbracketed host).
-fn split_host_port(hostport: &str) -> Option<(&str, &str)> {
-    if let Some(after_open) = hostport.strip_prefix('[') {
-        let (host, tail) = after_open.split_once(']')?;
-        return Some((host, tail.strip_prefix(':')?));
+/// A bind address a client cannot usefully connect to becomes loopback, and
+/// an IPv6 literal is bracketed for a URL.
+fn connectable_host(host: &str) -> String {
+    let host = match host {
+        "0.0.0.0" => "127.0.0.1".to_string(),
+        "::" => "::1".to_string(),
+        other => other.to_string(),
+    };
+    if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
     }
-    let (host, port) = hostport.rsplit_once(':')?;
-    (!host.contains(':')).then_some((host, port))
 }
 
-/// Is this base the hosted service? The cloud serves a model at its
-/// maximum window, so nothing caps it there.
+/// Go's `net.SplitHostPort`: `host:port`, or `[v6]:port`. `None` when there
+/// is no port to split off (or too many colons for an unbracketed host).
+fn host_port_pair(hostport: &str) -> Option<(&str, &str)> {
+    if let Some(after_open) = hostport.strip_prefix('[') {
+        let (host, tail) = after_open.split_once(']')?;
+        return tail.strip_prefix(':').map(|port| (host, port));
+    }
+    match hostport.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => Some((host, port)),
+        _ => None,
+    }
+}
+
+/// Does this base point at ollama.com? The hosted service loads a model at
+/// its full window, so it is never capped here.
 #[must_use]
 pub fn is_cloud_host(base: &str) -> bool {
-    base.trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .split(['/', ':'])
-        .next()
-        .is_some_and(|host| host.eq_ignore_ascii_case("ollama.com"))
+    let scheme_less = base
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let host = scheme_less.split(['/', ':']).next().unwrap_or_default();
+    host.eq_ignore_ascii_case("ollama.com")
 }
 
 // ---------------------------------------------------------------------------
 // The request body
 // ---------------------------------------------------------------------------
 
-/// Build the streamed `/api/chat` body for `messages` — as a JSON tree, the
-/// tests' view of the request. The wire streams a [`RequestSource`], which
-/// writes the same request from the messages **by reference**.
+/// The streamed `/api/chat` body as a JSON tree — the tests' window onto
+/// the request. Production uses [`RequestSource`], which serializes the
+/// same body while borrowing the messages.
 ///
-/// The window rides as `options.num_ctx` and the temperature beside it; the
-/// tool specs pass through untouched (Ollama's schema *is* the Chat
-/// Completions one, minus `tool_choice`); the thinking mode becomes
-/// [`think_value`]. A file-configured `options` table merges **under** the
-/// session's own keys, so a `num_gpu` in `providers.toml` rides along
-/// without a stale `num_ctx` beside it overriding the gauge.
+/// The window is `options.num_ctx`, with temperature beside it. Tool specs
+/// are passed through: Ollama's schema is already the Chat Completions one,
+/// only without `tool_choice`. The thinking mode becomes [`think_value`].
+/// An `options` table in the file merges **below** the session's own keys,
+/// so a `num_gpu` travels while a stale `num_ctx` cannot override the
+/// gauge.
 #[must_use]
 pub fn build_payload(cfg: &ModelConfig, tools: &[Value], messages: &[ChatMessage]) -> Value {
-    serde_json::to_value(assemble(cfg, tools, messages)).unwrap_or(Value::Null)
+    serde_json::to_value(compose(cfg, tools, messages)).unwrap_or(Value::Null)
 }
 
 /// The `/api/chat` request as it is serialized: the `messages` **borrowed
@@ -184,26 +188,14 @@ pub fn build_payload(cfg: &ModelConfig, tools: &[Value], messages: &[ChatMessage
 /// one shared encoding, never a copy into a tree (`docs/architecture/memory.md`) — beside
 /// every other field in one small map.
 #[derive(serde::Serialize)]
-struct Outgoing<'a> {
+struct RequestBody<'a> {
     #[serde(flatten)]
     fields: serde_json::Map<String, Value>,
-    messages: Vec<Message<'a>>,
+    messages: Vec<WireMessage<'a>>,
 }
 
-/// Assemble the whole request: the fixed fields, the options table (file
-/// values under the session's), and the borrowed messages.
-fn assemble<'a>(cfg: &ModelConfig, tools: &[Value], messages: &'a [ChatMessage]) -> Outgoing<'a> {
-    let mut fields = serde_json::Map::new();
-    fields.insert("model".to_string(), json!(cfg.model));
-    fields.insert("stream".to_string(), json!(true));
-    if !tools.is_empty() {
-        fields.insert("tools".to_string(), json!(tools));
-    }
-    if let Some(mode) = cfg.thinking {
-        fields.insert("think".to_string(), think_value(mode));
-    }
-    // The session's own knobs go in first; file-configured ones then fill the
-    // gaps without overriding them.
+/// The session's own `options` entries, before the file's fill the gaps.
+fn session_options(cfg: &ModelConfig) -> serde_json::Map<String, Value> {
     let mut options = serde_json::Map::new();
     if let Some(window) = cfg.context {
         options.insert("num_ctx".to_string(), json!(window));
@@ -211,19 +203,37 @@ fn assemble<'a>(cfg: &ModelConfig, tools: &[Value], messages: &'a [ChatMessage])
     if let Some(temperature) = cfg.temperature {
         options.insert("temperature".to_string(), json!(temperature));
     }
+    options
+}
+
+/// Assemble the whole request: the fixed fields, the options table (file
+/// values under the session's), and the borrowed messages.
+fn compose<'a>(cfg: &ModelConfig, tools: &[Value], messages: &'a [ChatMessage]) -> RequestBody<'a> {
+    let mut fields = serde_json::Map::with_capacity(8);
+    fields.insert("model".to_string(), json!(cfg.model));
+    fields.insert("stream".to_string(), Value::Bool(true));
+    if !tools.is_empty() {
+        fields.insert("tools".to_string(), Value::Array(tools.to_vec()));
+    }
+    if let Some(mode) = cfg.thinking {
+        fields.insert("think".to_string(), think_value(mode));
+    }
+    // The session's own knobs go in first; file-configured ones then fill the
+    // gaps without overriding them.
+    let mut options = session_options(cfg);
     let mut extra = cfg.extra_body.clone();
-    let file_options = extra
-        .remove("options")
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
+    let file_options = match extra.remove("options").and_then(|value| value.as_object().cloned()) {
+        Some(table) => table,
+        None => serde_json::Map::new(),
+    };
     for (key, value) in extra {
         fields.insert(key, value);
     }
     for (key, value) in file_options {
         options.entry(key).or_insert(value);
     }
-    // 输出上限走 Ollama 自己的 `num_predict`；用户 `options` 表里的值
-    // 优先（上面的 `entry(...).or_insert` 已经放了文件配置）。
+    // The output cap rides Ollama's own `num_predict`; a value in the user's
+    // `options` table wins (the file's entries went in above).
     options
         .entry("num_predict".to_string())
         .or_insert_with(|| json!(cfg.output_cap(zeroth_model::limits::DEFAULT_MAX_OUTPUT_TOKENS)));
@@ -231,108 +241,101 @@ fn assemble<'a>(cfg: &ModelConfig, tools: &[Value], messages: &'a [ChatMessage])
         fields.insert("options".to_string(), Value::Object(options));
     }
     cfg.drop_refused(&mut fields);
-    Outgoing {
+    RequestBody {
         fields,
-        messages: message_list(messages),
+        messages: wire_messages(messages),
     }
 }
 
-/// The request as owned data the serializer thread writes from
-/// ([`super::body::BodySource`]): the config, the tool specs and the round's
-/// messages, their pictures shared.
+/// The owned inputs the serializer thread writes from
+/// ([`super::body::BodySource`]): config, tool specs, and this round's
+/// messages — whose pictures remain shared, never copied.
 pub struct RequestSource {
-    cfg: ModelConfig,
-    tools: Vec<Value>,
-    messages: Vec<ChatMessage>,
+    settings: ModelConfig,
+    specs: Vec<Value>,
+    turns: Vec<ChatMessage>,
 }
 
 impl RequestSource {
     #[must_use]
     pub fn new(cfg: ModelConfig, tools: Vec<Value>, messages: Vec<ChatMessage>) -> Self {
         Self {
-            cfg,
-            tools,
-            messages,
+            settings: cfg,
+            specs: tools,
+            turns: messages,
         }
     }
 }
 
 impl super::body::BodySource for RequestSource {
     fn write_to(&self, out: &mut dyn std::io::Write) -> serde_json::Result<()> {
-        super::body::write_json_streaming(out, &assemble(&self.cfg, &self.tools, &self.messages))
+        super::body::write_json_streaming(out, &compose(&self.settings, &self.specs, &self.turns))
     }
 }
 
-/// The request's `think` field for a mode: a bool for the on/off reasoners
-/// (`think: false` is what stops a qwen3 or deepseek-r1 from thinking, and
-/// the field omitted means the model's default, which is *on*), a level
-/// string for gpt-oss, whose thinking is a depth rather than a switch.
+/// The `think` value for a mode. On/off reasoners take a bool: `false` is
+/// what quiets a qwen3 or deepseek-r1, while omitting the field means the
+/// model's default, which is *on*. gpt-oss takes a level string instead,
+/// because its thinking is a depth, not a switch.
 #[must_use]
 pub fn think_value(mode: ThinkingMode) -> Value {
     match mode {
-        ThinkingMode::Off => json!(false),
-        ThinkingMode::On => json!(true),
         ThinkingMode::Effort(effort) => json!(think_level(effort)),
+        ThinkingMode::On => Value::Bool(true),
+        ThinkingMode::Off => Value::Bool(false),
     }
 }
 
-/// Ollama's three thinking levels, with the crate's wider ladder clamped
-/// onto them the way Ollama's own OpenAI layer clamps `reasoning_effort`:
-/// `minimal` is `low`, and everything above `high` is `high`.
+/// Ollama's three levels, onto which the crate's wider ladder is clamped
+/// the way Ollama's OpenAI layer clamps `reasoning_effort`: `minimal`
+/// becomes `low`, and anything above `high` stays `high`.
 #[must_use]
 pub const fn think_level(effort: ReasoningEffort) -> &'static str {
     match effort {
-        ReasoningEffort::Minimal | ReasoningEffort::Low => "low",
         ReasoningEffort::Medium => "medium",
         ReasoningEffort::High
         | ReasoningEffort::XHigh
         | ReasoningEffort::Max
         | ReasoningEffort::Ultra => "high",
+        ReasoningEffort::Minimal | ReasoningEffort::Low => "low",
     }
 }
 
-/// The `messages` array as JSON trees — the tests' view of `message_list`.
+/// The `messages` array as JSON trees — the tests' view of `wire_messages`.
 #[must_use]
 pub fn build_messages(messages: &[ChatMessage]) -> Vec<Value> {
-    message_list(messages)
+    wire_messages(messages)
         .iter()
         .map(|message| serde_json::to_value(message).unwrap_or(Value::Null))
         .collect()
 }
 
-/// One `messages` entry, borrowed from the conversation: the role and text
-/// every message has, the call id and tool name a result names, the calls
-/// an assistant made, and the bare base64 of a user message's pictures.
+/// A borrowed `messages` entry. Every message has a role and text; a
+/// result also names the call and tool it answers, an assistant may carry
+/// calls, and a user message may carry pictures as bare base64.
 #[derive(Debug, serde::Serialize)]
-struct Message<'a> {
-    role: &'a str,
-    content: Cow<'a, str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_call_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_name: Option<&'a str>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    tool_calls: Vec<Value>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    images: Vec<OllamaImage<'a>>,
+struct WireMessage<'a> {
+    #[serde(rename = "role")]
+    speaker: &'a str,
+    #[serde(rename = "content")]
+    text: Cow<'a, str>,
+    #[serde(rename = "tool_call_id", skip_serializing_if = "Option::is_none")]
+    answered_call: Option<&'a str>,
+    #[serde(rename = "tool_name", skip_serializing_if = "Option::is_none")]
+    answered_tool: Option<&'a str>,
+    #[serde(rename = "tool_calls", skip_serializing_if = "Vec::is_empty")]
+    calls: Vec<Value>,
+    #[serde(rename = "images", skip_serializing_if = "Vec::is_empty")]
+    pictures: Vec<ImageData<'a>>,
 }
 
-enum OllamaImage<'a> {
+enum ImageData<'a> {
     Str(&'a str),
     Attachment(zeroth_model::types::AttachmentBase64<'a>),
 }
 
-impl OllamaImage<'_> {
-    #[cfg(test)]
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::Str(s) => Some(s),
-            Self::Attachment(_) => None,
-        }
-    }
-}
 
-impl std::fmt::Debug for OllamaImage<'_> {
+impl std::fmt::Debug for ImageData<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Str(s) => f.debug_tuple("Str").field(s).finish(),
@@ -341,7 +344,7 @@ impl std::fmt::Debug for OllamaImage<'_> {
     }
 }
 
-impl serde::Serialize for OllamaImage<'_> {
+impl serde::Serialize for ImageData<'_> {
     fn serialize<S: serde::Serializer>(
         &self,
         serializer: S,
@@ -353,66 +356,65 @@ impl serde::Serialize for OllamaImage<'_> {
     }
 }
 
-impl<'a> Message<'a> {
+impl<'a> WireMessage<'a> {
     fn plain(role: &'a str, content: Cow<'a, str>) -> Self {
         Self {
-            role,
-            content,
-            tool_call_id: None,
-            tool_name: None,
-            tool_calls: Vec::new(),
-            images: Vec::new(),
+            speaker: role,
+            text: content,
+            answered_call: None,
+            answered_tool: None,
+            calls: Vec::new(),
+            pictures: Vec::new(),
         }
     }
 }
 
-/// The `messages` array. System and user messages keep their roles; an
-/// image part becomes the message's `images` array of bare base64; an
-/// assistant call carries its `arguments` as an **object** (a string is a
-/// 400 here); and a tool result names the tool it answers, read off the
-/// assistant call seen earlier in the same list.
-fn message_list(messages: &[ChatMessage]) -> Vec<Message<'_>> {
-    let mut tool_names: BTreeMap<&str, &str> = BTreeMap::new();
-    messages
-        .iter()
-        .map(|message| match message.role.as_str() {
-            "system" | "developer" => Message::plain("system", flatten_text(&message.content)),
+/// The `messages` array. System and user roles are preserved. A picture
+/// part turns into the message's `images` array holding raw base64. An
+/// assistant call keeps `arguments` as an **object** — a string earns a
+/// 400. A result names its tool, found in the assistant call earlier in
+/// the same list.
+fn wire_messages(messages: &[ChatMessage]) -> Vec<WireMessage<'_>> {
+    let mut names: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut wire = Vec::with_capacity(messages.len());
+    for message in messages {
+        let entry = match message.role.as_str() {
+            "system" | "developer" => WireMessage::plain("system", flat_text(&message.content)),
             "tool" => {
                 let id = message.tool_call_id.as_deref();
-                Message {
-                    tool_call_id: id,
-                    tool_name: id.and_then(|id| tool_names.get(id).copied()),
-                    ..Message::plain("tool", flatten_text(&message.content))
+                WireMessage {
+                    answered_call: id,
+                    answered_tool: id.and_then(|call_id| names.get(call_id).copied()),
+                    ..WireMessage::plain("tool", flat_text(&message.content))
                 }
             }
             "assistant" => {
-                let calls = message
-                    .tool_calls
-                    .iter()
-                    .map(|call| {
-                        tool_names.insert(&call.id, &call.function.name);
-                        tool_call_value(call)
-                    })
-                    .collect();
-                Message {
-                    tool_calls: calls,
-                    ..Message::plain("assistant", flatten_text(&message.content))
+                let mut calls = Vec::with_capacity(message.tool_calls.len());
+                for call in &message.tool_calls {
+                    names.insert(call.id.as_str(), call.function.name.as_str());
+                    calls.push(call_value(call));
+                }
+                WireMessage {
+                    calls,
+                    ..WireMessage::plain("assistant", flat_text(&message.content))
                 }
             }
-            role => user_message(role, &message.content),
-        })
-        .collect()
+            role => user_wire(role, &message.content),
+        };
+        wire.push(entry);
+    }
+    wire
 }
 
 /// One assistant `tool_calls` entry. The call's `arguments` is a JSON string
 /// in the Chat Completions currency and must arrive here as an object; one
 /// that doesn't parse (a call the model truncated) degrades to `{}` rather
 /// than failing the whole request.
-fn tool_call_value(call: &crate::wire::ToolCallSpec) -> Value {
+fn call_value(call: &crate::wire::ToolCallSpec) -> Value {
     let mut out = json!({
         "function": {
             "name": call.function.name,
-            "arguments": object_arguments(&call.function.arguments),
+            "arguments": object_args(&call.function.arguments),
         }
     });
     if !call.id.is_empty() {
@@ -423,7 +425,7 @@ fn tool_call_value(call: &crate::wire::ToolCallSpec) -> Value {
 
 /// The call's arguments as a JSON object: the parsed value when it is one,
 /// else `{}`.
-fn object_arguments(arguments: &str) -> Value {
+fn object_args(arguments: &str) -> Value {
     serde_json::from_str::<Value>(arguments)
         .ok()
         .filter(Value::is_object)
@@ -435,33 +437,33 @@ fn object_arguments(arguments: &str) -> Value {
 /// `data:` URL, no prefix, no media type, a slice of the shared encoding. A
 /// URL that is not a `data:` one has no pixels to send and is dropped rather
 /// than 400ing the turn.
-fn user_message<'a>(role: &'a str, content: &'a MessageContent) -> Message<'a> {
+fn user_wire<'a>(role: &'a str, content: &'a MessageContent) -> WireMessage<'a> {
     match content {
-        MessageContent::Text(text) => Message::plain(role, Cow::Borrowed(text.as_str())),
-        MessageContent::Parts(parts) => Message {
-            images: parts
+        MessageContent::Text(text) => WireMessage::plain(role, Cow::Borrowed(text.as_str())),
+        MessageContent::Parts(parts) => WireMessage {
+            pictures: parts
                 .iter()
                 .filter_map(|part| match part {
-                    ContentPart::ImageUrl { image_url } => image_payload(&image_url.url),
+                    ContentPart::ImageUrl { image_url } => image_ref(&image_url.url),
                     ContentPart::Text { .. } => None,
                 })
                 .collect(),
-            ..Message::plain(role, flatten_text(content))
+            ..WireMessage::plain(role, flat_text(content))
         },
     }
 }
 
-fn image_payload(url: &zeroth_model::types::AttachmentUrl) -> Option<OllamaImage<'_>> {
+fn image_ref(url: &zeroth_model::types::AttachmentUrl) -> Option<ImageData<'_>> {
     if url.file_parts().is_some() {
-        return Some(OllamaImage::Attachment(
+        return Some(ImageData::Attachment(
             zeroth_model::types::AttachmentBase64(url),
         ));
     }
-    base64_payload(url.inline_str()?).map(OllamaImage::Str)
+    data_payload(url.inline_str()?).map(ImageData::Str)
 }
 
 /// The base64 body of a `data:` URL, or `None` for anything else.
-fn base64_payload(url: &str) -> Option<&str> {
+fn data_payload(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("data:")?;
     let (_, payload) = rest.split_once(";base64,")?;
     (!payload.is_empty()).then_some(payload)
@@ -469,37 +471,36 @@ fn base64_payload(url: &str) -> Option<&str> {
 
 /// A message's text, with any image parts dropped. Borrowed when the
 /// content is one string, joined (and so owned) when it is parts.
-fn flatten_text(content: &MessageContent) -> Cow<'_, str> {
-    match content {
-        MessageContent::Text(text) => Cow::Borrowed(text.as_str()),
-        MessageContent::Parts(parts) => Cow::Owned(
-            parts
-                .iter()
-                .filter_map(|part| match part {
-                    ContentPart::Text { text, .. } => Some(text.as_str()),
-                    ContentPart::ImageUrl { .. } => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ),
-    }
+fn flat_text(content: &MessageContent) -> Cow<'_, str> {
+    let parts = match content {
+        MessageContent::Text(text) => return Cow::Borrowed(text.as_str()),
+        MessageContent::Parts(parts) => parts,
+    };
+    let texts: Vec<&str> = parts
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::Text { text, .. } => Some(text.as_str()),
+            ContentPart::ImageUrl { .. } => None,
+        })
+        .collect();
+    Cow::Owned(texts.join("\n"))
 }
 
 // ---------------------------------------------------------------------------
 // The stream
 // ---------------------------------------------------------------------------
 
-/// What one NDJSON line did to the round.
+/// The effect of one NDJSON line on the round.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
-    /// Text to surface (reply and/or thinking), or a tool call to count.
-    Delta(Delta),
-    /// Nothing this caller needs (an empty frame, a line that isn't JSON).
-    Continue,
-    /// The `done` frame: the round is over.
+    /// The round is over — this was the `done` frame.
     Done,
-    /// The server failed the response in-band (`{"error": …}` on a 200).
+    /// An in-band failure (`{"error": …}` arriving on an HTTP 200).
     Failed(String),
+    /// Nothing the caller needs: an empty frame or a non-JSON line.
+    Continue,
+    /// Reply/thinking text, or a tool call worth counting.
+    Delta(Delta),
 }
 
 /// Folds a `/api/chat` NDJSON stream into the crate's `StreamOutcome`
@@ -511,11 +512,11 @@ pub enum Step {
 /// parses, its id kept or minted — and the usage the final frame carries.
 #[derive(Debug)]
 pub struct ChatAccumulator {
-    splitter: ThinkingSplitter,
-    calls: Vec<ToolCallRequest>,
-    done_reason: Option<String>,
-    usage: Option<TokenUsage>,
-    finished: bool,
+    thinker: ThinkingSplitter,
+    finished_calls: Vec<ToolCallRequest>,
+    stop_reason: Option<String>,
+    counts: Option<TokenUsage>,
+    closed: bool,
 }
 
 impl Default for ChatAccumulator {
@@ -523,131 +524,135 @@ impl Default for ChatAccumulator {
         Self {
             // `new`, not `default`: the splitter's `first_chunk` flag is what
             // lets an opening `<think>` tag at the very start be recognised.
-            splitter: ThinkingSplitter::new(),
-            calls: Vec::new(),
-            done_reason: None,
-            usage: None,
-            finished: false,
+            thinker: ThinkingSplitter::new(),
+            finished_calls: Vec::new(),
+            stop_reason: None,
+            counts: None,
+            closed: false,
         }
     }
 }
 
 /// One streamed frame, decoded to the fields this fold reads.
 #[derive(Debug, Deserialize)]
-struct Frame {
-    #[serde(default)]
-    message: Option<FrameMessage>,
-    #[serde(default)]
-    done: bool,
-    #[serde(default)]
-    done_reason: Option<String>,
-    #[serde(default)]
-    prompt_eval_count: Option<u64>,
-    #[serde(default)]
-    eval_count: Option<u64>,
-    #[serde(default)]
-    error: Option<Value>,
+struct StreamFrame {
+    #[serde(default, rename = "done")]
+    last: bool,
+    #[serde(default, rename = "eval_count")]
+    generated: Option<u64>,
+    #[serde(default, rename = "prompt_eval_count")]
+    prompted: Option<u64>,
+    #[serde(default, rename = "done_reason")]
+    why: Option<String>,
+    #[serde(default, rename = "error")]
+    failure: Option<Value>,
+    #[serde(default, rename = "message")]
+    body: Option<FrameBody>,
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct FrameMessage {
+struct FrameBody {
     #[serde(default)]
-    content: Option<String>,
+    tool_calls: Option<Vec<WireCall>>,
     #[serde(default)]
     thinking: Option<String>,
     #[serde(default)]
-    tool_calls: Option<Vec<FrameCall>>,
+    content: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-struct FrameCall {
+struct WireCall {
+    #[serde(default)]
+    function: CallFunction,
     #[serde(default)]
     id: Option<String>,
-    #[serde(default)]
-    function: FrameFunction,
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct FrameFunction {
-    #[serde(default)]
-    name: String,
+struct CallFunction {
     #[serde(default)]
     arguments: Value,
+    #[serde(default)]
+    name: String,
 }
 
 impl ChatAccumulator {
     /// Fold one line in.
     pub fn on_line(&mut self, line: &str) -> Step {
-        let line = line.trim();
-        if line.is_empty() {
-            return Step::Continue;
-        }
-        let Ok(frame) = serde_json::from_str::<Frame>(line) else {
-            return Step::Continue;
+        let frame: StreamFrame = match serde_json::from_str(line.trim()) {
+            Ok(frame) => frame,
+            Err(_) if line.trim().is_empty() => return Step::Continue,
+            Err(_) => return Step::Continue,
         };
-        if let Some(error) = frame.error.as_ref() {
-            return Step::Failed(error_text(error));
+        if let Some(failure) = frame.failure.as_ref() {
+            return Step::Failed(error_text(failure));
         }
         let mut delta = Delta::default();
-        if let Some(message) = frame.message {
-            self.absorb(message, &mut delta);
+        if let Some(body) = frame.body {
+            self.fold(body, &mut delta);
         }
-        if frame.done {
-            self.close(frame.done_reason, frame.prompt_eval_count, frame.eval_count);
+        if frame.last {
+            self.mark_done(frame.why, frame.prompted, frame.generated);
         }
-        let silent =
-            delta.response.is_empty() && delta.reasoning.is_empty() && delta.tool_calls.is_empty();
-        if !silent {
-            return Step::Delta(delta);
-        }
-        if self.finished {
-            Step::Done
-        } else {
-            Step::Continue
+        let silent = delta.response.is_empty()
+            && delta.reasoning.is_empty()
+            && delta.tool_calls.is_empty();
+        match (silent, self.closed) {
+            (false, _) => Step::Delta(delta),
+            (true, true) => Step::Done,
+            (true, false) => Step::Continue,
         }
     }
 
     /// Fold one frame's message into `delta` and the round's tool calls.
-    fn absorb(&mut self, message: FrameMessage, delta: &mut Delta) {
+    fn fold(&mut self, message: FrameBody, delta: &mut Delta) {
         let content = message.content.unwrap_or_default();
         let thinking = message.thinking.unwrap_or_default();
-        let (response, reasoning) = self.splitter.feed(&content, &thinking);
+        let (response, reasoning) = self.thinker.feed(&content, &thinking);
         delta.response = response;
         delta.reasoning = reasoning;
         for call in message.tool_calls.unwrap_or_default() {
-            if call.function.name.is_empty() {
-                continue;
-            }
-            let arguments = arguments_text(call.function.arguments);
-            let id = call
-                .id
-                .filter(|id| !id.is_empty())
-                .unwrap_or_else(|| format!("call_{}", self.calls.len()));
-            // Counted as it lands (`docs/ui/status-indicator.md`) — the whole
-            // call in one piece, under its position in the round, so a
-            // `write` previews whole (`docs/ui/write-streaming.md`).
-            delta.tool_calls.push(ToolCallFragment {
-                index: self.calls.len(),
-                name: call.function.name.clone(),
-                arguments: arguments.clone(),
-            });
-            self.calls.push(ToolCallRequest {
-                id,
-                name: call.function.name,
-                arguments,
-            });
+            self.record_call(call, delta);
         }
+    }
+
+    /// Record one whole call. It is counted as it lands
+    /// (`docs/ui/status-indicator.md`) under its position in the round, so a
+    /// `write` previews whole (`docs/ui/write-streaming.md`).
+    fn record_call(&mut self, call: WireCall, delta: &mut Delta) {
+        let WireCall {
+            id,
+            function: CallFunction { name, arguments },
+        } = call;
+        if name.is_empty() {
+            return;
+        }
+        let arguments = arguments_text(arguments);
+        let position = self.finished_calls.len();
+        let id = match id.filter(|id| !id.is_empty()) {
+            Some(id) => id,
+            None => format!("call_{position}"),
+        };
+        delta.tool_calls.push(ToolCallFragment {
+            index: position,
+            name: name.clone(),
+            arguments: arguments.clone(),
+        });
+        self.finished_calls.push(ToolCallRequest {
+            id,
+            name,
+            arguments,
+        });
     }
 
     /// Record the `done` frame: its reason, and any usage it carried beyond
     /// zeros (a `load` frame reports none).
-    fn close(&mut self, reason: Option<String>, prompt: Option<u64>, eval: Option<u64>) {
-        self.finished = true;
-        self.done_reason = reason;
-        let input = prompt.unwrap_or(0);
-        let output = eval.unwrap_or(0);
-        if input > 0 || output > 0 {
-            self.usage = Some(TokenUsage {
+    fn mark_done(&mut self, reason: Option<String>, prompt: Option<u64>, eval: Option<u64>) {
+        self.closed = true;
+        self.stop_reason = reason;
+        let (input, output) = (prompt.unwrap_or_default(), eval.unwrap_or_default());
+        if input + output > 0 {
+            self.counts = Some(TokenUsage {
                 input,
                 output,
                 ..TokenUsage::default()
@@ -659,15 +664,18 @@ impl ChatAccumulator {
     /// surfaces as a [`Step::Delta`], so the drain asks this beside it.
     #[must_use]
     pub const fn is_finished(&self) -> bool {
-        self.finished
+        self.closed
     }
 
     /// Any text the splitter held back mid-tag at the end of the stream.
     pub fn flush(&mut self) -> Option<Delta> {
-        let (response, reasoning) = self.splitter.flush();
-        (!response.is_empty() || !reasoning.is_empty()).then_some(Delta {
-            response,
-            reasoning,
+        let (reply, thought) = self.thinker.flush();
+        if reply.is_empty() && thought.is_empty() {
+            return None;
+        }
+        Some(Delta {
+            response: reply,
+            reasoning: thought,
             tool_calls: Vec::new(),
         })
     }
@@ -675,9 +683,11 @@ impl ChatAccumulator {
     /// The accumulated reply and thinking text so far.
     #[must_use]
     pub fn text(&self) -> ChatStreamResult {
+        let response = self.thinker.response().to_string();
+        let reasoning = self.thinker.reasoning().to_string();
         ChatStreamResult {
-            response: self.splitter.response().to_string(),
-            reasoning: self.splitter.reasoning().to_string(),
+            reasoning,
+            response,
         }
     }
 
@@ -687,12 +697,11 @@ impl ChatAccumulator {
     /// Ollama reports `stop` for one — which is what the agent loop reads.
     #[must_use]
     pub fn finish(self) -> (Vec<ToolCallRequest>, Option<String>, Option<TokenUsage>) {
-        let reason = if self.calls.is_empty() {
-            self.done_reason
-        } else {
-            Some("tool_calls".to_string())
+        let reason = match self.finished_calls.is_empty() {
+            false => Some("tool_calls".to_string()),
+            true => self.stop_reason,
         };
-        (self.calls, reason, self.usage)
+        (self.finished_calls, reason, self.counts)
     }
 }
 
@@ -706,8 +715,8 @@ fn arguments_text(arguments: Value) -> String {
     }
 }
 
-/// An `error` value's message: the string it usually is, else the whole
-/// value.
+/// A readable message from an `error` value: the string it normally is,
+/// otherwise the serialized value.
 fn error_text(error: &Value) -> String {
     error
         .as_str()
@@ -718,7 +727,7 @@ fn error_text(error: &Value) -> String {
 // The catalog
 // ---------------------------------------------------------------------------
 
-/// One model as the server describes it — from a `/api/tags` record, filled
+/// One model as the server describes it — from a `/api/tags` record, non_empty
 /// in (or replaced) by its `/api/show`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogRecord {
@@ -747,112 +756,113 @@ pub struct CatalogRecord {
 /// `docs/architecture/memory.md`). The list is optional so that a body carrying none is
 /// told apart from an Ollama with nothing pulled.
 #[derive(Debug, Deserialize)]
-struct TagsResponse<'a> {
+struct TagEnvelope<'a> {
     #[serde(default, borrow)]
     models: Option<Vec<&'a serde_json::value::RawValue>>,
 }
 
 #[derive(Debug, Deserialize)]
-struct TagRecord {
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    remote_model: Option<String>,
-    #[serde(default)]
-    remote_host: Option<String>,
-    #[serde(default)]
-    details: Option<Details>,
-    #[serde(default)]
-    capabilities: Option<Vec<String>>,
+struct TagEntry {
+    #[serde(default, rename = "capabilities")]
+    caps: Option<Vec<String>>,
+    #[serde(default, rename = "details")]
+    facts: Option<ModelDetails>,
+    #[serde(default, rename = "remote_host")]
+    cloud_host: Option<String>,
+    #[serde(default, rename = "remote_model")]
+    cloud_model: Option<String>,
+    #[serde(default, rename = "name")]
+    label: Option<String>,
+    #[serde(default, rename = "model")]
+    id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct Details {
-    #[serde(default)]
-    family: Option<String>,
+struct ModelDetails {
     #[serde(default)]
     context_length: Option<u64>,
+    #[serde(default)]
+    family: Option<String>,
 }
 
 /// Is some field present and non-empty? The cloud markers only count when
 /// they name something.
-fn filled(value: &Option<String>) -> bool {
+fn non_empty(value: &Option<String>) -> bool {
     value.as_ref().is_some_and(|text| !text.is_empty())
 }
 
-/// Parse a `/api/tags` body into records. A record without a usable name is
-/// skipped, never fatal.
+/// Decode an `/api/tags` body. A row with no usable name is skipped rather
+/// than failing the listing.
 ///
 /// # Errors
 /// A decode error when the body isn't the envelope, or carries no models
 /// list — what another server answering this port says (LM Studio answers
 /// every path it does not serve with 200 and an error object).
 pub fn tags_records(body: &str) -> Result<Vec<CatalogRecord>> {
-    let parsed: TagsResponse =
+    let parsed: TagEnvelope =
         serde_json::from_str(body).map_err(|e| LlmError::Decode(e.to_string()))?;
     let Some(models) = parsed.models else {
         return Err(crate::models::not_a_listing(body));
     };
-    let mut records = Vec::with_capacity(models.len());
-    for raw in models {
-        let Ok(tag) = serde_json::from_str::<TagRecord>(raw.get()) else {
-            continue;
-        };
-        let Some(name) = tag.model.or(tag.name).filter(|name| !name.is_empty()) else {
-            continue;
-        };
-        let details = tag.details.unwrap_or_default();
-        records.push(CatalogRecord {
-            name,
-            family: details.family.unwrap_or_default(),
-            capabilities: tag.capabilities,
-            context_length: details.context_length.filter(|&n| n > 0),
-            modelfile_num_ctx: None,
-            remote: filled(&tag.remote_model) || filled(&tag.remote_host),
-        });
-    }
+    let records = models
+        .into_iter()
+        .filter_map(|raw| tag_record(raw.get()))
+        .collect();
     Ok(records)
+}
+
+/// One `/api/tags` record, or `None` when the line is not a record or names
+/// no model.
+fn tag_record(raw: &str) -> Option<CatalogRecord> {
+    let tag: TagEntry = serde_json::from_str(raw).ok()?;
+    let name = tag.id.or(tag.label).filter(|name| !name.is_empty())?;
+    let details = tag.facts.unwrap_or_default();
+    Some(CatalogRecord {
+        name,
+        family: details.family.unwrap_or_default(),
+        capabilities: tag.caps,
+        context_length: details.context_length.filter(|&n| n > 0),
+        modelfile_num_ctx: None,
+        remote: non_empty(&tag.cloud_model) || non_empty(&tag.cloud_host),
+    })
 }
 
 /// The `/api/show` body, decoded to what the record needs. `model_info` is
 /// a flat map of scalars (the tokenizer arrays are null unless `verbose`),
 /// and the `tensors` list beside it is skipped unread.
 #[derive(Debug, Deserialize)]
-struct ShowResponse {
+struct ShowBody {
     #[serde(default)]
-    parameters: Option<String>,
-    #[serde(default)]
-    details: Option<Details>,
-    #[serde(default)]
-    model_info: Option<BTreeMap<String, Value>>,
-    #[serde(default)]
-    capabilities: Option<Vec<String>>,
+    remote_host: Option<String>,
     #[serde(default)]
     remote_model: Option<String>,
     #[serde(default)]
-    remote_host: Option<String>,
+    capabilities: Option<Vec<String>>,
+    #[serde(default)]
+    model_info: Option<BTreeMap<String, Value>>,
+    #[serde(default)]
+    details: Option<ModelDetails>,
+    #[serde(default)]
+    parameters: Option<String>,
 }
 
 /// The window a `/api/show` body declares: the architecture-keyed
 /// `model_info` entry first, then any `.context_length` key, then
 /// `details.context_length`; zero counts as absent.
-fn show_window(info: &BTreeMap<String, Value>, details: &Details) -> Option<u64> {
-    let keyed = info
-        .get("general.architecture")
-        .and_then(Value::as_str)
-        .map(|arch| format!("{arch}.context_length"));
-    let from_info = keyed
-        .as_deref()
-        .and_then(|key| info.get(key))
+fn show_window(info: &BTreeMap<String, Value>, details: &ModelDetails) -> Option<u64> {
+    let architecture = info.get("general.architecture").and_then(Value::as_str);
+    let declared = architecture
+        .and_then(|arch| info.get(&format!("{arch}.context_length")))
         .or_else(|| {
             info.iter()
                 .find(|(key, _)| key.ends_with(".context_length"))
                 .map(|(_, value)| value)
         })
         .and_then(Value::as_u64);
-    from_info.or(details.context_length).filter(|&n| n > 0)
+    match declared.or(details.context_length) {
+        Some(window) if window > 0 => Some(window),
+        _ => None,
+    }
 }
 
 /// The record a `/api/show` body describes, for the model `name`.
@@ -860,7 +870,7 @@ fn show_window(info: &BTreeMap<String, Value>, details: &Details) -> Option<u64>
 /// # Errors
 /// A decode error when the body isn't a show response.
 pub fn show_record(name: &str, body: &str) -> Result<CatalogRecord> {
-    let show: ShowResponse =
+    let show: ShowBody =
         serde_json::from_str(body).map_err(|e| LlmError::Decode(e.to_string()))?;
     let details = show.details.unwrap_or_default();
     let info = show.model_info.unwrap_or_default();
@@ -870,7 +880,7 @@ pub fn show_record(name: &str, body: &str) -> Result<CatalogRecord> {
         capabilities: show.capabilities,
         context_length: show_window(&info, &details),
         modelfile_num_ctx: show.parameters.as_deref().and_then(modelfile_num_ctx),
-        remote: filled(&show.remote_model) || filled(&show.remote_host),
+        remote: non_empty(&show.remote_model) || non_empty(&show.remote_host),
     })
 }
 
@@ -888,9 +898,9 @@ fn modelfile_num_ctx(parameters: &str) -> Option<u64> {
     None
 }
 
-/// What a record says about one capability: `Some(true)`/`Some(false)` from
+/// What a record says about one supports: `Some(true)`/`Some(false)` from
 /// an explicit list, `None` when the server never listed them.
-fn capability(record: &CatalogRecord, name: &str) -> Option<bool> {
+fn supports(record: &CatalogRecord, name: &str) -> Option<bool> {
     record
         .capabilities
         .as_ref()
@@ -899,7 +909,7 @@ fn capability(record: &CatalogRecord, name: &str) -> Option<bool> {
 
 /// The reasoning support a thinking-capable model gets: gpt-oss is a
 /// three-level ladder it cannot leave, every other family is a switch.
-fn reasoning_of(family: &str) -> ReasoningSupport {
+fn ladder_for(family: &str) -> ReasoningSupport {
     if family == LEVELLED_FAMILY {
         ReasoningSupport {
             efforts: vec![
@@ -919,14 +929,14 @@ fn reasoning_of(family: &str) -> ReasoningSupport {
     }
 }
 
-/// The picker row for a record, or `None` for a model with no chat surface
-/// (an embedding model: it lists, and fails every turn).
+/// One picker row for a catalog record. `None` means no chat surface — an
+/// embedding model that lists but fails every turn.
 ///
-/// The capabilities list is explicit, so absence *is* the answer — a record
-/// with the list and no `vision` cannot see; one with no list at all stays
-/// unknown, the optimistic default every other provider gets. `thinking`
-/// makes an on/off reasoner, except for gpt-oss, whose thinking is a
-/// **level** it cannot turn off. The window is [`context_window`]'s.
+/// A present capabilities list is authoritative: without `vision`, the
+/// model cannot see. A missing list leaves the question open, the same
+/// optimistic default other providers get. `thinking` means a switchable
+/// reasoner, except gpt-oss, which thinks in **levels** and cannot be
+/// switched off. [`context_window`] supplies the window.
 #[must_use]
 pub fn entry_of(
     record: &CatalogRecord,
@@ -934,16 +944,16 @@ pub fn entry_of(
     server_default: Option<u64>,
     uncapped: bool,
 ) -> Option<ModelEntry> {
-    if capability(record, "completion") == Some(false) {
+    if supports(record, "completion") == Some(false) {
         return None;
     }
     Some(ModelEntry {
         id: record.name.clone(),
         provider: provider.to_string(),
         display_name: record.name.clone(),
-        reasoning: (capability(record, "thinking") == Some(true))
-            .then(|| reasoning_of(&record.family)),
-        vision: capability(record, "vision"),
+        reasoning: (supports(record, "thinking") == Some(true))
+            .then(|| ladder_for(&record.family)),
+        vision: supports(record, "vision"),
         context: context_window(record, server_default, uncapped),
         // Ollama has no OpenAI-style output cap; `options.num_predict` is the
         // wire's own knob and is not set here.
@@ -953,15 +963,15 @@ pub fn entry_of(
     })
 }
 
-/// The window a session gauges against — and, on this wire, asks the
-/// server for. In order: the Modelfile's own `num_ctx` (the user's per-model
-/// choice), the server's configured default (`OLLAMA_CONTEXT_LENGTH`), else
-/// [`DEFAULT_NUM_CTX_CAP`] — never past what the model can hold, since the
-/// server clamps there anyway and a gauge against more would lie. A model
-/// whose maximum is unknown takes the first two or nothing: inventing a
-/// window for it would gauge against a number nobody stated. The cloud
-/// (reached directly, or through a local server's `-cloud` proxy) serves a
-/// model at its maximum, so nothing caps it there.
+/// The window the session gauges against, and asks the server for on this
+/// wire. Priority: the Modelfile's `num_ctx` (the user's own per-model
+/// choice), then the server default (`OLLAMA_CONTEXT_LENGTH`), then
+/// [`DEFAULT_NUM_CTX_CAP`] — never beyond what the model can hold, because
+/// the server clamps there and a larger gauge would be a lie. A model with
+/// an unknown maximum uses the first two, or nothing: inventing a number
+/// nobody stated would make the gauge meaningless. The cloud — direct or
+/// via a local server's `-cloud` proxy — loads at maximum, so nothing caps
+/// it there.
 #[must_use]
 pub fn context_window(
     record: &CatalogRecord,
@@ -987,28 +997,34 @@ pub fn context_window(
 // ---------------------------------------------------------------------------
 
 /// Rewrite an HTTP refusal a user can act on: a model not pulled, a
-/// capability the model lacks, a cloud key missing. `None` keeps the
+/// supports the model lacks, a cloud key missing. `None` keeps the
 /// server's own body, which for everything else is the best account.
 #[must_use]
 pub fn advice(status: u16, body: &str, model: &str) -> Option<String> {
     let lower = body.to_ascii_lowercase();
-    let says = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
+    let mentions_any = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
     match status {
-        404 if says(&["not found"]) => Some(format!(
+        404 if mentions_any(&["not found"]) => Some(format!(
             "Ollama has no model named {model} — pull it with `ollama pull {model}`, \
              or pick one it has with /model."
         )),
-        400 if says(&["does not support tools"]) => Some(format!(
+        400 if mentions_any(&["does not support tools"]) => Some(format!(
             "{model} does not support tool calling on Ollama — turn Tools off in \
              /settings, or pick a model that does with /model."
         )),
-        400 if says(&["does not support thinking"]) => Some(format!(
+        400 if mentions_any(&["does not support thinking"]) => Some(format!(
             "{model} does not support thinking — press ctrl+t to turn it off, or \
              pick a model that does with /model."
         )),
-        400 if says(&["multimodal", "does not support vision"]) => Some(format!(
+        400 if mentions_any(&["multimodal", "does not support vision"]) => Some(format!(
             "{model} cannot see images — Ollama refused the attachment. Pick a \
              vision model with /model."
+        )),
+        429 => Some("Ollama is rate-limiting this account — wait a moment and try again."
+            .to_string()),
+        502 => Some(format!(
+            "Ollama could not reach the cloud model behind {model} (502) — try again in \
+             a moment."
         )),
         401 | 403 => Some(
             "Ollama refused the request as unauthorized — for Ollama Cloud set \
@@ -1016,13 +1032,6 @@ pub fn advice(status: u16, body: &str, model: &str) -> Option<String> {
              /login); for a server of your own set OLLAMA_HOST_API_KEY."
                 .to_string(),
         ),
-        429 => {
-            Some("Ollama is rate-limiting this account — wait a moment and try again.".to_string())
-        }
-        502 => Some(format!(
-            "Ollama could not reach the cloud model behind {model} (502) — try again in \
-             a moment."
-        )),
         _ => None,
     }
 }
@@ -1034,31 +1043,34 @@ pub fn advice(status: u16, body: &str, model: &str) -> Option<String> {
 /// (`docs/providers/offline.md`).
 #[must_use]
 pub fn is_local_base(base: &str) -> bool {
-    let Ok(url) = url::Url::parse(base) else {
-        return false;
+    let parsed = match url::Url::parse(base) {
+        Ok(parsed) => parsed,
+        Err(_) => return false,
     };
-    match url.host() {
-        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
+    let host = match parsed.host() {
+        Some(host) => host,
+        None => return false,
+    };
+    match host {
+        url::Host::Domain(name) => name.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
     }
 }
 
-/// The sentence for a transport failure that means the server is not there:
-/// a refused connection is `ollama serve` not running (or the wrong host),
-/// and a name that won't resolve is a mistyped `OLLAMA_HOST`. A timeout or a
-/// dropped connection is neither, and keeps its own message.
+/// Advice for a transport failure that says the server is absent: refused
+/// means `ollama serve` is down or the host is wrong, while an unresolved
+/// name points at a typo in `OLLAMA_HOST`. A timeout or a dropped link is
+/// neither, and keeps its original message.
 #[must_use]
 pub fn connection_advice(base: &str, error: &str) -> Option<String> {
     let lower = error.to_ascii_lowercase();
-    if lower.contains("connection refused") {
+    let refused = lower.contains("connection refused");
+    if refused {
         return Some(zeroth_state::i18n::app::ollama_unreachable(base));
     }
-    if lower.contains("dns error") || lower.contains("failed to lookup") {
-        return Some(zeroth_state::i18n::app::ollama_unresolved(base));
-    }
-    None
+    let unresolved = lower.contains("dns error") || lower.contains("failed to lookup");
+    unresolved.then(|| zeroth_state::i18n::app::ollama_unresolved(base))
 }
 
 #[cfg(test)]
@@ -1070,7 +1082,7 @@ mod tests {
     use serde_json::json;
     use zeroth_model::events::{TokenUsage, ToolCallFragment};
 
-    // ---- the host variable ----
+    // The host variable
 
     #[test]
     fn an_absent_host_means_the_local_server() {
@@ -1122,94 +1134,94 @@ mod tests {
         assert_eq!(host_url("box:http"), "http://box:11434");
     }
 
-    // ---- the request ----
+    // The request
 
-    fn config() -> ModelConfig {
-        let mut cfg = ModelConfig::fallback();
-        cfg.provider_id = "ollama".to_string();
-        cfg.model = "qwen3:8b".to_string();
-        cfg.api_base = DEFAULT_HOST.to_string();
-        cfg.api_model_base = DEFAULT_HOST.to_string();
-        cfg.api_key = None;
-        cfg.auth = AuthScheme::OptionalKey;
-        cfg.wire_api = WireApi::Ollama;
-        cfg
+    fn ollama_cfg() -> ModelConfig {
+        let mut settings = ModelConfig::fallback();
+        settings.provider_id = "ollama".to_string();
+        settings.model = "qwen3:8b".to_string();
+        settings.api_base = DEFAULT_HOST.to_string();
+        settings.api_model_base = DEFAULT_HOST.to_string();
+        settings.api_key = None;
+        settings.auth = AuthScheme::OptionalKey;
+        settings.wire_api = WireApi::Ollama;
+        settings
     }
 
-    fn say(role: &str, body: &str) -> ChatMessage {
-        ChatMessage::new(role, body)
+    fn chat_msg(role: &str, wire: &str) -> ChatMessage {
+        ChatMessage::new(role, wire)
     }
 
-    fn payload(cfg: &ModelConfig, tools: &[Value], messages: &[ChatMessage]) -> Value {
-        build_payload(cfg, tools, messages)
+    fn request_json(settings: &ModelConfig, tools: &[Value], messages: &[ChatMessage]) -> Value {
+        build_payload(settings, tools, messages)
     }
 
     #[test]
     fn the_native_fields_are_always_there() {
-        let body = payload(&config(), &[], &[say("user", "hi")]);
-        assert_eq!(body["model"], json!("qwen3:8b"));
-        assert_eq!(body["stream"], json!(true));
-        assert_eq!(body["messages"], json!([{"role":"user","content":"hi"}]));
+        let wire = request_json(&ollama_cfg(), &[], &[chat_msg("user", "hi")]);
+        assert_eq!(wire["model"], json!("qwen3:8b"));
+        assert_eq!(wire["stream"], json!(true));
+        assert_eq!(wire["messages"], json!([{"role":"user","content":"hi"}]));
         assert_eq!(
-            body["options"]["num_predict"],
+            wire["options"]["num_predict"],
             json!(zeroth_model::limits::DEFAULT_MAX_OUTPUT_TOKENS)
         );
-        assert!(body["options"].get("num_ctx").is_none());
-        assert!(body.get("think").is_none());
-        assert!(body.get("tools").is_none());
+        assert!(wire["options"].get("num_ctx").is_none());
+        assert!(wire.get("think").is_none());
+        assert!(wire.get("tools").is_none());
     }
 
     #[test]
     fn the_window_the_footer_gauges_is_the_one_the_server_loads() {
-        let mut cfg = config();
-        cfg.context = Some(32_768);
-        cfg.temperature = Some(0.5);
-        let body = payload(&cfg, &[], &[say("user", "hi")]);
-        assert_eq!(body["options"]["num_ctx"], json!(32_768));
-        assert_eq!(body["options"]["temperature"], json!(0.5));
+        let mut settings = ollama_cfg();
+        settings.context = Some(32_768);
+        settings.temperature = Some(0.5);
+        let wire = request_json(&settings, &[], &[chat_msg("user", "hi")]);
+        assert_eq!(wire["options"]["num_ctx"], json!(32_768));
+        assert_eq!(wire["options"]["temperature"], json!(0.5));
     }
 
     #[test]
     fn a_user_knob_wins_and_the_files_other_knobs_ride_along() {
-        let mut cfg = config();
-        cfg.context = Some(8192);
-        cfg.extra_body
+        let mut settings = ollama_cfg();
+        settings.context = Some(8192);
+        settings.extra_body
             .insert("keep_alive".to_string(), json!("30m"));
-        cfg.extra_body.insert(
+        settings.extra_body.insert(
             "options".to_string(),
             json!({"num_gpu": 1, "num_ctx": 2048, "num_predict": 512}),
         );
-        let body = payload(&cfg, &[], &[say("user", "hi")]);
-        assert_eq!(body["keep_alive"], json!("30m"));
-        assert_eq!(body["options"]["num_gpu"], json!(1));
-        assert_eq!(body["options"]["num_ctx"], json!(8192));
-        assert_eq!(body["options"]["num_predict"], json!(512));
+        let wire = request_json(&settings, &[], &[chat_msg("user", "hi")]);
+        assert_eq!(wire["keep_alive"], json!("30m"));
+        assert_eq!(wire["options"]["num_gpu"], json!(1));
+        assert_eq!(wire["options"]["num_ctx"], json!(8192));
+        assert_eq!(wire["options"]["num_predict"], json!(512));
     }
 
     #[test]
-    fn drop_params_applies_on_this_wire_too() {
-        let mut cfg = config();
-        cfg.thinking = Some(ThinkingMode::On);
-        cfg.drop_params = vec!["think".to_string()];
-        let body = payload(&cfg, &[], &[say("user", "hi")]);
-        assert!(body.get("think").is_none());
-        assert_eq!(body["stream"], json!(true));
+    fn drop_params_applies_on_this_body_too() {
+        let mut settings = ollama_cfg();
+        settings.thinking = Some(ThinkingMode::On);
+        settings.drop_params = vec!["think".to_string()];
+        let wire = request_json(&settings, &[], &[chat_msg("user", "hi")]);
+        assert!(wire.get("think").is_none());
+        assert_eq!(wire["stream"], json!(true));
     }
 
     #[test]
     fn tool_specs_pass_through_unchanged() {
         let tools = zeroth_tools::tool_specs();
-        let body = payload(&config(), &tools, &[say("user", "hi")]);
-        assert_eq!(body["tools"], json!(tools));
-        assert!(body.get("tool_choice").is_none());
+        let wire = request_json(&ollama_cfg(), &tools, &[chat_msg("user", "hi")]);
+        assert_eq!(wire["tools"], json!(tools));
+        assert!(wire.get("tool_choice").is_none());
     }
 
     #[test]
     fn every_thinking_mode_has_its_spelling() {
         let think = |mode| {
-            let mut cfg = config();
-            cfg.thinking = Some(mode);
-            payload(&cfg, &[], &[say("user", "hi")])["think"].clone()
+            let mut settings = ollama_cfg();
+            settings.thinking = Some(mode);
+            request_json(&settings, &[], &[chat_msg("user", "hi")])["think"].clone()
         };
         assert_eq!(think(ThinkingMode::Off), json!(false));
         assert_eq!(think(ThinkingMode::On), json!(true));
@@ -1235,11 +1247,11 @@ mod tests {
         }
     }
 
-    // ---- the messages ----
+    // Messages and request bodies
 
     #[test]
     fn system_stays_system_and_a_developer_becomes_one() {
-        let messages = build_messages(&[say("system", "terse"), say("developer", "also kind")]);
+        let messages = build_messages(&[chat_msg("system", "terse"), chat_msg("developer", "also kind")]);
         assert_eq!(messages[0], json!({"role":"system","content":"terse"}));
         assert_eq!(messages[1], json!({"role":"system","content":"also kind"}));
     }
@@ -1333,7 +1345,7 @@ mod tests {
         );
     }
 
-    // ---- the NDJSON stream ----
+    // The ndjson stream
 
     /// Feed lines and collect the deltas plus every step.
     fn feed(lines: &[&str]) -> (ChatAccumulator, Vec<Delta>, Vec<Step>) {
@@ -1443,7 +1455,7 @@ mod tests {
         assert_eq!(finish.as_deref(), Some("load"));
     }
 
-    // ---- the catalog ----
+    // The catalog
 
     const TAGS: &str = r#"{"models":[
         {"name":"moondream:latest","model":"moondream:latest","size":1,"digest":"d",
@@ -1460,13 +1472,13 @@ mod tests {
          "capabilities":["completion","tools","thinking"]}
     ]}"#;
 
-    fn records() -> Vec<CatalogRecord> {
+    fn catalog_rows() -> Vec<CatalogRecord> {
         tags_records(TAGS).expect("the envelope")
     }
 
     #[test]
     fn a_tags_row_gives_its_name_family_window_and_capabilities() {
-        let qwen = &records()[1];
+        let qwen = &catalog_rows()[1];
         assert_eq!(qwen.name, "qwen3:0.6b");
         assert_eq!(qwen.family, "qwen3");
         assert_eq!(qwen.context_length, Some(40_960));
@@ -1482,9 +1494,9 @@ mod tests {
 
     #[test]
     fn an_older_row_says_nothing_rather_than_no() {
-        let body =
+        let wire =
             r#"{"models":[{"name":"llama3:8b","model":"llama3:8b","details":{"family":"llama"}}]}"#;
-        let rows = tags_records(body).unwrap();
+        let rows = tags_records(wire).unwrap();
         assert_eq!(rows[0].capabilities, None);
         assert_eq!(rows[0].context_length, None);
         assert!(!rows[0].remote);
@@ -1492,8 +1504,8 @@ mod tests {
 
     #[test]
     fn a_cloud_row_a_local_server_forwards_is_remote() {
-        let body = r#"{"models":[{"name":"gpt-oss:120b-cloud","model":"gpt-oss:120b-cloud","remote_model":"gpt-oss:120b","remote_host":"https://ollama.com:443","details":{"family":"gptoss","context_length":131072},"capabilities":["completion","tools","thinking"]}]}"#;
-        let row = &tags_records(body).unwrap()[0];
+        let wire = r#"{"models":[{"name":"gpt-oss:120b-cloud","model":"gpt-oss:120b-cloud","remote_model":"gpt-oss:120b","remote_host":"https://ollama.com:443","details":{"family":"gptoss","context_length":131072},"capabilities":["completion","tools","thinking"]}]}"#;
+        let row = &tags_records(wire).unwrap()[0];
         assert!(row.remote);
         assert_eq!(
             entry_of(row, "ollama", None, false).unwrap().context,
@@ -1503,8 +1515,8 @@ mod tests {
 
     #[test]
     fn one_bad_row_is_dropped_and_the_rest_still_parse() {
-        let body = r#"{"models":[{"name":"ok","model":"ok","details":{}},{"model":42},"junk"]}"#;
-        let rows = tags_records(body).unwrap();
+        let wire = r#"{"models":[{"name":"ok","model":"ok","details":{}},{"model":42},"junk"]}"#;
+        let rows = tags_records(wire).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "ok");
         assert!(tags_records("not json").is_err());
@@ -1545,7 +1557,7 @@ mod tests {
 
     #[test]
     fn a_chat_model_lists_with_what_it_can_do() {
-        let entries: Vec<_> = records()
+        let entries: Vec<_> = catalog_rows()
             .iter()
             .filter_map(|row| entry_of(row, "ollama", None, false))
             .collect();
@@ -1563,7 +1575,7 @@ mod tests {
 
     #[test]
     fn gpt_oss_thinks_in_three_levels_it_cannot_leave() {
-        let entry = entry_of(&records()[3], "ollama", None, false).unwrap();
+        let entry = entry_of(&catalog_rows()[3], "ollama", None, false).unwrap();
         let support = entry.reasoning.expect("thinking");
         assert_eq!(
             support.efforts,
@@ -1642,12 +1654,12 @@ mod tests {
     }
 
     #[test]
-    fn a_thinking_model_starts_on_so_the_footer_matches_the_wire() {
-        let entry = entry_of(&records()[1], "ollama", None, false).unwrap();
+    fn a_thinking_model_starts_on_so_the_footer_matches_the_body() {
+        let entry = entry_of(&catalog_rows()[1], "ollama", None, false).unwrap();
         assert_eq!(entry.reasoning.unwrap().default_mode(), ThinkingMode::On);
     }
 
-    // ---- the advice a failure deserves ----
+    // The advice a failure deserves
 
     #[test]
     fn a_model_that_is_not_pulled_says_how_to_pull_it() {
@@ -1738,9 +1750,12 @@ mod tests {
             "user",
             vec![ContentPart::text("look"), ContentPart::image(url.clone())],
         )];
-        let list = message_list(&input);
+        let list = wire_messages(&input);
         let payload = &url.inline_str().unwrap()["data:image/png;base64,".len()..];
-        let image = list[0].images[0].as_str().expect("inline str");
+        let image = match &list[0].pictures[0] {
+            ImageData::Str(text) => *text,
+            ImageData::Attachment(_) => panic!("an attachment stayed borrowed"),
+        };
         assert!(std::ptr::eq(image.as_ptr(), payload.as_ptr()));
         assert_eq!(image.len(), payload.len());
         let borrowed = match &input[0].content {

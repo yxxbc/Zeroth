@@ -1,17 +1,17 @@
-//! 兼容 OpenAI 的流式客户端。
+//! A streaming client for OpenAI-compatible endpoints.
 //!
-//! 与任何接受 `/chat/completions` 形状的对端通信（OpenAI、OpenRouter、
-//! Groq、Together、Sambanova、Ollama、……）。endpoint/payload 构建器和
-//! SSE 帧解析都是纯函数并有单元测试；[`OpenAiClient::stream_chat`] 是
-//! 边界，负责发起阻塞请求并将其排空。见 `docs/providers/llm.md`。
+//! It speaks to anything that accepts the `/chat/completions` shape: OpenAI,
+//! OpenRouter, Groq, Together, SambaNova, Ollama's compatibility layer, and
+//! so on. The endpoint/payload builders and the SSE frame parsing are pure
+//! and unit-tested; [`OpenAiClient::stream_chat`] is the boundary that issues
+//! the blocking request and drains it. See `docs/providers/llm.md`.
 
-use std::borrow::Cow;
-use std::io::Read;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
+use std::{borrow::Cow, io::Read};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 
-use serde::Deserialize;
 use serde_json::json;
+use serde::Deserialize;
 
 use super::body::{BodyReader, BodySource, streamed_request};
 use super::{ChatMessage, LlmError, Result};
@@ -21,131 +21,111 @@ use zeroth_model::cancel::CancelToken;
 use zeroth_model::events::{TokenUsage, ToolCallFragment};
 use zeroth_model::tools::ToolCallRequest;
 
-/// HTTP 客户端的每次操作 deadline（见 [`crate::util::http_client`]）：它
-/// 约束整个 send/header 交换 —— 连接、上传请求体、等待响应头 ——
-/// 以及每次单独的 body 读取。这是一个**停滞检测器**，而不是取消唤醒
-/// （排空按自己的 `CANCEL_POLL_INTERVAL` 节奏轮询 [`CancelToken`]），
-/// 因此设置得比较宽裕：一个 vision 请求会上传数 MB 的 base64 `data:`
-/// URL，而繁忙的 provider 可能在第一个 header 之前或 token 之间停留
-/// 远超任何敏捷的 deadline。它的前身 —— 一个 3 秒的
-/// `STREAM_OP_TIMEOUT` 兼作取消唤醒 —— 恰好让那些请求失败：
-/// 一张粘贴的图片其上传无法在 3 秒内完成，于是把整个重试预算
-/// 花在反复撞同一堵墙上；而缓慢的 header 交换会在正常 turn 开始
-/// 几秒后闪现虚假的 `retrying n/3` 计数。
-///
-/// `/models` 获取（[`crate::models::fetch_models`]）刻意共享
-/// 这个确切的 deadline：[`crate::util::http_client`] 为每个
-/// **timeout** 缓存一个客户端，因此仅给 models 用的 deadline 会在
-/// chat 客户端旁边再建一整套客户端栈 —— 它自己的阻塞 runtime 线程、
-/// 连接池和 TLS 配置 —— 并在进程整个生命周期内持有。一个 timeout 意味着
-/// 一个客户端：`/model` 和 chat turn 使用同一个池，picker 的
-/// 获取会预热下一次 turn 复用的连接。
+/// The per-operation deadline for the HTTP client (see
+/// [`crate::util::http_client`]). It bounds the whole send/header exchange —
+/// connect, upload, wait for headers — and every individual body read. It is
+/// a **stall detector**, not a cancellation wake-up: draining polls the
+/// [`CancelToken`] on its own `CANCEL_POLL_INTERVAL` schedule, so Esc is
+/// honoured within that interval regardless of how long the network blocks.
 pub const NET_OP_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// transport channel 安静时，[`drain_stream`] 多久醒来一次轮询
-/// [`CancelToken`] —— 即 Esc 中断/退出的确认延迟，与
-/// `retry::sleep_cancellable` 的时间片一致。
+/// How often a drain loop checks for cancellation while waiting on bytes.
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// 每个 SSE 帧都会向调用方呈现一个拆分后的 delta：可见的响应
-/// 文本和（隐藏的）推理文本，已由 [`ThinkingSplitter`] 分离，
-/// 加上本帧流式传输的工具调用片段 —— 每个都位于其所属调用的
-/// slot 之下，这样调用方可以像统计推理一样统计模型*生成*调用
-/// 所花的 token（`docs/ui/status-indicator.md`），并在 `write` 的内容
-/// 仍在到达时预览它（`docs/ui/write-streaming.md`）。
+/// One split delta shown to the caller for each SSE frame: visible response
+/// text, hidden reasoning text (separated by [`ThinkingSplitter`]), and any
+/// tool-call fragments streamed by this frame. Each fragment carries the slot
+/// of the call it belongs to, so the caller can count tokens spent *producing*
+/// a call just as it counts reasoning (`docs/ui/status-indicator.md`) and can
+/// preview a `write` while its arguments arrive
+/// (`docs/ui/write-streaming.md`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Delta {
-    pub response: String,
-    pub reasoning: String,
     pub tool_calls: Vec<ToolCallFragment>,
+    pub reasoning: String,
+    pub response: String,
 }
 
-/// 一个完成的流产生了什么：累积的文本/推理，模型请求的工具
-/// 调用（纯回答时为空），provider 报告的 `finish_reason`，以及当
-/// 最后一帧携带真实 token 用量时 provider 的用量
-/// （`stream_options.include_usage` ——
-/// 后端将其作为 [`zeroth_model::events::StreamEvent::Usage`] 转发）。
-/// 后端检查 `tool_calls` 来决定是否运行工具并再次循环
-/// （见 `docs/tools/tools.md`）。
+/// What a finished stream produced: accumulated text/reasoning, the tool
+/// calls the model asked for (empty for a plain answer), the provider's
+/// `finish_reason`, and its token usage when the last frame carried a real
+/// report (`stream_options.include_usage`; the backend forwards it as
+/// [`zeroth_model::events::StreamEvent::Usage`]). The backend inspects
+/// `tool_calls` to decide whether to run tools and loop again (see
+/// `docs/tools/tools.md`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StreamOutcome {
     pub text: crate::thinking::ChatStreamResult,
-    pub tool_calls: Vec<ToolCallRequest>,
-    pub finish_reason: Option<String>,
     pub usage: Option<TokenUsage>,
-    // OpenRouter 的 blocks 不是 splitter 返回的可见文本。
+    pub finish_reason: Option<String>,
+    pub tool_calls: Vec<ToolCallRequest>,
+    // OpenRouter's blocks are not visible text returned by the splitter.
     pub chat_reasoning_details: Option<crate::chat_reasoning::ReasoningDetails>,
-    /// Anthropic 的 thinking / redacted_thinking 原始块（含 signature）。
+    /// Anthropic thinking / redacted_thinking blocks, signatures included.
     pub anthropic_thinking: Option<Vec<crate::wire::AnthropicThinkingBlock>>,
-    /// Responses API 的 reasoning item（含 encrypted_content）。
+    /// Responses API reasoning items, encrypted content included.
     pub responses_reasoning: Option<Vec<serde_json::Value>>,
 }
 
-/// 流为什么结束，用 crate 自己的术语 —— 每种 wire 对每个原因的拼写都
-/// 折叠为一，因此无论 provider 怎么称呼它，agent loop 只问一个问题
-/// （`docs/architecture/unfinished-replies.md`）。
+/// Why a stream ended, in the crate's own vocabulary. Every wire's spelling
+/// of every cause collapses to one value, so the agent loop asks a single
+/// question whatever the provider called it
+/// (`docs/architecture/unfinished-replies.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
-    /// 模型结束了它的回复 —— 或者 provider 根本没有给出原因。
-    Finished,
-    /// provider 在模型完成回复之前于输出 token 上限处停止了它：
-    /// Chat Completions 和 Ollama 的 `length`、Anthropic 的
-    /// `max_tokens`、Responses API 的 `max_output_tokens`。
-    OutputCap,
-    /// 回复填满了模型的整个 context window（Anthropic 的
-    /// `model_context_window_exceeded`）。
-    ContextWindow,
-    /// 内容过滤器停止了回复（`content_filter`）。
+    /// A content filter stopped the reply (`content_filter`).
     ContentFilter,
+    /// The model ended its reply, or the provider gave no reason at all.
+    Finished,
+    /// The reply filled the model's whole context window (Anthropic's
+    /// `model_context_window_exceeded`).
+    ContextWindow,
+    /// The provider stopped the model at the output-token cap before it was
+    /// done: `length` on Chat Completions and Ollama, `max_tokens` on
+    /// Anthropic, `max_output_tokens` on the Responses API.
+    OutputCap,
 }
 
 impl StreamOutcome {
-    /// 这个流为什么结束（[`StopReason`]），从 `finish_reason` 不区分大小写地
-    /// 读取 —— shim 可能透传 provider 自己的 `MAX_TOKENS`。未知或缺失的
-    /// 原因视为正常结束。
+    /// Why this stream ended ([`StopReason`]), read case-insensitively from
+    /// `finish_reason` — a shim may pass through its provider's own
+    /// `MAX_TOKENS`. An unknown or missing reason counts as a normal finish.
     #[must_use]
     pub fn stop_reason(&self) -> StopReason {
         let Some(reason) = self.finish_reason.as_deref() else {
             return StopReason::Finished;
         };
-        let is = |spelling: &str| reason.eq_ignore_ascii_case(spelling);
-        if ["length", "max_tokens", "max_output_tokens"]
-            .into_iter()
-            .any(is)
-        {
-            StopReason::OutputCap
-        } else if is("model_context_window_exceeded") {
-            StopReason::ContextWindow
-        } else if is("content_filter") {
-            StopReason::ContentFilter
-        } else {
-            StopReason::Finished
+        let lower = reason.to_ascii_lowercase();
+        match lower.as_str() {
+            "model_context_window_exceeded" => StopReason::ContextWindow,
+            "content_filter" => StopReason::ContentFilter,
+            "length" | "max_tokens" | "max_output_tokens" => StopReason::OutputCap,
+            _ => StopReason::Finished,
         }
     }
 }
 
-/// 绑定到一个 [`ModelConfig`] 的流式 chat 客户端，可选地携带提供给
-/// 模型的工具定义（`tools` 数组）。
+/// A streaming chat client bound to one [`ModelConfig`], optionally carrying
+/// the tool definitions offered to the model (the `tools` array).
 #[derive(Debug, Clone)]
 pub struct OpenAiClient {
     cfg: ModelConfig,
-    /// Chat Completions 的 `tools` 数组（为空 → 无工具，省略
-    /// `tool_choice`）。通过 [`OpenAiClient::with_tools`] 设置。
+    /// The Chat Completions `tools` array. Empty means no tools, and
+    /// `tool_choice` is omitted. Set through [`OpenAiClient::with_tools`].
     tools: Vec<serde_json::Value>,
 }
 
 impl OpenAiClient {
     #[must_use]
     pub fn new(cfg: ModelConfig) -> Self {
-        Self {
-            cfg,
-            tools: Vec::new(),
-        }
+        let tools = Vec::new();
+        Self { tools, cfg }
     }
 
-    /// 取本轮 provider 签发的 reasoning 数据，作用域限定在签发它的 route。
-    /// 工具轮用它把 thinking 块 / reasoning item 带回去；被截断或空回复
-    /// 的续写也用它，避免模型从零重推。
+    /// Take the reasoning data this round's provider issued, scoped to the
+    /// route that issued it. Tool rounds use it to carry thinking blocks and
+    /// reasoning items back; a continuation of a truncated or empty reply
+    /// uses it too, so the model need not re-derive its reasoning from zero.
     pub fn provider_reasoning(
         &self,
         outcome: &mut StreamOutcome,
@@ -173,25 +153,25 @@ impl OpenAiClient {
                 })
             }
             WireApi::Anthropic => {
-                let blocks = outcome.anthropic_thinking.take()?;
-                let blocks: Vec<AnthropicThinkingBlock> = blocks
+                let stored = outcome.anthropic_thinking.take()?;
+                let useful: Vec<AnthropicThinkingBlock> = stored
                     .into_iter()
                     .filter(|block| match block {
                         AnthropicThinkingBlock::Thinking { signature, .. } => !signature.is_empty(),
                         AnthropicThinkingBlock::Redacted { data } => !data.is_empty(),
                     })
                     .collect();
-                if blocks.is_empty() {
+                if useful.is_empty() {
                     return None;
                 }
                 Some(ProviderReasoning {
                     route: ReasoningRoute::Anthropic(ReasoningRouteKey::for_config(&self.cfg)),
-                    replay: ReasoningReplay::AnthropicBlocks(blocks.into()),
+                    replay: ReasoningReplay::AnthropicBlocks(useful.into()),
                 })
             }
             WireApi::Responses => {
-                let items = outcome.responses_reasoning.take()?;
-                let items: Vec<serde_json::Value> = items
+                let stored = outcome.responses_reasoning.take()?;
+                let encrypted: Vec<serde_json::Value> = stored
                     .into_iter()
                     .filter(|item| {
                         item.get("encrypted_content")
@@ -199,117 +179,126 @@ impl OpenAiClient {
                             .is_some_and(|content| !content.is_empty())
                     })
                     .collect();
-                if items.is_empty() {
+                if encrypted.is_empty() {
                     return None;
                 }
                 Some(ProviderReasoning {
                     route: ReasoningRoute::Responses(ReasoningRouteKey::for_config(&self.cfg)),
-                    replay: ReasoningReplay::ResponsesItems(items.into()),
+                    replay: ReasoningReplay::ResponsesItems(encrypted.into()),
                 })
             }
             WireApi::Ollama => None,
         }
     }
 
-    /// 向模型提供这些工具定义（作为 `tools` 数组以 `tool_choice:"auto"`
-    /// 加入 payload）。为空则请求不带工具。
+    /// Offer these tool definitions to the model (added to the payload as
+    /// `tools` with `tool_choice: "auto"`). Empty means no tools are sent.
     #[must_use]
     pub fn with_tools(mut self, tools: Vec<serde_json::Value>) -> Self {
         self.tools = tools;
         self
     }
 
-    /// 将此客户端指向同一 provider 上的另一个**模型** —— 即 agent
-    /// 定义中的 `model:`（`docs/agents/subagents.md`）。
+    /// Point this client at another **model** on the same provider — the
+    /// `model:` of an agent definition (`docs/agents/subagents.md`).
     ///
-    /// thinking 模式、vision 判定和速度档位随切换一同丢弃：三者都是为
-    /// 被替换的模型检测的，而向一个不推理的模型发送 `reasoning` 参数 ——
-    /// 或向一个未列出任何档位的模型发送 `service_tier`
-    /// （`docs/providers/fast-mode.md`）—— 正是 provider 拒绝整个请求的
-    /// 原因。其他一切 —— base、key、headers、provider kwargs、temperature、
-    /// cache key —— 都属于 provider 并保留。
+    /// Thinking mode, vision and speed tier are dropped across the switch:
+    /// all three were detected for the model being replaced, and sending a
+    /// `reasoning` parameter to a model that does not reason — or
+    /// `service_tier` to one that lists no tiers
+    /// (`docs/providers/fast-mode.md`) — is exactly what makes a provider
+    /// reject the whole request. Everything else — base, key, headers,
+    /// provider kwargs, temperature, cache key — belongs to the provider and
+    /// stays.
     #[must_use]
     pub fn with_model(mut self, model: &str) -> Self {
         self.cfg.model = model.to_string();
-        self.cfg.thinking = None;
-        self.cfg.vision = None;
         self.cfg.service_tier = None;
+        self.cfg.vision = None;
+        self.cfg.thinking = None;
         self
     }
 
-    /// chat-completions endpoint（`{api_base}/chat/completions`），
-    /// base 为空时回退到 OpenAI。
+    /// The chat-completions endpoint (`{api_base}/chat/completions`),
+    /// falling back to OpenAI when the base is empty.
     #[must_use]
     pub fn endpoint(&self) -> String {
         format!("{}/chat/completions", self.base_url(None))
     }
 
-    /// 每个请求所基于的 base：auth 接缝覆盖了它时使用该覆盖值（Copilot
-    /// Business 席位自己的 host），否则用配置的 base，再否则用 OpenAI
-    /// 本身。末尾斜杠会被裁掉。
+    /// The base each request is built on: an auth-seam override when one is
+    /// supplied (a Copilot Business seat's own host), else the configured
+    /// base, else OpenAI itself. Trailing slashes are trimmed.
     fn base_url(&self, override_base: Option<&str>) -> String {
-        let base = override_base
-            .filter(|b| !b.is_empty())
+        let chosen = override_base
+            .filter(|base| !base.is_empty())
             .unwrap_or(&self.cfg.api_base);
-        if base.is_empty() {
+        if chosen.is_empty() {
             "https://api.openai.com/v1".to_string()
         } else {
-            base.trim_end_matches('/').to_string()
+            chosen.trim_end_matches('/').to_string()
         }
     }
 
-    /// 此请求的去向 —— 路径属于 wire 格式，而非 provider：Responses 和
-    /// Chat Completions 是同一 base 上的不同 endpoint
-    /// （`docs/providers/chatgpt.md`）。
+    /// Where this request goes — the path belongs to the wire format, not
+    /// the provider: Responses and Chat Completions are different endpoints
+    /// under the same base (`docs/providers/chatgpt.md`).
     fn request_url(&self, override_base: Option<&str>) -> String {
         let base = self.base_url(override_base);
-        match self.cfg.wire_api {
-            crate::config::WireApi::Responses => format!("{base}/responses"),
-            crate::config::WireApi::Anthropic => format!("{base}/messages"),
-            crate::config::WireApi::Ollama => format!("{base}/api/chat"),
-            crate::config::WireApi::Chat => format!("{base}/chat/completions"),
-        }
+        let path = match self.cfg.wire_api {
+            crate::config::WireApi::Responses => "/responses",
+            crate::config::WireApi::Anthropic => "/messages",
+            crate::config::WireApi::Ollama => "/api/chat",
+            crate::config::WireApi::Chat => "/chat/completions",
+        };
+        format!("{base}{path}")
     }
 
-    /// 流式请求体作为 JSON 树 —— `chat_request` 整体序列化后的结果。
-    /// 这是**测试**对请求的视图；wire 使用
-    /// [`request_stream`](Self::request_stream)，它从不构建这棵树。
+    /// The streaming request body as a JSON tree — `chat_request` serialized
+    /// whole. This is the **tests'** view of the request; the wire uses
+    /// [`request_stream`](Self::request_stream), which never builds the tree.
     #[must_use]
     pub fn build_payload(&self, messages: &[ChatMessage]) -> serde_json::Value {
         serde_json::to_value(self.chat_request(Cow::Borrowed(messages)))
             .unwrap_or(serde_json::Value::Null)
     }
 
-    /// Chat Completions 请求：model、messages、`stream: true`（带标准的
-    /// `stream_options.include_usage`，请求应用 token 统计所对齐的最终
-    /// usage 帧）、可选的 temperature、prompt 缓存字段
-    /// （`docs/providers/prompt-caching.md` ——
-    /// 为需要的模型提供的显式 `cache_control` 断点，
-    /// 以及作为 `prompt_cache_key` / OpenRouter 的 `session_id` 的会话
-    /// cache-affinity key）、合并进来的任何 provider `extra_body`（例如
-    /// `venice_parameters`），以及 —— 对支持推理的模型 ——
-    /// 当前激活的 thinking 模式（`docs/providers/reasoning.md`）。
+    /// A Chat Completions request: model, messages, `stream: true` with the
+    /// standard `stream_options.include_usage` (requesting the final usage
+    /// frame app token accounting aligns with), optional temperature, the
+    /// prompt-cache fields (`docs/providers/prompt-caching.md` — explicit
+    /// `cache_control` breakpoints where a model needs them, plus the
+    /// session's affinity key as `prompt_cache_key` / OpenRouter's
+    /// `session_id`), any provider `extra_body` merged in (e.g.
+    /// `venice_parameters`), and — for models that reason — the active
+    /// thinking mode (`docs/providers/reasoning.md`).
     ///
-    /// 除 messages 外的每个字段都放在一棵小树里；messages
-    /// **按引用**传递并就地序列化。把对话整体变成 `Value` 会在每一轮
-    /// 多复制一次粘贴图片的数 MB base64，而 `docs/architecture/memory.md`
-    /// 正是把这追溯为进程增长的原因。只有显式缓存的模型才复制 ——
-    /// 一次浅拷贝，其图片共享 —— 以携带断点。
+    /// Every field but messages lives in one small tree; messages goes in
+    /// **by reference** and is serialized in place. Materializing the whole
+    /// conversation as a `Value` would copy megabytes of pasted base64 images
+    /// once per turn, which `docs/architecture/memory.md` traces to process
+    /// growth. Only explicitly cached models make a copy — a shallow one
+    /// whose images are shared — so they can carry breakpoints.
     fn chat_request<'a>(&'a self, messages: Cow<'a, [ChatMessage]>) -> ChatRequest<'a> {
         let mut fields = serde_json::Map::new();
         fields.insert("stream".to_string(), json!(true));
-        // 两个随附的 provider 都遵守标准 OpenAI 开关，并以最终的
-        // usage 帧作答（包含 cache 细节）。若某 provider 的 shim 不接受它，
-        // 用 `drop_params`（下面的 `drop_refused`，最后执行）移除它 ——
-        // kwarg 可以改变它，但由于 TOML 没有 null，绝不能移除它。
-        fields.insert("stream_options".to_string(), json!({"include_usage": true}));
-        // 显式缓存的模型（通过 OpenRouter 风格聚合器访问的
-        // anthropic/qwen）只缓存被标记的块：用 ephemeral 断点标记
-        // messages 的副本。隐式缓存的 provider（OpenAI、
-        // Venice、……）保持未改动的纯字符串形式 —— 无 key 的 provider
-        // 也是如此：用户自己运行的服务器（LM Studio 的 `qwen/qwen3-8b`）
-        // 以聚合器的方式拼写其 id，但不为断点收取任何 prompt cache
-        // 费用。
+        // Both bundled providers honour the standard OpenAI switch and answer
+        // with a final usage frame (cache details included). A shim that does
+        // not accept it can have it removed with `drop_params` (through
+        // `drop_refused`, applied last) — a kwarg can change it, but TOML has
+        // no null, so never remove it there.
+        fields.insert(
+            "stream_options".to_string(),
+            json!({"include_usage": true}),
+        );
+
+        // Models with explicit caching (anthropic/qwen ids reached through an
+        // OpenRouter-style aggregator) cache only marked blocks: give a copy
+        // of the conversation ephemeral breakpoints. Implicitly cached
+        // providers (OpenAI, Venice, …) keep the untouched plain-string form
+        // — and so does a keyless provider: a user-run server (LM Studio's
+        // `qwen/qwen3-8b`) spells its id the aggregator's way but charges no
+        // prompt-cache fee for breakpoints.
         let messages = if !self.cfg.auth.key_optional()
             && crate::cache::needs_cache_breakpoints(&self.cfg.model)
         {
@@ -319,37 +308,34 @@ impl OpenAiClient {
         } else {
             messages
         };
-        if let Some(key) = self.cfg.cache_key.as_deref().filter(|k| !k.is_empty()) {
-            // 每会话的 affinity key：标准的 OpenAI
-            // `prompt_cache_key`（OpenRouter 和 Venice 都接受），
-            // 加上 OpenRouter 自己的 `session_id`，这样其路由会把
-            // 会话固定到一个上游 provider —— 在一个 provider 上写入的
-            // cache 在另一个上不可读。Venice 拒绝未知
-            // key（"Unrecognized key(s)"），因此 `session_id` 仍由
-            // OpenRouter 门控。
+
+        if let Some(key) = self.cfg.cache_key.as_deref().filter(|key| !key.is_empty()) {
+            // The per-session affinity key: the standard OpenAI
+            // `prompt_cache_key` (OpenRouter and Venice both accept it),
+            // plus OpenRouter's own `session_id` so its router pins the
+            // session to one upstream provider — a cache written on one
+            // provider is unreadable on another. Venice rejects unknown
+            // keys ("Unrecognized key(s)"), so `session_id` stays
+            // OpenRouter-gated.
             fields.insert("prompt_cache_key".to_string(), json!(key));
-            if self
-                .cfg
-                .api_base
-                .to_ascii_lowercase()
-                .contains("openrouter")
-            {
+            let openrouter = self.cfg.api_base.to_ascii_lowercase().contains("openrouter");
+            if openrouter {
                 fields.insert("session_id".to_string(), json!(key));
             }
         }
-        if let Some(t) = self.cfg.temperature {
-            fields.insert("temperature".to_string(), json!(t));
+        if let Some(temperature) = self.cfg.temperature {
+            fields.insert("temperature".to_string(), json!(temperature));
         }
-        // 选中的速度档位（`docs/providers/fast-mode.md`）—— OpenAI 自己的
-        // `service_tier` 参数，chat completions 与 Responses wire 完全一样地
-        // 接受它。永远只是模型记录中列出的档位，因此这里的 provider
-        // 不会看到其 shim 会拒绝的字段。
+        // The chosen speed tier (`docs/providers/fast-mode.md`) — OpenAI's
+        // own `service_tier`, accepted identically by chat completions and
+        // the Responses wire. Always a tier listed in the model's record, so
+        // no provider here sees a field its shim would reject.
         if let Some(tier) = self.cfg.service_tier.as_deref() {
             fields.insert("service_tier".to_string(), json!(tier));
         }
-        // 输出上限：模型声明的上界夹到保守默认值。在 `extra_body`
-        // 之前插入，因此 provider block 自己的 `max_tokens` 仍然优先
-        // （`drop_params` 可以移除它）。
+        // Output cap: the model's declared ceiling clamped to the
+        // conservative default. Inserted before `extra_body`, so a provider
+        // block's own `max_tokens` still wins (`drop_params` can remove it).
         fields.insert(
             "max_tokens".to_string(),
             json!(
@@ -361,71 +347,72 @@ impl OpenAiClient {
             fields.insert("tools".to_string(), json!(self.tools));
             fields.insert("tool_choice".to_string(), json!("auto"));
         }
-        for (k, v) in &self.cfg.extra_body {
-            fields.insert(k.clone(), v.clone());
+        for (key, value) in &self.cfg.extra_body {
+            fields.insert(key.clone(), value.clone());
         }
-        // thinking 模式在 extra_body 合并*之后*应用，这样用户的 Ctrl+T 选择
-        // 优先于文件配置的静态值（页脚绝不能声称一个过期的
-        // `disable_thinking: true` 会悄然否决的努力等级）。
+        // Thinking is applied *after* `extra_body`, so the user's Ctrl+T
+        // choice outranks a static value configured in the file (the footer
+        // must never claim an effort level that a stale
+        // `disable_thinking: true` silently overrides).
         if self.cfg.thinking.is_some() && self.cfg.known_chat_model().is_some() {
-            // 显式选择拥有这些字段。过期且不受支持的
-            // 选择绝不能落穿到 extra_body 中的另一层级。
+            // An explicit choice owns these fields. A stale, unsupported
+            // choice must not fall through to another level in `extra_body`.
             for field in ["thinking", "reasoning_effort", "reasoning"] {
                 fields.remove(field);
             }
         }
         if let Some(mode) = self.cfg.effective_chat_thinking() {
-            {
-                // provider 服务器读取它的字段：默认是 OpenRouter 的
-                // `reasoning` 对象，或者在该块声明如此时用 OpenAI 自己的顶层
-                // `reasoning_effort` —— 绝不同时出现，因为对读取其中一个的
-                // 服务器来说，另一个是未知字段
-                // （`docs/providers/user-providers.md`）。
-                match self.cfg.reasoning_param {
-                    crate::config::ReasoningParam::Reasoning => {
-                        if let Some(body) = super::reasoning::reasoning_body(mode) {
-                            fields.insert("reasoning".to_string(), body);
-                        }
-                    }
-                    crate::config::ReasoningParam::ReasoningEffort => {
-                        if let Some(effort) = super::reasoning::reasoning_effort_value(mode) {
-                            fields.insert("reasoning_effort".to_string(), json!(effort));
-                        }
-                    }
-                    // DeepSeek 的原生形状：`thinking` 对象说明模型是否推理，
-                    // 而显式的梯级等级作为 `reasoning_effort` 与之并列 ——
-                    // 绝不是 OpenRouter 的 `reasoning` 对象，DeepSeek 不读取它
-                    // （`docs/research/deepseek-adaptation.md`）。
-                    crate::config::ReasoningParam::DeepSeek => {
-                        let enabled = mode != super::reasoning::ThinkingMode::Off;
-                        fields.insert(
-                            "thinking".to_string(),
-                            json!({"type": if enabled { "enabled" } else { "disabled" }}),
-                        );
-                        if let Some(effort) = super::reasoning::effort_label(mode) {
-                            fields.insert("reasoning_effort".to_string(), json!(effort));
-                        }
+            // The field the provider's server reads: OpenRouter's `reasoning`
+            // object by default, or OpenAI's top-level `reasoning_effort`
+            // when the block declares it — never both, since the other is an
+            // unknown field to a server reading one
+            // (`docs/providers/user-providers.md`).
+            match self.cfg.reasoning_param {
+                crate::config::ReasoningParam::Reasoning => {
+                    if let Some(body) = super::reasoning::reasoning_body(mode) {
+                        fields.insert("reasoning".to_string(), body);
                     }
                 }
-                // Venice 忽略 `reasoning.enabled` —— `venice_parameters.
-                // disable_thinking` 才是它遵守的开关。携带 venice_parameters
-                // 表（Venice 家族标记）的 provider 会将其与模式同步，
-                // 其他表键保留；没有该表的 provider（OpenRouter）保持
-                // 清洁的 payload。
-                if let Some(venice) = fields
-                    .get_mut("venice_parameters")
-                    .and_then(serde_json::Value::as_object_mut)
-                {
-                    venice.insert(
-                        "disable_thinking".to_string(),
-                        json!(mode == super::reasoning::ThinkingMode::Off),
+                crate::config::ReasoningParam::ReasoningEffort => {
+                    if let Some(effort) = super::reasoning::reasoning_effort_value(mode) {
+                        fields.insert("reasoning_effort".to_string(), json!(effort));
+                    }
+                }
+                // Native DeepSeek: a `thinking` object says whether the model
+                // reasons, and an explicit ladder level rides beside it as
+                // `reasoning_effort` — never OpenRouter's `reasoning` object,
+                // which DeepSeek does not read
+                // (`docs/research/deepseek-adaptation.md`).
+                crate::config::ReasoningParam::DeepSeek => {
+                    let enabled = mode != super::reasoning::ThinkingMode::Off;
+                    fields.insert(
+                        "thinking".to_string(),
+                        json!({"type": if enabled { "enabled" } else { "disabled" }}),
                     );
+                    if let Some(effort) = super::reasoning::effort_label(mode) {
+                        fields.insert("reasoning_effort".to_string(), json!(effort));
+                    }
                 }
             }
+            // Venice ignores `reasoning.enabled` — its switch is
+            // `venice_parameters.disable_thinking`. A provider carrying a
+            // `venice_parameters` table (the Venice family marker) keeps it
+            // in sync with the mode; other table keys survive. A provider
+            // without the table (OpenRouter) stays clean.
+            if let Some(venice) = fields
+                .get_mut("venice_parameters")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                venice.insert(
+                    "disable_thinking".to_string(),
+                    json!(mode == super::reasoning::ThinkingMode::Off),
+                );
+            }
         }
-        // 最后执行，这样服务器拒绝的字段会移除所有把它放进去的东西
-        // （`docs/providers/user-providers.md`）。
+        // Last, so a field the server rejects is removed after everything
+        // that might have inserted it (`docs/providers/user-providers.md`).
         self.cfg.drop_refused(&mut fields);
+
         ChatRequest {
             model: Cow::Borrowed(&self.cfg.model),
             messages: Messages {
@@ -437,24 +424,15 @@ impl OpenAiClient {
         }
     }
 
-    /// 此请求的 body **作为流**，采用 provider 所说的任一 wire 格式，
-    /// 附带 `Content-Length` header 携带的字节计数：serializer 线程把
-    /// JSON 写入一个小 chunk 的有界管道，transport 在上传时将其读出
-    /// （[`streamed_request`]）。每种 wire 都**按引用**从 messages 写其
-    /// 请求 —— 图片的 base64 是会话唯一的共享编码，借用 —— 因此携带
-    /// 图片的 body 从不整体持有也从不复制：不构建、不缓冲、不在 send
-    /// 之后释放，这正是让 turn 完全不分配图片大小内存的原因
-    /// （`docs/architecture/memory.md`）。`messages` 按值接收：本轮对
-    /// 对话的副本，其图片共享，移动到那个线程。
+    /// The streaming request as a body reader plus its exact byte length.
     ///
     /// # Errors
-    /// 一条无法序列化的消息 —— 而没有任何 [`ChatMessage`] 是无法序列化的。
+    ///
+    /// Fails when the local serializer thread cannot be started or dies.
     pub fn request_stream(&self, messages: Vec<ChatMessage>) -> Result<(BodyReader, u64)> {
         self.request_body(messages)
     }
 
-    /// [`request_stream`](Self::request_stream)，body 由 provider 所说的
-    /// 任一 wire 格式构建。
     fn request_body(&self, messages: Vec<ChatMessage>) -> Result<(BodyReader, u64)> {
         match self.cfg.wire_api {
             crate::config::WireApi::Chat => {
@@ -482,14 +460,16 @@ impl OpenAiClient {
         }
     }
 
-    /// 流式传输一个 completion，对每个非空拆分 delta 调用 `on_delta`。
-    /// 在 SSE 帧之间轮询 `cancel`，一旦触发就立即停止。
+    /// Stream one completion, calling `on_delta` for each non-empty split
+    /// delta. Polls `cancel` between SSE frames and stops as soon as it
+    /// fires.
     ///
-    /// 返回最终累积的拆分结果。边界代码 —— 真实 HTTP。
+    /// Returns the final accumulated split result. Boundary code — real HTTP.
     ///
     /// # Errors
-    /// 传输失败、非 2xx 响应以及触发的 `cancel` 都会变成
-    /// [`LlmError`]。
+    ///
+    /// Transport failures, non-2xx responses and a fired `cancel` all become
+    /// [`LlmError`].
     pub fn stream_chat(
         &self,
         messages: Vec<ChatMessage>,
@@ -511,82 +491,67 @@ impl OpenAiClient {
             return Err(LlmError::Cancelled);
         }
         let client = crate::util::http_client(NET_OP_TIMEOUT)?;
-        // 请求用什么认证，以及它去哪里：按其 scheme 的 header 使用存储的
-        // key，以及配置的 base —— 解析不涉及 I/O。
+        // How the request authenticates and where it goes: the stored key on
+        // its scheme's header, and the configured base — resolution needs no IO.
         let auth = crate::auth::request_auth(&self.cfg)?;
         if cancel.is_cancelled() {
             return Err(LlmError::Cancelled);
         }
         *sent = true;
         let url = self.request_url(auth.base.as_deref());
-        // 发送失败时针对 host 的核查位置（`docs/providers/offline.md`）：
-        // 同一个客户端，这样探测走的路径与请求一致。
+        // Where to probe the host when sending fails
+        // (`docs/providers/offline.md`): the same client, so the probe takes
+        // the same path as the request did.
         let reach = Reachability::new(client.clone(), &url);
-        // Ollama 流式传输 NDJSON 而非 SSE；header 指明是哪种。
+        // Ollama streams NDJSON, not SSE; the header says which.
         let accept = match self.cfg.wire_api {
             crate::config::WireApi::Ollama => "application/x-ndjson",
             _ => "text/event-stream",
         };
-        let mut req = client
+        let mut request = client
             .post(url)
             .header("accept", accept)
             .header("content-type", "application/json");
         if let Some(key) = &auth.bearer {
-            req = req.bearer_auth(key);
+            request = request.bearer_auth(key);
         }
-        for (k, v) in &self.cfg.extra_headers {
-            req = req.header(k, v);
+        for (name, value) in &self.cfg.extra_headers {
+            request = request.header(name, value);
         }
-        // 凭证自身的身份 —— ChatGPT 请求所代表的账户，以及该账户
-        // 期望的客户端身份。
-        for (k, v) in &auth.headers {
-            req = req.header(k, v);
+        // The credential's own identity — the account a ChatGPT request
+        // speaks for, and the client identity that account expects.
+        for (name, value) in &auth.headers {
+            request = request.header(name, value);
         }
-        // body 从 serializer 线程流出，随 transport 上传 ——
-        // 从不整体持有（`docs/architecture/memory.md`）。
-        let (body, len) = self.request_body(messages)?;
-        req = req.body(reqwest::blocking::Body::sized(body, len));
+        // The body streams from the serializer thread as the transport
+        // uploads it — never held whole (`docs/architecture/memory.md`).
+        let (body, length) = self.request_body(messages)?;
+        request = request.body(reqwest::blocking::Body::sized(body, length));
 
-        // 所有阻塞网络 I/O —— send/header 交换和每次 body 读取 —— 都在一个
-        // 分离的 transport 线程上运行并喂给此 channel，这样下面的排空可以
-        // 无论网络阻塞多久（一 MB 的图片上传、provider 卡在 header 上、
-        // 流中途停滞）每 CANCEL_POLL_INTERVAL 轮询一次 `cancel`。取消时
-        // receiver 被丢弃；transport 在其下一次 channel 发送时退出 —— 或
-        // 当其当前网络操作在静默 socket 上触发 NET_OP_TIMEOUT 时 ——
-        // 分离且有界，从不 join（loop 的 detach-don't-join 纪律，
-        // docs/input/interrupt.md）。
+        // All blocking network IO — the send/header exchange and every body
+        // read — runs on a detached transport thread feeding this channel, so
+        // the drain below can poll `cancel` every CANCEL_POLL_INTERVAL no
+        // matter how long the network blocks (a one-MB image upload, a
+        // provider stuck on headers, a stream stalled midway). On cancel the
+        // receiver is dropped; the transport exits at its next channel send,
+        // or when its current operation trips NET_OP_TIMEOUT on a silent
+        // socket. Detached and bounded, never joined (the loop's
+        // detach-don't-join discipline, docs/input/interrupt.md).
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || run_transport(req, &tx, &reach));
+        std::thread::spawn(move || run_transport(request, &tx, &reach));
         let outcome = match self.cfg.wire_api {
+            crate::config::WireApi::Chat => drain_stream(&rx, cancel, on_delta),
             crate::config::WireApi::Responses => drain_responses(&rx, cancel, on_delta),
             crate::config::WireApi::Anthropic => drain_anthropic(&rx, cancel, on_delta),
             crate::config::WireApi::Ollama => drain_ollama(&rx, cancel, on_delta),
-            crate::config::WireApi::Chat => drain_chat(
-                &rx,
-                cancel,
-                on_delta,
-                self.cfg
-                    .chat_route()
-                    .and_then(|route| route.known_model())
-                    .is_some_and(|model| model.endpoint == crate::route::Endpoint::OpenRouter),
-            ),
         };
-        outcome.map_err(|e| self.explain(e))
+        outcome.map_err(|error| self.explain(error))
     }
 
-    /// 重写 provider 解释得很差的失败。订阅服务有这样的映射 ——
-    /// Copilot 的 wire body 只给出一个 `code`，没有任何用户能据以行动的
-    /// 信息（其中最常见的 `model_not_supported` 甚至不是关于请求
-    /// 格式错误），而 ChatGPT 的 401 意味着要重做登录而不是修复请求。
-    /// 粘贴的 Anthropic 或 Cline key 共享其登录的建议，因为拒绝是
-    /// 相同的；其他每个粘贴 key 的 provider 的错误都完全按原样
-    /// 透传 —— 除了 Ollama wire，它的失败大多关于*机器*（服务器未
-    /// 运行、模型未拉取、模型缺少某项能力），并用用户能据以行动的
-    /// 措辞说明（`docs/providers/ollama.md`）—— 以及无 key 的
-    /// 服务器，即用户自己运行的服务器：本机上被拒绝的连接意味着需要
-    /// 启动它，比 LM Studio 加载模型时的 context 更长的 prompt 意味着
-    /// 需要调高它，而服务器想要的 token 由 `/login` 获取
-    /// （`docs/providers/local-models.md`）。
+    /// Add guidance to a failure so it names the next step: for Ollama the
+    /// server command, for local servers the `/login` test, and for hosted
+    /// providers the plan/quota/billing page. The advice modules own the
+    /// status/code vocabulary; this only picks which one applies.
     fn explain(&self, error: LlmError) -> LlmError {
         if self.cfg.wire_api == crate::config::WireApi::Ollama {
             return match error {
@@ -597,15 +562,15 @@ impl OpenAiClient {
                         None => LlmError::Http(message),
                     }
                 }
-                // 本机上未运行的服务器不是需要等待恢复的
-                // 故障：拒绝会变成有界重试上的 `ollama serve`
-                // 建议，几秒内呈现。远程 host（Ollama 的云、在别处的
-                // `OLLAMA_HOST`）则保留等待（`docs/providers/offline.md`）。
+                // A server that is not running on this machine is not an
+                // outage to wait out: the refusal becomes a bounded-retry
+                // `ollama serve` suggestion, shown within seconds. A remote
+                // host (Ollama's cloud, an `OLLAMA_HOST` elsewhere) keeps
+                // waiting (`docs/providers/offline.md`).
                 LlmError::Unreachable { host, message } => {
                     let base = self.base_url(None);
-                    match crate::ollama::connection_advice(&base, &message)
-                        .filter(|_| crate::ollama::is_local_base(&base))
-                    {
+                    let local = crate::ollama::is_local_base(&base);
+                    match crate::ollama::connection_advice(&base, &message).filter(|_| local) {
                         Some(advice) => LlmError::Http(advice),
                         None => LlmError::Unreachable { host, message },
                     }
@@ -622,11 +587,12 @@ impl OpenAiClient {
                 other => other,
             };
         }
-        // 本机上无 key 的服务器拒绝连接说明它未运行（LM Studio 已关闭、
-        // llama.cpp 服务器未启动）：在有界重试上给出 `/login` 测试的
-        // 句子，就像上面 Ollama wire 的建议一样，而不是等待互联网。
-        // `localhost` 上带 key 的 provider 是转发代理，保留等待
-        // （`docs/providers/offline.md`）。
+        // A keyless server on this machine refusing a connection means it is
+        // not running (LM Studio closed, llama.cpp server not started): offer
+        // the sentence `/login` tests with, on a bounded retry, like the
+        // Ollama advice above, rather than waiting for the internet. A keyed
+        // provider on `localhost` is a forwarding proxy and keeps waiting
+        // (`docs/providers/offline.md`).
         if self.cfg.auth.key_optional()
             && let LlmError::Unreachable { message, .. } = &error
             && let Some(advice) =
@@ -638,24 +604,25 @@ impl OpenAiClient {
             return error;
         };
         let advice = match self.cfg.auth {
-            // 粘贴的 Anthropic key 会遇到相同的拒绝，只是少了关于登录的那些：
-            // advice 模块按 status 和 code 区分它们，因此能同时服务两者。
+            // A pasted Anthropic key sees the same refusals, minus the
+            // login-specific ones: the advice module distinguishes them by
+            // status and code, so one module serves both.
             crate::config::AuthScheme::ApiKey
                 if self.cfg.wire_api == crate::config::WireApi::Anthropic =>
             {
                 crate::advice::anthropic_advice(*status, body)
             }
-            // 粘贴的 Cline key 会遇到登录的套餐和额度拒绝，以及一个针对
-            // Cline 自有客户端措辞的 401，在这里它的意思是 key
-            // （`docs/providers/cline.md`）。
+            // A pasted Cline key meets the signed-in plan and credit
+            // refusals, plus a 401 worded for Cline's own client, which here
+            // means the key (`docs/providers/cline.md`).
             crate::config::AuthScheme::ApiKey
                 if crate::advice::is_cline_base(&self.cfg.api_base) =>
             {
                 crate::advice::cline_advice(*status, body)
             }
-            // 用户自己运行的服务器：比 LM Studio 加载模型时的 context 更长的
-            // prompt，以及服务器在 `/login` 保存其地址后被设为需要的 token
-            // （docs/providers/local-models.md）。
+            // A server the user runs: prompts longer than LM Studio's loaded
+            // context, and tokens the server came to require after `/login`
+            // saved its address (`docs/providers/local-models.md`).
             crate::config::AuthScheme::OptionalKey => crate::local::refusal_advice(
                 &self.cfg.provider_name,
                 &self.base_url(None),
@@ -675,10 +642,11 @@ impl OpenAiClient {
     }
 }
 
-/// Chat Completions 请求序列化后的样子：model、**按引用**的对话
-/// （或显式缓存的模型所取的标记副本 —— 浅拷贝，其图片共享），
-/// 以及扁平化在它们旁边的一棵小树中的其他每个字段。由
-/// [`OpenAiClient::chat_request`] 构建，由 [`serialize_exact`] 写出。
+/// A serialized Chat Completions request: the model, the conversation
+/// **by reference** (or a marked copy for explicitly cached models — a
+/// shallow copy whose images are shared), and every other field flattened
+/// beside them. Built by [`OpenAiClient::chat_request`], written by
+/// [`BodySource::write_to`].
 #[derive(serde::Serialize)]
 struct ChatRequest<'a> {
     model: Cow<'a, str>,
@@ -687,9 +655,10 @@ struct ChatRequest<'a> {
     fields: serde_json::Map<String, serde_json::Value>,
 }
 
-/// 请求中的对话部分。对于 assistant 消息：若当前路由签发了匹配的
-/// reasoning 数据则按原形态回放（Echo）；对于要求每条 assistant 都必须
-/// 携带 `reasoning_content` 的 provider，在缺失时补空串；其余情况原样序列化。
+/// The conversation part of the request. Assistant messages replay the
+/// reasoning data issued by the matching route exactly as stored; when the
+/// provider requires `reasoning_content` on every assistant turn, a missing
+/// value is filled with an empty string; everything else serializes as-is.
 struct Messages<'a> {
     list: Cow<'a, [ChatMessage]>,
     reasoning_content: bool,
@@ -704,47 +673,49 @@ impl serde::Serialize for Messages<'_> {
         use serde::ser::{Error as _, SerializeSeq};
         let mut seq = serializer.serialize_seq(Some(self.list.len()))?;
         for message in self.list.iter() {
-            if message.role == "assistant" {
-                let memo = message.provider_reasoning.as_ref().filter(|memo| {
-                    matches!(
-                        &memo.route,
-                        crate::wire::ReasoningRoute::Chat(route)
-                            if self.reasoning_route.as_ref() == Some(route)
-                    )
-                });
-                if memo.is_some() || self.reasoning_content {
-                    let mut value = serde_json::to_value(message).map_err(S::Error::custom)?;
-                    if let Some(object) = value.as_object_mut() {
-                        match memo.map(|memo| &memo.replay) {
-                            Some(crate::wire::ReasoningReplay::Details(details, _)) => {
-                                object.insert(
-                                    "reasoning_details".to_string(),
-                                    json!(details.as_ref()),
-                                );
-                            }
-                            Some(crate::wire::ReasoningReplay::Text(text)) => {
-                                object
-                                    .insert("reasoning_content".to_string(), json!(text.as_ref()));
-                            }
-                            _ if self.reasoning_content => {
-                                object.insert("reasoning_content".to_string(), json!(""));
-                            }
-                            _ => {}
-                        }
+            let replayable = message.role == "assistant"
+                && (self.reasoning_content
+                    || message.provider_reasoning.as_ref().is_some_and(|memo| {
+                        matches!(
+                            &memo.route,
+                            crate::wire::ReasoningRoute::Chat(route)
+                                if self.reasoning_route.as_ref() == Some(route)
+                        )
+                    }));
+            if !replayable {
+                seq.serialize_element(message)?;
+                continue;
+            }
+            let memo = message.provider_reasoning.as_ref().filter(|memo| {
+                matches!(
+                    &memo.route,
+                    crate::wire::ReasoningRoute::Chat(route)
+                        if self.reasoning_route.as_ref() == Some(route)
+                )
+            });
+            let mut value = serde_json::to_value(message).map_err(S::Error::custom)?;
+            if let Some(object) = value.as_object_mut() {
+                match memo.map(|memo| &memo.replay) {
+                    Some(crate::wire::ReasoningReplay::Details(details, _)) => {
+                        object.insert("reasoning_details".to_string(), json!(details.as_ref()));
                     }
-                    seq.serialize_element(&value)?;
-                    continue;
+                    Some(crate::wire::ReasoningReplay::Text(text)) => {
+                        object.insert("reasoning_content".to_string(), json!(text.as_ref()));
+                    }
+                    _ => {
+                        object.insert("reasoning_content".to_string(), json!(""));
+                    }
                 }
             }
-            seq.serialize_element(message)?;
+            seq.serialize_element(&value)?;
         }
         seq.end()
     }
 }
 
 impl ChatRequest<'_> {
-    /// 没有任何借用内容的请求 —— serializer 线程接收的就是它。
-    /// 浅拷贝：图片保持共享。
+    /// A request that borrows nothing — what the serializer thread receives.
+    /// A shallow copy: images stay shared.
     fn into_owned(self) -> ChatRequest<'static> {
         ChatRequest {
             model: Cow::Owned(self.model.into_owned()),
@@ -764,22 +735,14 @@ impl BodySource for ChatRequest<'static> {
     }
 }
 
-/// 发送失败如何与无法到达的 host 区分开
-/// （`docs/providers/offline.md`）：请求自己的 URL，以及它经过的
-/// 客户端 —— 相同的代理、信任根和连接池，因此探测到达的就是
-/// 请求本会到达的。
-///
-/// `reqwest` 把普通的连接失败归咎于 connect（`is_connect`），
-/// 这不需要第二种意见。但 chat 请求从管道中流式传输其 body
-/// （`docs/architecture/memory.md`），当其 connect 失败时 body
-/// pump 会先失去 receiver：返回的是 *body* 错误 —— `send
-/// failed because receiver is gone` —— 其链条中任何地方都没有
-/// connect 错误。因此，transport 不归咎于 connect 的发送失败要
-/// 通过**询问 host** 来回答：对请求的 origin 做一次无 body 的
-/// `GET`。能作答的 host —— 任何 status —— 就在那里，失败保留
-/// 有界重试；探测无法连接的 host 不可达，探测自身的原因
-///（`Connection refused`、`failed to
-/// lookup address information`）才是用户读到的内容。
+// ---------------------------------------------------------------------------
+// Transport
+// ---------------------------------------------------------------------------
+
+/// Where to probe a host when a send fails (`docs/providers/offline.md`):
+/// the request's own URL and the client it travelled through — same proxy,
+/// trust roots and connection pool, so a successful probe proves the request
+/// would have reached the host.
 struct Reachability {
     client: reqwest::blocking::Client,
     url: Option<reqwest::Url>,
@@ -793,9 +756,9 @@ impl Reachability {
         }
     }
 
-    /// 对发送失败分类：[`LlmError::transport`] 的判定，对于请求未归咎于
-    /// connect 的 transport 错误，会针对 host 本身进行核查。边界代码 ——
-    /// 探测是真实 HTTP。
+    /// Classify a send failure: [`LlmError::transport`] decides, and for a
+    /// transport error the request does not blame on connect, the host
+    /// itself is probed. Boundary code — the probe is real HTTP.
     fn classify(&self, error: &reqwest::Error) -> LlmError {
         let direct = LlmError::transport(error);
         if !matches!(direct, LlmError::Http(_)) {
@@ -817,72 +780,74 @@ impl Reachability {
     }
 }
 
-/// transport 线程的主体：执行阻塞发送，然后以 chunk 形式把响应 body
-/// 转发给 [`drain_stream`]。channel 上的每个事件都是 `Result` ——
-/// body 字节，或结束流的失败（transport 错误，或带 body 的非 2xx
-/// status）；干净的 EOF 只是丢弃 sender，断开本身就是信号。此处的
-/// 每个阻塞操作都受 [`NET_OP_TIMEOUT`] 约束；channel 发送失败（排空
-/// 在取消后丢弃了 receiver）会提前退出。边界代码 —— 真实 HTTP。
+/// The transport thread: performs the blocking send, then forwards body
+/// chunks to the drain over the channel. Every channel event is a `Result` —
+/// bytes, or a failure that ends the stream (a transport error, or a
+/// non-2xx status with its body); a clean EOF is just the sender being
+/// dropped, and that disconnection is itself the signal. Every blocking
+/// operation is bounded by [`NET_OP_TIMEOUT`]; a failed channel send (the
+/// drain dropped the receiver after cancellation) exits early. Boundary
+/// code — real HTTP.
 fn run_transport(
     req: reqwest::blocking::RequestBuilder,
     tx: &Sender<Result<Vec<u8>>>,
     reach: &Reachability,
 ) {
-    let mut resp = match req.send() {
-        Ok(resp) => resp,
-        Err(e) => {
-            // 在这里分类，此时类型化错误还在：无法建立的连接
-            // 等待网络恢复，其他任何情况都走有界重试
-            // （`docs/providers/offline.md`）。
-            let _ = tx.send(Err(reach.classify(&e)));
+    let mut response = match req.send() {
+        Ok(response) => response,
+        Err(error) => {
+            // Classify here, while the typed error exists: a connection
+            // that cannot be established waits for the network to return,
+            // and everything else goes through bounded retries
+            // (`docs/providers/offline.md`).
+            let _ = tx.send(Err(reach.classify(&error)));
             return;
         }
     };
-    if !resp.status().is_success() {
-        let status = resp.status().as_u16();
-        let body = resp.text().unwrap_or_default();
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        let body = response.text().unwrap_or_default();
         let _ = tx.send(Err(LlmError::Api { status, body }));
         return;
     }
-    let mut buf = [0u8; 8192];
+    let mut chunk = [0u8; 8192];
     loop {
-        match resp.read(&mut buf) {
-            Ok(0) => return, // EOF —— 丢弃 `tx` 即告知排空
-            Ok(n) => {
-                if tx.send(Ok(buf[..n].to_vec())).is_err() {
-                    return; // 排空已消失（已取消）—— 停止读取
-                }
-            }
-            Err(e) => {
-                // 连接曾存在，因此这从不等待 —— 但原因（重置、流被提前
-                // 关闭）才是用户读到的内容，而不是客户端裸的
-                // `body error`。
-                let _ = tx.send(Err(LlmError::body_read(&e)));
+        let read = match response.read(&mut chunk) {
+            // EOF: dropping `tx` tells the drain
+            Ok(0) => return,
+            Ok(read) => read,
+            Err(error) => {
+                // The connection existed, so this never waits — but the
+                // cause (a reset, a stream closed early) is what the user
+                // reads, not the client's bare `body error`.
+                let _ = tx.send(Err(LlmError::body_read(&error)));
                 return;
             }
+        };
+        // The drain is gone (cancelled): stop reading.
+        if tx.send(Ok(chunk[..read].to_vec())).is_err() {
+            return;
         }
     }
 }
 
-/// 从 transport channel 排空一个流式响应：在任意 chunk 边界之间重组
-/// SSE 行，每行通过 [`process_sse_line`] 分发，并在 channel 安静时
-/// 每 [`CANCEL_POLL_INTERVAL`] 轮询一次 `cancel` —— 这样即使
-/// transport 停在长时间网络操作中，Esc/退出也能被及时确认。断开的
-/// channel 即干净的 EOF（先冲刷任何缓冲的最后一行，因此没有尾随换行
-/// 的流仍能解析）。对网络是纯的 —— 通过直接喂给 channel 进行单元
-/// 测试。
-/// 排空一个 **Responses** 流（`docs/providers/chatgpt.md`）。与
-/// [`drain_stream`] 相同的取消节奏和 transport 契约；只有帧词汇
-/// 不同，因此两者产出相同的 [`StreamOutcome`] 货币，此模块之上的
-/// 任何东西都无法区分它们。
+// ---------------------------------------------------------------------------
+// Draining a stream
+// ---------------------------------------------------------------------------
+
+/// Drain a **Responses** stream (`docs/providers/chatgpt.md`). Same
+/// cancellation rhythm and transport contract as [`drain_stream`]; only the
+/// frame vocabulary differs, so both yield the same [`StreamOutcome`]
+/// currency and nothing above this module can tell them apart.
 ///
-/// 唯一的结构性差异：工具调用**整体**到达，在单个
-/// `response.output_item.done` 帧上，而 Chat Completions 会把它
-/// 滴流成 `tool_calls` 片段。因此这里没有累加器 —— *确实* 流式
-/// 传输的片段，item 打开时的 name 以及之后的参数 delta，只在
-/// item 的 `output_index` 下呈现给统计和实时预览，而完成的 item
-/// 会补上那些片段都未携带的调用部分（`responses::ToolStreams`、
-/// `docs/ui/write-streaming.md`）。
+/// The one structural difference: tool calls arrive **whole**, on a single
+/// `response.output_item.done` frame, whereas Chat Completions trickles them
+/// out as `tool_calls` fragments. So there is no accumulator here — the
+/// fragments that *are* streamed (the name when an item opens, argument
+/// deltas after it) are surfaced only under the item's `output_index`, for
+/// the counters and the live preview, and the finished item supplies the
+/// parts the fragments never carried (`responses::ToolStreams`,
+/// `docs/ui/write-streaming.md`).
 fn drain_responses(
     rx: &Receiver<Result<Vec<u8>>>,
     cancel: &CancelToken,
@@ -894,9 +859,10 @@ fn drain_responses(
     let mut finish_reason: Option<String> = None;
     let mut usage: Option<TokenUsage> = None;
     let mut reasoning_items: Vec<serde_json::Value> = Vec::new();
-    // 每个帧属于哪个调用，以及每个调用已经发送了什么：
-    // 这决定一个完成的 item 还欠预览和统计多少。
-    let mut streams = crate::responses::ToolStreams::default();
+    // Which call each frame belongs to, and what each call has already sent:
+    // that determines how much a finished item still owes the preview and
+    // the counters.
+    let mut previews = crate::responses::ToolStreams::default();
     pump_lines(rx, cancel, &mut |line: &[u8]| {
         let Ok(frame) = std::str::from_utf8(line) else {
             return SseStep::Continue;
@@ -927,7 +893,7 @@ fn drain_responses(
                 }
             }
             crate::responses::ResponseEvent::ToolOpened { slot, name } => {
-                if let Some(piece) = streams.opened(slot, &name) {
+                if let Some(piece) = previews.opened(slot, &name) {
                     on_delta(Delta {
                         tool_calls: vec![piece],
                         ..Delta::default()
@@ -937,13 +903,13 @@ fn drain_responses(
             crate::responses::ResponseEvent::ToolFragment { slot, delta } => {
                 if !delta.is_empty() {
                     on_delta(Delta {
-                        tool_calls: vec![streams.fragment(slot, delta)],
+                        tool_calls: vec![previews.fragment(slot, delta)],
                         ..Delta::default()
                     });
                 }
             }
             crate::responses::ResponseEvent::ToolCall { slot, call } => {
-                if let Some(piece) = streams.finished(slot, &call) {
+                if let Some(piece) = previews.finished(slot, &call) {
                     on_delta(Delta {
                         tool_calls: vec![piece],
                         ..Delta::default()
@@ -955,7 +921,7 @@ fn drain_responses(
                 push_reasoning_item(&mut reasoning_items, item);
             }
             crate::responses::ResponseEvent::Completed {
-                usage: got,
+                usage: reported,
                 status,
                 reason,
                 reasoning_items: final_items,
@@ -963,14 +929,15 @@ fn drain_responses(
                 for item in final_items.unwrap_or_default() {
                     push_reasoning_item(&mut reasoning_items, item);
                 }
-                if got.is_some() {
-                    usage = got;
+                if reported.is_some() {
+                    usage = reported;
                 }
-                // 请求了工具的一轮是*为了*那些工具而结束的，
-                // agent loop 据此决定是否再次循环。
-                // 未完成的一轮说明它为何提前停止 —— 是 reason，
-                // 而非裸的 `incomplete` status，才能把在输出上限处
-                // 被截断的回复区分出来（docs/architecture/unfinished-replies.md）。
+                // A round that asked for tools ended *for* those tools, and
+                // the agent loop uses this to decide whether to go again. An
+                // unfinished round says why it stopped early: the reason,
+                // not the bare `incomplete` status, is what separates a reply
+                // cut at the output cap from other truncations
+                // (docs/architecture/unfinished-replies.md).
                 finish_reason = Some(if tool_calls.is_empty() {
                     reason.or(status).unwrap_or_else(|| "stop".to_string())
                 } else {
@@ -988,40 +955,38 @@ fn drain_responses(
         }
         SseStep::Continue
     })?;
-    Ok(StreamOutcome {
-        text: crate::thinking::ChatStreamResult {
-            response: text,
-            reasoning,
-        },
+    let mut outcome = StreamOutcome {
+        text: crate::thinking::ChatStreamResult { response: text, reasoning },
         tool_calls,
-        finish_reason,
-        usage,
-        chat_reasoning_details: None,
-        anthropic_thinking: None,
-        responses_reasoning: (!reasoning_items.is_empty()).then_some(reasoning_items),
-    })
+        ..StreamOutcome::default()
+    };
+    outcome.finish_reason = finish_reason;
+    outcome.usage = usage;
+    outcome.responses_reasoning = (!reasoning_items.is_empty()).then_some(reasoning_items);
+    Ok(outcome)
 }
 
-/// 把一个 reasoning item 并入列表，按 `id` 去重：流里的
-/// `output_item.done` 和最终 `response.completed` 常各给一次。
+/// Add a reasoning item to the list, deduplicated by `id`: the stream's
+/// `output_item.done` and the final `response.completed` often each deliver
+/// it once.
 fn push_reasoning_item(items: &mut Vec<serde_json::Value>, item: serde_json::Value) {
-    let id = item.get("id").and_then(serde_json::Value::as_str);
-    if id.is_some_and(|id| {
-        items
-            .iter()
-            .any(|existing| existing.get("id").and_then(serde_json::Value::as_str) == Some(id))
-    }) {
-        return;
+    if let Some(id) = item.get("id").and_then(serde_json::Value::as_str) {
+        let duplicate = items.iter().any(|seen| {
+            seen.get("id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|seen_id| seen_id == id)
+        });
+        if duplicate {
+            return;
+        }
     }
     items.push(item);
 }
 
-/// [`drain_stream`] 的 Anthropic 姊妹，运行在相同的 [`pump_lines`] 字节
-/// 循环上 —— 因此 Esc 在所有三种 wire 格式上得到相同的遵守。
-///
-/// 折叠本身位于 [`crate::anthropic::MessageAccumulator`]：此 API 的
-/// 一轮是有状态的（一个工具调用跨帧打开、累积并关闭），因此分类是
-/// 折叠而非纯的逐帧解析，而保持纯正是它可单元测试的原因。
+/// Drain an **Anthropic** Messages stream. The framing and cancel rhythm are
+/// the ones every drain uses; folding a frame into a round is
+/// [`crate::anthropic::MessageAccumulator`]'s job, kept separate from the
+/// byte loop so it stays as testable as a pure per-frame parser would be.
 fn drain_anthropic(
     rx: &Receiver<Result<Vec<u8>>>,
     cancel: &CancelToken,
@@ -1033,13 +998,15 @@ fn drain_anthropic(
     let mut text = String::new();
     let mut reasoning = String::new();
     pump_lines(rx, cancel, &mut |line: &[u8]| {
-        let Ok(frame) = std::str::from_utf8(line) else {
-            return SseStep::Continue;
+        let frame = match std::str::from_utf8(line) {
+            Ok(frame) => frame,
+            Err(_) => return SseStep::Continue,
         };
-        // `event:` 行命名 payload 自身 `type` 所命名的同一件事，
-        // 因此只读取 data —— 少了一个两者可能不一致的地方。
-        let Some(data) = sse_data(frame) else {
-            return SseStep::Continue;
+        // An `event:` line names the same thing the payload's own `type`
+        // does, so only `data` is read — one fewer place the two can disagree.
+        let data = match sse_data(frame) {
+            Some(data) => data,
+            None => return SseStep::Continue,
         };
         match acc.on_frame(data) {
             Step::Delta(delta) => {
@@ -1050,32 +1017,26 @@ fn drain_anthropic(
             }
             Step::Continue => SseStep::Continue,
             Step::Done => SseStep::Done,
-            Step::Failed(message) => SseStep::Fail(LlmError::Api {
-                status: 0,
-                body: message,
-            }),
+            Step::Failed(message) => in_band_failure(message),
         }
     })?;
     let thinking = acc.thinking_blocks().to_vec();
     let (tool_calls, finish_reason, usage) = acc.finish();
-    Ok(StreamOutcome {
-        text: crate::thinking::ChatStreamResult {
-            response: text,
-            reasoning,
-        },
+    let mut outcome = StreamOutcome {
+        text: crate::thinking::ChatStreamResult { response: text, reasoning },
         tool_calls,
         finish_reason,
         usage,
-        chat_reasoning_details: None,
-        anthropic_thinking: (!thinking.is_empty()).then_some(thinking),
-        responses_reasoning: None,
-    })
+        ..StreamOutcome::default()
+    };
+    outcome.anthropic_thinking = (!thinking.is_empty()).then_some(thinking);
+    Ok(outcome)
 }
 
-/// [`drain_stream`] 的 Ollama 姊妹，运行在相同的 [`pump_lines`] 字节
-/// 循环上 —— NDJSON 流每行一个 JSON 对象，这正是行 pump 已经交出的
-/// 内容 —— 因此 Esc 在所有四种 wire 格式上得到相同的遵守。折叠由
-/// [`crate::ollama::ChatAccumulator`] 完成。
+/// [`drain_stream`]'s Ollama sibling, running on the same [`pump_lines`]
+/// byte loop — an NDJSON stream is one JSON object per line, exactly what
+/// the pump already hands out — so Esc is honoured identically on all four
+/// wire formats. The folding is [`crate::ollama::ChatAccumulator`]'s.
 fn drain_ollama(
     rx: &Receiver<Result<Vec<u8>>>,
     cancel: &CancelToken,
@@ -1085,26 +1046,23 @@ fn drain_ollama(
 
     let mut acc = crate::ollama::ChatAccumulator::default();
     pump_lines(rx, cancel, &mut |line: &[u8]| {
-        let Ok(text) = std::str::from_utf8(line) else {
-            return SseStep::Continue;
+        let text = match std::str::from_utf8(line) {
+            Ok(text) => text,
+            Err(_) => return SseStep::Continue,
         };
         match acc.on_line(text) {
             Step::Delta(delta) => {
                 on_delta(delta);
-                // 最后一帧可以携带自己的文本；它仍然是
-                // 最后一帧。
-                if acc.is_finished() {
-                    SseStep::Done
-                } else {
-                    SseStep::Continue
+                // The final frame may carry its own text; it is still the
+                // final frame.
+                match acc.is_finished() {
+                    true => SseStep::Done,
+                    false => SseStep::Continue,
                 }
             }
             Step::Continue => SseStep::Continue,
             Step::Done => SseStep::Done,
-            Step::Failed(message) => SseStep::Fail(LlmError::Api {
-                status: 0,
-                body: message,
-            }),
+            Step::Failed(message) => in_band_failure(message),
         }
     })?;
     if let Some(tail) = acc.flush() {
@@ -1113,24 +1071,22 @@ fn drain_ollama(
     let text = acc.text();
     let (tool_calls, finish_reason, usage) = acc.finish();
     Ok(StreamOutcome {
-        text,
-        tool_calls,
-        finish_reason,
         usage,
-        chat_reasoning_details: None,
-        anthropic_thinking: None,
-        responses_reasoning: None,
+        finish_reason,
+        tool_calls,
+        text,
+        ..StreamOutcome::default()
     })
 }
 
-/// 把 transport 的字节拆分成 SSE 行并逐行交给 `on_line`，在 chunk
-/// 之间轮询 `cancel`，这样无论网络阻塞多久，Esc 都能在
-/// [`CANCEL_POLL_INTERVAL`] 内得到遵守。在遇到第一个 [`SseStep::Done`]
-/// 时返回，或在干净的 EOF（先冲刷最终不完整的行），或带着结束流的失败
-/// 返回。
+/// Split transport bytes into SSE lines and hand each to `on_line`, polling
+/// `cancel` between chunks so Esc is honoured within
+/// [`CANCEL_POLL_INTERVAL`] however long the network blocks. Returns at the
+/// first [`SseStep::Done`], at a clean EOF (flushing a final incomplete
+/// line first), or with the failure that ends the stream.
 ///
-/// 每个 wire 格式共享 —— 无论帧如何拼写，取消纪律和 transport
-/// 契约都相同。
+/// Shared by every wire format — cancellation discipline and the transport
+/// contract are identical however a frame is spelled.
 fn pump_lines(
     rx: &Receiver<Result<Vec<u8>>>,
     cancel: &CancelToken,
@@ -1144,28 +1100,30 @@ fn pump_lines(
         match rx.recv_timeout(CANCEL_POLL_INTERVAL) {
             Ok(Ok(chunk)) => {
                 for &byte in &chunk {
-                    match byte {
-                        b'\n' => {
-                            let step = on_line(&line);
-                            line.clear();
-                            match step {
-                                SseStep::Continue => {}
-                                SseStep::Done => return Ok(()),
-                                SseStep::Fail(err) => return Err(err),
-                            }
+                    if byte == b'\n' {
+                        let step = on_line(&line);
+                        line.clear();
+                        match step {
+                            SseStep::Continue => {}
+                            SseStep::Done => return Ok(()),
+                            SseStep::Fail(error) => return Err(error),
                         }
-                        b'\r' => {}
-                        byte => line.push(byte),
+                    } else {
+                        line.push(byte);
                     }
                 }
             }
-            Ok(Err(err)) => return Err(err),
-            Err(RecvTimeoutError::Timeout) => {}
+            Ok(Err(error)) => return Err(error),
+            Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => {
-                if !line.is_empty()
-                    && let SseStep::Fail(err) = on_line(&line)
-                {
-                    return Err(err);
+                // A clean EOF. A server that wrote its last frame without a
+                // trailing newline still gets it parsed; a bare `[DONE]`
+                // becomes a no-op line.
+                if !line.is_empty() {
+                    match on_line(&line) {
+                        SseStep::Fail(error) => return Err(error),
+                        _ => {}
+                    }
                 }
                 return Ok(());
             }
@@ -1173,7 +1131,26 @@ fn pump_lines(
     }
 }
 
-#[cfg(test)]
+/// Drain a streamed Chat Completions response: reassemble SSE lines across
+/// arbitrary chunk boundaries, dispatch each through [`process_sse_line`],
+/// and poll `cancel` every [`CANCEL_POLL_INTERVAL`] whenever the channel is
+/// quiet — so Esc/quit is acknowledged promptly even if the transport is
+/// stuck in a long network operation. A disconnected channel is a clean EOF
+/// (flush any final buffered line first, so a stream with no trailing
+/// newline still parses). Pure with respect to the network — unit-tested by
+/// feeding the channel directly.
+///
+/// A last-resort EOF: if the whole series of buffers turned out to be one
+/// JSON completion — because the provider ignored `stream: true` or a shim
+/// does not stream buffered replies — parse it once as a complete response
+/// (content, reasoning and usage all together). Without this, a
+/// `stream_options`-carrying request to a server that rejects or ignores
+/// frames would yield nothing at all. The signature of "not SSE" is strict:
+/// not one line in the series was SSE framing, not even a keep-alive comment —
+/// a plain-JSON body never uses those forms (raw newlines cannot appear in a
+/// JSON string), so a response carrying *any* stream evidence goes down the
+/// SSE path. Ordinary SSE already parsed dully returns unchanged; only the
+/// empty path is examined.
 fn drain_stream(
     rx: &Receiver<Result<Vec<u8>>>,
     cancel: &CancelToken,
@@ -1182,6 +1159,8 @@ fn drain_stream(
     drain_chat(rx, cancel, on_delta, false)
 }
 
+/// [`drain_stream`], with `capture_details` selecting whether OpenRouter's
+/// structured reasoning blocks are also collected.
 fn drain_chat(
     rx: &Receiver<Result<Vec<u8>>>,
     cancel: &CancelToken,
@@ -1193,9 +1172,9 @@ fn drain_chat(
     let mut tools = ToolCallAccumulator::default();
     let mut finish_reason: Option<String> = None;
     let mut usage: Option<TokenUsage> = None;
-    // 忽略了 `stream:true` 的响应完全没有 SSE 分帧 ——
-    // 收集它的原始行（有界），这样 EOF 可以回退为解析一个
-    // 普通 JSON completion，而不是报告一个干净的空流。
+    // A response that ignored `stream: true` has no SSE framing at all —
+    // collect its raw lines (bounded) so EOF can fall back to parsing one
+    // plain JSON completion rather than reporting a clean empty stream.
     let mut saw_sse_framing = false;
     let mut raw_body: Vec<u8> = Vec::new();
     pump_lines(rx, cancel, &mut |line: &[u8]| {
@@ -1206,13 +1185,13 @@ fn drain_chat(
             } else if raw_body.len() + line.len() < RAW_BODY_MAX_BYTES {
                 raw_body.extend_from_slice(line);
                 raw_body.push(b'\n');
-            } // 超过上限后尾部被丢弃 —— 回退解析随后会报错
+            } // past the cap the tail is dropped — the fallback then errors
         }
-        if let Some(details) = details.as_mut()
-            && let Ok(line) = std::str::from_utf8(line)
-            && let Some(data) = sse_data(line)
+        if let Some(buffer) = details.as_mut()
+            && let Ok(text) = std::str::from_utf8(line)
+            && let Some(data) = sse_data(text)
         {
-            details.feed(data);
+            buffer.feed(data);
         }
         process_sse_line(
             line,
@@ -1223,30 +1202,31 @@ fn drain_chat(
             &mut on_delta,
         )
     })?;
-    // 完全没有 SSE 分帧：provider 以一个普通 body 作答 —— 一个忽略
-    // `stream:true` 并返回整个 JSON completion 的 shim，或 200 上的
-    // 裸 JSON 错误。把它作为一个 payload 解析；无法解析的非空
-    // body 是解码失败，绝不是一个干净的空完成。
+    // No SSE framing at all: the provider answered with a plain body — a
+    // shim ignoring `stream:true` and returning the whole JSON completion,
+    // or a bare JSON error on a 200. Parse it as one payload; an
+    // unparseable non-empty body is a decoding failure, never a clean empty
+    // completion.
     if !saw_sse_framing {
         let body_text = String::from_utf8_lossy(&raw_body);
         let body = body_text.trim();
         if !body.is_empty() {
-            if let Some(details) = details.as_mut() {
-                details.feed(body);
+            if let Some(buffer) = details.as_mut() {
+                buffer.feed(body);
             }
             let mut yielded = false;
-            if let SseStep::Fail(err) = process_payload(
+            if let SseStep::Fail(error) = process_payload(
                 body,
                 &mut splitter,
                 &mut tools,
                 &mut finish_reason,
                 &mut usage,
-                &mut |d| {
+                &mut |delta| {
                     yielded = true;
-                    on_delta(d);
+                    on_delta(delta);
                 },
             ) {
-                return Err(err);
+                return Err(error);
             }
             if !yielded && tools.is_empty() && finish_reason.is_none() {
                 return Err(LlmError::Decode(
@@ -1256,13 +1236,13 @@ fn drain_chat(
             }
         }
     }
-    // 呈现任何在标签中途缓冲的尾部，这样在部分
-    // ` thinking`/`</think>` 片段内部遇到 EOF 也不会丢弃它。
-    let (resp_tail, reason_tail) = splitter.flush();
-    if !resp_tail.is_empty() || !reason_tail.is_empty() {
+    // Surface anything buffered mid-tag, so an EOF inside a partial
+    // ` thinking`/`</think>` fragment does not swallow it.
+    let (response_tail, reasoning_tail) = splitter.flush();
+    if !response_tail.is_empty() || !reasoning_tail.is_empty() {
         on_delta(Delta {
-            response: resp_tail,
-            reasoning: reason_tail,
+            response: response_tail,
+            reasoning: reasoning_tail,
             tool_calls: Vec::new(),
         });
     }
@@ -1272,15 +1252,18 @@ fn drain_chat(
         finish_reason,
         usage,
         chat_reasoning_details: details.and_then(crate::chat_reasoning::DetailBuffer::finish),
-        anthropic_thinking: None,
-        responses_reasoning: None,
+        ..StreamOutcome::default()
     })
 }
 
-/// 把流式 `tool_calls` delta 折叠成完整的 [`ToolCallRequest`] ——
-/// 每个以 `index` 为键，其 `id`/`name` 在第一个片段到达，其
-/// `arguments` 以字符串片段到达。纯函数并有单元测试（分片方式
-/// 因 provider 而异，很容易出错）。见 `docs/tools/tools.md`。
+// ---------------------------------------------------------------------------
+// Tool-call accumulation
+// ---------------------------------------------------------------------------
+
+/// Folds streamed `tool_calls` fragments into complete calls. Streamed
+/// arguments arrive as raw JSON string pieces that must be concatenated
+/// before parsing; the shape varies by provider, which makes this a brittle
+/// spot worth separating and unit-testing. See `docs/tools/tools.md`.
 #[derive(Debug, Default)]
 pub struct ToolCallAccumulator {
     calls: Vec<PartialToolCall>,
@@ -1288,8 +1271,8 @@ pub struct ToolCallAccumulator {
 
 #[derive(Debug, Default)]
 struct PartialToolCall {
-    /// provider 发送时的 wire `index` —— 无 index 的条目为 `None`
-    /// （非流式的 `message.tool_calls` 数组没有 index）。
+    /// The wire `index`, when the provider sends one (some reuse it for
+    /// parallel calls; the non-streaming `message.tool_calls` array omits it).
     index: Option<usize>,
     id: String,
     name: String,
@@ -1297,18 +1280,19 @@ struct PartialToolCall {
 }
 
 impl ToolCallAccumulator {
-    /// 折叠一个流式工具调用 delta 片段。`id`/`name` 在非空时覆盖
-    /// （它们只到达一次）；`arguments` 片段则拼接。一个携带的 `id`
-    /// *不同*且非空的片段，相对于它本会继续的条目，是一个新的并行
-    /// 调用，绝不是合并 —— 像 Gemini 的 OpenAI 层这样的 provider 会
-    /// 为每个并行调用复用 index 0，而非流式的 `message.tool_calls`
-    /// 形状完全省略 `index`，因此仅以 index 为键会把不同的调用
-    /// 损坏成一个。
+    /// Fold one streamed tool-call fragment. `id`/`name` override when
+    /// non-empty (they arrive once); `arguments` pieces concatenate. A
+    /// fragment carrying a *different*, non-empty `id` from the entry it
+    /// would continue is a new parallel call, never a merge — providers such
+    /// as Gemini's OpenAI layer reuse index 0 for each parallel call, and the
+    /// non-streaming `message.tool_calls` shape omits `index` entirely, so
+    /// keying on index alone would corrupt distinct calls into one.
     ///
-    /// 返回片段折叠进的 **slot** —— 其条目的位置，在本轮内稳定 ——
-    /// 这是其流式片段携带的身份（[`ToolCallFragment::index`]、
-    /// `docs/ui/write-streaming.md`）。仅凭 wire `index` 做不到：它在
-    /// 上面的调用之间会重复。
+    /// Returns the **slot** the fragment folded into — its entry's position,
+    /// stable within the round — which is the identity its streamed piece
+    /// carries ([`ToolCallFragment::index`],
+    /// `docs/ui/write-streaming.md`). The wire `index` alone cannot serve:
+    /// it repeats across the calls above.
     fn push(
         &mut self,
         index: Option<usize>,
@@ -1316,82 +1300,97 @@ impl ToolCallAccumulator {
         name: Option<&str>,
         arguments: Option<&str>,
     ) -> usize {
-        // 这个片段会继续哪个条目？有 index 时，是携带它的最新
-        // 条目（这样后续内容跟随同 index 的拆分）；
-        // 没有 index 时，直接是最新条目。
-        let pos = match index {
-            Some(i) => self.calls.iter().rposition(|c| c.index == Some(i)),
+        // Which entry would this fragment continue? With an index, the latest
+        // entry carrying it (so later content follows the same split); with
+        // none, simply the latest entry.
+        let candidate = match index {
+            Some(wire_index) => self
+                .calls
+                .iter()
+                .rposition(|call| call.index == Some(wire_index)),
             None => self.calls.len().checked_sub(1),
         };
-        let pos = pos.filter(|&p| match id {
-            Some(id) if !id.is_empty() => self.calls[p].id.is_empty() || self.calls[p].id == id,
+        let candidate = candidate.filter(|&position| match id {
+            Some(id) if !id.is_empty() => {
+                self.calls[position].id.is_empty() || self.calls[position].id == id
+            }
             _ => true,
         });
-        let slot = pos.unwrap_or_else(|| {
-            self.calls.push(PartialToolCall {
-                index,
-                ..Default::default()
-            });
-            self.calls.len() - 1
-        });
-        let entry = &mut self.calls[slot];
-        if let Some(id) = id.filter(|s| !s.is_empty()) {
-            entry.id = id.to_string();
-        }
-        if let Some(name) = name.filter(|s| !s.is_empty()) {
-            entry.name = name.to_string();
-        }
-        if let Some(args) = arguments {
-            entry.arguments.push_str(args);
+        let slot = match candidate {
+            Some(position) => position,
+            None => {
+                self.calls.push(PartialToolCall {
+                    index,
+                    ..PartialToolCall::default()
+                });
+                self.calls.len() - 1
+            }
+        };
+        {
+            let entry = &mut self.calls[slot];
+            match id.filter(|id| !id.is_empty()) {
+                Some(fresh) => entry.id = fresh.to_string(),
+                None => {}
+            }
+            match name.filter(|name| !name.is_empty()) {
+                Some(fresh) => entry.name = fresh.to_string(),
+                None => {}
+            }
+            if let Some(fragment) = arguments {
+                entry.arguments.push_str(fragment);
+            }
         }
         slot
     }
 
-    /// 是否看到过任何工具调用 delta？
+    /// Has any tool-call delta been seen?
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.calls.is_empty()
     }
 
-    /// 完成的工具调用，按流顺序（没有 name 的 delta 被丢弃 ——
-    /// 一个不完整的片段）；没有 id 的调用会得到一个合成的
-    /// `call_{index}`（没有 wire index 时用它的位置），这样结果
-    /// 消息仍能与它配对。
+    /// The finished calls in stream order (deltas with no name are dropped —
+    /// an incomplete fragment); a call with no id gets a synthesized
+    /// `call_{index}` (its position when the wire sent no index), so result
+    /// messages can still pair with it.
     #[must_use]
     pub fn finish(self) -> Vec<ToolCallRequest> {
-        self.calls
-            .into_iter()
-            .filter(|c| !c.name.is_empty())
-            .enumerate()
-            .map(|(pos, c)| ToolCallRequest {
-                id: if c.id.is_empty() {
-                    format!("call_{}", c.index.unwrap_or(pos))
-                } else {
-                    c.id
-                },
-                name: c.name,
-                arguments: c.arguments,
-            })
-            .collect()
+        let mut finished = Vec::with_capacity(self.calls.len());
+        for (position, call) in self.calls.into_iter().enumerate() {
+            if call.name.is_empty() {
+                continue;
+            }
+            let id = if call.id.is_empty() {
+                format!("call_{}", call.index.unwrap_or(position))
+            } else {
+                call.id
+            };
+            finished.push(ToolCallRequest {
+                id,
+                name: call.name,
+                arguments: call.arguments,
+            });
+        }
+        finished
     }
 }
 
-/// 一条处理过的 SSE 行对排空循环意味着什么。
+/// What one processed SSE line means to the drain loop.
 enum SseStep {
-    /// 继续读取（发出了一个 delta，或该行可跳过）。
+    /// Keep reading (a delta was emitted, or the line was skippable).
     Continue,
-    /// `data: [DONE]` 哨兵 —— 流已完成。
+    /// The `data: [DONE]` sentinel — the stream is complete.
     Done,
-    /// provider 以带内 `{"error": …}` 帧报告了失败
-    /// （聚合器在 HTTP 200 流上发送这些，然后不发送 `[DONE]` 就关闭）——
-    /// 流失败了，本轮必须将其呈现出来。
+    /// The provider reported a failure in-band with an `{"error": …}` frame
+    /// (aggregators send these on an HTTP 200 stream and then close without
+    /// `[DONE]`) — the stream failed, and the round must surface it.
     Fail(LlmError),
 }
 
-/// 解析并分发一条 SSE 行的字节：跳过非 `data:` 行和空
-/// delta，把文本/推理喂给 `splitter`（通过 `on_delta` 发出），
-/// 把任何 `tool_calls` 片段折叠进 `tools`，并记录 `finish_reason`。
-/// 无效 UTF-8 被跳过，绝不致命。
+/// Parse and dispatch one SSE line's bytes: skip non-`data:` lines and empty
+/// deltas, feed text/reasoning to `splitter` (emitting through `on_delta`),
+/// fold any `tool_calls` fragments into `tools`, and record
+/// `finish_reason`. Invalid UTF-8 is skipped, never fatal.
 fn process_sse_line(
     line: &[u8],
     splitter: &mut ThinkingSplitter,
@@ -1400,22 +1399,17 @@ fn process_sse_line(
     usage: &mut Option<TokenUsage>,
     on_delta: &mut impl FnMut(Delta),
 ) -> SseStep {
-    let Ok(text) = std::str::from_utf8(line) else {
-        return SseStep::Continue;
-    };
-    let Some(data) = sse_data(text) else {
-        return SseStep::Continue;
-    };
-    if data == "[DONE]" {
-        return SseStep::Done;
+    match std::str::from_utf8(line).ok().and_then(sse_data) {
+        Some("[DONE]") => SseStep::Done,
+        Some(data) => process_payload(data, splitter, tools, finish_reason, usage, on_delta),
+        None => SseStep::Continue,
     }
-    process_payload(data, splitter, tools, finish_reason, usage, on_delta)
 }
 
-/// 通过同一套机制解析并分发一个 JSON payload（`data:` 帧的 body ——
-/// 或在 EOF 时，整个非 SSE 响应 body）：呈现带内错误，把文本/推理
-/// 喂给 `splitter`，把 `tool_calls` 片段折叠进 `tools`，记录
-/// `finish_reason`。
+/// Parse and dispatch one JSON payload through the same machinery (the body
+/// of a `data:` frame — or, at EOF, a whole non-SSE response body): surface
+/// in-band errors, feed text/reasoning to `splitter`, fold `tool_calls`
+/// fragments into `tools`, and record `finish_reason`.
 fn process_payload(
     data: &str,
     splitter: &mut ThinkingSplitter,
@@ -1424,344 +1418,360 @@ fn process_payload(
     usage: &mut Option<TokenUsage>,
     on_delta: &mut impl FnMut(Delta),
 ) -> SseStep {
-    if let Some(err) = parse_sse_error(data) {
-        return SseStep::Fail(err);
+    if let Some(error) = failure_in_frame(data) {
+        return SseStep::Fail(error);
     }
-    // 本轮的 usage 搭载在一个（通常是最后的）帧上 —— 捕获最后一个
-    // 非空报告；在此之前 delta 帧携带 `"usage": null`。
-    if let Some(report) = parse_sse_usage(data) {
+    // The round's usage rides on one (usually final) frame — capture the last
+    // non-empty report; before it, delta frames carry `"usage": null`.
+    if let Some(report) = counts_in_frame(data) {
         *usage = Some(report);
     }
-    // 工具调用片段和 finish reason 与文本 delta 搭载在同一个 JSON 帧上 ——
-    // 在内容提前返回之前先折叠它们，这样仅含工具调用的帧（无内容）
-    // 从不会被跳过。每个 name/argument 片段也会在它折叠进的 slot
-    // 下呈现，这样调用方可以统计模型*生成*调用
-    //（docs/ui/status-indicator.md）并预览它
-    //（docs/ui/write-streaming.md）。
-    let (tool_deltas, reason) = parse_sse_tool_calls(data);
+    // Tool-call fragments and the finish reason ride the same JSON frame as
+    // text deltas — fold them before the content early-return, so a
+    // tool-only frame (no content) is never skipped. Each name/argument
+    // fragment is also surfaced under the slot it folded into, so the caller
+    // can count tokens spent *producing* the call
+    // (docs/ui/status-indicator.md) and preview it
+    // (docs/ui/write-streaming.md).
+    let (fragments, reason) = calls_in_frame(data);
+    if reason.is_some() {
+        *finish_reason = reason;
+    }
     let mut pieces: Vec<ToolCallFragment> = Vec::new();
-    for td in tool_deltas {
+    for fragment in fragments {
         let slot = tools.push(
-            td.index,
-            td.id.as_deref(),
-            td.name.as_deref(),
-            td.arguments.as_deref(),
+            fragment.index,
+            fragment.id.as_deref(),
+            fragment.name.as_deref(),
+            fragment.arguments.as_deref(),
         );
+        let ToolCallDeltaParsed {
+            name, arguments, ..
+        } = fragment;
         let piece = ToolCallFragment {
             index: slot,
-            name: td.name.unwrap_or_default(),
-            arguments: td.arguments.unwrap_or_default(),
+            name: name.unwrap_or_default(),
+            arguments: arguments.unwrap_or_default(),
         };
-        if !piece.name.is_empty() || !piece.arguments.is_empty() {
-            pieces.push(piece);
+        if piece.name.is_empty() && piece.arguments.is_empty() {
+            continue;
         }
-    }
-    if let Some(reason) = reason {
-        *finish_reason = Some(reason);
+        pieces.push(piece);
     }
     let (content, reasoning) = parse_sse_data(data);
-    // 本帧没有可呈现的内容（一个 keep-alive，或仅含 finish_reason 的帧）。
+    // Nothing presentable in this frame (a keep-alive, or a finish_reason-only
+    // frame).
     if content.is_empty() && reasoning.is_empty() && pieces.is_empty() {
         return SseStep::Continue;
     }
-    let (resp_delta, reason_delta) = splitter.feed(&content, &reasoning);
-    if !resp_delta.is_empty() || !reason_delta.is_empty() || !pieces.is_empty() {
+    let (response_delta, reasoning_delta) = splitter.feed(&content, &reasoning);
+    if !response_delta.is_empty() || !reasoning_delta.is_empty() || !pieces.is_empty() {
         on_delta(Delta {
-            response: resp_delta,
-            reasoning: reason_delta,
+            response: response_delta,
+            reasoning: reasoning_delta,
             tool_calls: pieces,
         });
     }
     SseStep::Continue
 }
 
-/// 带内错误帧的 wire 形状：`{"error": {"message", "code"?}}`。
-/// 对于类似 HTTP 的 status，code 是数字（OpenRouter），但一些 provider
-/// 发送字符串标签 —— 两者都映射为 [`LlmError::Api`]（字符串 code 变成
-/// status 0，保留 message）。错误保持为借用的 slice，这样不命名错误的
-/// 帧 —— 每个普通 delta，包括 `"error": null` —— 只花费它一贯的扫描
-/// 开销，而字符串值的错误
-///（`{"error": "Model unloaded."}`）按其 message 读取。
+/// An SSE-frame failure with no HTTP status of its own.
+fn in_band_failure(message: String) -> SseStep {
+    SseStep::Fail(LlmError::Api {
+        status: 0,
+        body: message,
+    })
+}
+
+/// The wire shape of an in-band error frame: `{"error": {"message", "code"?}}`.
+/// A code is usually numeric to resemble an HTTP status (OpenRouter), but
+/// some providers send a string label — both map to [`LlmError::Api`] (a
+/// string code becomes status 0, keeping the message). The error stays a
+/// borrowed slice, so a frame not naming one — every ordinary delta,
+/// including `"error": null` — costs only its usual scan, while a
+/// string-valued error (`{"error": "Model unloaded."}`) is read as its
+/// message.
 #[derive(Debug, Deserialize)]
 struct ErrorPayload<'a> {
-    #[serde(borrow)]
-    error: &'a serde_json::value::RawValue,
+    #[serde(borrow, rename = "error")]
+    alert: &'a serde_json::value::RawValue,
 }
 
 #[derive(Debug, Deserialize)]
 struct ErrorBody {
-    #[serde(default)]
-    message: Option<String>,
-    #[serde(default)]
-    code: Option<serde_json::Value>,
+    #[serde(default, rename = "message")]
+    text: Option<String>,
+    #[serde(default, rename = "code")]
+    status: Option<serde_json::Value>,
 }
 
-/// 检测一个 SSE `data:` payload 中的带内失败：一个 `{"error": …}`
-/// 帧，或一个**仅为 JSON 字符串**的帧 —— 这是 LM Studio 报告
-/// prompt 比它加载模型时的 context 更长的方式，在它结束流之前
-/// （`docs/providers/local-models.md`）；若被跳过，那会让本轮结束
-/// 既无回复也无错误。普通 delta 帧返回 `None`（包括无法解析的
-/// 帧 —— 它们仍被跳过，keep-alive 不应杀掉流）。
-fn parse_sse_error(data: &str) -> Option<LlmError> {
-    let in_band = |message: String| {
-        (!message.trim().is_empty()).then_some(LlmError::Api {
-            status: 0,
-            body: message,
-        })
-    };
+/// Detect an in-band failure in one SSE `data:` payload: an `{"error": …}`
+/// frame, or a frame that is **only a JSON string** — how LM Studio reports
+/// that the prompt outgrew the context its model was loaded with, before it
+/// closes the stream (`docs/providers/local-models.md`); skipped, that would
+/// end the round with neither reply nor error. An ordinary delta frame
+/// returns `None` (including unparsable ones — they are still skipped, and a
+/// keep-alive should not kill the stream).
+fn failure_in_frame(data: &str) -> Option<LlmError> {
+    fn api_error(body: String) -> Option<LlmError> {
+        if body.trim().is_empty() {
+            return None;
+        }
+        Some(LlmError::Api { status: 0, body })
+    }
     if data.trim_start().starts_with('"') {
-        return in_band(serde_json::from_str(data).ok()?);
+        return api_error(serde_json::from_str(data).ok()?);
     }
     let payload: ErrorPayload = serde_json::from_str(data).ok()?;
-    let raw = payload.error.get();
+    let raw = payload.alert.get();
     if raw.trim_start().starts_with('"') {
-        return in_band(serde_json::from_str(raw).ok()?);
+        return api_error(serde_json::from_str(raw).ok()?);
     }
     let error: ErrorBody = serde_json::from_str(raw).ok()?;
-    let status = error
-        .code
-        .as_ref()
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|c| u16::try_from(c).ok())
-        .unwrap_or(0);
-    let body = error
-        .message
-        .filter(|m| !m.trim().is_empty())
-        .unwrap_or_else(|| data.to_string());
+    let status = match error.status.as_ref().and_then(serde_json::Value::as_u64) {
+        Some(code) => u16::try_from(code).unwrap_or(0),
+        None => 0,
+    };
+    let body = match error.text.filter(|text| !text.trim().is_empty()) {
+        Some(text) => text,
+        None => data.to_string(),
+    };
     Some(LlmError::Api { status, body })
 }
 
-/// [`drain_stream`] 为 EOF 的 JSON-completion 回退所保留的非 SSE
-/// 原始 body 字节上限 —— 普通 completion 轻松容纳；超过则回退解析
-/// 失败并呈现解码错误，而不是膨胀。
+/// The cap on raw body bytes kept by [`drain_stream`] for the EOF
+/// JSON-completion fallback — an ordinary completion fits comfortably; past
+/// it the fallback gives up and reports a decoding error rather than growing.
 const RAW_BODY_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-/// 这一行是 SSE 分帧吗（任何字段行或注释行）？普通 JSON body
-/// 行从不是：原始换行不能出现在 JSON 字符串内部，因此 body
-/// 行以 `{`、空白或带引号的 key 开头 —— 从不是 `data:`/`:`。
+/// Is this line SSE framing (any field line or comment line)? A plain JSON
+/// body line never is: a raw newline cannot appear inside a JSON string, so
+/// body lines begin with `{`, whitespace or a quoted key — never
+/// `data:`/`:`.
 fn is_sse_framing(line: &[u8]) -> bool {
-    [b"data:" as &[u8], b"event:", b"id:", b"retry:", b":"]
-        .iter()
-        .any(|p| line.starts_with(p))
+    const FIELD_PREFIXES: [&[u8]; 5] = [b"data:", b"event:", b"id:", b"retry:", b":"];
+    FIELD_PREFIXES.iter().any(|prefix| line.starts_with(prefix))
 }
 
-/// 从一条 SSE 行中提取 `data:` payload，对于注释/空行/其他字段返回
-/// `None`。冒号后可选的一个空格会被剥掉。
+/// Extract the `data:` payload of an SSE line, or `None` for a comment, an
+/// empty line, or another field. One optional space after the colon is
+/// stripped.
 fn sse_data(line: &str) -> Option<&str> {
-    let rest = line.strip_prefix("data:")?;
-    Some(
-        rest.strip_prefix(' ')
-            .unwrap_or(rest)
-            .trim_end_matches(['\r', '\n']),
-    )
+    let payload = line.strip_prefix("data:")?;
+    let payload = match payload.strip_prefix(' ') {
+        Some(trimmed) => trimmed,
+        None => payload,
+    };
+    Some(payload.trim_end_matches(['\r', '\n']))
 }
 
-/// 一个流式 chunk 的 wire 形状。`choices[].delta` 携带
-/// 增量文本；非流式服务器可能改为放在 `message` 下。
+/// The wire shape of one streamed chunk. `choices[].delta` carries
+/// incremental text; a non-streaming server may put it under `message`
+/// instead.
 #[derive(Debug, Deserialize)]
 struct StreamPayload {
-    #[serde(default)]
-    choices: Vec<StreamChoice>,
+    #[serde(default, rename = "choices")]
+    frames: Vec<StreamChoice>,
 }
 
 #[derive(Debug, Deserialize)]
 struct StreamChoice {
-    #[serde(default)]
-    delta: Option<StreamDelta>,
-    #[serde(default)]
-    message: Option<StreamDelta>,
-    #[serde(default)]
-    finish_reason: Option<String>,
+    #[serde(default, rename = "finish_reason")]
+    stop: Option<String>,
+    #[serde(default, rename = "message")]
+    whole: Option<StreamDelta>,
+    #[serde(default, rename = "delta")]
+    step: Option<StreamDelta>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct StreamDelta {
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default)]
-    reasoning_content: Option<String>,
-    #[serde(default)]
-    reasoning: Option<String>,
-    #[serde(default)]
-    tool_calls: Option<Vec<ToolCallDelta>>,
+    #[serde(default, rename = "tool_calls")]
+    calls: Option<Vec<ToolCallDelta>>,
+    #[serde(default, rename = "reasoning")]
+    thought: Option<String>,
+    #[serde(default, rename = "reasoning_content")]
+    thought_alt: Option<String>,
+    #[serde(default, rename = "content")]
+    visible: Option<String>,
 }
 
-/// 一个流式 `tool_calls[]` 条目 —— 分片的 Chat Completions 形状。
-/// `index` 缺失时保持 `None`（非流式的 `message.tool_calls`
-/// 数组没有它），这样累加器能区分“无 index”和“index 0”。
+/// One streamed `tool_calls[]` entry — the fragmented Chat Completions
+/// shape. `index` stays `None` when absent (the non-streaming
+/// `message.tool_calls` array has none), so the accumulator can tell "no
+/// index" from "index 0".
 #[derive(Debug, Deserialize)]
 struct ToolCallDelta {
-    #[serde(default)]
-    index: Option<usize>,
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    function: Option<FunctionDelta>,
+    #[serde(default, rename = "function")]
+    body: Option<FunctionDelta>,
+    #[serde(default, rename = "id")]
+    call_id: Option<String>,
+    #[serde(default, rename = "index")]
+    slot: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct FunctionDelta {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    arguments: Option<String>,
+    #[serde(default, rename = "arguments")]
+    args: Option<String>,
+    #[serde(default, rename = "name")]
+    label: Option<String>,
 }
 
-/// 一个解析后的工具调用片段，为累加器展平。
+/// One parsed tool-call fragment, flattened for the accumulator.
 struct ToolCallDeltaParsed {
-    index: Option<usize>,
-    id: Option<String>,
-    name: Option<String>,
     arguments: Option<String>,
+    name: Option<String>,
+    id: Option<String>,
+    index: Option<usize>,
 }
 
-/// 从一个 SSE `data:` 帧中提取 `tool_calls` 片段和 `finish_reason`
-/// （对同一 JSON 的第二次解析，[`parse_sse_data`] 则专注于
-/// content/reasoning）。无法解析的帧不产出任何内容。
-fn parse_sse_tool_calls(data: &str) -> (Vec<ToolCallDeltaParsed>, Option<String>) {
+/// Extract `tool_calls` fragments and the `finish_reason` from one SSE
+/// `data:` frame (a second parse of the same JSON; [`parse_sse_data`] focuses
+/// on content/reasoning). An unparsable frame yields nothing.
+fn calls_in_frame(data: &str) -> (Vec<ToolCallDeltaParsed>, Option<String>) {
     let Ok(payload) = serde_json::from_str::<StreamPayload>(data) else {
         return (Vec::new(), None);
     };
     let mut calls = Vec::new();
     let mut finish = None;
-    for choice in payload.choices {
-        if let Some(reason) = choice.finish_reason.filter(|r| !r.is_empty()) {
+    for choice in payload.frames {
+        if let Some(reason) = choice.stop.filter(|reason| !reason.is_empty()) {
             finish = Some(reason);
         }
-        let delta = choice.delta.or(choice.message).unwrap_or_default();
-        if let Some(tool_calls) = delta.tool_calls {
-            for tc in tool_calls {
-                let (name, arguments) = match tc.function {
-                    Some(f) => (f.name, f.arguments),
-                    None => (None, None),
-                };
-                calls.push(ToolCallDeltaParsed {
-                    index: tc.index,
-                    id: tc.id,
-                    name,
-                    arguments,
-                });
-            }
+        let delta = choice.step.or(choice.whole).unwrap_or_default();
+        for call in delta.calls.into_iter().flatten() {
+            let (name, arguments) = match call.body {
+                Some(function) => (function.label, function.args),
+                None => (None, None),
+            };
+            calls.push(ToolCallDeltaParsed {
+                index: call.slot,
+                id: call.call_id,
+                name,
+                arguments,
+            });
         }
     }
     (calls, finish)
 }
 
-/// 流式帧（或整个非 SSE completion）的 `usage` 块 ——
-/// OpenAI 计费形状，prompt-cache 细节嵌套在
-/// `prompt_tokens_details` 下，加上顶层 `cache_read_input_tokens` /
-/// `cache_creation_input_tokens` 别名，这些是 Venice 和 Anthropic 风格
-/// shim 发送的。所有字段都有默认值，因此部分报告仍能解析。
+/// The `usage` block of a streamed frame (or a whole non-SSE completion) —
+/// OpenAI's billing shape, with prompt-cache details nested under
+/// `prompt_tokens_details`, plus the top-level `cache_read_input_tokens` /
+/// `cache_creation_input_tokens` aliases that Venice- and Anthropic-style
+/// shims send. Every field defaults, so a partial report still parses.
 #[derive(Debug, Default, Deserialize)]
 struct UsagePayload {
-    #[serde(default)]
-    prompt_tokens: Option<u64>,
-    #[serde(default)]
-    completion_tokens: Option<u64>,
-    #[serde(default)]
-    prompt_tokens_details: Option<PromptTokensDetails>,
-    #[serde(default)]
-    completion_tokens_details: Option<CompletionTokensDetails>,
-    #[serde(default)]
-    cache_read_input_tokens: Option<u64>,
-    #[serde(default)]
-    cache_creation_input_tokens: Option<u64>,
-    /// DeepSeek 对 cache **读取**的拼写（`prompt_cache_hit_tokens`），
-    /// 顶层位于 `prompt_tokens` 旁边；它的 `prompt_cache_miss_tokens` 是
-    /// 补集，因此不存在写入计数（`docs/providers/deepseek.md`）。
-    #[serde(default)]
-    prompt_cache_hit_tokens: Option<u64>,
-    /// Kimi 对同一数字的顶层拼写（`cached_tokens`）。
-    #[serde(default)]
-    cached_tokens: Option<u64>,
+    #[serde(default, rename = "cache_creation_input_tokens")]
+    cache_write: Option<u64>,
+    #[serde(default, rename = "cache_read_input_tokens")]
+    cache_read: Option<u64>,
+    #[serde(default, rename = "completion_tokens_details")]
+    output_detail: Option<CompletionTokensDetails>,
+    #[serde(default, rename = "prompt_tokens_details")]
+    input_detail: Option<PromptTokensDetails>,
+    #[serde(default, rename = "completion_tokens")]
+    output: Option<u64>,
+    #[serde(default, rename = "prompt_tokens")]
+    input: Option<u64>,
+    /// DeepSeek's spelling of a cache **read** (`prompt_cache_hit_tokens`),
+    /// top-level beside `prompt_tokens`; its `prompt_cache_miss_tokens` is
+    /// the complement, so there is no write count
+    /// (`docs/providers/deepseek.md`).
+    #[serde(default, rename = "prompt_cache_hit_tokens")]
+    hits: Option<u64>,
+    /// Kimi's top-level spelling of the same number (`cached_tokens`).
+    #[serde(default, rename = "cached_tokens")]
+    plain_cached: Option<u64>,
 }
 
-/// `completion_tokens_details` 块：本轮*生成*内容的分项。
-/// 我们只关心推理部分 —— 它是 `Thought for …` cell 报告的内容
-///（`docs/ui/thinking-stream.md`）。
+/// The `completion_tokens_details` block: a breakdown of what the round
+/// *generated*. Only the reasoning part matters here — it is what the
+/// `Thought for …` cell reports (`docs/ui/thinking-stream.md`).
 #[derive(Debug, Default, Deserialize)]
 struct CompletionTokensDetails {
-    #[serde(default)]
-    reasoning_tokens: Option<u64>,
+    #[serde(default, rename = "reasoning_tokens")]
+    thoughts: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct PromptTokensDetails {
-    #[serde(default)]
-    cached_tokens: Option<u64>,
-    /// OpenRouter 的 cache-write 拼写。
-    #[serde(default)]
-    cache_write_tokens: Option<u64>,
-    /// 一些 shim 改为嵌套在此的 Anthropic 风格拼写。
-    #[serde(default)]
-    cache_creation_input_tokens: Option<u64>,
+    /// The Anthropic-style spelling some shims nest here instead.
+    #[serde(default, rename = "cache_creation_input_tokens")]
+    written_alt: Option<u64>,
+    /// OpenRouter's cache-write spelling.
+    #[serde(default, rename = "cache_write_tokens")]
+    written: Option<u64>,
+    #[serde(default, rename = "cached_tokens")]
+    read: Option<u64>,
 }
 
-/// 将帧的 usage 报告提取为 [`TokenUsage`]，当帧不携带任何 usage
-///（delta 帧上的 `"usage": null`）或携带全零块（无意义 —— 绝不是真实
-/// 一轮）时返回 `None`。对同一 JSON 的第三次针对性解析，如同
-/// [`parse_sse_tool_calls`]。
-fn parse_sse_usage(data: &str) -> Option<TokenUsage> {
+/// Extract one frame's usage report as [`TokenUsage`], or `None` when the
+/// frame carries no usage (`"usage": null` on delta frames) or an all-zero
+/// block (meaningless — never a real round). A third targeted parse of the
+/// same JSON, like [`parse_sse_tool_calls`].
+fn counts_in_frame(data: &str) -> Option<TokenUsage> {
     #[derive(Deserialize)]
     struct UsageEnvelope {
-        #[serde(default)]
-        usage: Option<UsagePayload>,
+        #[serde(default, rename = "usage")]
+        report: Option<UsagePayload>,
     }
     let envelope: UsageEnvelope = serde_json::from_str(data).ok()?;
-    let u = envelope.usage?;
-    let input = u.prompt_tokens.unwrap_or(0);
-    let output = u.completion_tokens.unwrap_or(0);
+    let counts = envelope.report?;
+    let input = counts.input.unwrap_or(0);
+    let output = counts.output.unwrap_or(0);
     if input == 0 && output == 0 {
         return None;
     }
-    let details = u.prompt_tokens_details.as_ref();
+    let details = counts.input_detail.as_ref();
     let cached = details
-        .and_then(|d| d.cached_tokens)
-        // DeepSeek 和 Kimi 把命中计数放在顶层，而不是嵌套在
-        // `prompt_tokens_details` 下
-        //（`docs/providers/deepseek.md`）；只读取嵌套形状会把
-        // 它们的 cache 读取计为全新输入，使它们看起来比实际
-        // 更慢更贵。
-        .or(u.prompt_cache_hit_tokens)
-        .or(u.cached_tokens)
-        .or(u.cache_read_input_tokens)
+        .and_then(|details| details.read)
+        // DeepSeek and Kimi put the hit count at the top level rather than
+        // under `prompt_tokens_details` (`docs/providers/deepseek.md`);
+        // reading only the nested shape would count their cache reads as
+        // fresh input, making them look slower and dearer than they are.
+        .or(counts.hits)
+        .or(counts.plain_cached)
+        .or(counts.cache_read)
         .unwrap_or(0);
     let cache_write = details
-        .and_then(|d| d.cache_write_tokens)
-        .or_else(|| details.and_then(|d| d.cache_creation_input_tokens))
-        .or(u.cache_creation_input_tokens)
+        .and_then(|details| details.written)
+        .or_else(|| details.and_then(|details| details.written_alt))
+        .or(counts.cache_write)
         .unwrap_or(0);
-    let reasoning = u
-        .completion_tokens_details
+    let reasoning = counts
+        .output_detail
         .as_ref()
-        .and_then(|d| d.reasoning_tokens)
+        .and_then(|details| details.thoughts)
         .unwrap_or(0);
     Some(TokenUsage {
-        input,
-        output,
-        cached,
-        cache_write,
         reasoning,
+        cache_write,
+        cached,
+        output,
+        input,
     })
 }
 
-/// 将一个 SSE `data:` JSON payload 解析为 `(content, reasoning)`，跨
-/// choices 拼接（chat completions 几乎总是恰好有一个）。无法解析的
-/// payload 产出空 delta（被调用方跳过），绝不报错 —— provider 的
-/// keep-alive 或非 delta 帧不应杀掉流。
+/// Parse an SSE `data:` JSON payload into `(content, reasoning)`,
+/// concatenating across choices (chat completions almost always has exactly
+/// one). An unparsable payload yields empty deltas (skipped by the caller),
+/// never an error — a provider's keep-alive or non-delta frame must not kill
+/// the stream.
 fn parse_sse_data(data: &str) -> (String, String) {
     let Ok(payload) = serde_json::from_str::<StreamPayload>(data) else {
         return (String::new(), String::new());
     };
     let mut content = String::new();
     let mut reasoning = String::new();
-    for choice in payload.choices {
-        let delta = choice.delta.or(choice.message).unwrap_or_default();
-        if let Some(c) = delta.content {
-            content.push_str(&c);
+    for choice in payload.frames {
+        let delta = choice.step.or(choice.whole).unwrap_or_default();
+        if let Some(chunk) = delta.visible {
+            content.push_str(&chunk);
         }
-        if let Some(r) = delta.reasoning_content.or(delta.reasoning) {
-            reasoning.push_str(&r);
+        if let Some(chunk) = delta.thought_alt.or(delta.thought) {
+            reasoning.push_str(&chunk);
         }
     }
     (content, reasoning)
