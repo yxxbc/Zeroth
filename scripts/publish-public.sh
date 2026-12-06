@@ -11,6 +11,8 @@ build_public_branch() {
   local tmp_dir
   tmp_dir="$(mktemp -d)"
 
+  git worktree prune >/dev/null 2>&1 || true
+  git branch -D public-showcase >/dev/null 2>&1 || true
   git worktree add --detach "$tmp_dir" HEAD >/dev/null
   (
     cd "$tmp_dir"
