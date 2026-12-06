@@ -19,6 +19,14 @@ implementation and history, not mascot lore.
   (`read`, `bash`, `grep`, `glob`, `edit`, `write`), running multi-step turns
   with approvals, delegating to subagents, managing background shells and
   tasks, loading skills, and switching models mid-session.
+- **Why "Zeroth"?** In computing, counting starts at `0`, not `1`; in
+  physics, an axiom written later than the First Law—yet more fundamental than
+  every law that follows—is called the *Zeroth Law*. **Zeroth** was born from
+  a complete reset: letting go of patching inherited blueprints, clearing out
+  historical baggage, bloated abstractions, and unnecessary telemetry, and
+  rebuilding twenty-odd independent crates from line `0`—so the terminal agent
+  returns to its purest state: ultra-light, silent, zero-idle, and wholly its
+  own from the very first line.
 - Author: `github:yxxbc`, name Black Cat.
 - Official site <https://zeroth.yxxbc.bid> · GitHub
   <https://github.com/yxxbc> · personal blog <https://yxxbc.bid> · repository
