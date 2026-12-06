@@ -84,48 +84,37 @@ else
 fi
 sleep 0.8
 
-# Byte offset of the primary screen's output right before the switch.
-tx_boundary="$(smoke_file_size "$tx_raw" 2>/dev/null || echo 0)"
-keys "$tx_sess" C-o
-sleep 1.5
-
 # A kitty transmit looks like `ESC _ G <controls, incl. a=T> ; <base64> ESC \`.
-# Count them separately on each side of the recorded offset.
 count_transmits() { grep -ao "$(printf '\033')_G[^;]*a=T" 2>/dev/null | wc -l; }
-tx_on_primary="$(head -c "$tx_boundary" "$tx_raw" | count_transmits)"
-tx_on_alternate="$(tail -c +$((tx_boundary + 1)) "$tx_raw" | count_transmits)"
-
-# One upload per screen, not one per keypress: a picture is megabytes on the
-# wire (raw RGBA; 4.5 MB of base64 for a 120x35-cell image), so re-uploading
-# on the way out — or on every reopen — is exactly the flicker the per-screen
-# cache prevents. Returning is free because the overlay never touched the
-# primary screen's store; reopening is free because a virtually placed image
-# survives the 1049 switch.
-tx_back_boundary="$(smoke_file_size "$tx_raw" 2>/dev/null || echo 0)"
+# The program owns the screen in its one mode, so there is no
+# primary/alternate split to count across. The pictures live in the transcript,
+# which is what the seeded Read cell is shown in: opening it must TRANSMIT the
+# picture (placing it without the upload draws nothing), and returning then
+# opening again must not re-upload it — a picture is megabytes on the wire, so
+# a per-screen cache that survives the round trip is what keeps that off every
+# keypress.
+before_open="$(count_transmits <"$tx_raw")"
 keys "$tx_sess" C-o
 sleep 1.5
-tx_on_return="$(tail -c +$((tx_back_boundary + 1)) "$tx_raw" | count_transmits)"
-tx_reopen_boundary="$(smoke_file_size "$tx_raw" 2>/dev/null || echo 0)"
+after_open="$(count_transmits <"$tx_raw")"
+opened=$((after_open - before_open))
+keys "$tx_sess" C-o
+sleep 1.0
 keys "$tx_sess" C-o
 sleep 1.5
-tx_on_reopen="$(tail -c +$((tx_reopen_boundary + 1)) "$tx_raw" | count_transmits)"
+after_reopen="$(count_transmits <"$tx_raw")"
+reopened=$((after_reopen - after_open))
 
-echo "==== Phase 107b: kitty transmits — inline=$tx_on_primary overlay=$tx_on_alternate back=$tx_on_return reopen=$tx_on_reopen (cell seen=$tx_loaded) ===="
+echo "==== Phase 107b: kitty transmits — on open=$opened on reopen=$reopened (cell seen=$tx_loaded) ===="
 tmux kill-session -t "$tx_sess" 2>/dev/null
 rm -rf "$tx_imgdir" "$tx_sessions" "$(dirname "$tx_raw")"
 
 if [ "$tx_loaded" != 1 ]; then
 	fail "precondition — the seeded image session never loaded"
 fi
-if [ "$tx_on_primary" -lt 1 ]; then
-	fail "the inline commit never transmitted the picture to the terminal"
+if [ "$opened" -lt 1 ]; then
+	fail "the transcript placed the picture without ever transmitting it; it draws nothing"
 fi
-if [ "$tx_on_alternate" -lt 1 ]; then
-	fail "the Ctrl+O overlay placed the picture without transmitting it for the alternate screen; it draws nothing there"
-fi
-if [ "$tx_on_return" -ne 0 ]; then
-	fail "returning from the overlay re-uploaded the picture ($tx_on_return transmits); the primary screen's encoding must survive the round trip"
-fi
-if [ "$tx_on_reopen" -ne 0 ]; then
-	fail "reopening the overlay re-uploaded the picture ($tx_on_reopen transmits); a virtually-placed image survives the 1049 switch, so each screen uploads once"
+if [ "$reopened" -ne 0 ]; then
+	fail "reopening the transcript re-uploaded the picture ($reopened transmits); a placed image survives the round trip, so each screen uploads once"
 fi
