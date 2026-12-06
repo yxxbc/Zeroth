@@ -1,9 +1,9 @@
-//! Speed tiers — what a model's `/models` record lists and the session's
-//! choice over it (`docs/providers/fast-mode.md`).
+//! Service levels a provider can offer (`docs/providers/fast-mode.md`): the
+//! tier records returned by `/models`, plus the per-session pick among them.
 //!
-//! The vocabulary lives in [`zeroth_model::catalog`] so the `/model` picker and
-//! the footer can name a tier without depending on the provider gateway; this
-//! module keeps the path and the wire-side callers.
+//! The shared types come from [`zeroth_model::catalog`], keeping the model
+//! chooser and status footer free of any gateway dependency. What remains
+//! here is the module path and the code that talks to the wire.
 
 pub use zeroth_model::catalog::{STANDARD_LABEL, ServiceTier, SpeedState};
 
@@ -11,149 +11,150 @@ pub use zeroth_model::catalog::{STANDARD_LABEL, ServiceTier, SpeedState};
 mod tests {
     use super::*;
 
-    fn fast() -> ServiceTier {
+    /// The tier Codex calls fast mode.
+    fn fast_mode() -> ServiceTier {
         ServiceTier::new("priority", "Fast", "1.5x speed, increased usage")
     }
 
-    fn ultrafast() -> ServiceTier {
+    /// A distinct, faster tier that is not fast mode.
+    fn ultra_mode() -> ServiceTier {
         ServiceTier::new("ultrafast", "Ultrafast", "The fastest available responses.")
     }
 
     #[test]
     fn the_priority_tier_is_fast_mode_whatever_it_is_called() {
-        // The wire id is what the request carries; the name is what the
-        // catalog shows. Either spelling of "fast" is the fast tier.
-        assert!(fast().is_fast());
-        assert!(ServiceTier::new("priority", "Priority", "").is_fast());
-        assert!(ServiceTier::new("other", "fast", "").is_fast());
-        assert!(!ultrafast().is_fast(), "ultrafast is a tier of its own");
-        assert!(ServiceTier::fast().is_fast());
+        // Recognition keys off the wire id or the name "fast"; anything else
+        // is a different tier.
+        assert!(fast_mode().is_fast());
+        let by_id = ServiceTier::new("priority", "Priority", "");
+        assert!(by_id.is_fast());
+        let by_name = ServiceTier::new("other", "fast", "");
+        assert!(by_name.is_fast());
+        assert!(!ultra_mode().is_fast(), "ultrafast is a tier of its own");
         assert_eq!(ServiceTier::fast().id, ServiceTier::FAST_ID);
     }
 
     #[test]
     fn a_tiers_label_is_its_lowercased_name() {
-        // The footer and the toast wear the tier's name as session
-        // header does — `fast` — never the wire id (`priority` says nothing
-        // to a user who pressed /fast).
-        assert_eq!(fast().label(), "fast");
-        assert_eq!(ultrafast().label(), "ultrafast");
-        assert_eq!(ServiceTier::new("priority", "", "").label(), "priority");
+        // Users see the friendly name, never the request-level wire id.
+        for (tier, want) in [(fast_mode(), "fast"), (ultra_mode(), "ultrafast")] {
+            assert_eq!(tier.label(), want);
+        }
+        let unnamed = ServiceTier::new("priority", "", "").label();
+        assert_eq!(unnamed, "priority");
     }
 
     #[test]
     fn a_model_that_lists_no_tier_has_no_speed_state() {
-        assert_eq!(SpeedState::new(Vec::new(), None), None);
-        assert_eq!(
-            SpeedState::new(Vec::new(), Some("priority".to_string())),
-            None,
-            "a saved choice over an empty catalog is nothing to select"
-        );
+        let none_listed = SpeedState::new(Vec::new(), None);
+        assert_eq!(none_listed, None);
+        let stale_pick = SpeedState::new(Vec::new(), Some("priority".to_string()));
+        assert_eq!(stale_pick, None, "nothing to select from an empty catalog");
     }
 
     #[test]
     fn a_saved_tier_the_model_offers_is_kept_and_one_it_does_not_is_dropped() {
-        let kept = SpeedState::new(vec![fast()], Some("priority".to_string())).unwrap();
-        assert_eq!(kept.selected(), Some(&fast()));
-        assert!(kept.is_fast());
-        let dropped = SpeedState::new(vec![fast()], Some("ultrafast".to_string())).unwrap();
-        assert_eq!(dropped.selected(), None, "back to standard");
-        assert!(!dropped.is_fast());
-        assert_eq!(dropped.tier, None, "the stale id is not kept around");
+        let offered = vec![fast_mode()];
+        let picked = SpeedState::new(offered.clone(), Some("priority".to_string())).unwrap();
+        assert_eq!(picked.selected(), Some(&fast_mode()));
+        assert!(picked.is_fast());
+
+        let missing = SpeedState::new(offered, Some("ultrafast".to_string())).unwrap();
+        assert_eq!(missing.selected(), None, "falls back to standard");
+        assert!(!missing.is_fast());
+        assert_eq!(missing.tier, None, "the stale id is not kept around");
     }
 
     #[test]
     fn the_label_names_the_selection_or_standard() {
-        let mut state = SpeedState::new(vec![fast()], None).unwrap();
-        assert_eq!(state.label(), STANDARD_LABEL);
-        state.toggle("priority");
-        assert_eq!(state.label(), "fast");
+        let mut speed = SpeedState::new(vec![fast_mode()], None).unwrap();
+        assert_eq!(speed.label(), STANDARD_LABEL);
+        speed.toggle("priority");
+        assert_eq!(speed.label(), "fast");
     }
 
     #[test]
     fn a_tier_command_is_named_by_its_lowercased_name() {
-        // rule (`ServiceTierCommand::name = tier.name.to_lowercase()`):
-        // the row is `/fast` for `Fast` and `/ultrafast` for `Ultrafast` —
-        // never the wire id, since `/priority` says nothing to a user.
-        assert_eq!(fast().command_name(), "fast");
-        assert_eq!(ultrafast().command_name(), "ultrafast");
+        // Mirrors `ServiceTierCommand::name = tier.name.to_lowercase()`:
+        // a `Fast` tier becomes `/fast`, an `Ultrafast` one `/ultrafast`.
+        // The wire id never names the command.
+        assert_eq!(fast_mode().command_name(), "fast");
+        assert_eq!(ultra_mode().command_name(), "ultrafast");
+        let fallback = ServiceTier::new("priority", "", "").command_name();
         assert_eq!(
-            ServiceTier::new("priority", "", "").command_name(),
-            "priority",
-            "a nameless tier is named by its id, as its label is"
+            fallback, "priority",
+            "an unnamed tier borrows its id, just as its label does"
         );
     }
 
     #[test]
     fn a_tier_command_name_is_one_palette_token() {
-        // A name a catalog could someday carry — spaces, a slash, capitals —
-        // still has to sit in a bare `/token` (`command_query` ends the
-        // token at whitespace), so the name is slugged: anything but
-        // letters, digits and `-`/`_` folds to `-`, runs collapse, and the
-        // ends are trimmed.
+        // A display name may contain spaces, slashes or capitals, but a
+        // palette token is a bare `/word` (the query ends at whitespace).
+        // So the name is slugged: runs of anything outside letters, digits,
+        // `-` and `_` become one `-`, then the ends are trimmed.
+        let slug = |name: &str| ServiceTier::new("x", name, "").command_name();
+        assert_eq!(slug("Super Fast"), "super-fast");
+        assert_eq!(slug(" Flex / Batch "), "flex-batch");
         assert_eq!(
-            ServiceTier::new("x", "Super Fast", "").command_name(),
-            "super-fast"
-        );
-        assert_eq!(
-            ServiceTier::new("x", " Flex / Batch ", "").command_name(),
-            "flex-batch"
-        );
-        assert_eq!(
-            ServiceTier::new("x", "!!!", "").command_name(),
+            slug("!!!"),
             "",
-            "nothing usable leaves no name — the palette skips such a tier"
+            "no usable characters means no command, and the palette skips it"
         );
     }
 
     #[test]
     fn toggling_a_listed_tier_selects_it_and_toggling_it_again_is_standard() {
-        // `toggle_service_tier_from_ui`: the command's tier when it
-        // is not the selection, the explicit default when it is.
-        let mut state = SpeedState::new(vec![fast()], None).unwrap();
-        assert_eq!(state.toggle("priority"), Some(fast()), "standard → fast");
-        assert_eq!(state.tier.as_deref(), Some("priority"));
-        assert_eq!(state.toggle("priority"), None, "fast → standard");
-        assert_eq!(state.tier, None);
+        // The UI command selects a tier when it differs from the current
+        // one, and selects the explicit default when the same tier is
+        // chosen again.
+        let mut speed = SpeedState::new(vec![fast_mode()], None).unwrap();
+        assert_eq!(speed.toggle("priority"), Some(fast_mode()), "none → fast");
+        assert_eq!(speed.tier.as_deref(), Some("priority"));
+        assert_eq!(speed.toggle("priority"), None, "fast → none");
+        assert_eq!(speed.tier, None);
     }
 
     #[test]
     fn toggling_another_listed_tier_switches_straight_to_it() {
-        // `/fast` then `/ultrafast` lands on ultrafast with no standard step
-        // between: each command is its own switch, not a stop on a cycle.
-        let mut state = SpeedState::new(vec![fast(), ultrafast()], None).unwrap();
-        assert_eq!(state.toggle("priority"), Some(fast()));
-        assert_eq!(state.toggle("ultrafast"), Some(ultrafast()));
-        assert!(!state.is_fast(), "ultrafast is not the fast tier");
-        assert_eq!(state.label(), "ultrafast");
-        assert_eq!(state.toggle("ultrafast"), None);
-        assert_eq!(state.tier, None);
+        // Selecting fast and then ultrafast jumps directly: commands are
+        // switches, not steps around a ring.
+        let listed = vec![fast_mode(), ultra_mode()];
+        let mut speed = SpeedState::new(listed, None).unwrap();
+        assert_eq!(speed.toggle("priority"), Some(fast_mode()));
+        assert_eq!(speed.toggle("ultrafast"), Some(ultra_mode()));
+        assert!(!speed.is_fast(), "ultrafast is not fast mode");
+        assert_eq!(speed.label(), "ultrafast");
+        assert_eq!(speed.toggle("ultrafast"), None);
+        assert_eq!(speed.tier, None);
     }
 
     #[test]
     fn toggling_a_tier_the_model_does_not_list_changes_nothing() {
-        // Total rather than panicking: the palette only ever offers listed
-        // tiers, so an unlisted id is a stale caller, and the answer is the
-        // selection as it stands.
-        let mut state = SpeedState::new(vec![fast()], Some("priority".to_string())).unwrap();
+        // Never panics: only listed tiers reach the palette, so an unknown
+        // id comes from a stale caller and the current choice is returned.
+        let chosen = SpeedState::new(vec![fast_mode()], Some("priority".to_string())).unwrap();
+        let mut speed = chosen;
         assert_eq!(
-            state.toggle("ultrafast"),
-            Some(fast()),
-            "the selection stands"
+            speed.toggle("ultrafast"),
+            Some(fast_mode()),
+            "the current choice stands"
         );
-        assert_eq!(state.tier.as_deref(), Some("priority"));
+        assert_eq!(speed.tier.as_deref(), Some("priority"));
     }
 
     #[test]
     fn a_tier_round_trips_through_json_and_omits_an_empty_description() {
-        // The blob `config.json` keeps (`docs/state/per-directory-state.md`): the
-        // legacy marker's tier has no description to write.
-        let json = serde_json::to_string(&fast()).unwrap();
-        assert_eq!(serde_json::from_str::<ServiceTier>(&json).unwrap(), fast());
+        // The blob stored in `config.json`
+        // (`docs/state/per-directory-state.md`).
+        let encoded = serde_json::to_string(&fast_mode()).unwrap();
+        let decoded: ServiceTier = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, fast_mode());
+
         let bare = serde_json::to_string(&ServiceTier::fast()).unwrap();
         assert!(!bare.contains("description"), "{bare}");
-        let parsed: ServiceTier =
+        let wire_form: ServiceTier =
             serde_json::from_str(r#"{"id":"priority","name":"Fast"}"#).unwrap();
-        assert_eq!(parsed, ServiceTier::fast());
+        assert_eq!(wire_form, ServiceTier::fast());
     }
 }

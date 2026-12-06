@@ -1,62 +1,64 @@
-//! The task tools' app-side bookkeeping (`docs/tools/task-tools.md`): the hidden
-//! `HistoryItem::TaskCall` record each resolved call appends, the live
-//! checklist snapshot the strip renders under the status line, and the
-//! restores that keep both in step with every history rewind.
+//! Bookkeeping for the task tools, on the application side
+//! (`docs/tools/task-tools.md`): the invisible `HistoryItem::TaskCall` entry
+//! appended after a call resolves, the checklist snapshot shown beneath the
+//! status line, and the restore logic that keeps history rewinds consistent.
 
 use crate::tools::{ToolCall, ToolStatus};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskCallRecord {
-    /// The display name (`TaskCreate` …) — lowercased by the context replay
-    /// back to the wire name.
+    /// Display name such as `TaskCreate`; replay lowercases it back to the
+    /// name used on the wire.
     pub name: String,
-    /// The one-line args summary the Ctrl+O header shows
-    /// (`llm::tools::summarize_call`) — `#1 → completed`, a create's
-    /// subject. Lossy by design: it is a header.
-    pub args: String,
-    /// The **raw JSON arguments** the model sent, kept beside the summary so
-    /// `context::context_messages` can replay the call as it was
-    /// made. Without it a later turn sees `taskupdate {}` over a result line
-    /// and has lost *which* change it asked for — its own subjects,
-    /// descriptions and dependency wiring drop out of the conversation.
-    /// Empty only for a record written before the field existed (an old
-    /// rollout), which replays as `{}` exactly as it used to.
-    pub arguments: String,
-    /// The model-facing result text (`Task #1 created successfully: …`).
+    /// Model-facing result text (`Task #1 created successfully: …`).
     pub output: String,
-    /// Whether the op succeeded (an unknown id, a bad value → red in Ctrl+O).
+    /// One-line argument summary for the Ctrl+O header
+    /// (`llm::tools::summarize_call`), e.g. `#1 → completed` or a create's
+    /// subject. Deliberately lossy — it is only a header.
+    pub args: String,
+    /// The raw JSON arguments exactly as the model supplied them, stored
+    /// next to the summary so `context::context_messages` can replay the
+    /// call faithfully. Without this, a later turn sees `taskupdate {}`
+    /// beside the result and no longer knows which change was requested, so
+    /// subjects, descriptions and dependency wiring vanish from the
+    /// conversation. Empty only for records predating this field (old
+    /// rollouts); those replay as `{}`, matching the former behaviour.
+    pub arguments: String,
+    /// Whether the operation succeeded; an unknown id or bad value turns the
+    /// Ctrl+O row red.
     pub ok: bool,
-    /// The provider's own id for the call, as on [`ToolCall::call_id`]
-    /// (`docs/providers/prompt-caching.md`).
-    ///
+    /// The provider's identifier for this call, mirroring
+    /// [`ToolCall::call_id`] (`docs/providers/prompt-caching.md`).
     pub call_id: Option<String>,
-    /// The round's batch id (`ToolCall::batch`'s twin): a task call made in
-    /// the same round as other calls replays inside the same assistant
-    /// message, the way the model made it.
+    /// The batch of the round (`ToolCall::batch`'s counterpart), so a task
+    /// call made alongside other calls replays in the same assistant message,
+    /// exactly as the model issued it.
     pub batch: Option<u64>,
-    /// The call's index in that round (`ToolCall::position`'s twin).
+    /// This call's position within that round (`ToolCall::position`'s
+    /// counterpart).
     pub position: Option<usize>,
-    /// Wall-clock stamp of when the call resolved (the [`ToolCall`] rule:
-    /// recorded, never displayed).
-    pub timestamp: String,
-    /// The task list **after** this call ran.
+    /// The task list **after** this call completed.
     pub tasks: zeroth_state::tasks::TaskStore,
+    /// When the call resolved, in wall-clock terms (recorded per the
+    /// [`ToolCall`] rule; never displayed).
+    pub timestamp: String,
 }
 
 impl TaskCallRecord {
-    /// The record as an ordinary [`ToolCall`] — what the Ctrl+O transcript
-    /// renders (`ui::tool_full_lines`), so the expanded cell needs no second
-    /// renderer.
+    /// Present the record as an ordinary [`ToolCall`], which is what the
+    /// Ctrl+O transcript renders (`ui::tool_full_lines`); the expanded cell
+    /// therefore needs no separate renderer.
     #[must_use]
     pub fn as_tool_call(&self) -> ToolCall {
+        let status = if self.ok {
+            ToolStatus::Ok
+        } else {
+            ToolStatus::Failed
+        };
         ToolCall {
             name: self.name.clone(),
             args: self.args.clone(),
-            status: if self.ok {
-                ToolStatus::Ok
-            } else {
-                ToolStatus::Failed
-            },
+            status,
             output: self.output.clone(),
             timestamp: self.timestamp.clone(),
             shell: false,

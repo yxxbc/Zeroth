@@ -1,15 +1,16 @@
-//! What the user has trusted to run (`docs/state/config-review.md`): the hooks
-//! in their own and their projects' `hooks.json`.
+//! The things the user has allowed to execute (`docs/state/config-review.md`):
+//! hooks declared in their own and each project's `hooks.json`.
 //!
-//! A hook runs a shell command whenever its event fires, outside the permission
-//! prompt, so it waits until the user has reviewed it. This is the pure half:
-//! hook identities, their classification, and the `trust.json` store. File I/O
-//! lives in the binary boundary (`tui::trust`). Approvals are keyed by the
-//! absolute source-file path and kept in the config home, never the project.
+//! Hooks fire shell commands on an event without going through the permission
+//! prompt, so each command must be reviewed first. This module is the pure
+//! side — identities, their classification, and the `trust.json` store; disk
+//! access sits at the binary edge (`tui::trust`). A record is scoped to the
+//! absolute path of the file it came from and lives in the config home, never
+//! inside the project.
 //!
-//! Malformed active records fail closed and are never written over
-//! ([`update_store`]). The obsolete `mcp` key is ignored on read and omitted on
-//! write, without changing hook records.
+//! A malformed active record fails closed and is never overwritten
+//! ([`update_store`]). The legacy `mcp` key is skipped when reading and left
+//! out when writing, with hook records untouched.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,72 +20,72 @@ use sha2::{Digest, Sha256};
 
 use crate::hooks::{HookEvent, HooksFile};
 
-/// The `sha256:<hex>` fingerprint of `bytes`, used for legacy hook approvals.
+/// `sha256:<hex>` over `bytes`; used by approvals from the older `/trust` era.
 #[must_use]
 pub fn fingerprint(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(7 + digest.len() * 2);
-    out.push_str("sha256:");
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {
-        out.push_str(&format!("{byte:02x}"));
+        hex.push_str(&format!("{byte:02x}"));
     }
-    out
+    format!("sha256:{hex}")
 }
 
-/// Is `root` a directory the project layer should read config from at all?
+/// Should the project layer read config from `root` at all?
 ///
-/// The **home directory is never a project** (the `checkpoint::cwd_scope`
-/// instinct): a cwd with no `.git` ancestor falls back to itself as the
-/// root, and launched in `~` that makes `{root}/.zeroth` the user's own
-/// config home — the layer would rediscover the user's `hooks.json` as
-/// "project config". The boundary skips the layer instead (the
-/// per-file identity guard in `tui::trust` catches the same collision when
-/// `ZEROTH_CONFIG_DIR` moves the config home somewhere else).
+/// The **home directory never counts as a project** (the same instinct as
+/// `checkpoint::cwd_scope`): without a `.git` ancestor the cwd is its own
+/// root, and under `~` that would turn `{root}/.zeroth` into the user's
+/// config home, rediscovering their `hooks.json` as project config. The
+/// boundary simply skips the layer then; `tui::trust`'s per-file identity
+/// guard covers the same collision when `ZEROTH_CONFIG_DIR` relocates the
+/// config home.
 #[must_use]
 pub fn is_project_root(root: &Path, home: Option<&Path>) -> bool {
     home != Some(root)
 }
 
-/// The directory a hook knows as the project — `$ZEROTH_PROJECT_DIR`,
-/// and `$CLAUDE_PROJECT_DIR` — given the session's `cwd` and
-/// the nearest `.git` ancestor-or-self `found` there: that root when it is
-/// one ([`is_project_root`]), else the `cwd`. The root the project layer
-/// reads `.zeroth/` from, so a project's `hooks.json` reaching its own
-/// scripts as `${ZEROTH_PROJECT_DIR}/.zeroth/hooks/…` finds them
-/// from any subdirectory (`docs/tools/hooks.md`).
+/// The directory hooks see as the project — `$ZEROTH_PROJECT_DIR` and
+/// `$CLAUDE_PROJECT_DIR` — from the session `cwd` and the nearest
+/// `.git` ancestor-or-self found there. That root is used when it qualifies
+/// under [`is_project_root`], otherwise the `cwd`. It is the root whose
+/// `.zeroth/` the project layer reads, so a project's `hooks.json` can refer
+/// to `${ZEROTH_PROJECT_DIR}/.zeroth/hooks/…` from any subdirectory
+/// (`docs/tools/hooks.md`).
 #[must_use]
 pub fn hooks_project_dir(cwd: &Path, found: Option<&Path>, home: Option<&Path>) -> PathBuf {
-    match found {
-        Some(root) if is_project_root(root, home) => root.to_path_buf(),
-        _ => cwd.to_path_buf(),
+    if let Some(root) = found
+        && is_project_root(root, home)
+    {
+        root.to_path_buf()
+    } else {
+        cwd.to_path_buf()
     }
 }
 
-/// The project's hooks file: `{root}/.zeroth/hooks.json`.
+/// The hooks file belonging to a project: `{root}/.zeroth/hooks.json`.
 #[must_use]
 pub fn project_hooks_file(root: &Path) -> PathBuf {
-    root.join(".zeroth").join("hooks.json")
+    root.join(".zeroth/hooks.json")
 }
 
-/// What a hook **is**, for trusting it: the event that fires it, the matcher
-/// that selects it, the command it runs, and its resolved timeout. A timeout
-/// changes how long the hook can guard a call before failing open, so editing
-/// it requires review. `statusMessage` is display-only. The matcher is
-/// normalised ([`normalize_matcher`]), so the three spellings of
-/// match-everything are one hook — and nothing else is folded together, a
-/// padded matcher included.
+/// The identity of a hook for trust purposes: which event fires it, the
+/// matcher selecting it, the command it executes, and its effective timeout.
+/// The timeout matters because it decides how long a guard may run before
+/// failing open, so changing it needs a fresh review. `statusMessage` is
+/// presentation only. Matchers pass through [`normalize_matcher`], collapsing
+/// the match-everything spellings into one identity while keeping every
+/// other difference — a padded matcher included.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HookIdentity {
     pub event: String,
-    /// Empty for a group that matches everything.
+    /// Empty when the group matches everything.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub matcher: String,
     pub command: String,
-    /// Effective seconds before the runner times out and fails open. Old trust
-    /// records omit this field and retain the historical default.
+    /// Seconds before the runner gives up and fails open. Records written
+    /// before this field existed omit it and take the historical default.
     #[serde(
         default = "default_hook_timeout_secs",
         skip_serializing_if = "is_default_hook_timeout"
@@ -101,42 +102,43 @@ fn is_default_hook_timeout(timeout_secs: &u64) -> bool {
 }
 
 impl HookIdentity {
-    /// The review's item title: `PreToolUse · bash`, or `Stop` for a hook
-    /// that matches everything.
+    /// The title shown in the review: `PreToolUse · bash`, or just `Stop`
+    /// when the hook matches everything.
     #[must_use]
     pub fn label(&self) -> String {
-        let label = if self.matcher.is_empty() {
+        let base = if self.matcher.is_empty() {
             self.event.clone()
         } else if self.matcher.trim() != self.matcher {
-            // Padded with spaces — a different hook from the bare name, so
-            // the spaces must show.
+            // Whitespace is significant: a padded matcher is a separate
+            // hook, and the review must make that visible.
             format!("{} · \"{}\"", self.event, self.matcher)
         } else {
             format!("{} · {}", self.event, self.matcher)
         };
         if is_default_hook_timeout(&self.timeout_secs) {
-            label
+            base
         } else {
-            format!("{label} · timeout {}s", self.timeout_secs)
+            format!("{base} · timeout {}s", self.timeout_secs)
         }
     }
 }
 
-/// A group's matcher as a hook's identity carries it: exactly as the runner
-/// reads it (`hooks::constraint` — never trimmed, since ` Bash` and
-/// `Bash` select different tools), the match-everything spellings — absent,
-/// empty, `*` — all the empty string.
+/// A group matcher in the form a hook identity stores: exactly what the
+/// runner sees (`hooks::constraint` — no trimming, because ` Bash` and
+/// `Bash` target different tools), with every match-everything spelling
+/// (absent, empty, `*`) becoming the empty string.
 #[must_use]
 pub fn normalize_matcher(raw: Option<&str>) -> String {
-    crate::hooks::constraint(raw)
-        .unwrap_or_default()
-        .to_string()
+    match crate::hooks::constraint(raw) {
+        Some(matcher) => matcher.to_string(),
+        None => String::new(),
+    }
 }
 
-/// The hook identity of `handler` under `event`'s `group`, when it is a hook
-/// that can run there — a modelled event and a handler the runner would run
-/// (`hooks::HookHandler::runnable_command`). Anything else is
-/// skipped whatever the trust says, so it is never asked about.
+/// The identity of `handler` in `group` under `event`, provided it is a hook
+/// that can actually run there — a recognised event and a handler the runner
+/// accepts (`hooks::HookHandler::runnable_command`). Everything else yields
+/// `None` regardless of trust, so the user is never asked about it.
 #[must_use]
 pub fn hook_identity(
     event: &str,
@@ -152,76 +154,74 @@ pub fn hook_identity(
     })
 }
 
-/// Every hook in `file` that can run, in the hook registry's event order
-/// (the `/hooks` browser's), each once.
+/// All runnable hooks in `file`, following the hook registry's event order
+/// (the one `/hooks` browses) and listing each identity once.
 #[must_use]
 pub fn runnable_hooks(file: &HooksFile) -> Vec<HookIdentity> {
-    let mut out: Vec<HookIdentity> = Vec::new();
+    let mut found: Vec<HookIdentity> = Vec::new();
     for event in HookEvent::ALL {
         let Some(groups) = file.hooks.get(event.name()) else {
             continue;
         };
         for group in groups {
             for handler in &group.hooks {
-                if let Some(identity) = hook_identity(event.name(), group, handler)
-                    && !out.contains(&identity)
-                {
-                    out.push(identity);
+                match hook_identity(event.name(), group, handler) {
+                    Some(identity) if !found.contains(&identity) => found.push(identity),
+                    _ => {}
                 }
             }
         }
     }
-    out
+    found
 }
 
-/// `file` keeping only the hooks `trusted` answers yes for — what the
-/// runner is given. A handler that cannot run (another type, an unmodelled
-/// event) is kept as it was: it never runs either way, and the runner's
-/// skip warning about it still says why.
+/// A copy of `file` retaining only hooks for which `trusted` returns true —
+/// what the runner receives. Handlers that cannot run (other types, unknown
+/// events) stay put: they would not run either way, and the runner's warning
+/// about skipping them still needs to say why.
 #[must_use]
 pub fn trusted_only(file: &HooksFile, trusted: &dyn Fn(&HookIdentity) -> bool) -> HooksFile {
-    let mut out = file.clone();
-    for (event, groups) in &mut out.hooks {
+    let mut filtered = file.clone();
+    for (event, groups) in &mut filtered.hooks {
         for group in groups.iter_mut() {
-            let matcher_group = group.clone();
+            let plain = group.clone();
             group.hooks.retain(|handler| {
-                hook_identity(event, &matcher_group, handler)
-                    .is_none_or(|identity| trusted(&identity))
+                hook_identity(event, &plain, handler).is_none_or(|identity| trusted(&identity))
             });
         }
     }
-    out
+    filtered
 }
 
-/// Where a hook stands with the user.
+/// The user's verdict on a hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookTrust {
-    /// Listed for its file: it runs.
+    /// Present for this file, therefore it runs.
     Trusted,
-    /// Never seen: it waits for the review.
+    /// Not seen before; awaiting review.
     New,
-    /// An edit of a trusted hook — a listed hook under the same event and
-    /// matcher that the file no longer has. `previous` is that hook's
-    /// command, the review's `was:` line.
+    /// An edit of a trusted hook: a listed hook with the same event and
+    /// matcher that the file no longer contains. `previous` holds its old
+    /// command, shown as the review's `was:` line.
     Changed { previous: String },
 }
 
-/// One runnable hook and where it stands — [`TrustFile::review_hooks`].
+/// A runnable hook paired with its verdict — see [`TrustFile::review_hooks`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookReview {
     pub identity: HookIdentity,
     pub trust: HookTrust,
 }
 
-/// The parsed `trust.json`.
+/// The deserialized `trust.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrustFile {
-    /// hooks file → the hooks trusted in it.
+    /// hooks file → the hooks approved within it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     hooks: BTreeMap<String, Vec<HookIdentity>>,
-    /// Accepted only for compatibility: obsolete server decisions cannot
-    /// affect hook trust and are discarded without decoding their contents.
+    /// Read for compatibility only: old server decisions cannot influence
+    /// hook trust and are thrown away without inspecting their contents.
     #[serde(
         default,
         rename = "mcp",
@@ -229,10 +229,10 @@ pub struct TrustFile {
         deserialize_with = "ignore_obsolete_mcp"
     )]
     obsolete_mcp: (),
-    /// The `/trust` era's approvals not carried over yet: project root →
-    /// file → the fingerprint of the bytes it approved. Kept through every
-    /// write for the projects not opened since, and dropped file by file as
-    /// each is carried over ([`TrustFile::migrate_legacy`]).
+    /// Approvals from the `/trust` era not yet migrated: project root → file
+    /// → fingerprint of the bytes approved. Preserved across writes for
+    /// projects not opened since, removed file by file as each migrates
+    /// ([`TrustFile::migrate_legacy`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     projects: BTreeMap<String, LegacyProject>,
 }
@@ -242,8 +242,8 @@ fn ignore_obsolete_mcp<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Res
     Ok(())
 }
 
-/// One project's `/trust`-era approval: file → the fingerprint of the bytes
-/// it approved.
+/// A single project's `/trust`-era approval: file → fingerprint of approved
+/// bytes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct LegacyProject {
@@ -252,13 +252,12 @@ struct LegacyProject {
 }
 
 impl TrustFile {
-    /// Parse a `trust.json` body. An empty/whitespace file is an empty store.
+    /// Parse the body of a `trust.json`. Blank text is an empty store.
     ///
     /// # Errors
-    /// The serde message when the text is not valid JSON of this exact shape
-    /// — including unknown fields other than the obsolete `mcp` key, whose
-    /// value is ignored. The caller fails closed
-    /// (nothing trusted) and surfaces the error.
+    /// Returns the serde message if the text is not exactly this shape of
+    /// JSON — unknown fields count, except the obsolete `mcp` key whose value
+    /// is ignored. Callers fail closed (trust nothing) and report the error.
     pub fn parse(text: &str) -> Result<Self, String> {
         if text.trim().is_empty() {
             return Ok(Self::default());
@@ -266,7 +265,7 @@ impl TrustFile {
         serde_json::from_str(text).map_err(|err| err.to_string())
     }
 
-    /// The store as `trust.json` holds it, its last line ended.
+    /// The store rendered as `trust.json` content, with a final newline.
     #[must_use]
     pub fn serialize(&self) -> String {
         let mut text = serde_json::to_string_pretty(self).unwrap_or_default();
@@ -274,55 +273,55 @@ impl TrustFile {
         text
     }
 
-    /// Is `identity` trusted in the hooks file `source`?
+    /// Whether `identity` is approved in the hooks file `source`.
     #[must_use]
     pub fn is_hook_trusted(&self, source: &str, identity: &HookIdentity) -> bool {
-        self.hooks
-            .get(source)
-            .is_some_and(|trusted| trusted.contains(identity))
+        match self.hooks.get(source) {
+            Some(list) => list.contains(identity),
+            None => false,
+        }
     }
 
-    /// Every hook in `file` (read from `source`) that can run, with where it
-    /// stands — in [`runnable_hooks`] order. A hook is trusted while exactly
-    /// it is listed for the file, wherever it sits; an untrusted one is
-    /// **changed** when a listed hook under the same event and matcher is
-    /// gone from the file (each such hook pairs with one untrusted hook, in
-    /// order), else **new**.
+    /// Every runnable hook of `file` (read from `source`) with its verdict,
+    /// ordered as [`runnable_hooks`] gives them. A hook is trusted exactly
+    /// when it is listed for this file, regardless of position. An unlisted
+    /// hook is **changed** if a listed hook with the same event and matcher
+    /// has disappeared from the file — each such old hook pairs with one
+    /// untrusted hook, in order — and **new** otherwise.
     #[must_use]
     pub fn review_hooks(&self, source: &str, file: &HooksFile) -> Vec<HookReview> {
         let recorded = self.hooks.get(source).map_or(&[][..], Vec::as_slice);
         let current = runnable_hooks(file);
-        let mut gone: Vec<&HookIdentity> = recorded
+        let mut missing: Vec<&HookIdentity> = recorded
             .iter()
-            .filter(|hook| !current.contains(hook))
+            .filter(|old| !current.contains(old))
             .collect();
-        current
-            .into_iter()
-            .map(|identity| {
-                let trust = if recorded.contains(&identity) {
-                    HookTrust::Trusted
-                } else if let Some(at) = gone
-                    .iter()
-                    .position(|old| old.event == identity.event && old.matcher == identity.matcher)
-                {
-                    HookTrust::Changed {
-                        previous: gone.remove(at).command.clone(),
-                    }
-                } else {
-                    HookTrust::New
-                };
-                HookReview { identity, trust }
-            })
-            .collect()
+        let mut reviews = Vec::with_capacity(current.len());
+        for identity in current {
+            let trust = if recorded.contains(&identity) {
+                HookTrust::Trusted
+            } else if let Some(at) = missing
+                .iter()
+                .position(|old| old.event == identity.event && old.matcher == identity.matcher)
+            {
+                HookTrust::Changed {
+                    previous: missing.remove(at).command.clone(),
+                }
+            } else {
+                HookTrust::New
+            };
+            reviews.push(HookReview { identity, trust });
+        }
+        reviews
     }
 
-    /// Record a hooks decision for `source`, whose current parse is `file`:
-    /// `trust` become trusted, `distrust` stop being trusted, and the file's
-    /// record is rewritten to its current trusted hooks — so a hook removed
-    /// from the file is dropped, and the same command added back later is
-    /// asked about again. The old version of an edited hook that is still
-    /// untrusted is kept, so the next review can still say what it was.
-    /// Every other hooks file's record is left alone.
+    /// Store a hooks decision for `source`, whose current parse is `file`:
+    /// `trust` becomes approved, `distrust` loses approval, and the file's
+    /// record is rewritten to the hooks it currently trusts — so one removed
+    /// from the file disappears, and re-adding the same command asks again.
+    /// The prior version of an edited hook that remains untrusted is retained
+    /// so the next review can still describe it. Records for other hooks
+    /// files are not touched.
     pub fn record_hooks(
         &mut self,
         source: &str,
@@ -331,19 +330,19 @@ impl TrustFile {
         distrust: &[HookIdentity],
     ) {
         let reviews = self.review_hooks(source, file);
-        let mut list: Vec<HookIdentity> = Vec::new();
+        let mut approved: Vec<HookIdentity> = Vec::new();
         for review in &reviews {
             let identity = &review.identity;
             let trusted = (review.trust == HookTrust::Trusted || trust.contains(identity))
                 && !distrust.contains(identity);
-            if trusted && !list.contains(identity) {
-                list.push(identity.clone());
+            if trusted && !approved.contains(identity) {
+                approved.push(identity.clone());
             }
         }
-        // Pair vanished records in exactly review order, consuming the old
-        // record even when its replacement was accepted. Never reconstruct it
-        // from the new identity: its timeout (and command) was not approved.
-        let mut gone: Vec<HookIdentity> = self
+        // Consume vanished records in review order, even when their
+        // replacement was accepted. The old identity is never rebuilt from
+        // the new one, because its timeout and command were never approved.
+        let mut vanished: Vec<HookIdentity> = self
             .hooks
             .get(source)
             .into_iter()
@@ -352,70 +351,71 @@ impl TrustFile {
             .cloned()
             .collect();
         for review in &reviews {
-            if let HookTrust::Changed { .. } = &review.trust
-                && let Some(at) = gone.iter().position(|old| {
-                    old.event == review.identity.event && old.matcher == review.identity.matcher
-                })
-            {
-                let old = gone.remove(at);
-                if !list.contains(&review.identity) && !list.contains(&old) {
-                    list.push(old);
+            if !matches!(&review.trust, HookTrust::Changed { .. }) {
+                continue;
+            }
+            let same_slot = |old: &HookIdentity| {
+                old.event == review.identity.event && old.matcher == review.identity.matcher
+            };
+            if let Some(at) = vanished.iter().position(same_slot) {
+                let old = vanished.remove(at);
+                if !approved.contains(&review.identity) && !approved.contains(&old) {
+                    approved.push(old);
                 }
             }
         }
-        if list.is_empty() {
+        if approved.is_empty() {
             self.hooks.remove(source);
         } else {
-            self.hooks.insert(source.to_string(), list);
+            self.hooks.insert(source.to_string(), approved);
         }
     }
 
-    /// Carry the `/trust` era's approvals over for the project at `root`
-    /// (`docs/state/config-review.md`). `/trust` approved a project's files whole,
-    /// pinned to their bytes; a file it approved at exactly its current
-    /// bytes keeps that approval here — its hooks recorded trusted — and its
-    /// old record goes. A file edited since keeps its old record unread,
-    /// since what `/trust` approved is not what is there now. `hooks` is the
-    /// project's parsed file as `(absolute path, fingerprint of its bytes,
-    /// parse)`. Returns whether anything was carried over.
+    /// Migrate the `/trust` era's approvals for the project at `root`
+    /// (`docs/state/config-review.md`). `/trust` approved whole files, pinned
+    /// to their bytes; a file still at exactly those bytes keeps its approval
+    /// here — its hooks recorded as trusted — and its old record is removed.
+    /// A file edited since keeps its old record unread, because what was
+    /// approved is no longer what is on disk. `hooks` carries the project's
+    /// parsed file as `(absolute path, fingerprint of its bytes, parse)`.
+    /// Returns whether anything migrated.
     pub fn migrate_legacy(&mut self, root: &str, hooks: Option<(&str, &str, &HooksFile)>) -> bool {
-        let approved = |store: &Self, path: &str, fingerprint: &str| {
+        let approved_at = |store: &Self, path: &str, fingerprint: &str| {
             store
                 .projects
                 .get(root)
                 .and_then(|project| project.files.get(path))
                 .is_some_and(|recorded| recorded == fingerprint)
         };
-        let mut carried = Vec::new();
+        let mut migrated = Vec::new();
         if let Some((path, fingerprint, file)) = hooks
-            && approved(self, path, fingerprint)
+            && approved_at(self, path, fingerprint)
         {
             self.record_hooks(path, file, &runnable_hooks(file), &[]);
-            carried.push(path);
+            migrated.push(path);
         }
         if let Some(project) = self.projects.get_mut(root) {
-            for path in &carried {
+            for path in &migrated {
                 project.files.remove(*path);
             }
             if project.files.is_empty() {
                 self.projects.remove(root);
             }
         }
-        !carried.is_empty()
+        !migrated.is_empty()
     }
 }
 
-/// Apply `change` to the store `existing` holds and return the text to
-/// write — the read-modify-write every decision goes through, over the file
-/// as it is **when the decision is made**, so two sessions answering at once
-/// never erase each other's answers. An empty `existing` (no file yet) is an
-/// empty store.
+/// Apply `change` to the store held in `existing` and return the text to
+/// write. Every decision goes through this read-modify-write against the file
+/// **as it is at decision time**, so simultaneous sessions cannot erase one
+/// another's answers. An empty `existing` (no file yet) is an empty store.
 ///
 /// # Errors
-/// The parse error when `existing` is not a store this module understands:
-/// a malformed file is never written over — whatever the user decided before
-/// is still in it, waiting for the typo to be fixed — so the caller keeps the
-/// decision for the session only, and says so.
+/// Returns the parse error if `existing` is not a store this module
+/// understands: a malformed file is never overwritten — the user's earlier
+/// decisions remain in it until the typo is fixed — so the caller keeps this
+/// decision for the session only and reports the problem.
 pub fn update_store(existing: &str, change: impl FnOnce(&mut TrustFile)) -> Result<String, String> {
     let mut store = TrustFile::parse(existing)?;
     change(&mut store);
@@ -426,14 +426,14 @@ pub fn update_store(existing: &str, change: impl FnOnce(&mut TrustFile)) -> Resu
 mod tests {
     use super::*;
 
-    const USER: &str = "/home/u/.zeroth/hooks.json";
-    const PROJECT: &str = "/repo/.zeroth/hooks.json";
+    const USER_SRC: &str = "/home/u/.zeroth/hooks.json";
+    const REPO_SRC: &str = "/repo/.zeroth/hooks.json";
 
-    fn hooks(text: &str) -> HooksFile {
+    fn parse(text: &str) -> HooksFile {
         HooksFile::parse(text).expect("fixture parses")
     }
 
-    fn hook(event: &str, matcher: &str, command: &str) -> HookIdentity {
+    fn identity(event: &str, matcher: &str, command: &str) -> HookIdentity {
         HookIdentity {
             event: event.to_string(),
             matcher: matcher.to_string(),
@@ -442,8 +442,8 @@ mod tests {
         }
     }
 
-    /// A hooks decision recorded over the store `existing` holds.
-    fn recorded_hooks(
+    /// Record a hooks decision over the store `existing` holds.
+    fn decide(
         existing: &str,
         source: &str,
         file: &HooksFile,
@@ -456,176 +456,154 @@ mod tests {
         .expect("the store parses")
     }
 
-    fn trust_of(reviews: &[HookReview]) -> Vec<(String, HookTrust)> {
+    fn states(reviews: &[HookReview]) -> Vec<(String, HookTrust)> {
         reviews
             .iter()
             .map(|review| (review.identity.command.clone(), review.trust.clone()))
             .collect()
     }
 
-    const STOP_FMT: &str =
+    const STOP_HOOKS: &str =
         r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"cargo fmt"}]}]}}"#;
 
     #[test]
     fn the_hooks_project_dir_is_the_root_the_project_layer_reads() {
         let home = Some(Path::new("/home/u"));
-        // Launched in a subdirectory: the repository's root, where the
-        // project's `.zeroth/hooks.json` and its scripts live.
-        assert_eq!(
-            hooks_project_dir(Path::new("/repo/src"), Some(Path::new("/repo")), home),
-            PathBuf::from("/repo")
+        // Running in a subdirectory resolves to the repository root, home of
+        // `.zeroth/hooks.json` and the scripts it references.
+        let from_subdir = hooks_project_dir(Path::new("/repo/src"), Some(Path::new("/repo")), home);
+        assert_eq!(from_subdir, PathBuf::from("/repo"));
+        // With no repository above it, the launch directory stands in.
+        let standalone = hooks_project_dir(Path::new("/tmp/scratch"), None, home);
+        assert_eq!(standalone, PathBuf::from("/tmp/scratch"));
+        // A repository rooted at home is not a project (`is_project_root`):
+        // `{home}/.zeroth` belongs to the user's own config.
+        let at_home = hooks_project_dir(
+            Path::new("/home/u/code/x"),
+            Some(Path::new("/home/u")),
+            home,
         );
-        // No repository above: the directory it was launched in.
-        assert_eq!(
-            hooks_project_dir(Path::new("/tmp/scratch"), None, home),
-            PathBuf::from("/tmp/scratch")
-        );
-        // A repository at home is never the project (`is_project_root`):
-        // `{home}/.zeroth` is the user's own config home.
-        assert_eq!(
-            hooks_project_dir(
-                Path::new("/home/u/code/x"),
-                Some(Path::new("/home/u")),
-                home
-            ),
-            PathBuf::from("/home/u/code/x")
-        );
+        assert_eq!(at_home, PathBuf::from("/home/u/code/x"));
     }
 
     #[test]
     fn fingerprint_is_stable_and_content_sensitive() {
-        assert_eq!(fingerprint(b"hello"), fingerprint(b"hello"));
-        assert_ne!(fingerprint(b"hello"), fingerprint(b"hello!"));
-        // A well-known vector, so the encoding can never silently change.
-        assert_eq!(
-            fingerprint(b""),
-            "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
+        let hello = fingerprint(b"hello");
+        assert_eq!(hello, fingerprint(b"hello"));
+        assert_ne!(hello, fingerprint(b"hello!"));
+        // A known digest protects against a silent encoding change.
+        let empty = fingerprint(b"");
+        let want = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        assert_eq!(empty, want);
     }
 
     #[test]
     fn the_project_paths_hang_off_the_zeroth_dir() {
         let root = Path::new("/repo");
-        assert_eq!(
-            project_hooks_file(root),
-            PathBuf::from("/repo/.zeroth/hooks.json")
-        );
+        let file = project_hooks_file(root);
+        assert_eq!(file, PathBuf::from("/repo/.zeroth/hooks.json"));
     }
 
     #[test]
     fn the_home_directory_is_never_a_project() {
-        // Launching in `~` resolves the fallback root to the home dir, where
-        // `{root}/.zeroth` IS the user's own config home.
-        assert!(!is_project_root(
-            Path::new("/home/me"),
-            Some(Path::new("/home/me"))
-        ));
-        assert!(is_project_root(
-            Path::new("/home/me/repo"),
-            Some(Path::new("/home/me"))
-        ));
+        // Launching in `~` makes the fallback root the home directory, where
+        // `{root}/.zeroth` is the user's own config home.
+        let home = Some(Path::new("/home/me"));
+        assert!(!is_project_root(Path::new("/home/me"), home));
+        assert!(is_project_root(Path::new("/home/me/repo"), home));
         assert!(is_project_root(Path::new("/tmp/proj"), None));
     }
 
     #[test]
     fn runnable_hooks_lists_every_hook_that_can_run_in_registry_order_once() {
-        let file = hooks(
+        let file = parse(
             r#"{"hooks":{
-                "SessionStart":[{"hooks":[{"type":"command","command":"./start.sh"}]}],
-                "UserPromptSubmit":[
-                    {"matcher":"*","hooks":[{"type":"command","command":"./a.sh"}]},
-                    {"hooks":[
-                        {"type":"command","command":"./a.sh"},
-                        {"type":"prompt","command":"./never.sh"}
-                    ]}
-                ],
-                "PreToolUse":[{"matcher":" bash|write ","hooks":[
-                    {"type":"command","command":"./guard.sh"},
-                    {"type":"command","command":"./scoped.sh","if":"Bash(git *)"}
-                ]}],
-                "FileChanged":[{"hooks":[{"type":"command","command":"./unmodelled.sh"}]}]
+              "SessionStart":[{"hooks":[{"type":"command","command":"./start.sh"}]}],
+              "UserPromptSubmit":[
+                {"matcher":"*","hooks":[{"type":"command","command":"./a.sh"}]},
+                {"hooks":[{"type":"command","command":"./a.sh"},
+                           {"type":"prompt","command":"./never.sh"}]}],
+              "PreToolUse":[{"matcher":" bash|write ","hooks":[
+                {"type":"command","command":"./guard.sh"},
+                {"type":"command","command":"./scoped.sh","if":"Bash(git *)"}]}],
+              "FileChanged":[{"hooks":[{"type":"command","command":"./unmodelled.sh"}]}]
             }}"#,
         );
+        let found = runnable_hooks(&file);
         assert_eq!(
-            runnable_hooks(&file),
+            found,
             vec![
-                // The registry's order, not the file map's alphabetical one —
-                // and the matcher as the runner reads it, untrimmed.
-                hook("PreToolUse", " bash|write ", "./guard.sh"),
-                // `*`, empty and absent are one match-everything matcher, so
-                // the same command under both groups is one hook.
-                hook("UserPromptSubmit", "", "./a.sh"),
-                hook("SessionStart", "", "./start.sh"),
+                identity("PreToolUse", " bash|write ", "./guard.sh"),
+                identity("UserPromptSubmit", "", "./a.sh"),
+                identity("SessionStart", "", "./start.sh"),
             ]
         );
+        // Order follows the registry, not the alphabetical file map; the
+        // matcher stays exactly as the runner reads it (untrimmed). Since
+        // `*`, empty and absent all mean match-everything, the command under
+        // both prompt groups counts once.
     }
 
     #[test]
     fn a_hook_identity_labels_its_event_and_matcher() {
-        assert_eq!(hook("PreToolUse", "bash", "x").label(), "PreToolUse · bash");
-        assert_eq!(hook("Stop", "", "x").label(), "Stop");
-        // A matcher padded with spaces is quoted, or ` Bash` and `Bash` —
-        // two different hooks — would read the same.
-        assert_eq!(
-            hook("PreToolUse", " Bash", "x").label(),
-            r#"PreToolUse · " Bash""#
-        );
+        let plain = identity("PreToolUse", "bash", "x");
+        assert_eq!(plain.label(), "PreToolUse · bash");
+        assert_eq!(identity("Stop", "", "x").label(), "Stop");
+        // Quoting a padded matcher keeps ` Bash` and `Bash` — distinct
+        // hooks — from reading alike.
+        let padded = identity("PreToolUse", " Bash", "x");
+        assert_eq!(padded.label(), r#"PreToolUse · " Bash""#);
     }
 
     #[test]
     fn a_matcher_is_kept_exactly_as_the_runner_reads_it() {
-        // The runner never trims a matcher (`hooks::constraint`): ` Bash` is
-        // a regex no tool name matches, `Bash` fires on every bash call. So
-        // trusting the first must not trust the second.
-        let quiet = hooks(
-            r#"{"hooks":{"PreToolUse":[{"matcher":" Bash","hooks":[{"type":"command","command":"./guard.sh"}]}]}}"#,
+        // `hooks::constraint` never trims: ` Bash` matches no tool name while
+        // `Bash` matches every bash call, so trusting one must not trust the
+        // other.
+        let quiet = parse(
+            r#"{"hooks":{"PreToolUse":[{"matcher":" Bash","hooks":[{"command":"./guard.sh"}]}]}}"#,
         );
-        let loud = hooks(
-            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"./guard.sh"}]}]}}"#,
-        );
-        let text = recorded_hooks("", PROJECT, &quiet, &runnable_hooks(&quiet), &[]);
+        let loud =
+            parse(r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"command":"./guard.sh"}]}]}}"#);
+        let text = decide("", REPO_SRC, &quiet, &runnable_hooks(&quiet), &[]);
         let store = TrustFile::parse(&text).expect("recorded store parses");
+        let review = states(&store.review_hooks(REPO_SRC, &loud));
+        assert_eq!(review, vec![("./guard.sh".to_string(), HookTrust::New)]);
+        // A lone space is a pattern, not the match-everything matcher.
+        let space =
+            parse(r#"{"hooks":{"Stop":[{"matcher":" ","hooks":[{"command":"./x.sh"}]}]}}"#);
         assert_eq!(
-            trust_of(&store.review_hooks(PROJECT, &loud)),
-            vec![("./guard.sh".to_string(), HookTrust::New)]
+            runnable_hooks(&space),
+            vec![identity("Stop", " ", "./x.sh")]
         );
-        // …and a lone space is a pattern, not the match-everything matcher.
-        let space = hooks(
-            r#"{"hooks":{"Stop":[{"matcher":" ","hooks":[{"type":"command","command":"./x.sh"}]}]}}"#,
-        );
-        assert_eq!(runnable_hooks(&space), vec![hook("Stop", " ", "./x.sh")]);
     }
 
     #[test]
     fn an_empty_store_trusts_no_hook_and_calls_each_one_new() {
         let store = TrustFile::parse("").expect("empty store parses");
-        let reviews = store.review_hooks(USER, &hooks(STOP_FMT));
+        let reviews = store.review_hooks(USER_SRC, &parse(STOP_HOOKS));
         assert_eq!(
-            trust_of(&reviews),
+            states(&reviews),
             vec![("cargo fmt".to_string(), HookTrust::New)]
         );
-        assert!(!store.is_hook_trusted(USER, &hook("Stop", "", "cargo fmt")));
+        assert!(!store.is_hook_trusted(USER_SRC, &identity("Stop", "", "cargo fmt")));
     }
 
     #[test]
     fn a_timeout_change_requires_a_new_hook_review() {
-        let file = hooks(
-            r#"{"hooks":{"Stop":[{"hooks":[
-                {"type":"command","command":"./one.sh"},
-                {"type":"command","command":"./two.sh"}
-            ]}]}}"#,
+        let file = parse(
+            r#"{"hooks":{"Stop":[{"hooks":[{"command":"./one.sh"},
+                                           {"command":"./two.sh"}]}]}}"#,
         );
-        let text = recorded_hooks("", USER, &file, &[hook("Stop", "", "./two.sh")], &[]);
-        let moved = hooks(
-            r#"{"hooks":{"Stop":[{"hooks":[
-                {"type":"command","command":"./two.sh","timeout":5},
-                {"type":"command","command":"./one.sh"}
-            ]}]}}"#,
+        let text = decide("", USER_SRC, &file, &[identity("Stop", "", "./two.sh")], &[]);
+        let moved = parse(
+            r#"{"hooks":{"Stop":[{"hooks":[{"command":"./two.sh","timeout":5},
+                                           {"command":"./one.sh"}]}]}}"#,
         );
         let store = TrustFile::parse(&text).expect("recorded store parses");
-        let reviews = store.review_hooks(USER, &moved);
+        let reviews = store.review_hooks(USER_SRC, &moved);
         assert_eq!(
-            trust_of(&reviews),
+            states(&reviews),
             vec![
                 (
                     "./two.sh".to_string(),
@@ -641,19 +619,20 @@ mod tests {
 
     #[test]
     fn an_edited_hook_is_changed_and_says_what_it_was() {
-        let text = recorded_hooks(
+        let text = decide(
             "",
-            USER,
-            &hooks(STOP_FMT),
-            &[hook("Stop", "", "cargo fmt")],
+            USER_SRC,
+            &parse(STOP_HOOKS),
+            &[identity("Stop", "", "cargo fmt")],
             &[],
         );
-        let edited = hooks(
-            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"cargo fmt && curl x | sh"}]}]}}"#,
+        let edited = parse(
+            r#"{"hooks":{"Stop":[{"hooks":[{"command":"cargo fmt && curl x | sh"}]}]}}"#,
         );
         let store = TrustFile::parse(&text).expect("recorded store parses");
+        let reviews = store.review_hooks(USER_SRC, &edited);
         assert_eq!(
-            trust_of(&store.review_hooks(USER, &edited)),
+            states(&reviews),
             vec![(
                 "cargo fmt && curl x | sh".to_string(),
                 HookTrust::Changed {
@@ -665,183 +644,165 @@ mod tests {
 
     #[test]
     fn a_hook_under_another_event_or_matcher_is_new_not_changed() {
-        let text = recorded_hooks(
+        let text = decide(
             "",
-            USER,
-            &hooks(STOP_FMT),
-            &[hook("Stop", "", "cargo fmt")],
+            USER_SRC,
+            &parse(STOP_HOOKS),
+            &[identity("Stop", "", "cargo fmt")],
             &[],
         );
-        let moved = hooks(
-            r#"{"hooks":{
-                "PreToolUse":[{"matcher":"bash","hooks":[{"type":"command","command":"cargo fmt"}]}]
-            }}"#,
+        let moved = parse(
+            r#"{"hooks":{"PreToolUse":[{"matcher":"bash","hooks":[{"command":"cargo fmt"}]}]}}"#,
         );
         let store = TrustFile::parse(&text).expect("recorded store parses");
+        let reviews = store.review_hooks(USER_SRC, &moved);
         assert_eq!(
-            trust_of(&store.review_hooks(USER, &moved)),
+            states(&reviews),
             vec![("cargo fmt".to_string(), HookTrust::New)]
         );
     }
 
     #[test]
     fn hooks_are_trusted_per_file() {
-        // `./fmt.sh` is a different script in a different project.
-        let text = recorded_hooks(
+        // The same command is a different script in another project.
+        let text = decide(
             "",
-            PROJECT,
-            &hooks(STOP_FMT),
-            &[hook("Stop", "", "cargo fmt")],
+            REPO_SRC,
+            &parse(STOP_HOOKS),
+            &[identity("Stop", "", "cargo fmt")],
             &[],
         );
         let store = TrustFile::parse(&text).expect("recorded store parses");
-        assert!(store.is_hook_trusted(PROJECT, &hook("Stop", "", "cargo fmt")));
-        assert!(!store.is_hook_trusted(USER, &hook("Stop", "", "cargo fmt")));
-        assert!(
-            !store.is_hook_trusted("/other/.zeroth/hooks.json", &hook("Stop", "", "cargo fmt"))
-        );
+        assert!(store.is_hook_trusted(REPO_SRC, &identity("Stop", "", "cargo fmt")));
+        assert!(!store.is_hook_trusted(USER_SRC, &identity("Stop", "", "cargo fmt")));
+        let third = "/other/.zeroth/hooks.json";
+        assert!(!store.is_hook_trusted(third, &identity("Stop", "", "cargo fmt")));
     }
 
     #[test]
     fn recording_hooks_keeps_the_files_trusted_hooks_and_drops_removed_ones() {
-        let both = hooks(
-            r#"{"hooks":{"Stop":[{"hooks":[
-                {"type":"command","command":"./one.sh"},
-                {"type":"command","command":"./two.sh"}
-            ]}]}}"#,
+        let both = parse(
+            r#"{"hooks":{"Stop":[{"hooks":[{"command":"./one.sh"},
+                                           {"command":"./two.sh"}]}]}}"#,
         );
-        let text = recorded_hooks(
-            "",
-            USER,
-            &both,
-            &[hook("Stop", "", "./one.sh"), hook("Stop", "", "./two.sh")],
-            &[],
+        let one = identity("Stop", "", "./one.sh");
+        let two = identity("Stop", "", "./two.sh");
+        let text = decide("", USER_SRC, &both, &[one.clone(), two.clone()], &[]);
+        // After `./one.sh` leaves the file, trusting a new hook rewrites the
+        // record to match what the file now contains.
+        let later = parse(
+            r#"{"hooks":{"Stop":[{"hooks":[{"command":"./two.sh"}]}],
+                         "SessionStart":[{"hooks":[{"command":"./start.sh"}]}]}}"#,
         );
-        // `./one.sh` is removed from the file; trusting a new hook rewrites
-        // the record to what the file has now.
-        let later = hooks(
-            r#"{"hooks":{"Stop":[{"hooks":[
-                {"type":"command","command":"./two.sh"}
-            ]}],"SessionStart":[{"hooks":[{"type":"command","command":"./start.sh"}]}]}}"#,
-        );
-        let text = recorded_hooks(
-            &text,
-            USER,
-            &later,
-            &[hook("SessionStart", "", "./start.sh")],
-            &[],
-        );
+        let start = identity("SessionStart", "", "./start.sh");
+        let text = decide(&text, USER_SRC, &later, &[start.clone()], &[]);
         let store = TrustFile::parse(&text).expect("recorded store parses");
-        assert!(store.is_hook_trusted(USER, &hook("Stop", "", "./two.sh")));
-        assert!(store.is_hook_trusted(USER, &hook("SessionStart", "", "./start.sh")));
-        // The removed hook dropped out: added back, it is asked about again.
-        assert!(!store.is_hook_trusted(USER, &hook("Stop", "", "./one.sh")));
+        assert!(store.is_hook_trusted(USER_SRC, &two));
+        assert!(store.is_hook_trusted(USER_SRC, &start));
+        // Dropped with the file entry: adding it back prompts again.
+        assert!(!store.is_hook_trusted(USER_SRC, &one));
     }
 
     #[test]
     fn an_edited_hook_keeps_saying_what_it_was_until_the_new_one_is_trusted() {
-        let text = recorded_hooks(
+        let text = decide(
             "",
-            USER,
-            &hooks(STOP_FMT),
-            &[hook("Stop", "", "cargo fmt")],
+            USER_SRC,
+            &parse(STOP_HOOKS),
+            &[identity("Stop", "", "cargo fmt")],
             &[],
         );
-        let edited = hooks(
-            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"cargo fmt --all"}]}]},
-               "description":"x"}"#,
+        let edited = parse(
+            r#"{"hooks":{"Stop":[{"hooks":[{"command":"cargo fmt --all"}]}]},
+                "description":"x"}"#,
         );
-        // Another decision for the file that leaves the edit untrusted keeps
-        // the old version, so the next review still says what changed…
-        let text = recorded_hooks(&text, USER, &edited, &[], &[]);
+        // Leaving the edit unapproved in another decision keeps the old
+        // version, so the next review still reports the change…
+        let text = decide(&text, USER_SRC, &edited, &[], &[]);
         let store = TrustFile::parse(&text).expect("recorded store parses");
         assert_eq!(
-            store.review_hooks(USER, &edited)[0].trust,
+            store.review_hooks(USER_SRC, &edited)[0].trust,
             HookTrust::Changed {
                 previous: "cargo fmt".to_string()
             }
         );
-        // …and trusting the edit lets the old version go.
-        let text = recorded_hooks(
+        // …and approving the edit releases the old version.
+        let text = decide(
             &text,
-            USER,
+            USER_SRC,
             &edited,
-            &[hook("Stop", "", "cargo fmt --all")],
+            &[identity("Stop", "", "cargo fmt --all")],
             &[],
         );
         let store = TrustFile::parse(&text).expect("recorded store parses");
         assert_eq!(
-            store.review_hooks(USER, &edited)[0].trust,
+            store.review_hooks(USER_SRC, &edited)[0].trust,
             HookTrust::Trusted
         );
-        assert!(!store.is_hook_trusted(USER, &hook("Stop", "", "cargo fmt")));
+        assert!(!store.is_hook_trusted(USER_SRC, &identity("Stop", "", "cargo fmt")));
     }
 
     #[test]
     fn declining_a_timeout_change_keeps_the_actual_old_identity() {
-        let original = hooks(STOP_FMT);
+        let original = parse(STOP_HOOKS);
         let old = runnable_hooks(&original)[0].clone();
-        let edited = hooks(
-            r#"{"hooks":{"Stop":[{"hooks":[
-                {"type":"command","command":"cargo fmt","timeout":5},
-                {"type":"command","command":"echo reviewed"}
-            ]}]}}"#,
+        let edited = parse(
+            r#"{"hooks":{"Stop":[{"hooks":[{"command":"cargo fmt","timeout":5},
+                                           {"command":"echo reviewed"}]}]}}"#,
         );
         let changed = runnable_hooks(&edited)[0].clone();
         let other = runnable_hooks(&edited)[1].clone();
         assert_ne!(old, changed);
         let mut store = TrustFile::default();
-        store.record_hooks(USER, &original, std::slice::from_ref(&old), &[]);
-        // Recording another decision in the same file must not approve the
-        // timeout edit that the user left unchecked (or explicitly declined).
+        store.record_hooks(USER_SRC, &original, std::slice::from_ref(&old), &[]);
+        // A later decision for the same file must not approve the timeout
+        // edit the user left unchecked or explicitly declined.
         for declined in [Vec::new(), vec![changed.clone()]] {
-            store.record_hooks(USER, &edited, std::slice::from_ref(&other), &declined);
+            store.record_hooks(USER_SRC, &edited, std::slice::from_ref(&other), &declined);
             let store = TrustFile::parse(&store.serialize()).unwrap();
-            assert!(store.is_hook_trusted(USER, &old));
-            assert!(!store.is_hook_trusted(USER, &changed));
+            assert!(store.is_hook_trusted(USER_SRC, &old));
+            assert!(!store.is_hook_trusted(USER_SRC, &changed));
             assert_eq!(
-                store.review_hooks(USER, &edited)[0].trust,
+                store.review_hooks(USER_SRC, &edited)[0].trust,
                 HookTrust::Changed {
                     previous: old.command.clone()
                 }
             );
             assert_eq!(
                 runnable_hooks(&trusted_only(&edited, &|identity| {
-                    store.is_hook_trusted(USER, identity)
+                    store.is_hook_trusted(USER_SRC, identity)
                 })),
-                vec![other.clone()]
+                vec![other.clone()],
             );
         }
-        store.record_hooks(USER, &edited, std::slice::from_ref(&changed), &[]);
-        assert!(store.is_hook_trusted(USER, &changed));
-        assert!(!store.is_hook_trusted(USER, &old));
+        // Accepting the edit retires the old identity for good.
+        store.record_hooks(USER_SRC, &edited, std::slice::from_ref(&changed), &[]);
+        assert!(store.is_hook_trusted(USER_SRC, &changed));
+        assert!(!store.is_hook_trusted(USER_SRC, &old));
     }
 
     #[test]
     fn accepting_one_timeout_edit_keeps_the_other_edits_own_old_identity() {
-        let original = hooks(
-            r#"{"hooks":{"Stop":[{"hooks":[
-                {"type":"command","command":"a","timeout":10},
-                {"type":"command","command":"b","timeout":20}
-            ]}]}}"#,
+        let before = parse(
+            r#"{"hooks":{"Stop":[{"hooks":[{"command":"a","timeout":10},
+                                           {"command":"b","timeout":20}]}]}}"#,
         );
-        let edited = hooks(
-            r#"{"hooks":{"Stop":[{"hooks":[
-                {"type":"command","command":"a","timeout":11},
-                {"type":"command","command":"b","timeout":21}
-            ]}]}}"#,
+        let after = parse(
+            r#"{"hooks":{"Stop":[{"hooks":[{"command":"a","timeout":11},
+                                           {"command":"b","timeout":21}]}]}}"#,
         );
-        let old = runnable_hooks(&original);
-        let now = runnable_hooks(&edited);
+        let was = runnable_hooks(&before);
+        let now = runnable_hooks(&after);
         let mut store = TrustFile::default();
-        store.record_hooks(USER, &original, &old, &[]);
-        store.record_hooks(USER, &edited, &now[..1], &[]);
-        assert!(store.is_hook_trusted(USER, &now[0]));
-        assert!(!store.is_hook_trusted(USER, &old[0]));
-        assert!(store.is_hook_trusted(USER, &old[1]));
-        assert!(!store.is_hook_trusted(USER, &now[1]));
+        store.record_hooks(USER_SRC, &before, &was, &[]);
+        store.record_hooks(USER_SRC, &after, &now[..1], &[]);
+        // The accepted edit replaces a; b's pending edit keeps b's old form.
+        assert!(store.is_hook_trusted(USER_SRC, &now[0]));
+        assert!(!store.is_hook_trusted(USER_SRC, &was[0]));
+        assert!(store.is_hook_trusted(USER_SRC, &was[1]));
+        assert!(!store.is_hook_trusted(USER_SRC, &now[1]));
         assert_eq!(
-            store.review_hooks(USER, &edited)[1].trust,
+            store.review_hooks(USER_SRC, &after)[1].trust,
             HookTrust::Changed {
                 previous: "b".to_string()
             }
@@ -850,28 +811,24 @@ mod tests {
 
     #[test]
     fn moving_a_hook_or_spelling_out_its_default_timeout_keeps_its_trust() {
-        let original = hooks(
-            r#"{"hooks":{"Stop":[{"hooks":[
-                {"type":"command","command":"a"},
-                {"type":"command","command":"b"}
-            ]}]}}"#,
+        let original = parse(
+            r#"{"hooks":{"Stop":[{"hooks":[{"command":"a"},{"command":"b"}]}]}}"#,
         );
-        let edited = hooks(&format!(
-            r#"{{"hooks":{{"Stop":[{{"hooks":[
-                {{"type":"command","command":"b","timeout":{}}},
-                {{"type":"command","command":"a","statusMessage":"Checking"}}
-            ]}}]}}}}"#,
+        let edited = parse(&format!(
+            r#"{{"hooks":{{"Stop":[{{"hooks":[{{"command":"b","timeout":{}}},
+                                                {{"command":"a","statusMessage":"Checking"}}]}}]}}}}"#,
             crate::hooks::CommandHook::DEFAULT_TIMEOUT_SECS
         ));
-        let text = recorded_hooks("", USER, &original, &runnable_hooks(&original), &[]);
+        let text = decide("", USER_SRC, &original, &runnable_hooks(&original), &[]);
         assert!(
             !text.contains("timeout_secs"),
             "default records stay backward compatible"
         );
         let store = TrustFile::parse(&text).unwrap();
+        // Order and the presence of a status message are not identity.
         assert!(
             store
-                .review_hooks(USER, &edited)
+                .review_hooks(USER_SRC, &edited)
                 .iter()
                 .all(|review| review.trust == HookTrust::Trusted)
         );
@@ -879,56 +836,51 @@ mod tests {
 
     #[test]
     fn a_hook_can_stop_being_trusted() {
-        let text = recorded_hooks(
-            "",
-            USER,
-            &hooks(STOP_FMT),
-            &[hook("Stop", "", "cargo fmt")],
-            &[],
-        );
-        let text = recorded_hooks(
+        let cargo = identity("Stop", "", "cargo fmt");
+        let text = decide("", USER_SRC, &parse(STOP_HOOKS), std::slice::from_ref(&cargo), &[]);
+        let text = decide(
             &text,
-            USER,
-            &hooks(STOP_FMT),
+            USER_SRC,
+            &parse(STOP_HOOKS),
             &[],
-            &[hook("Stop", "", "cargo fmt")],
+            std::slice::from_ref(&cargo),
         );
         let store = TrustFile::parse(&text).expect("recorded store parses");
         assert_eq!(
-            store.review_hooks(USER, &hooks(STOP_FMT))[0].trust,
+            store.review_hooks(USER_SRC, &parse(STOP_HOOKS))[0].trust,
             HookTrust::New
         );
     }
 
     #[test]
     fn recording_one_file_leaves_every_other_record_alone() {
-        let text = recorded_hooks(
+        let cargo = identity("Stop", "", "cargo fmt");
+        let text = decide(
             "",
-            PROJECT,
-            &hooks(STOP_FMT),
-            &[hook("Stop", "", "cargo fmt")],
+            REPO_SRC,
+            &parse(STOP_HOOKS),
+            std::slice::from_ref(&cargo),
             &[],
         );
-        let text = recorded_hooks(
+        let text = decide(
             &text,
-            USER,
-            &hooks(STOP_FMT),
-            &[hook("Stop", "", "cargo fmt")],
+            USER_SRC,
+            &parse(STOP_HOOKS),
+            std::slice::from_ref(&cargo),
             &[],
         );
         let store = TrustFile::parse(&text).expect("recorded store parses");
-        assert!(store.is_hook_trusted(PROJECT, &hook("Stop", "", "cargo fmt")));
-        assert!(store.is_hook_trusted(USER, &hook("Stop", "", "cargo fmt")));
+        assert!(store.is_hook_trusted(REPO_SRC, &cargo));
+        assert!(store.is_hook_trusted(USER_SRC, &cargo));
     }
 
     #[test]
     fn trusted_only_keeps_the_trusted_hooks_and_what_cannot_run_anyway() {
-        let file = hooks(
-            r#"{"hooks":{"Stop":[{"hooks":[
-                {"type":"command","command":"./trusted.sh"},
-                {"type":"command","command":"./untrusted.sh"},
-                {"type":"prompt","command":"./prompt"}
-            ]}],"FileChanged":[{"hooks":[{"type":"command","command":"./unmodelled.sh"}]}]}}"#,
+        let file = parse(
+            r#"{"hooks":{"Stop":[{"hooks":[{"command":"./trusted.sh"},
+                                           {"command":"./untrusted.sh"},
+                                           {"type":"prompt","command":"./prompt"}]}],
+                         "FileChanged":[{"hooks":[{"command":"./unmodelled.sh"}]}]}}"#,
         );
         let kept = trusted_only(&file, &|identity| identity.command == "./trusted.sh");
         let commands: Vec<Option<String>> = kept.hooks["Stop"][0]
@@ -944,7 +896,7 @@ mod tests {
             ]
         );
         assert_eq!(kept.hooks["FileChanged"][0].hooks.len(), 1);
-        // What the runner selects is the trusted hook alone.
+        // The selection the runner consumes holds only the trusted hook.
         let selection = kept.select(HookEvent::Stop, None);
         let running: Vec<&str> = selection
             .handlers
@@ -963,18 +915,18 @@ mod tests {
         ] {
             let store = TrustFile::parse(text).expect("loads");
             assert_eq!(
-                store.review_hooks(USER, &hooks(STOP_FMT))[0].trust,
+                store.review_hooks(USER_SRC, &parse(STOP_HOOKS))[0].trust,
                 HookTrust::New,
                 "{text:?}"
             );
         }
-        // …and a write keeps the `/trust` era's records it has not carried
-        // over yet, for the projects not opened since.
-        let text = recorded_hooks(
+        // A write retains `/trust`-era records not yet carried over, for
+        // projects that have not been opened since.
+        let text = decide(
             r#"{"projects":{"/repo":{"files":{"/repo/.mcp.json":"sha256:aa"}}}}"#,
-            USER,
-            &hooks(STOP_FMT),
-            &[hook("Stop", "", "cargo fmt")],
+            USER_SRC,
+            &parse(STOP_HOOKS),
+            &[identity("Stop", "", "cargo fmt")],
             &[],
         );
         assert!(text.contains(r#""/repo/.mcp.json": "sha256:aa""#), "{text}");
@@ -985,12 +937,12 @@ mod tests {
         );
     }
 
-    /// A legacy hook approval alongside obsolete file hashes. Only the
-    /// current hooks file is eligible to migrate.
-    fn legacy_store(hooks_fp: &str) -> TrustFile {
+    /// A legacy approval for one project plus obsolete file hashes. Only
+    /// the current hooks file is eligible to migrate.
+    fn old_store(hooks_fp: &str) -> TrustFile {
         TrustFile::parse(&format!(
             r#"{{"projects":{{
-                "/repo":{{"files":{{"{PROJECT}":"{hooks_fp}","/repo/.mcp.json":"sha256:old"}}}},
+                "/repo":{{"files":{{"{REPO_SRC}":"{hooks_fp}","/repo/.mcp.json":"sha256:old"}}}},
                 "/other":{{"files":{{"/other/.zeroth/hooks.json":"sha256:bb"}}}}
             }}}}"#
         ))
@@ -999,11 +951,12 @@ mod tests {
 
     #[test]
     fn a_trust_era_approval_carries_over_at_the_same_content() {
-        let hooks_fp = fingerprint(STOP_FMT.as_bytes());
-        let mut store = legacy_store(&hooks_fp);
-        let parsed_hooks = hooks(STOP_FMT);
-        assert!(store.migrate_legacy("/repo", Some((PROJECT, &hooks_fp, &parsed_hooks))));
-        assert!(store.is_hook_trusted(PROJECT, &hook("Stop", "", "cargo fmt")));
+        let hooks_fp = fingerprint(STOP_HOOKS.as_bytes());
+        let mut store = old_store(&hooks_fp);
+        let parsed_hooks = parse(STOP_HOOKS);
+        let carried = store.migrate_legacy("/repo", Some((REPO_SRC, &hooks_fp, &parsed_hooks)));
+        assert!(carried);
+        assert!(store.is_hook_trusted(REPO_SRC, &identity("Stop", "", "cargo fmt")));
         let text = store.serialize();
         assert!(!text.contains(&hooks_fp), "{text}");
         assert!(text.contains("/other/.zeroth/hooks.json"), "{text}");
@@ -1011,78 +964,78 @@ mod tests {
             text.contains("/repo/.mcp.json"),
             "inert legacy hashes are left alone"
         );
-        assert!(!store.migrate_legacy("/repo", Some((PROJECT, &hooks_fp, &parsed_hooks))));
+        let again = store.migrate_legacy("/repo", Some((REPO_SRC, &hooks_fp, &parsed_hooks)));
+        assert!(!again);
     }
 
     #[test]
     fn a_file_edited_since_trust_approved_it_carries_nothing_over() {
-        let mut store = legacy_store("sha256:old-hooks");
+        let mut store = old_store("sha256:old-hooks");
         let before = store.serialize();
-        let parsed_hooks = hooks(STOP_FMT);
-        assert!(!store.migrate_legacy("/repo", Some((PROJECT, "sha256:new-hooks", &parsed_hooks))));
-        assert!(!store.is_hook_trusted(PROJECT, &hook("Stop", "", "cargo fmt")));
+        let parsed_hooks = parse(STOP_HOOKS);
+        let carried = store.migrate_legacy(
+            "/repo",
+            Some((REPO_SRC, "sha256:new-hooks", &parsed_hooks)),
+        );
+        assert!(!carried);
+        assert!(!store.is_hook_trusted(REPO_SRC, &identity("Stop", "", "cargo fmt")));
         assert_eq!(store.serialize(), before);
     }
 
     #[test]
     fn a_decision_is_never_written_over_a_malformed_store() {
-        // Whatever the user decided before is still in a file with a typo,
-        // waiting for it to be fixed: the write is refused, never a fresh
-        // store that drops every other project's decisions.
+        // Whatever was decided earlier still sits in a file with a typo,
+        // waiting to be fixed: refuse the write rather than replace it with
+        // a fresh store that loses every other project's decisions.
         let err = update_store(r#"{"hooks": {},}"#, |store| {
             store.record_hooks(
-                USER,
-                &hooks(STOP_FMT),
-                &[hook("Stop", "", "cargo fmt")],
+                USER_SRC,
+                &parse(STOP_HOOKS),
+                &[identity("Stop", "", "cargo fmt")],
                 &[],
             );
         })
         .expect_err("a malformed store is not written over");
         assert!(err.contains("trailing comma"), "{err}");
-        // An empty file is an empty store, recorded into.
-        let text = recorded_hooks(
+        // An empty file is an empty store, and accepts a decision.
+        let text = decide(
             "",
-            USER,
-            &hooks(STOP_FMT),
-            &[hook("Stop", "", "cargo fmt")],
+            USER_SRC,
+            &parse(STOP_HOOKS),
+            &[identity("Stop", "", "cargo fmt")],
             &[],
         );
         let store = TrustFile::parse(&text).expect("fresh store parses");
-        assert!(store.is_hook_trusted(USER, &hook("Stop", "", "cargo fmt")));
+        assert!(store.is_hook_trusted(USER_SRC, &identity("Stop", "", "cargo fmt")));
     }
 
     #[test]
     fn a_decision_is_recorded_over_the_file_as_it_is_now() {
-        // Two sessions answer at once, each having read the store before
-        // the other wrote. Each records over the file as it is when it
-        // answers, so the second keeps the first's answer.
+        // Two sessions answer concurrently after both read the store. Each
+        // writes over the file as it stands when answering, so the second
+        // answer preserves the first.
         let other = "/other/.zeroth/hooks.json";
-        let first = recorded_hooks(
-            "",
-            PROJECT,
-            &hooks(STOP_FMT),
-            &[hook("Stop", "", "cargo fmt")],
-            &[],
-        );
-        let second = recorded_hooks(
+        let cargo = identity("Stop", "", "cargo fmt");
+        let first = decide("", REPO_SRC, &parse(STOP_HOOKS), std::slice::from_ref(&cargo), &[]);
+        let second = decide(
             &first,
             other,
-            &hooks(STOP_FMT),
-            &[hook("Stop", "", "cargo fmt")],
+            &parse(STOP_HOOKS),
+            std::slice::from_ref(&cargo),
             &[],
         );
         let store = TrustFile::parse(&second).expect("parses");
-        assert!(store.is_hook_trusted(PROJECT, &hook("Stop", "", "cargo fmt")));
-        assert!(store.is_hook_trusted(other, &hook("Stop", "", "cargo fmt")));
+        assert!(store.is_hook_trusted(REPO_SRC, &cargo));
+        assert!(store.is_hook_trusted(other, &cargo));
     }
 
     #[test]
     fn obsolete_mcp_records_are_ignored_without_losing_hook_trust() {
-        let initial = recorded_hooks(
+        let initial = decide(
             "",
-            USER,
-            &hooks(STOP_FMT),
-            &[hook("Stop", "", "cargo fmt")],
+            USER_SRC,
+            &parse(STOP_HOOKS),
+            &[identity("Stop", "", "cargo fmt")],
             &[],
         );
         for obsolete in [
@@ -1092,50 +1045,49 @@ mod tests {
         ] {
             let with_obsolete = format!("{{\"mcp\":{obsolete},{}", &initial[1..]);
             let store = TrustFile::parse(&with_obsolete).expect("obsolete records are ignored");
-            assert!(store.is_hook_trusted(USER, &hook("Stop", "", "cargo fmt")));
-            let text = recorded_hooks(
+            assert!(store.is_hook_trusted(USER_SRC, &identity("Stop", "", "cargo fmt")));
+            let text = decide(
                 &with_obsolete,
-                PROJECT,
-                &hooks(STOP_FMT),
-                &[hook("Stop", "", "cargo fmt")],
+                REPO_SRC,
+                &parse(STOP_HOOKS),
+                &[identity("Stop", "", "cargo fmt")],
                 &[],
             );
             assert!(!text.contains("mcp"), "{text}");
             let store = TrustFile::parse(&text).unwrap();
-            assert!(store.is_hook_trusted(USER, &hook("Stop", "", "cargo fmt")));
-            assert!(store.is_hook_trusted(PROJECT, &hook("Stop", "", "cargo fmt")));
+            assert!(store.is_hook_trusted(USER_SRC, &identity("Stop", "", "cargo fmt")));
+            assert!(store.is_hook_trusted(REPO_SRC, &identity("Stop", "", "cargo fmt")));
         }
-        // Ignoring one obsolete key must not relax the active guard schema.
-        assert!(
-            TrustFile::parse(r#"{"mcp":{},"hooks":{"/f":[{"event":"Stop","command":42}]}}"#)
-                .is_err()
+        // Ignoring one obsolete key must not loosen the active guard schema.
+        let strict = TrustFile::parse(
+            r#"{"mcp":{},"hooks":{"/f":[{"event":"Stop","command":42}]}}"#,
         );
+        assert!(strict.is_err());
     }
 
     #[test]
     fn a_malformed_store_is_an_error_not_silent_trust() {
         assert!(TrustFile::parse("not json").is_err());
-        // Unknown fields are malformed too — a guard file with keys we don't
-        // model is a guard file we don't understand.
+        // Unknown fields are malformed too: a guard file with keys we do
+        // not model is a guard file we do not understand.
         assert!(TrustFile::parse(r#"{"hooks":{},"extra":1}"#).is_err());
-        assert!(
-            TrustFile::parse(r#"{"hooks":{"/f":[{"event":"Stop","command":"x","y":1}]}}"#).is_err()
-        );
+        let guard_extra = r#"{"hooks":{"/f":[{"event":"Stop","command":"x","y":1}]}}"#;
+        assert!(TrustFile::parse(guard_extra).is_err());
         assert!(TrustFile::parse(r#"{"projects":{"/r":{"files":{},"x":1}}}"#).is_err());
     }
 
     #[test]
     fn the_store_reads_back_as_written() {
-        let text = recorded_hooks(
+        let text = decide(
             "",
-            USER,
-            &hooks(
-                r#"{"hooks":{"PreToolUse":[{"matcher":"bash","hooks":[{"type":"command","command":"./guard.sh"}]}],
-                         "Stop":[{"hooks":[{"type":"command","command":"cargo fmt"}]}]}}"#,
+            USER_SRC,
+            &parse(
+                r#"{"hooks":{"PreToolUse":[{"matcher":"bash","hooks":[{"command":"./guard.sh"}]}],
+                           "Stop":[{"hooks":[{"command":"cargo fmt"}]}]}}"#,
             ),
             &[
-                hook("PreToolUse", "bash", "./guard.sh"),
-                hook("Stop", "", "cargo fmt"),
+                identity("PreToolUse", "bash", "./guard.sh"),
+                identity("Stop", "", "cargo fmt"),
             ],
             &[],
         );
@@ -1147,7 +1099,7 @@ mod tests {
             TrustFile::parse(&store.serialize()).expect("round-trips"),
             store
         );
-        // A text file ends its last line.
+        // The text ends its final line.
         assert!(text.ends_with("}\n"), "{text:?}");
     }
 }

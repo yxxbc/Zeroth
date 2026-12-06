@@ -1,85 +1,92 @@
-//! What fills the context window, counted — the page's vocabulary.
+//! The vocabulary of the `/context` page: what occupies the window, split by
+//! category.
 //!
-//! The counting itself (`Sources`/`breakdown`) stays in `zeroth-kernel`; the
-//! report shape lives here so the renderer can draw `/context` without
-//! depending on the engine (`docs/architecture/context-usage.md`).
+//! Actual counting (`Sources`/`breakdown`) belongs to `zeroth-kernel`; this
+//! module only defines the report shape, letting the renderer draw `/context`
+//! without pulling in the engine (`docs/architecture/context-usage.md`).
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::events::TokenUsage;
 
-/// The provider's usage frames, summed: how many requests reported one, and
-/// their input, output and cache figures — the page's **Since launch** and
-/// **This agent** rows. Real numbers only: a backend that reports no usage
-/// (the offline dummy) leaves it empty rather than estimated.
+/// Accumulated provider usage frames: the number of requests that reported
+/// usage together with input, output and cache totals, feeding the page's
+/// **Since launch** and **This agent** rows. Only real figures are stored; a
+/// backend that reports none (such as the offline dummy) yields an empty
+/// ledger rather than an estimate.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UsageLedger {
-    /// Requests that reported usage.
+    /// How many requests reported usage.
     pub requests: u64,
-    /// Their input tokens, cache reads included.
+    /// Input tokens across those requests, including cache reads.
     pub input: u64,
-    /// Their output tokens.
+    /// Output tokens across those requests.
     pub output: u64,
-    /// The input tokens served from the prompt cache.
+    /// Input tokens read from the prompt cache.
     pub cached: u64,
-    /// The input tokens written to the prompt cache.
+    /// Input tokens written into the prompt cache.
     pub cache_write: u64,
 }
 
 impl UsageLedger {
-    /// Add one request's usage frame.
+    /// Fold a single request's usage frame into the totals.
     pub fn record(&mut self, usage: &TokenUsage) {
-        self.requests = self.requests.saturating_add(1);
-        self.input = self.input.saturating_add(usage.input);
-        self.output = self.output.saturating_add(usage.output);
-        self.cached = self.cached.saturating_add(usage.cached);
-        self.cache_write = self.cache_write.saturating_add(usage.cache_write);
+        let inc = |total: &mut u64, part: u64| *total = total.saturating_add(part);
+        inc(&mut self.requests, 1);
+        inc(&mut self.input, usage.input);
+        inc(&mut self.output, usage.output);
+        inc(&mut self.cached, usage.cached);
+        inc(&mut self.cache_write, usage.cache_write);
     }
 
-    /// The share of all input that was a cache read, `None` before any input
-    /// was reported.
+    /// Fraction of input served from the cache, or `None` while no input has
+    /// been reported.
     #[must_use]
     pub fn cache_share(&self) -> Option<f64> {
         share(self.cached, self.input)
     }
 }
 
-/// `part` over `whole`, `None` for an empty whole.
+/// `part` divided by `whole`, or `None` when `whole` is zero.
 fn share(part: u64, whole: u64) -> Option<f64> {
-    (whole > 0).then(|| part as f64 / whole as f64)
+    if whole == 0 {
+        None
+    } else {
+        Some(part as f64 / whole as f64)
+    }
 }
 
-/// The share of one request's input that was a cache read — the page's
-/// **Cache hit** meter — `None` for a frame reporting no input.
+/// Fraction of a single request's input read from cache — the page's
+/// **Cache hit** meter. `None` when the frame reports no input at all.
 #[must_use]
 pub fn cache_share(usage: &TokenUsage) -> Option<f64> {
     share(usage.cached, usage.input)
 }
 
-/// What a slice of the context window holds, in the order a request carries
-/// them: the system prompt, the tools, the `<system-reminder>`'s sections,
-/// then the conversation.
+/// One portion of the context window, listed in the order a request carries
+/// it: system prompt, tool schemas, the `<system-reminder>` sections, and
+/// finally the conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Category {
-    /// The backend's system prompt — persona, environment, scratchpad.
+    /// The backend's system prompt: persona, environment, scratchpad.
     SystemPrompt,
-    /// The built-in tool schemas.
+    /// Schemas of the built-in tools.
     SystemTools,
-    /// The reminder's `AGENTS.md` instructions section.
+    /// The reminder's `AGENTS.md` instructions.
     ProjectDocs,
-    /// The reminder's skills listing.
+    /// The reminder's list of skills.
     Skills,
-    /// The reminder's subagent-type listing.
+    /// The reminder's list of subagent types.
     AgentTypes,
-    /// The reminder's secrets listing — names and context, never a value.
+    /// The reminder's list of secret names and contexts (never values).
     Secrets,
     /// The derived conversation.
     Messages,
 }
 
 impl Category {
-    /// Every category, in the order the request carries them.
+    /// All categories in request order.
     pub const ALL: [Self; 7] = [
         Self::SystemPrompt,
         Self::SystemTools,
@@ -90,83 +97,85 @@ impl Category {
         Self::Messages,
     ];
 
-    /// The legend's label.
+    /// Label shown in the legend.
     #[must_use]
     pub const fn label(self) -> &'static str {
+        use Category::*;
         match self {
-            Self::SystemPrompt => "System prompt",
-            Self::SystemTools => "System tools",
-            Self::ProjectDocs => "Project docs",
-            Self::Skills => "Skills",
-            Self::AgentTypes => "Agent types",
-            Self::Secrets => "Secrets",
-            Self::Messages => "Messages",
+            SystemPrompt => "System prompt",
+            SystemTools => "System tools",
+            ProjectDocs => "Project docs",
+            Skills => "Skills",
+            AgentTypes => "Agent types",
+            Secrets => "Secrets",
+            Messages => "Messages",
         }
     }
 
-    /// The noun a slice's [`items`](Slice::items) are counted in — singular,
-    /// then plural.
+    /// Singular and plural noun for what a [`Slice::items`] count measures.
     #[must_use]
     pub const fn unit(self) -> (&'static str, &'static str) {
+        use Category::*;
         match self {
-            Self::SystemPrompt => ("block", "blocks"),
-            Self::SystemTools => ("tool", "tools"),
-            Self::ProjectDocs => ("file", "files"),
-            Self::Skills => ("skill", "skills"),
-            Self::AgentTypes => ("type", "types"),
-            Self::Secrets => ("secret", "secrets"),
-            Self::Messages => ("message", "messages"),
+            SystemPrompt => ("block", "blocks"),
+            SystemTools => ("tool", "tools"),
+            ProjectDocs => ("file", "files"),
+            Skills => ("skill", "skills"),
+            AgentTypes => ("type", "types"),
+            Secrets => ("secret", "secrets"),
+            Messages => ("message", "messages"),
         }
     }
 }
 
-/// One row of a slice's detail: a label and its tokens.
+/// A labelled token count within one slice: a tool name, a file path, a skill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Part {
-    /// What it is — a tool's wire name, a file's path, a skill's name.
+    /// Identifies the item.
     pub label: String,
-    /// What it costs.
+    /// Its token cost.
     pub tokens: usize,
 }
 
-/// One category's share of the window.
+/// A category's portion of the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Slice {
-    /// Which category.
+    /// Which category this is.
     pub category: Category,
-    /// Its tokens.
+    /// Total tokens in it.
     pub tokens: usize,
-    /// How many things it holds, in [`Category::unit`]s — the tools, the
-    /// files, the messages.
+    /// Number of things counted in [`Category::unit`]s (tools, files,
+    /// messages).
     pub items: usize,
-    /// Its breakdown, largest first.
+    /// Per-item detail, largest first.
     pub parts: Vec<Part>,
 }
 
-/// The whole window, by category: the slices that hold anything, in
-/// [`Category::ALL`] order — **Messages** always among them, since an empty
-/// conversation is a fact worth stating.
+/// The full window, grouped by category: every non-empty slice in
+/// [`Category::ALL`] order. **Messages** is always present, because an empty
+/// conversation is itself worth reporting.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Breakdown {
-    /// The non-empty slices, in request order.
+    /// Non-empty slices, in request order.
     pub slices: Vec<Slice>,
 }
 
 impl Breakdown {
-    /// Every slice's tokens, summed — the page's headline.
+    /// Sum of every slice's tokens — the page headline.
     #[must_use]
     pub fn total(&self) -> usize {
         self.slices.iter().map(|slice| slice.tokens).sum()
     }
 
-    /// The slice for `category`, when the window holds any.
+    /// The slice belonging to `category`, if the window contains one.
     #[must_use]
     pub fn slice(&self, category: Category) -> Option<&Slice> {
-        self.slices.iter().find(|slice| slice.category == category)
+        let matches = |slice: &&Slice| slice.category == category;
+        self.slices.iter().find(matches)
     }
 
-    /// The category holding the most tokens — what the page opens on, the
-    /// earlier one on a tie. `None` only for an empty breakdown.
+    /// The category with the most tokens (the one the page opens on); ties
+    /// go to the earlier category. `None` only when the breakdown is empty.
     #[must_use]
     pub fn largest(&self) -> Option<Category> {
         self.slices
@@ -177,25 +186,25 @@ impl Breakdown {
     }
 }
 
-/// Token counts remembered by text, so re-counting a window that mostly did
-/// not change estimates only what is new. The page re-counts the whole
-/// window each time the conversation moves, and putting a long
-/// conversation's every message through the counter again would stall a
-/// frame on each commit of a busy turn. A text is known by its length and
-/// hash for as long as the passes keep counting it:
-/// [`finish_pass`](Self::finish_pass) forgets whatever the pass it closes
-/// did not count, so the memo never holds more than two windows' entries.
+/// Cached token counts keyed by text, so re-counting an almost unchanged
+/// window only estimates the new parts. The page recounts the whole window
+/// whenever the conversation advances, and sending every message of a long
+/// conversation through the counter each time could stall a frame on each
+/// commit in a busy turn. A text is identified by its length and hash while
+/// successive passes keep counting it; [`finish_pass`](Self::finish_pass)
+/// discards anything the closing pass did not count, so the memo never holds
+/// more than two windows' worth of entries.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CountMemo {
-    /// What the pass in progress has counted.
+    /// Entries counted by the current pass.
     current: HashMap<(usize, u64), usize>,
-    /// What the last finished pass counted.
+    /// Entries counted by the previous pass.
     previous: HashMap<(usize, u64), usize>,
 }
 
 impl CountMemo {
-    /// `text`'s tokens: remembered when this pass or the last one counted
-    /// it, else `count`'s answer, remembered from now on.
+    /// Token count for `text`: reused when this or the prior pass saw it,
+    /// otherwise obtained from `count` and retained for later passes.
     pub fn count(&mut self, text: &str, count: &dyn Fn(&str) -> usize) -> usize {
         let mut hasher = DefaultHasher::new();
         text.hash(&mut hasher);
@@ -203,21 +212,24 @@ impl CountMemo {
         if let Some(&tokens) = self.current.get(&key) {
             return tokens;
         }
-        let tokens = self.previous.remove(&key).unwrap_or_else(|| count(text));
+        let tokens = match self.previous.remove(&key) {
+            Some(tokens) => tokens,
+            None => count(text),
+        };
         self.current.insert(key, tokens);
         tokens
     }
 
-    /// Close a pass: what it counted is what the next one may reuse, and
-    /// whatever it did not count is forgotten.
+    /// Finish a pass: its entries become reusable, and ones it did not count
+    /// are dropped.
     pub fn finish_pass(&mut self) {
         self.previous = std::mem::take(&mut self.current);
     }
 }
 
 impl Slice {
-    /// A slice of `tokens`, its parts sorted largest first (a stable sort, so
-    /// ties keep the order the request carries them in).
+    /// Build a slice of `tokens` and sort its parts largest first. The sort
+    /// is stable, so equal sizes retain the request's order.
     pub fn of(category: Category, tokens: usize, items: usize, mut parts: Vec<Part>) -> Self {
         parts.retain(|part| part.tokens > 0);
         parts.sort_by_key(|part| std::cmp::Reverse(part.tokens));
@@ -229,7 +241,8 @@ impl Slice {
         }
     }
 
-    /// A slice whose tokens are exactly its parts' — the tools, the messages.
+    /// Build a slice whose token total is the sum of its parts — used for
+    /// tools and messages.
     pub fn summed(category: Category, items: usize, parts: Vec<Part>) -> Self {
         let tokens = parts.iter().map(|part| part.tokens).sum();
         Self::of(category, tokens, items, parts)
