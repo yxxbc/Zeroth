@@ -97,8 +97,8 @@ done
 # manager shuts itself so the composer's prompt row comes back.
 keys "$BG" x
 manager_gone() {
-	pane_has "$BG" -S -40 -F "was stopped by the user" &&
-		! pane_has "$BG" -S -40 -F "Shell details"
+	pane_has "$BG" -S -40 -- -F "was stopped by the user" &&
+		! pane_has "$BG" -S -40 -- -F "Shell details"
 }
 poll 4 manager_gone
 stopped_frame="$(pane "$BG" -S -40)"

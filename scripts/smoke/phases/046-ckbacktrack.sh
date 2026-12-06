@@ -31,7 +31,7 @@ wait_for 20.1 "$sid" -S -40 -- -E "$SUMMARY_RE" # text turn 1 settles (checkpoin
 submit "$sid" "!echo mutated > file.txt"
 shell_turn_finished() {
 	[ "$(cat "$work_file" 2>/dev/null)" = "mutated" ] || return 1
-	! pane_has "$sid" -S -20 -F "Running"
+	! pane_has "$sid" -S -20 -- -F "Running"
 }
 poll 12 shell_turn_finished
 ckb_mutated="$(cat "$work_file" 2>/dev/null)"

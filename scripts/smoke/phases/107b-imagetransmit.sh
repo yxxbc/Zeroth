@@ -72,7 +72,7 @@ wait_for 20 "$tx_sess" -- -E '^❯' || fail "precondition — the picker never h
 # swallowed while the app was still starting), the retry opens the picker again
 # and picks once more rather than failing the precondition.
 tx_loaded=0
-inline_image_seen() { pane_has "$tx_sess" -S -80 -F "Read image (PNG, 100x60"; }
+inline_image_seen() { pane_has "$tx_sess" -S -80 -- -F "Read image (PNG, 100x60"; }
 if poll 20 inline_image_seen; then
 	tx_loaded=1
 else

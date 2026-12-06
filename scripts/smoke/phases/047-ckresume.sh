@@ -28,7 +28,7 @@ submit "$sid" "!echo v1 > file.txt" # the session's final code state
 # recorded.
 v1_written() {
 	[ "$(cat "$work_file" 2>/dev/null)" = "v1" ] || return 1
-	! pane_has "$sid" -S -20 -F "Running"
+	! pane_has "$sid" -S -20 -- -F "Running"
 }
 poll 12 v1_written
 # Then let the checkpoint flush into the session file.

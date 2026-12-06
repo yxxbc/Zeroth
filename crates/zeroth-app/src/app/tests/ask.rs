@@ -1,634 +1,669 @@
-//! 内联 `AskUserQuestion` 模态框（`docs/tools/ask.md`）：打开时收起输入框、
-//! 标签页与行导航、单选/多选回答、自由文本 Other 行、备注字段、提交页，
-//! 以及与权限询问之间的排队。
+//! The inline `AskUserQuestion` overlay (`docs/tools/ask.md`): how opening it
+//! borrows the composer, chip and row movement, single- and multi-select
+//! submissions, the `Other` free-text row, notes, the Submit page, the queue
+//! it forms with permission prompts, and expiry while idle.
 
 use super::*;
 use zeroth_kernel::ask::{AskAnswer, AskDecision, AskOption, AskQuestion, AskRequest};
 use zeroth_kernel::permission::{PermissionKind, PermissionRequest};
 
-fn option(label: &str) -> AskOption {
+const COFFEE_TEXT: &str = "What's your favorite way to drink coffee?";
+const TOPICS_TEXT: &str =
+    "Which of these tool features would you like to see demoed next? (pick any number)";
+
+// ---- fixture builders ------------------------------------------------------
+
+fn plain_choice(label: &str) -> AskOption {
     AskOption {
-        label: label.to_string(),
         description: format!("{label} described"),
+        label: label.to_string(),
         preview: None,
     }
 }
 
-fn question(text: &str, header: &str, labels: &[&str], multi: bool) -> AskQuestion {
+fn styled_choice(label: &str, description: &str, preview: &str) -> AskOption {
+    AskOption {
+        preview: Some(preview.to_string()),
+        description: description.to_string(),
+        label: label.to_string(),
+    }
+}
+
+fn build_question(header: &str, text: &str, multi_select: bool, labels: &[&str]) -> AskQuestion {
     AskQuestion {
-        question: text.to_string(),
         header: header.to_string(),
-        options: labels.iter().map(|l| option(l)).collect(),
-        multi_select: multi,
+        question: text.to_string(),
+        multi_select,
+        options: labels.iter().copied().map(plain_choice).collect(),
     }
 }
 
 fn coffee_question() -> AskQuestion {
-    question(
-        "What's your favorite way to drink coffee?",
+    build_question(
         "Coffee style",
-        &["Black", "Latte", "Cold brew"],
+        COFFEE_TEXT,
         false,
+        &["Black", "Latte", "Cold brew"],
     )
 }
 
 fn topics_question() -> AskQuestion {
-    question(
-        "Which of these tool features would you like to see demoed next? (pick any number)",
+    build_question(
         "Demo topics",
-        &["Preview panel", "Custom 'Other' input", "4-option question"],
+        TOPICS_TEXT,
         true,
+        &["Preview panel", "Custom 'Other' input", "4-option question"],
     )
 }
 
-fn preview_question() -> AskQuestion {
+fn code_style_question() -> AskQuestion {
     AskQuestion {
-        question: "Which code style do you prefer for a simple greeting function?".to_string(),
         header: "Code style".to_string(),
-        options: vec![
-            AskOption {
-                label: "Arrow function".to_string(),
-                description: "Modern and terse".to_string(),
-                preview: Some("const greet = (name) => {}".to_string()),
-            },
-            AskOption {
-                label: "Function declaration".to_string(),
-                description: "Classic".to_string(),
-                preview: Some("function greet(name) {}".to_string()),
-            },
-        ],
+        question: "Which code style do you prefer for a simple greeting function?".to_string(),
         multi_select: false,
+        options: vec![
+            styled_choice(
+                "Arrow function",
+                "Modern and terse",
+                "const greet = (name) => {}",
+            ),
+            styled_choice("Function declaration", "Classic", "function greet(name) {}"),
+        ],
     }
 }
 
-fn request(id: &str, questions: Vec<AskQuestion>) -> AskRequest {
+fn call(id: &str, questions: Vec<AskQuestion>) -> AskRequest {
     AskRequest {
-        id: id.to_string(),
         questions,
+        id: id.to_string(),
     }
 }
 
-/// 一个涉及写单个文件的权限询问。
-fn permission(id: &str) -> PermissionRequest {
+fn write_permission(id: &str) -> PermissionRequest {
     PermissionRequest {
-        call_id: None,
         id: id.to_string(),
         kind: PermissionKind::Write,
         target: "a.py".to_string(),
-        body: String::new(),
-        detail: None,
         agent: None,
         agent_id: None,
+        body: String::new(),
+        call_id: None,
+        detail: None,
     }
 }
 
-/// 按照真实输入框的路径逐字敲入文本。
-fn type_text(app: &mut App, text: &str) {
-    for c in text.chars() {
+// ---- driving helpers -------------------------------------------------------
+
+fn enter_chars(app: &mut App, text: &str) {
+    text.chars().for_each(|c| {
         app.on_key(key(KeyCode::Char(c)));
-    }
+    });
 }
 
-/// 从一次按键动作里取出它给出的决定。
-fn decision(action: Action) -> AskDecision {
+fn press(app: &mut App, code: KeyCode) -> Action {
+    app.on_key(key(code))
+}
+
+fn press_char(app: &mut App, c: char) -> Action {
+    press(app, KeyCode::Char(c))
+}
+
+fn resolved(action: Action) -> (String, AskDecision) {
     match action {
-        Action::ResolveAsk { decision, .. } => decision,
-        other => panic!("expected a resolution, got {other:?}"),
+        Action::ResolveAsk { id, decision } => (id, decision),
+        surprise => panic!("wanted a resolution, found {surprise:?}"),
     }
 }
 
-/// 从一次按键动作里取出提交的回答。
-fn answered(action: Action) -> Vec<AskAnswer> {
-    match decision(action) {
+fn submitted(action: Action) -> Vec<AskAnswer> {
+    match resolved(action).1 {
         AskDecision::Submitted(answers) => answers,
-        other => panic!("expected answers, got {other:?}"),
+        surprise => panic!("wanted submitted answers, found {surprise:?}"),
     }
 }
 
-/// 确认行的下标 —— 多选页最后那一行 `❯ Submit`。
-fn confirm_row(question: &AskQuestion) -> usize {
+fn assert_labels(answer: &AskAnswer, expected: &[&str]) {
+    assert_eq!(answer.labels, expected, "labels on the answer changed");
+}
+
+fn submit_index(question: &AskQuestion) -> usize {
     ask_rows(question)
         .iter()
-        .position(|row| *row == AskRow::Confirm)
-        .expect("a multi-select gains its Submit row")
+        .position(|r| *r == AskRow::Confirm)
+        .expect("multi-select pages always carry a Submit row")
 }
 
-/// 从当前高亮走到多选页的确认行。
-fn walk_to_confirm(app: &mut App, question: &AskQuestion) {
-    let confirm = confirm_row(question);
-    let row = app.ask().expect("the modal is up").row;
-    for _ in 0..confirm.saturating_sub(row) {
-        app.on_key(key(KeyCode::Down));
-    }
+fn walk_to_submit(app: &mut App, question: &AskQuestion) {
+    let target = submit_index(question);
+    let current = app.ask().expect("the overlay must be visible").row;
+    (current..target).for_each(|_| {
+        press(app, KeyCode::Down);
+    });
 }
+
+// ---- opening and closing ---------------------------------------------------
 
 #[test]
-fn a_request_replaces_the_composer_and_gives_the_draft_back_afterwards() {
+fn opening_borrows_the_draft_and_closing_hands_it_back() {
     let mut app = App::new();
-    type_text(&mut app, "half a thought");
-    app.open_ask(request("ask_0", vec![coffee_question()]));
-    assert!(app.ask().is_some());
-    assert_eq!(
-        app.editor.input.text(),
-        "",
-        "the composer is cleared for the modal"
-    );
-    // Esc 拒绝整个调用 —— 草稿随结论一起回来。
-    assert_eq!(
-        app.on_key(key(KeyCode::Esc)),
-        Action::ResolveAsk {
-            id: "ask_0".to_string(),
-            decision: AskDecision::Declined,
-        }
-    );
-    assert!(app.ask().is_none());
+    enter_chars(&mut app, "half a thought");
+    app.open_ask(call("ask_0", vec![coffee_question()]));
+    assert!(app.ask().is_some(), "the overlay must appear");
+    assert_eq!(app.editor.input.text(), "", "opening empties the composer");
+
+    let (id, verdict) = resolved(press(&mut app, KeyCode::Esc));
+    assert_eq!(id, "ask_0");
+    assert_eq!(verdict, AskDecision::Declined);
+    assert!(app.ask().is_none(), "the overlay must be gone");
     assert_eq!(
         app.editor.input.text(),
         "half a thought",
-        "the draft came back"
+        "the borrowed draft is returned"
     );
 }
 
 #[test]
-fn a_single_question_resolves_on_the_picked_option() {
-    // 只有一个问题时没有提交页：在选项上按 Enter 立刻提交。
+fn ctrl_c_declines_just_like_esc() {
     let mut app = App::new();
-    app.open_ask(request("ask_0", vec![coffee_question()]));
-    app.on_key(key(KeyCode::Down)); // ❯ 停在 “Latte”
-    let action = app.on_key(key(KeyCode::Enter));
-    let id = match &action {
-        Action::ResolveAsk { id, .. } => id.as_str(),
-        other => panic!("expected a resolution, got {other:?}"),
-    };
+    enter_chars(&mut app, "draft");
+    app.open_ask(call("ask_0", vec![coffee_question()]));
+
+    let (_, verdict) =
+        resolved(app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+    assert_eq!(verdict, AskDecision::Declined);
+    assert_eq!(app.editor.input.text(), "draft", "draft still intact");
+}
+
+// ---- picking answers -------------------------------------------------------
+
+#[test]
+fn a_lone_question_submits_on_the_highlighted_option() {
+    let mut app = App::new();
+    app.open_ask(call("ask_0", vec![coffee_question()]));
+    press(&mut app, KeyCode::Down); // the cursor sits on "Latte"
+
+    let (id, verdict) = resolved(press(&mut app, KeyCode::Enter));
     assert_eq!(id, "ask_0");
-    let answers = answered(action);
+    let AskDecision::Submitted(answers) = verdict else {
+        panic!("wanted answers, found {verdict:?}");
+    };
     assert_eq!(answers.len(), 1);
-    assert_eq!(
-        answers[0].question,
-        "What's your favorite way to drink coffee?"
-    );
-    assert_eq!(answers[0].labels, vec!["Latte".to_string()]);
+    assert_eq!(answers[0].question, COFFEE_TEXT);
+    assert_labels(&answers[0], &["Latte"]);
 }
 
 #[test]
-fn digits_jump_activate_the_numbered_rows() {
-    // `1`..`3` 是选项，`4` 是 Other 行，`5` 是 Chat about this。
+fn number_keys_activate_their_rows() {
     let mut app = App::new();
-    app.open_ask(request("ask_0", vec![coffee_question()]));
-    let answers = answered(app.on_key(key(KeyCode::Char('1'))));
-    assert_eq!(answers[0].labels, vec!["Black".to_string()]);
-    // `5` —— Chat about this。
+    app.open_ask(call("ask_0", vec![coffee_question()]));
+    assert_labels(&submitted(press_char(&mut app, '1'))[0], &["Black"]);
+
     let mut app = App::new();
-    app.open_ask(request("ask_0", vec![coffee_question()]));
-    assert_eq!(
-        app.on_key(key(KeyCode::Char('5'))),
-        Action::ResolveAsk {
-            id: "ask_0".to_string(),
-            decision: AskDecision::Chat,
-        }
-    );
+    app.open_ask(call("ask_0", vec![coffee_question()]));
+    let (_, verdict) = resolved(press_char(&mut app, '5'));
+    assert_eq!(verdict, AskDecision::Chat);
 }
 
 #[test]
-fn answering_a_question_advances_to_the_next_tab_then_the_submit_page() {
+fn a_single_answer_advances_through_tabs_and_the_submit_page() {
     let mut app = App::new();
-    app.open_ask(request("ask_0", vec![coffee_question(), topics_question()]));
-    let prompt = app.ask().unwrap();
-    assert_eq!(prompt.tab, 0);
-    assert!(prompt.has_submit_tab());
-    assert_eq!(prompt.tab_count(), 3);
-    // 选中 “Black” —— 模态框走到多选问题。
-    assert_eq!(app.on_key(key(KeyCode::Char('1'))), Action::None);
+    app.open_ask(call("ask_0", vec![coffee_question(), topics_question()]));
+    {
+        let prompt = app.ask().unwrap();
+        assert_eq!(prompt.tab, 0);
+        assert!(prompt.has_submit_tab());
+        assert_eq!(prompt.tab_count(), 3);
+    }
+
+    assert_eq!(press_char(&mut app, '1'), Action::None);
     assert_eq!(app.ask().unwrap().tab, 1);
-    // 切换两个选项；页面不动。
-    app.on_key(key(KeyCode::Char('1')));
-    app.on_key(key(KeyCode::Char('2')));
+
+    // Toggling rows on the multi-select page leaves the page in place.
+    press_char(&mut app, '1');
+    press_char(&mut app, '2');
     assert_eq!(app.ask().unwrap().tab, 1);
-    let state = &app.ask().unwrap().answers[1];
-    assert!(state.selected.contains(&0) && state.selected.contains(&1));
-    // 再切一次就清掉一个。
-    app.on_key(key(KeyCode::Char('2')));
+    {
+        let picked = &app.ask().unwrap().answers[1];
+        assert!(picked.selected.contains(&0) && picked.selected.contains(&1));
+    }
+    press_char(&mut app, '2');
     assert!(!app.ask().unwrap().answers[1].selected.contains(&1));
-    app.on_key(key(KeyCode::Char('2'))); // …再切回来
-    // 多选通过它自己的 Submit 行确认（不编号）：↑/↓ 走过去再 Enter。
-    // （上面的数字跳跃把 `❯` 停在切换过的那行，所以从这里开始走。）
-    walk_to_confirm(&mut app, &topics_question());
-    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
-    let prompt = app.ask().unwrap();
-    assert!(prompt.on_submit_tab(), "the confirm advanced to Submit");
-    // 提交页：在 “Submit answers” 上按 Enter，两个问题一起给出答案。
-    let answers = answered(app.on_key(key(KeyCode::Enter)));
-    assert_eq!(answers.len(), 2);
-    assert_eq!(answers[0].labels, vec!["Black".to_string()]);
-    assert_eq!(
-        answers[1].labels,
-        vec![
-            "Preview panel".to_string(),
-            "Custom 'Other' input".to_string()
-        ]
+    press_char(&mut app, '2'); // toggle it on again
+
+    // The Submit row is not numbered; walk the cursor onto it and confirm.
+    walk_to_submit(&mut app, &topics_question());
+    assert_eq!(press(&mut app, KeyCode::Enter), Action::None);
+    assert!(
+        app.ask().unwrap().on_submit_tab(),
+        "confirming moved to the Submit page"
     );
+
+    let answers = submitted(press(&mut app, KeyCode::Enter));
+    assert_eq!(answers.len(), 2);
+    assert_labels(&answers[0], &["Black"]);
+    assert_labels(&answers[1], &["Preview panel", "Custom 'Other' input"]);
 }
 
 #[test]
-fn arrows_and_tab_navigate_the_chip_strip() {
+fn tab_and_arrows_walk_the_chip_strip() {
     let mut app = App::new();
-    app.open_ask(request("ask_0", vec![coffee_question(), topics_question()]));
-    app.on_key(key(KeyCode::Right));
+    app.open_ask(call("ask_0", vec![coffee_question(), topics_question()]));
+
+    press(&mut app, KeyCode::Right);
     assert_eq!(app.ask().unwrap().tab, 1);
-    app.on_key(key(KeyCode::Right));
+    press(&mut app, KeyCode::Right);
     assert!(app.ask().unwrap().on_submit_tab());
-    app.on_key(key(KeyCode::Right)); // 末尾夹住
+    press(&mut app, KeyCode::Right); // clamped at the end
     assert!(app.ask().unwrap().on_submit_tab());
-    app.on_key(key(KeyCode::Left));
+    press(&mut app, KeyCode::Left);
     assert_eq!(app.ask().unwrap().tab, 1);
-    // Tab 向前环绕；Shift+Tab（BackTab）后退。
-    app.on_key(key(KeyCode::Tab));
+
+    for (code, expected_tab, why) in [
+        (KeyCode::Tab, None, "Tab wraps around the last page"),
+        (KeyCode::Tab, Some(0), "Tab returns to the first page"),
+        (KeyCode::BackTab, Some(0), "BackTab stays on the first page"),
+    ] {
+        press(&mut app, code);
+        match expected_tab {
+            None => assert!(app.ask().unwrap().on_submit_tab(), "{why}"),
+            Some(tab) => assert_eq!(app.ask().unwrap().tab, tab, "{why}"),
+        }
+    }
+}
+
+#[test]
+fn an_empty_submit_lands_on_the_first_unanswered_question() {
+    let mut app = App::new();
+    app.open_ask(call("ask_0", vec![coffee_question(), topics_question()]));
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Right);
     assert!(app.ask().unwrap().on_submit_tab());
-    app.on_key(key(KeyCode::Tab));
-    assert_eq!(app.ask().unwrap().tab, 0, "Tab wraps past the last page");
-    app.on_key(key(KeyCode::BackTab));
+
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        Action::None,
+        "there is nothing to submit"
+    );
     assert_eq!(
         app.ask().unwrap().tab,
         0,
-        "BackTab clamps at the first page"
+        "the overlay moved to the unanswered question"
     );
-}
 
-#[test]
-fn submitting_with_nothing_answered_walks_to_the_first_unanswered_question() {
-    // “用户什么都没答就提交”的情形：提交页拒绝空提交，改为走到问题本身。
-    let mut app = App::new();
-    app.open_ask(request("ask_0", vec![coffee_question(), topics_question()]));
-    app.on_key(key(KeyCode::Right));
-    app.on_key(key(KeyCode::Right));
+    press_char(&mut app, '1');
+    press(&mut app, KeyCode::Right);
     assert!(app.ask().unwrap().on_submit_tab());
-    assert_eq!(
-        app.on_key(key(KeyCode::Enter)),
-        Action::None,
-        "nothing to submit yet"
-    );
-    assert_eq!(app.ask().unwrap().tab, 0, "walked to the first unanswered");
-    // 部分提交也行：只答第一题，再从检查页提交 —— 答案只带这一条。
-    app.on_key(key(KeyCode::Char('1')));
-    app.on_key(key(KeyCode::Right)); // topics → Submit
-    assert!(app.ask().unwrap().on_submit_tab());
-    let answers = answered(app.on_key(key(KeyCode::Enter)));
-    assert_eq!(answers.len(), 1, "only the answered question submits");
+    let answers = submitted(press(&mut app, KeyCode::Enter));
+    assert_eq!(answers.len(), 1, "only the answered question is sent");
 }
 
 #[test]
 fn the_submit_pages_cancel_row_declines() {
     let mut app = App::new();
-    app.open_ask(request("ask_0", vec![coffee_question(), topics_question()]));
-    app.on_key(key(KeyCode::Char('1'))); // 作答，前进
-    app.on_key(key(KeyCode::Right)); // → 提交页
-    assert_eq!(
-        app.on_key(key(KeyCode::Char('2'))), // Cancel
-        Action::ResolveAsk {
-            id: "ask_0".to_string(),
-            decision: AskDecision::Declined,
-        }
-    );
+    app.open_ask(call("ask_0", vec![coffee_question(), topics_question()]));
+    press_char(&mut app, '1');
+    press(&mut app, KeyCode::Right);
+
+    let (_, verdict) = resolved(press_char(&mut app, '2'));
+    assert_eq!(verdict, AskDecision::Declined);
 }
 
 #[test]
-fn the_other_row_takes_free_text_as_the_answer() {
+fn the_row_highlight_wraps_both_ways() {
     let mut app = App::new();
-    app.open_ask(request("ask_0", vec![coffee_question()]));
-    // 第 4 行 = “Type something.” —— 打开输入字段。
-    assert_eq!(app.on_key(key(KeyCode::Char('4'))), Action::None);
+    app.open_ask(call("ask_0", vec![coffee_question()]));
+    let last = ask_rows(&coffee_question()).len() - 1;
+
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.ask().unwrap().row, last, "Up wrapped to the last row");
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.ask().unwrap().row, 0, "Down wrapped to the first row");
+}
+
+// ---- free text and notes ---------------------------------------------------
+
+#[test]
+fn free_text_on_the_other_row_becomes_the_answer() {
+    let mut app = App::new();
+    app.open_ask(call("ask_0", vec![coffee_question()]));
+
+    assert_eq!(press_char(&mut app, '4'), Action::None);
     assert!(app.ask().unwrap().editing());
-    type_text(&mut app, "My answer");
-    let answers = answered(app.on_key(key(KeyCode::Enter)));
-    assert_eq!(answers[0].labels, vec!["My answer".to_string()]);
-}
-
-#[test]
-fn escaping_the_other_entry_keeps_the_typed_text_without_choosing_it() {
-    let mut app = App::new();
-    app.open_ask(request("ask_0", vec![coffee_question(), topics_question()]));
-    app.on_key(key(KeyCode::Char('4')));
-    type_text(&mut app, "half typed");
-    app.on_key(key(KeyCode::Esc));
-    let prompt = app.ask().unwrap();
-    assert!(!prompt.editing(), "Esc backs out to the option list");
-    assert_eq!(prompt.answers[0].other, "half typed", "the text is kept");
-    assert!(!prompt.answers[0].other_chosen, "…but not chosen");
-    assert!(app.ask().is_some(), "the modal is still up");
-    // 再次打开字段会显示留下的草稿。
-    app.on_key(key(KeyCode::Char('4')));
-    assert_eq!(app.editor.input.text(), "half typed");
-}
-
-#[test]
-fn a_multi_select_other_becomes_a_checked_entry() {
-    let mut app = App::new();
-    app.open_ask(request("ask_0", vec![topics_question()]));
-    app.on_key(key(KeyCode::Char('1'))); // 切换 “Preview panel”
-    app.on_key(key(KeyCode::Char('4'))); // Other 行
-    type_text(&mut app, "My topic");
-    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None, "stays open");
-    assert!(app.ask().unwrap().answers[0].other_chosen);
-    // 经由 Submit 行确认 → 唯一的问题给出答案。
-    walk_to_confirm(&mut app, &topics_question());
-    let answers = answered(app.on_key(key(KeyCode::Enter)));
-    assert_eq!(
-        answers[0].labels,
-        vec!["Preview panel".to_string(), "My topic".to_string()]
+    enter_chars(&mut app, "My answer");
+    assert_labels(
+        &submitted(press(&mut app, KeyCode::Enter))[0],
+        &["My answer"],
     );
 }
 
 #[test]
-fn notes_open_with_n_on_a_preview_question_and_ride_the_answer() {
+fn leaving_the_other_entry_keeps_the_text_unselected() {
     let mut app = App::new();
-    app.open_ask(request("ask_0", vec![preview_question()]));
-    assert_eq!(app.on_key(key(KeyCode::Char('n'))), Action::None);
-    assert!(app.ask().unwrap().editing(), "n opens the notes field");
-    type_text(&mut app, "prefer terse");
-    app.on_key(key(KeyCode::Esc)); // 回到选择，文本保留
+    app.open_ask(call("ask_0", vec![coffee_question(), topics_question()]));
+    press_char(&mut app, '4');
+    enter_chars(&mut app, "half typed");
+
+    press(&mut app, KeyCode::Esc);
+    {
+        let prompt = app.ask().unwrap();
+        assert!(!prompt.editing(), "Esc returns to the row list");
+        assert_eq!(prompt.answers[0].other, "half typed", "text is retained");
+        assert!(!prompt.answers[0].other_chosen, "text is not selected");
+    }
+    assert!(app.ask().is_some(), "the overlay remains open");
+
+    press_char(&mut app, '4');
+    assert_eq!(
+        app.editor.input.text(),
+        "half typed",
+        "reopening shows the kept text"
+    );
+}
+
+#[test]
+fn other_text_joins_a_multi_select_as_a_checked_row() {
+    let mut app = App::new();
+    app.open_ask(call("ask_0", vec![topics_question()]));
+    press_char(&mut app, '1');
+    press_char(&mut app, '4');
+    enter_chars(&mut app, "My topic");
+
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        Action::None,
+        "multi-select stays open after Other"
+    );
+    assert!(app.ask().unwrap().answers[0].other_chosen);
+
+    walk_to_submit(&mut app, &topics_question());
+    let answers = submitted(press(&mut app, KeyCode::Enter));
+    assert_labels(&answers[0], &["Preview panel", "My topic"]);
+}
+
+#[test]
+fn n_opens_notes_with_previews_and_attaches_them() {
+    let mut app = App::new();
+    app.open_ask(call("ask_0", vec![code_style_question()]));
+
+    assert_eq!(press_char(&mut app, 'n'), Action::None);
+    assert!(app.ask().unwrap().editing(), "n opens the notes editor");
+    enter_chars(&mut app, "prefer terse");
+    press(&mut app, KeyCode::Esc);
     assert_eq!(app.ask().unwrap().answers[0].notes, "prefer terse");
-    let answers = answered(app.on_key(key(KeyCode::Char('1'))));
+
+    let answers = submitted(press_char(&mut app, '1'));
     assert_eq!(answers[0].notes.as_deref(), Some("prefer terse"));
     assert_eq!(
         answers[0].preview.as_deref(),
         Some("const greet = (name) => {}"),
-        "the picked option's preview rides the annotation"
+        "the selected option's preview travels with the annotation"
     );
 }
 
 #[test]
-fn n_is_inert_on_a_question_without_previews() {
+fn n_does_nothing_without_previews() {
     let mut app = App::new();
-    app.open_ask(request("ask_0", vec![coffee_question()]));
-    app.on_key(key(KeyCode::Char('n')));
+    app.open_ask(call("ask_0", vec![coffee_question()]));
+    press_char(&mut app, 'n');
     assert!(
         !app.ask().unwrap().editing(),
-        "no previews — no notes field"
+        "without previews there is no notes editor"
     );
 }
 
-#[test]
-fn an_ask_arriving_while_a_permission_prompt_is_open_queues_behind_it() {
-    let mut app = App::new();
-    app.open_permission(permission("perm_0"));
-    app.open_ask(request("ask_0", vec![coffee_question()]));
-    assert!(app.permission().is_some(), "the prompt keeps the screen");
-    assert!(app.ask().is_none(), "the ask waits its turn");
-    // 回答权限询问后，排队的 ask 打开。
-    app.on_key(key(KeyCode::Char('1')));
-    assert!(app.permission().is_none());
-    assert!(app.ask().is_some(), "the queued ask opened");
-}
+// ---- pasting ---------------------------------------------------------------
 
 #[test]
-fn a_permission_arriving_while_the_ask_is_open_queues_behind_it() {
+fn shift_enter_and_ctrl_j_insert_newlines_that_survive() {
     let mut app = App::new();
-    app.open_ask(request("ask_0", vec![coffee_question()]));
-    app.open_permission(permission("perm_0"));
-    assert!(app.ask().is_some(), "the modal keeps the screen");
-    assert!(app.permission().is_none());
-    // 解决了 ask，排队的权限询问就打开。
-    app.on_key(key(KeyCode::Char('1')));
-    assert!(app.ask().is_none());
-    assert!(app.permission().is_some(), "the queued permission opened");
-}
-
-#[test]
-fn clearing_abandons_the_open_and_queued_asks() {
-    let mut app = App::new();
-    app.open_ask(request("ask_0", vec![coffee_question()]));
-    app.open_ask(request("ask_1", vec![coffee_question()])); // 排队
-    app.clear_conversation();
-    assert!(app.ask().is_none());
-    let abandoned = app.take_abandoned_asks();
-    assert!(
-        abandoned.contains(&"ask_0".to_string()),
-        "got {abandoned:?}"
-    );
-    assert!(
-        abandoned.contains(&"ask_1".to_string()),
-        "got {abandoned:?}"
-    );
-    assert!(app.take_abandoned_asks().is_empty(), "the drain empties");
-}
-
-#[test]
-fn shift_enter_and_ctrl_j_break_lines_in_the_entry_and_the_answer_keeps_them() {
-    let mut app = App::new();
-    app.open_ask(request("ask_0", vec![coffee_question()]));
-    app.on_key(key(KeyCode::Char('4')));
-    type_text(&mut app, "first");
+    app.open_ask(call("ask_0", vec![coffee_question()]));
+    press_char(&mut app, '4');
+    enter_chars(&mut app, "first");
     app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
-    type_text(&mut app, "second");
+    enter_chars(&mut app, "second");
     app.on_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
-    type_text(&mut app, "third");
-    let answers = answered(app.on_key(key(KeyCode::Enter)));
-    assert_eq!(
-        answers[0].labels,
-        vec!["first\nsecond\nthird".to_string()],
-        "the newlines survive into the answer"
-    );
+    enter_chars(&mut app, "third");
+
+    let answers = submitted(press(&mut app, KeyCode::Enter));
+    assert_labels(&answers[0], &["first\nsecond\nthird"]);
 }
 
 #[test]
-fn a_large_paste_collapses_to_a_placeholder_and_expands_on_accept() {
+fn a_big_paste_shows_a_placeholder_then_expands() {
     let big = "y".repeat(1500);
     let mut app = App::new();
-    app.open_ask(request("ask_0", vec![coffee_question()]));
-    app.on_key(key(KeyCode::Char('4')));
+    app.open_ask(call("ask_0", vec![coffee_question()]));
+    press_char(&mut app, '4');
     app.paste_into_ask(&big);
     assert_eq!(
         app.editor.input.text(),
         "[Pasted Content 1500 chars]",
-        "the entry shows the compact placeholder"
+        "the entry displays the short placeholder"
     );
-    let answers = answered(app.on_key(key(KeyCode::Enter)));
-    assert_eq!(
-        answers[0].labels,
-        vec![big],
-        "the real text was spliced back"
-    );
-    assert!(app.pasted.is_empty(), "the entry's pair was consumed");
+
+    let answers = submitted(press(&mut app, KeyCode::Enter));
+    assert_labels(&answers[0], &[big.as_str()]);
+    assert!(app.pasted.is_empty(), "the entry's paste pair was consumed");
 }
 
 #[test]
-fn an_entry_paste_never_eats_the_stashed_drafts_pairs() {
-    // 模态框落下时，输入框草稿自带一份大粘贴；输入字段的粘贴与接受必须只
-    // 消耗**它自己的**那一对，这样草稿最终发送时仍能展开成真实文本。
+fn entry_pastes_leave_the_borrowed_drafts_pairs_alone() {
+    // A draft pasted before the overlay opens must keep its placeholder pair
+    // for the eventual send, even while the entry accepts a paste of its own.
     let draft_big = "d".repeat(1200);
     let entry_big = "e".repeat(1500);
     let mut app = App::new();
     app.on_paste(&draft_big);
     assert_eq!(app.editor.input.text(), "[Pasted Content 1200 chars]");
-    app.open_ask(request("ask_0", vec![coffee_question()]));
-    app.on_key(key(KeyCode::Char('4')));
+
+    app.open_ask(call("ask_0", vec![coffee_question()]));
+    press_char(&mut app, '4');
     app.paste_into_ask(&entry_big);
-    let action = app.on_key(key(KeyCode::Enter)); // 接受 → 唯一问题直接落定
-    assert!(matches!(action, Action::ResolveAsk { .. }));
+    assert!(matches!(
+        press(&mut app, KeyCode::Enter),
+        Action::ResolveAsk { .. }
+    ));
     assert_eq!(
         app.editor.input.text(),
         "[Pasted Content 1200 chars]",
-        "the draft came back, placeholder intact"
+        "the draft is back with its placeholder intact"
     );
-    assert_eq!(app.take_input(), draft_big, "…still backed by its own pair");
+    assert_eq!(
+        app.take_input(),
+        draft_big,
+        "the draft still expands through its own pair"
+    );
 }
 
 #[test]
-fn a_paste_on_the_option_menu_is_swallowed() {
+fn pasting_over_the_row_list_is_ignored() {
     let mut app = App::new();
-    app.open_ask(request("ask_0", vec![coffee_question()]));
+    app.open_ask(call("ask_0", vec![coffee_question()]));
     app.paste_into_ask("stray paste");
     assert_eq!(
         app.editor.input.text(),
         "",
-        "the hidden composer stays clean"
+        "the hidden composer is untouched"
     );
-    assert!(app.ask().is_some(), "and the modal is untouched");
+    assert!(app.ask().is_some(), "the overlay is untouched too");
 }
 
 #[test]
-fn backspace_deletes_a_pasted_placeholder_atomically_in_the_entry() {
+fn backspace_removes_a_paste_placeholder_whole() {
     let mut app = App::new();
-    app.open_ask(request("ask_0", vec![coffee_question()]));
-    app.on_key(key(KeyCode::Char('4')));
+    app.open_ask(call("ask_0", vec![coffee_question()]));
+    press_char(&mut app, '4');
     app.paste_into_ask(&"z".repeat(1100));
     assert!(app.editor.input.text().starts_with("[Pasted Content"));
-    app.on_key(key(KeyCode::Backspace));
+
+    press(&mut app, KeyCode::Backspace);
     assert_eq!(
         app.editor.input.text(),
         "",
-        "one keystroke removed the whole placeholder"
+        "a single backspace cleared the placeholder"
     );
-    assert!(app.pasted.is_empty(), "…and dropped its pair");
+    assert!(app.pasted.is_empty(), "the pair was dropped as well");
+}
+
+// ---- queueing with permission prompts --------------------------------------
+
+#[test]
+fn an_ask_queues_behind_an_open_permission_prompt() {
+    let mut app = App::new();
+    app.open_permission(write_permission("perm_0"));
+    app.open_ask(call("ask_0", vec![coffee_question()]));
+    assert!(
+        app.permission().is_some(),
+        "the permission prompt keeps the screen"
+    );
+    assert!(app.ask().is_none(), "the ask is queued");
+
+    press_char(&mut app, '1');
+    assert!(app.permission().is_none());
+    assert!(app.ask().is_some(), "the queued ask now opens");
 }
 
 #[test]
-fn ctrl_c_on_the_modal_declines_like_esc() {
+fn a_permission_queues_behind_an_open_ask() {
     let mut app = App::new();
-    type_text(&mut app, "draft");
-    app.open_ask(request("ask_0", vec![coffee_question()]));
-    assert_eq!(
-        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
-        Action::ResolveAsk {
-            id: "ask_0".to_string(),
-            decision: AskDecision::Declined,
-        }
-    );
-    assert_eq!(app.editor.input.text(), "draft", "the draft survives");
-}
+    app.open_ask(call("ask_0", vec![coffee_question()]));
+    app.open_permission(write_permission("perm_0"));
+    assert!(app.ask().is_some(), "the ask keeps the screen");
+    assert!(app.permission().is_none(), "the permission is queued");
 
-#[test]
-fn arrows_wrap_the_rows_at_both_ends() {
-    let mut app = App::new();
-    app.open_ask(request("ask_0", vec![coffee_question()]));
-    // 行：3 个选项、Other 行、Chat about this。
-    let rows = ask_rows(&coffee_question()).len();
-    app.on_key(key(KeyCode::Up));
-    assert_eq!(
-        app.ask().unwrap().row,
-        rows - 1,
-        "Up from the first row wraps to the last"
-    );
-    app.on_key(key(KeyCode::Down));
-    assert_eq!(
-        app.ask().unwrap().row,
-        0,
-        "Down from the last row wraps back to the first"
+    press_char(&mut app, '1');
+    assert!(app.ask().is_none());
+    assert!(
+        app.permission().is_some(),
+        "the queued permission now opens"
     );
 }
 
-// ===== 只读覆盖层仍然可达（docs/tools/ask.md）=====
+#[test]
+fn clearing_the_conversation_abandons_every_ask() {
+    let mut app = App::new();
+    app.open_ask(call("ask_0", vec![coffee_question()]));
+    app.open_ask(call("ask_1", vec![coffee_question()]));
+    app.clear_conversation();
+    assert!(app.ask().is_none());
+
+    let abandoned = app.take_abandoned_asks();
+    for id in ["ask_0", "ask_1"] {
+        assert!(
+            abandoned.contains(&id.to_string()),
+            "{id} missing from {abandoned:?}"
+        );
+    }
+    assert!(
+        app.take_abandoned_asks().is_empty(),
+        "draining twice yields nothing"
+    );
+}
+
+// ---- read-only overlays ----------------------------------------------------
 
 #[test]
-fn the_read_only_overlays_open_over_an_open_question() {
-    // 权限询问的规则用在这个姊妹模态上：关于对话的问题，不能锁住展示对话的
-    // 两个视图。
+fn read_only_overlays_open_above_an_active_question() {
+    // Same rule as the permission prompt: a question about the conversation
+    // must not lock the views that display it.
     let mut app = App::new();
-    type_text(&mut app, "half a thought");
-    app.open_ask(request("ask_0", vec![coffee_question()]));
-    assert_eq!(app.on_key(ctrl('o')), Action::ToggleToolView);
-    assert_eq!(app.nav.view, View::ToolOutput);
-    assert!(app.ask().is_some(), "the question is still waiting");
-    assert_eq!(app.on_key(ctrl('o')), Action::ToggleToolView);
-    assert_eq!(app.nav.view, View::Conversation);
-    assert_eq!(app.on_key(ctrl('d')), Action::ToggleContextDebug);
-    assert_eq!(app.nav.view, View::ContextDebug);
-    assert!(app.ask().is_some());
-    assert_eq!(app.on_key(ctrl('d')), Action::ToggleContextDebug);
-    assert_eq!(app.nav.view, View::Conversation);
+    enter_chars(&mut app, "half a thought");
+    app.open_ask(call("ask_0", vec![coffee_question()]));
+
+    for (chord, view, toggle) in [
+        (ctrl('o'), View::ToolOutput, Action::ToggleToolView),
+        (ctrl('d'), View::ContextDebug, Action::ToggleContextDebug),
+    ] {
+        assert_eq!(app.on_key(chord), toggle);
+        assert_eq!(app.nav.view, view);
+        assert!(app.ask().is_some(), "the question is still pending");
+        assert_eq!(app.on_key(chord), toggle);
+        assert_eq!(app.nav.view, View::Conversation);
+    }
+
     assert_eq!(
         app.editor.input.text(),
         "",
-        "the stashed draft stayed stashed"
+        "the borrowed draft stayed borrowed"
     );
-    assert!(!app.overlay_esc_backtracks(), "…and it blocks a backtrack");
+    assert!(!app.overlay_esc_backtracks(), "a backtrack is blocked");
 }
 
 #[test]
-fn the_overlays_reach_through_the_free_text_entry_too() {
-    // `Type something.` 行是活的输入框字段，和权限询问的补充字段一样 ——
-    // 两个全局键都不编辑文本，所以都能从上面打开，回来时输入的内容还在。
+fn overlays_work_from_inside_the_free_text_entry() {
+    // `Type something.` is a live editor field, like the permission prompt's
+    // detail box: neither global chord edits text, so both open above it and
+    // the typed text is still there on the way back.
     let mut app = App::new();
-    app.open_ask(request("ask_0", vec![coffee_question()]));
-    app.on_key(key(KeyCode::Char('4'))); // 自动补上的 `Type something.` 行
+    app.open_ask(call("ask_0", vec![coffee_question()]));
+    press_char(&mut app, '4');
     assert!(
         app.ask().is_some_and(AskPrompt::editing),
-        "precondition: the entry is open"
+        "the Other entry must be open"
     );
-    type_text(&mut app, "iced");
-    for (global, view) in [
+    enter_chars(&mut app, "iced");
+
+    for (chord, view) in [
         (ctrl('o'), View::ToolOutput),
         (ctrl('d'), View::ContextDebug),
     ] {
-        app.on_key(global);
-        assert_eq!(app.nav.view, view, "{global:?} opened its view");
-        app.on_key(global);
+        app.on_key(chord);
+        assert_eq!(app.nav.view, view, "{chord:?} opened its view");
+        app.on_key(chord);
         assert_eq!(app.nav.view, View::Conversation);
         assert!(
             app.ask().is_some_and(AskPrompt::editing),
-            "still in the entry after {global:?}"
+            "the entry survived {chord:?}"
         );
-        assert_eq!(app.editor.input.text(), "iced", "the typed answer survived");
+        assert_eq!(
+            app.editor.input.text(),
+            "iced",
+            "the typed answer survived {chord:?}"
+        );
     }
 }
 
 #[test]
-fn the_question_still_swallows_every_other_ctrl_key() {
-    // 能穿过去的，恰好只有这两个键。
+fn every_other_ctrl_chord_stays_blocked_by_the_question() {
     let mut app = App::new();
-    app.open_ask(request("ask_0", vec![coffee_question()]));
+    app.open_ask(call("ask_0", vec![coffee_question()]));
     for c in ['z', 'r', 't', 'v'] {
-        assert_eq!(app.on_key(ctrl(c)), Action::None, "ctrl+{c}");
+        assert_eq!(app.on_key(ctrl(c)), Action::None, "ctrl+{c} leaked");
         assert_eq!(app.nav.view, View::Conversation);
         assert!(app.ask().is_some());
     }
 }
 
 #[test]
-fn a_question_takes_the_footer_selections_with_the_composer() {
-    // `open_permission` 的规则用在这个姊妹模态上：问题盖住页脚，点亮的 ↓
-    // 指示器否则会在关闭时带着武装回来。
+fn the_footer_selection_is_hidden_with_the_question_and_stays_hidden() {
+    // `open_permission` behaves the same way: a question covering the footer
+    // must not let the lit ↓ indicator come back armed on close.
     let mut app = app_with_shells(&["sleep 30"]);
-    app.on_key(key(KeyCode::Down));
+    press(&mut app, KeyCode::Down);
     assert!(
         app.background_focused(),
-        "precondition: the indicator is lit"
+        "the footer indicator must be lit first"
     );
-    app.open_ask(request("ask_0", vec![coffee_question()]));
+
+    app.open_ask(call("ask_0", vec![coffee_question()]));
     assert!(!app.background_focused());
-    app.on_key(key(KeyCode::Esc));
+    press(&mut app, KeyCode::Esc);
     assert!(app.ask().is_none());
-    assert!(!app.background_focused(), "…and does not come back armed");
+    assert!(
+        !app.background_focused(),
+        "the selection does not come back armed"
+    );
 }
 
-// ===== 空闲超时（docs/tools/ask.md）=====
+// ---- idle expiry -----------------------------------------------------------
 
 #[test]
-fn an_idle_question_expires_unanswered_and_gives_the_draft_back() {
+fn an_idle_question_expires_and_returns_its_draft() {
     let mut app = App::new();
-    type_text(&mut app, "half a thought");
-    app.open_ask(request("ask_0", vec![coffee_question()]));
+    enter_chars(&mut app, "half a thought");
+    app.open_ask(call("ask_0", vec![coffee_question()]));
     assert!(app.has_pending_asks());
+
     let after = std::time::Duration::from_secs(600);
     assert_eq!(
         app.expire_asks(after),
@@ -640,103 +675,117 @@ fn an_idle_question_expires_unanswered_and_gives_the_draft_back() {
             },
         )]
     );
-    assert!(app.ask().is_none(), "the modal closed");
+    assert!(app.ask().is_none(), "the overlay closed");
     assert!(!app.has_pending_asks());
     assert_eq!(
         app.editor.input.text(),
         "half a thought",
-        "the draft came back"
+        "the draft was handed back"
     );
-    assert!(app.expire_asks(after).is_empty(), "nothing left to expire");
+    assert!(
+        app.expire_asks(after).is_empty(),
+        "a second expiry finds nothing"
+    );
 }
 
 #[test]
-fn an_expiry_keeps_what_was_answered_before_the_user_left() {
+fn an_expiry_carries_answers_given_before_the_user_left() {
     let mut app = App::new();
-    app.open_ask(request("ask_0", vec![coffee_question(), topics_question()]));
-    app.on_key(key(KeyCode::Char('2'))); // Latte，走到 topics 页
+    app.open_ask(call("ask_0", vec![coffee_question(), topics_question()]));
+    press_char(&mut app, '2'); // Latte, onto the topics page
+
     let after = std::time::Duration::from_secs(3);
     let resolutions = app.expire_asks(after);
-    assert_eq!(resolutions.len(), 1, "got {resolutions:?}");
+    assert_eq!(resolutions.len(), 1, "found {resolutions:?}");
     let (id, decision) = &resolutions[0];
     let AskDecision::TimedOut {
         answers,
         after: waited,
     } = decision
     else {
-        panic!("expected a timeout, got {decision:?}");
+        panic!("wanted a timeout, found {decision:?}");
     };
     assert_eq!(id, "ask_0");
     assert_eq!(*waited, after);
-    assert_eq!(answers.len(), 1, "only the answered question rides");
+    assert_eq!(answers.len(), 1, "only the answered question is carried");
     assert_eq!(answers[0].question, coffee_question().question);
     assert_eq!(answers[0].labels, vec!["Latte".to_string()]);
 }
 
 #[test]
-fn an_expiry_mid_entry_drops_the_unaccepted_text_and_its_paste() {
-    // 用户离开时 Other 字段开着，里面有一次大粘贴：那里什么都没被接受，所以
-    // 都不算答案 —— 输入字段的粘贴对随之消失，而草稿保留自己的那一对。
+fn an_expiry_mid_entry_discards_unaccepted_text_and_its_paste() {
+    // The Other entry is open with a large paste when the user leaves; nothing
+    // there was accepted, so nothing is an answer: the entry's paste pair goes
+    // away while the draft keeps its own.
     let draft_big = "d".repeat(1200);
     let mut app = App::new();
     app.on_paste(&draft_big);
-    app.open_ask(request("ask_0", vec![coffee_question()]));
-    app.on_key(key(KeyCode::Char('4'))); // Other 输入字段
+    app.open_ask(call("ask_0", vec![coffee_question()]));
+    press_char(&mut app, '4');
     app.paste_into_ask(&"e".repeat(1500));
+
     let resolutions = app.expire_asks(std::time::Duration::from_secs(600));
     assert!(
         matches!(
             resolutions.as_slice(),
             [(_, AskDecision::TimedOut { answers, .. })] if answers.is_empty()
         ),
-        "got {resolutions:?}"
+        "found {resolutions:?}"
     );
     assert_eq!(app.editor.input.text(), "[Pasted Content 1200 chars]");
-    assert_eq!(app.pasted.len(), 1, "only the draft's pair is left");
+    assert_eq!(app.pasted.len(), 1, "only the draft's pair remains");
     assert_eq!(app.take_input(), draft_big);
 }
 
 #[test]
-fn an_expiry_releases_a_question_queued_behind_a_permission_prompt() {
-    // 后台智能体的权限询问占着屏幕，用户不在：主回合排队的问题也会超时，
-    // 于是那个智能体继续干活；权限询问仍留着等用户回答。
+fn expiry_frees_a_question_queued_behind_a_permission_prompt() {
+    // A background agent's permission prompt owns the screen and the user is
+    // away: the queued question expires too, letting that agent continue, while
+    // the prompt still waits for the user.
     let mut app = App::new();
-    app.open_permission(permission("perm_0"));
-    app.open_ask(request("ask_0", vec![coffee_question()]));
-    assert!(app.has_pending_asks(), "a queued question is pending too");
+    app.open_permission(write_permission("perm_0"));
+    app.open_ask(call("ask_0", vec![coffee_question()]));
+    assert!(app.has_pending_asks(), "a queued question is pending");
+
     let resolutions = app.expire_asks(std::time::Duration::from_secs(600));
     assert_eq!(resolutions.len(), 1);
     assert_eq!(resolutions[0].0, "ask_0");
     assert!(app.permission().is_some(), "the prompt is untouched");
     assert!(!app.has_pending_asks());
-    // 之后回答权限询问，后面不会打开任何过期的东西。
-    app.on_key(key(KeyCode::Char('1')));
+
+    press_char(&mut app, '1');
     assert!(app.permission().is_none());
-    assert!(app.ask().is_none());
+    assert!(app.ask().is_none(), "nothing stale opens afterwards");
 }
 
 #[test]
-fn an_expiry_opens_the_permission_queued_behind_the_question() {
+fn expiry_reveals_the_permission_waiting_behind_the_question() {
     let mut app = App::new();
-    app.open_ask(request("ask_0", vec![coffee_question()]));
-    app.open_permission(permission("perm_0"));
+    app.open_ask(call("ask_0", vec![coffee_question()]));
+    app.open_permission(write_permission("perm_0"));
+
     let resolutions = app.expire_asks(std::time::Duration::from_secs(600));
     assert_eq!(resolutions.len(), 1);
     assert!(app.ask().is_none());
-    assert!(app.permission().is_some(), "the queued permission opened");
+    assert!(
+        app.permission().is_some(),
+        "the queued permission now shows"
+    );
 }
 
 #[test]
-fn the_countdown_rides_the_open_question_only() {
+fn the_countdown_only_attaches_to_the_open_question() {
     let mut app = App::new();
-    // 什么都没开：是 no-op，而不是给下一个问题留下陈旧值。
+    // With nothing open this must be a no-op, not a stale value for the next
+    // question.
     app.set_ask_remaining(Some(std::time::Duration::from_secs(5)));
-    app.open_ask(request("ask_0", vec![coffee_question()]));
+    app.open_ask(call("ask_0", vec![coffee_question()]));
     assert_eq!(
         app.ask().unwrap().remaining,
         None,
-        "the boundary injects it per draw"
+        "the boundary injects it on each draw"
     );
+
     app.set_ask_remaining(Some(std::time::Duration::from_secs(581)));
     assert_eq!(
         app.ask().unwrap().remaining,

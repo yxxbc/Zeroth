@@ -73,41 +73,52 @@ pub fn run_agent_tool(
     call: &ToolCallRequest,
     on_output: &mut dyn FnMut(ToolProgress<'_>),
 ) -> ToolOutcome {
-    match call.name.as_str() {
-        zeroth_tools::AGENT_SEND_TOOL => zeroth_tools::parse_args::<AgentSendArgs>(&call.arguments)
-            .map_or_else(ToolOutcome::error, |args| send(ctx, &args)),
+    let parsed = match call.name.as_str() {
+        zeroth_tools::AGENT_SEND_TOOL => {
+            zeroth_tools::parse_args::<AgentSendArgs>(&call.arguments).map(|args| send(ctx, &args))
+        }
         zeroth_tools::AGENT_OUTPUT_TOOL => {
             zeroth_tools::parse_args::<AgentOutputArgs>(&call.arguments)
-                .map_or_else(ToolOutcome::error, |args| output(ctx, &args, on_output))
+                .map(|args| output(ctx, &args, on_output))
         }
         zeroth_tools::AGENT_KILL_TOOL => zeroth_tools::parse_args::<AgentIdArgs>(&call.arguments)
-            .map_or_else(ToolOutcome::error, |args| kill(ctx, args.id())),
+            .map(|args| kill(ctx, args.id())),
+        // 名单没有参数可解析。
         zeroth_tools::AGENT_LIST_TOOL => {
-            ToolOutcome::ok(crate::agents::list_report(&ctx.registry.snapshots()))
+            return ToolOutcome::ok(crate::agents::list_report(&ctx.registry.snapshots()));
         }
-        other => ToolOutcome::error(format!("unknown tool: {other}")),
-    }
+        unknown => return ToolOutcome::error(format!("unknown tool: {unknown}")),
+    };
+    parsed.unwrap_or_else(ToolOutcome::error)
 }
 
 /// 睡一小会儿再翻倍，但不超过 [`WAIT_POLL`]。
 fn back_off(poll: &mut Duration) {
     std::thread::sleep(*poll);
-    *poll = (*poll * 2).min(WAIT_POLL);
+    *poll = poll.saturating_mul(2).min(WAIT_POLL);
 }
 
 /// `agentsend`：投进运行中代理的队列，或交给已结束代理续跑——由注册表决定是哪
 /// 一种，因为只有它知道循环是否还在跑。
 fn send(ctx: &AgentToolContext<'_>, args: &AgentSendArgs) -> ToolOutcome {
     let id = args.id();
-    if args.message.trim().is_empty() {
+    let message = args.message.as_str();
+    if message.trim().is_empty() {
         return ToolOutcome::error(
             "`message` is empty — say what the agent should do next.".to_string(),
         );
     }
-    let deadline = Instant::now() + STOPPING_GRACE;
-    let mut poll = INITIAL_POLL;
+    let give_up_at = Instant::now() + STOPPING_GRACE;
+    let mut pause = INITIAL_POLL;
     loop {
-        match ctx.registry.resume(id, &args.message) {
+        match ctx.registry.resume(id, message) {
+            crate::agents::Resume::Unknown => return unknown_agent(ctx.registry, id),
+            crate::agents::Resume::StoppedByUser => {
+                return ToolOutcome::error(format!(
+                    "Agent {id} was stopped by the user and cannot be resumed — launch a new \
+                     agent if the task still needs doing."
+                ));
+            }
             crate::agents::Resume::Queued => {
                 return ToolOutcome::ok(format!(
                     "Sent to agent {id}: it reads your message after its current step. You \
@@ -115,9 +126,9 @@ fn send(ctx: &AgentToolContext<'_>, args: &AgentSendArgs) -> ToolOutcome {
                 ));
             }
             crate::agents::Resume::Continue {
+                agent_type,
                 messages,
                 cancel,
-                agent_type,
             } => {
                 (ctx.resume)(Continuation {
                     id: id.to_string(),
@@ -130,21 +141,14 @@ fn send(ctx: &AgentToolContext<'_>, args: &AgentSendArgs) -> ToolOutcome {
                      You will be notified with its response when it finishes."
                 ));
             }
-            crate::agents::Resume::StoppedByUser => {
-                return ToolOutcome::error(format!(
-                    "Agent {id} was stopped by the user and cannot be resumed — launch a new \
-                     agent if the task still needs doing."
-                ));
-            }
-            crate::agents::Resume::Unknown => return unknown_agent(ctx.registry, id),
             crate::agents::Resume::Stopping => {
                 // 它还在收尾：稍等重试，除非本轮已被中断或宽限期用尽。
-                if ctx.cancel.is_cancelled() || Instant::now() >= deadline {
+                if ctx.cancel.is_cancelled() || Instant::now() >= give_up_at {
                     return ToolOutcome::error(format!(
                         "Agent {id} is still stopping — send the message again in a moment."
                     ));
                 }
-                back_off(&mut poll);
+                back_off(&mut pause);
             }
         }
     }
@@ -163,28 +167,29 @@ fn output(
     let Some(snapshot) = ctx.registry.snapshot(id) else {
         return unknown_agent(ctx.registry, id);
     };
-    let wait = Duration::from_millis(args.wait_ms());
-    if wait.is_zero() || snapshot.state != AgentState::Running {
+    let patience = Duration::from_millis(args.wait_ms());
+    if patience.is_zero() || snapshot.state != AgentState::Running {
         return reported(ctx, &snapshot, false);
     }
     if !ctx.registry.begin_wait(id) {
         return unknown_agent(ctx.registry, id);
     }
-    // 开始等待之前按下的 Ctrl+B 不属于任何等待——`bash` 运行器的规则
+    // 等待开始之前按下的 Ctrl+B 不属于这次等待——沿用 `bash` 运行器的规则
     // （docs/tools/background.md）。
-    if let Some(background) = ctx.background {
-        background.clear_background_request();
+    if let Some(board) = ctx.background {
+        board.clear_background_request();
     }
-    let ended_by_user = watch(ctx, id, &snapshot, wait, on_output);
-    // 被取消的调用不向主代理交付任何东西，因此通知仍然欠着。
-    let reporting = !ctx.cancel.is_cancelled();
-    let Some(snapshot) = ctx.registry.end_wait(id, reporting) else {
+    let interrupted = watch(ctx, id, &snapshot, patience, on_output);
+    // 被取消的调用不向主代理交付任何东西，通知仍然欠着。
+    let deliver = !ctx.cancel.is_cancelled();
+    let Some(after) = ctx.registry.end_wait(id, deliver) else {
         return unknown_agent(ctx.registry, id);
     };
-    if !reporting {
-        return ToolOutcome::ok(report(&snapshot, ended_by_user));
+    if deliver {
+        reported(ctx, &after, interrupted)
+    } else {
+        ToolOutcome::ok(report(&after, interrupted))
     }
-    reported(ctx, &snapshot, ended_by_user)
 }
 
 /// 盯着代理直到它停下、等待超时、主代理被中断或用户按下 Ctrl+B；返回后者是否发生。
@@ -204,7 +209,7 @@ fn watch(
     while let Some(progress) = ctx.registry.progress(id, &mut cursor) {
         // 距上次查看以来的动作，一行一条，按发生顺序——运行中的单元格逐行跟进
         // （docs/agents/agent-progress.md）。
-        for line in &progress.lines {
+        for line in progress.lines.iter() {
             on_output(ToolProgress::Screen {
                 settled: &format!("{line}\n"),
                 live: "",
@@ -233,22 +238,27 @@ fn reported(
     snapshot: &crate::agents::AgentSnapshot,
     ended_by_user: bool,
 ) -> ToolOutcome {
-    let earlier = match snapshot.state {
-        AgentState::Running => Vec::new(),
-        _ => ctx
-            .registry
-            .report_settled(&snapshot.id, snapshot.run, ctx.background),
+    let earlier = if snapshot.state == AgentState::Running {
+        Vec::new()
+    } else {
+        ctx.registry
+            .report_settled(&snapshot.id, snapshot.run, ctx.background)
     };
     let mut text = report(snapshot, ended_by_user);
-    if !earlier.is_empty() {
-        text.push_str("\n\n");
-        text.push_str(if earlier.len() == 1 {
-            EARLIER_RUN_NOTE
-        } else {
-            EARLIER_RUNS_NOTE
-        });
-        text.push('\n');
-        text.push_str(&earlier.join("\n\n"));
+    match earlier.as_slice() {
+        [] => {}
+        [only] => {
+            text.push_str("\n\n");
+            text.push_str(EARLIER_RUN_NOTE);
+            text.push('\n');
+            text.push_str(only);
+        }
+        several => {
+            text.push_str("\n\n");
+            text.push_str(EARLIER_RUNS_NOTE);
+            text.push('\n');
+            text.push_str(&several.join("\n\n"));
+        }
     }
     ToolOutcome::ok(text)
 }
@@ -258,15 +268,15 @@ fn reported(
 /// 代理已经停了。`ended_by_user` 把提示换成“用户结束了这次等待”的版本。
 fn report(snapshot: &crate::agents::AgentSnapshot, ended_by_user: bool) -> String {
     let mut text = crate::agents::output_report(snapshot);
-    if snapshot.state != AgentState::Running {
-        return text;
+    if snapshot.state == AgentState::Running {
+        let tail = if ended_by_user {
+            WAIT_ENDED_NOTE
+        } else {
+            STILL_RUNNING_NOTE
+        };
+        text.push_str("\n\n");
+        text.push_str(tail);
     }
-    text.push_str("\n\n");
-    text.push_str(if ended_by_user {
-        WAIT_ENDED_NOTE
-    } else {
-        STILL_RUNNING_NOTE
-    });
     text
 }
 
@@ -280,13 +290,14 @@ fn kill(ctx: &AgentToolContext<'_>, id: &str) -> ToolOutcome {
     let Some(snapshot) = ctx.registry.snapshot(id) else {
         return unknown_agent(ctx.registry, id);
     };
-    if !stop.was_live {
-        return ToolOutcome::ok(format!(
+    if stop.was_live {
+        ToolOutcome::ok(crate::agents::output_report(&snapshot))
+    } else {
+        ToolOutcome::ok(format!(
             "Agent {id} is not running — nothing was stopped.\n{}",
             snapshot.frame()
-        ));
+        ))
     }
-    ToolOutcome::ok(crate::agents::output_report(&snapshot))
 }
 
 /// 没有任何代理回应这个 id 时的错误——顺带列出确实存在的代理，让丢了线索的模型
@@ -300,15 +311,20 @@ fn unknown_agent(registry: &AgentRegistry, id: &str) -> ToolOutcome {
     let known: Vec<String> = registry
         .snapshots()
         .into_iter()
-        .map(|snapshot| match snapshot.description.as_str() {
-            "" => snapshot.id,
-            description => format!("{} ({description})", snapshot.id),
+        .map(|snapshot| {
+            if snapshot.description.is_empty() {
+                snapshot.id
+            } else {
+                format!("{} ({})", snapshot.id, snapshot.description)
+            }
         })
         .collect();
-    if known.is_empty() {
-        return ToolOutcome::error(format!("{head} No agents in this session."));
-    }
-    ToolOutcome::error(format!("{head} Agents: {}.", known.join(", ")))
+    let suffix = if known.is_empty() {
+        " No agents in this session.".to_string()
+    } else {
+        format!(" Agents: {}.", known.join(", "))
+    };
+    ToolOutcome::error(head + &suffix)
 }
 
 #[cfg(test)]
@@ -317,53 +333,47 @@ mod tests {
     use crate::agents::{AgentEvent, GENERAL_PURPOSE};
     use crate::stream::StreamEvent;
     use std::cell::RefCell;
-    use tokio::sync::mpsc::UnboundedReceiver;
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
+    /// 一对注册表与它的事件接收端。
     fn registry() -> (AgentRegistry, UnboundedReceiver<AgentEvent>) {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = unbounded_channel();
         (AgentRegistry::new(tx), rx)
     }
 
-    fn drain(rx: &mut UnboundedReceiver<AgentEvent>) -> Vec<AgentEvent> {
-        let mut events = Vec::new();
-        while let Ok(event) = rx.try_recv() {
-            events.push(event);
-        }
-        events
+    /// 只关心注册表本身的测试用它，事件通道直接丢掉。
+    fn registry_only() -> AgentRegistry {
+        registry().0
     }
 
-    fn call(name: &str, arguments: serde_json::Value) -> ToolCallRequest {
-        ToolCallRequest {
-            id: "c1".into(),
-            name: name.into(),
-            arguments: arguments.to_string(),
-        }
+    fn collect(rx: &mut UnboundedReceiver<AgentEvent>) -> Vec<AgentEvent> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
     }
 
-    /// 一次搭档调用的完整产物：结局、启动器收到的续跑、流式送出的行。
+    /// 一次搭档调用留下的全部东西：结局、交给启动器的续跑、推给单元格的行。
     struct Invocation {
         outcome: ToolOutcome,
         started: Vec<Continuation>,
         streamed: Vec<String>,
     }
 
-    /// 用记录型启动器执行 `call`。
-    fn invoke(
+    /// 在指定取消标记与背景板下跑 `request`，启动器换成记录器。
+    fn invoke_with(
         registry: &AgentRegistry,
         cancel: &CancelToken,
         background: Option<&BackgroundRegistry>,
-        call: &ToolCallRequest,
+        request: &ToolCallRequest,
     ) -> Invocation {
         let started = RefCell::new(Vec::new());
-        let resume = |continuation: Continuation| started.borrow_mut().push(continuation);
+        let recorder = |continuation: Continuation| started.borrow_mut().push(continuation);
         let ctx = AgentToolContext {
             registry,
             cancel,
             background,
-            resume: &resume,
+            resume: &recorder,
         };
         let mut streamed = Vec::new();
-        let outcome = run_agent_tool(&ctx, call, &mut |progress| {
+        let outcome = run_agent_tool(&ctx, request, &mut |progress| {
             if let ToolProgress::Screen { settled, .. } = progress {
                 streamed.push(settled.to_string());
             }
@@ -375,25 +385,57 @@ mod tests {
         }
     }
 
-    /// 在临时目录里起一个背景注册表。
-    fn background() -> BackgroundRegistry {
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    /// 最常见的组合：没有背景板、取消标记全新。
+    fn invoke(registry: &AgentRegistry, request: &ToolCallRequest) -> Invocation {
+        invoke_with(registry, &CancelToken::new(), None, request)
+    }
+
+    fn request(name: &str, arguments: serde_json::Value) -> ToolCallRequest {
+        ToolCallRequest {
+            id: "c1".into(),
+            name: name.into(),
+            arguments: arguments.to_string(),
+        }
+    }
+
+    fn send_request(id: &str, message: &str) -> ToolCallRequest {
+        request(
+            zeroth_tools::AGENT_SEND_TOOL,
+            serde_json::json!({"agent_id": id, "message": message}),
+        )
+    }
+
+    /// `wait` 为 `None` 时不带等待字段，模拟模型只看一眼。
+    fn look_request(id: &str, wait: Option<u64>) -> ToolCallRequest {
+        let arguments = match wait {
+            Some(ms) => serde_json::json!({"agent_id": id, "wait": ms}),
+            None => serde_json::json!({"agent_id": id}),
+        };
+        request(zeroth_tools::AGENT_OUTPUT_TOOL, arguments)
+    }
+
+    fn stop_request(id: &str) -> ToolCallRequest {
+        request(
+            zeroth_tools::AGENT_KILL_TOOL,
+            serde_json::json!({"agent_id": id}),
+        )
+    }
+
+    fn roster_request() -> ToolCallRequest {
+        request(zeroth_tools::AGENT_LIST_TOOL, serde_json::json!({}))
+    }
+
+    /// 临时目录里的空白背景板。
+    fn board() -> BackgroundRegistry {
+        let (tx, _rx) = unbounded_channel();
         BackgroundRegistry::new(tx, std::env::temp_dir())
     }
 
     #[test]
     fn agentsend_queues_into_a_running_agent() {
-        let (registry, _rx) = registry();
-        let (id, _cancel) = registry.register_agent(GENERAL_PURPOSE, "Fetch profile", "p");
-        let sent = invoke(
-            &registry,
-            &CancelToken::new(),
-            None,
-            &call(
-                zeroth_tools::AGENT_SEND_TOOL,
-                serde_json::json!({"agent_id": id, "message": "also check gists"}),
-            ),
-        );
+        let reg = registry_only();
+        let (id, _cancel) = reg.register_agent(GENERAL_PURPOSE, "Fetch profile", "p");
+        let sent = invoke(&reg, &send_request(&id, "also check gists"));
         assert!(sent.outcome.ok, "{}", sent.outcome.output);
         assert!(sent.outcome.output.contains(&id), "{}", sent.outcome.output);
         assert!(
@@ -402,24 +444,16 @@ mod tests {
             sent.outcome.output
         );
         assert!(sent.started.is_empty(), "a running agent needs no new run");
-        assert_eq!(registry.take_pending_inputs(&id), ["also check gists"]);
+        assert_eq!(reg.take_pending_inputs(&id), ["also check gists"]);
     }
 
     #[test]
     fn agentsend_resumes_a_settled_agent_through_the_launcher() {
         // 这个功能存在的理由：结束的代理保留上下文，消息让它接着干。
-        let (registry, _rx) = registry();
-        let (id, _cancel) = registry.register_agent("explore", "Fetch profile", "p");
-        registry.finish(&id, Ok("done".into()), vec![ChatMessage::user("p")]);
-        let sent = invoke(
-            &registry,
-            &CancelToken::new(),
-            None,
-            &call(
-                zeroth_tools::AGENT_SEND_TOOL,
-                serde_json::json!({"agent_id": id, "message": "now list the repos"}),
-            ),
-        );
+        let reg = registry_only();
+        let (id, _cancel) = reg.register_agent("explore", "Fetch profile", "p");
+        reg.finish(&id, Ok("done".into()), vec![ChatMessage::user("p")]);
+        let sent = invoke(&reg, &send_request(&id, "now list the repos"));
         assert!(sent.outcome.ok, "{}", sent.outcome.output);
         assert!(
             sent.outcome.output.contains("resumed"),
@@ -432,29 +466,21 @@ mod tests {
             sent.outcome.output
         );
         let [continuation] = sent.started.as_slice() else {
-            panic!("one continuation started: {:?}", sent.started);
+            panic!("expected exactly one continuation: {:?}", sent.started);
         };
         assert_eq!(continuation.id, id);
         assert_eq!(continuation.agent_type, "explore");
         assert_eq!(continuation.messages, [ChatMessage::user("p")]);
-        assert_eq!(registry.take_pending_inputs(&id), ["now list the repos"]);
+        assert_eq!(reg.take_pending_inputs(&id), ["now list the repos"]);
     }
 
     #[test]
     fn agentsend_refuses_an_agent_the_user_stopped() {
-        let (registry, _rx) = registry();
-        let (id, _cancel) = registry.register_agent(GENERAL_PURPOSE, "d", "p");
-        let _ = registry.kill(&id);
-        registry.finish(&id, Err("stopped".into()), vec![ChatMessage::user("p")]);
-        let sent = invoke(
-            &registry,
-            &CancelToken::new(),
-            None,
-            &call(
-                zeroth_tools::AGENT_SEND_TOOL,
-                serde_json::json!({"agent_id": id, "message": "go on"}),
-            ),
-        );
+        let reg = registry_only();
+        let (id, _cancel) = reg.register_agent(GENERAL_PURPOSE, "d", "p");
+        let _ = reg.kill(&id);
+        reg.finish(&id, Err("stopped".into()), vec![ChatMessage::user("p")]);
+        let sent = invoke(&reg, &send_request(&id, "go on"));
         assert!(!sent.outcome.ok);
         assert!(
             sent.outcome.output.contains("stopped by the user"),
@@ -466,51 +492,39 @@ mod tests {
 
     #[test]
     fn agentsend_waits_for_a_stopping_agent_to_let_go() {
-        // 一条消息里先 kill 再 send：停止落地，代理线程要过一会儿才返回，send 等它
-        // 返回后再续跑。
-        let (registry, _rx) = registry();
-        let (id, _cancel) = registry.register_agent(GENERAL_PURPOSE, "d", "p");
-        let _ = registry.stop(&id, None);
+        // 一条消息里先 kill 再 send：停止落地，代理线程要过一会儿才返回，send
+        // 等它返回后再续跑。
+        let reg = registry_only();
+        let (id, _cancel) = reg.register_agent(GENERAL_PURPOSE, "d", "p");
+        let _ = reg.stop(&id, None);
         let finisher = {
-            let registry = registry.clone();
+            let reg = reg.clone();
             let id = id.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(60));
-                registry.finish(&id, Err("stopped".into()), vec![ChatMessage::user("p")]);
+                reg.finish(&id, Err("stopped".into()), vec![ChatMessage::user("p")]);
             })
         };
-        let sent = invoke(
-            &registry,
-            &CancelToken::new(),
-            None,
-            &call(
-                zeroth_tools::AGENT_SEND_TOOL,
-                serde_json::json!({"agent_id": id, "message": "do this instead"}),
-            ),
-        );
+        let sent = invoke(&reg, &send_request(&id, "do this instead"));
         finisher.join().unwrap();
         assert!(sent.outcome.ok, "{}", sent.outcome.output);
-        assert_eq!(sent.started.len(), 1);
+        assert_eq!(sent.started.len(), 1, "the waiter resumed it");
     }
 
     #[test]
     fn a_call_naming_no_agent_here_lists_the_ones_that_are() {
-        let (registry, _rx) = registry();
-        let (id, _cancel) = registry.register_agent(GENERAL_PURPOSE, "Fetch profile", "p");
+        let reg = registry_only();
+        let (id, _cancel) = reg.register_agent(GENERAL_PURPOSE, "Fetch profile", "p");
         for name in [
             zeroth_tools::AGENT_SEND_TOOL,
             zeroth_tools::AGENT_OUTPUT_TOOL,
             zeroth_tools::AGENT_KILL_TOOL,
         ] {
-            let sent = invoke(
-                &registry,
-                &CancelToken::new(),
-                None,
-                &call(
-                    name,
-                    serde_json::json!({"agent_id": "a000nope0", "message": "hi"}),
-                ),
+            let missing = request(
+                name,
+                serde_json::json!({"agent_id": "a000nope0", "message": "hi"}),
             );
+            let sent = invoke(&reg, &missing);
             assert!(!sent.outcome.ok, "{name}");
             assert!(
                 sent.outcome.output.contains("a000nope0"),
@@ -519,7 +533,7 @@ mod tests {
             );
             assert!(
                 sent.outcome.output.contains(&id) && sent.outcome.output.contains("Fetch profile"),
-                "{name} names the real agents: {}",
+                "{name} must name the real agents: {}",
                 sent.outcome.output
             );
         }
@@ -527,39 +541,23 @@ mod tests {
 
     #[test]
     fn an_empty_message_sends_nothing() {
-        let (registry, _rx) = registry();
-        let (id, _cancel) = registry.register_agent(GENERAL_PURPOSE, "d", "p");
-        let sent = invoke(
-            &registry,
-            &CancelToken::new(),
-            None,
-            &call(
-                zeroth_tools::AGENT_SEND_TOOL,
-                serde_json::json!({"agent_id": id, "message": "  "}),
-            ),
-        );
+        let reg = registry_only();
+        let (id, _cancel) = reg.register_agent(GENERAL_PURPOSE, "d", "p");
+        let sent = invoke(&reg, &send_request(&id, "  "));
         assert!(!sent.outcome.ok);
-        assert!(registry.take_pending_inputs(&id).is_empty());
+        assert!(reg.take_pending_inputs(&id).is_empty());
     }
 
     #[test]
     fn agentoutput_reports_progress_at_once_by_default() {
-        let (registry, _rx) = registry();
-        let (id, _cancel) = registry.register_agent(GENERAL_PURPOSE, "Fetch profile", "p");
-        registry.record_call(&id, "Bash(curl -s https://api.github.com/users/devuser)");
-        let started = Instant::now();
-        let looked = invoke(
-            &registry,
-            &CancelToken::new(),
-            None,
-            &call(
-                zeroth_tools::AGENT_OUTPUT_TOOL,
-                serde_json::json!({"agent_id": id}),
-            ),
-        );
+        let reg = registry_only();
+        let (id, _cancel) = reg.register_agent(GENERAL_PURPOSE, "Fetch profile", "p");
+        reg.record_call(&id, "Bash(curl -s https://api.github.com/users/devuser)");
+        let clock = Instant::now();
+        let looked = invoke(&reg, &look_request(&id, None));
         assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "no wait asked for"
+            clock.elapsed() < Duration::from_secs(1),
+            "no wait was requested"
         );
         assert!(looked.outcome.ok, "{}", looked.outcome.output);
         // 看一个运行中的代理，要说明它还在跑、以及怎么等它——曾有模型只看一眼、
@@ -568,39 +566,31 @@ mod tests {
             looked.outcome.output,
             format!(
                 "{}\n\n{STILL_RUNNING_NOTE}",
-                crate::agents::output_report(&registry.snapshot(&id).unwrap())
+                crate::agents::output_report(&reg.snapshot(&id).unwrap())
             )
         );
         // 已结束的代理，报告就是全部。
-        registry.finish(&id, Ok("done".into()), Vec::new());
-        let settled = invoke(
-            &registry,
-            &CancelToken::new(),
-            None,
-            &call(
-                zeroth_tools::AGENT_OUTPUT_TOOL,
-                serde_json::json!({"agent_id": id}),
-            ),
-        );
+        reg.finish(&id, Ok("done".into()), Vec::new());
+        let settled = invoke(&reg, &look_request(&id, None));
         assert_eq!(
             settled.outcome.output,
-            crate::agents::output_report(&registry.snapshot(&id).unwrap())
+            crate::agents::output_report(&reg.snapshot(&id).unwrap())
         );
     }
 
     #[test]
     fn a_waiting_agentoutput_reports_the_settle_and_owes_no_notice() {
-        let (registry, mut rx) = registry();
-        let (id, _cancel) = registry.register_agent(GENERAL_PURPOSE, "Fetch profile", "p");
-        registry.record_call(&id, "Bash(curl one)");
+        let (reg, mut rx) = registry();
+        let (id, _cancel) = reg.register_agent(GENERAL_PURPOSE, "Fetch profile", "p");
+        reg.record_call(&id, "Bash(curl one)");
         let worker = {
-            let registry = registry.clone();
+            let reg = reg.clone();
             let id = id.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(80));
-                registry.record_call(&id, "Bash(curl two\n  --silent)");
+                reg.record_call(&id, "Bash(curl two\n  --silent)");
                 std::thread::sleep(Duration::from_millis(80));
-                registry.settle(
+                reg.settle(
                     &id,
                     Ok("It has 12 repos.".into()),
                     Vec::new(),
@@ -608,15 +598,7 @@ mod tests {
                 );
             })
         };
-        let waited = invoke(
-            &registry,
-            &CancelToken::new(),
-            None,
-            &call(
-                zeroth_tools::AGENT_OUTPUT_TOOL,
-                serde_json::json!({"agent_id": id, "wait": 30}),
-            ),
-        );
+        let waited = invoke(&reg, &look_request(&id, Some(30)));
         worker.join().unwrap();
         assert!(waited.outcome.ok, "{}", waited.outcome.output);
         assert!(
@@ -632,39 +614,31 @@ mod tests {
         assert_eq!(
             waited.streamed,
             ["Bash(curl two --silent)\n"],
-            "each call streams once, on one line, as it starts — the ones before \
-             the wait are the report's, never shown as new"
+            "a call streams once, one line, when it starts; calls from before the \
+             wait belong to the report and are never replayed"
         );
         assert_eq!(
-            drain(&mut rx),
+            collect(&mut rx),
             [AgentEvent::Settled {
                 id,
                 event: StreamEvent::StreamDone,
                 observed: true,
                 run: 0,
             }],
-            "the report was the notice"
+            "the report counts as the notice"
         );
     }
 
     #[test]
     fn agentoutput_hands_the_lead_what_the_agent_said_on_its_way() {
-        // docs/agents/agent-progress.md：主代理读到的是代理自己讲述的进展，而不只是
-        // 它调用了什么。
-        let (registry, _rx) = registry();
-        let (id, _cancel) = registry.register_agent(GENERAL_PURPOSE, "Fetch profile", "p");
-        registry.record_update(&id, "I'll start with the profile.");
-        registry.record_call(&id, "Bash(curl -s https://api.github.com/users/devuser)");
-        registry.record_update(&id, "It lists 42 public repos.");
-        let looked = invoke(
-            &registry,
-            &CancelToken::new(),
-            None,
-            &call(
-                zeroth_tools::AGENT_OUTPUT_TOOL,
-                serde_json::json!({"agent_id": id}),
-            ),
-        );
+        // docs/agents/agent-progress.md：主代理读到的是代理自己讲述的进展，而不
+        // 只是它调用了什么。
+        let reg = registry_only();
+        let (id, _cancel) = reg.register_agent(GENERAL_PURPOSE, "Fetch profile", "p");
+        reg.record_update(&id, "I'll start with the profile.");
+        reg.record_call(&id, "Bash(curl -s https://api.github.com/users/devuser)");
+        reg.record_update(&id, "It lists 42 public repos.");
+        let looked = invoke(&reg, &look_request(&id, None));
         assert!(looked.outcome.ok, "{}", looked.outcome.output);
         let lines: Vec<&str> = looked.outcome.output.lines().collect();
         assert_eq!(
@@ -681,24 +655,24 @@ mod tests {
 
     #[test]
     fn a_waiting_agentoutput_streams_the_agents_updates_among_its_calls() {
-        let (registry, _rx) = registry();
-        let (id, _cancel) = registry.register_agent(GENERAL_PURPOSE, "Fetch profile", "p");
-        registry.record_update(&id, "I'll start with the profile.");
-        registry.record_call(&id, "Bash(curl one)");
+        let reg = registry_only();
+        let (id, _cancel) = reg.register_agent(GENERAL_PURPOSE, "Fetch profile", "p");
+        reg.record_update(&id, "I'll start with the profile.");
+        reg.record_call(&id, "Bash(curl one)");
         let worker = {
-            let registry = registry.clone();
+            let reg = reg.clone();
             let id = id.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(80));
-                registry.record_update(&id, "Found the profile.\n\nNow the repositories.");
-                registry.record_call(&id, "Bash(curl two)");
+                reg.record_update(&id, "Found the profile.\n\nNow the repositories.");
+                reg.record_call(&id, "Bash(curl two)");
                 // 被观察期间读到的消息也算它做过的事：循环会取走它，转发器把公告
                 // 一并转出。
-                assert!(registry.queue_input(&id, "also the stars"));
-                let _ = registry.take_pending_inputs(&id);
-                registry.announce_read(&id);
+                assert!(reg.queue_input(&id, "also the stars"));
+                let _ = reg.take_pending_inputs(&id);
+                reg.announce_read(&id);
                 std::thread::sleep(Duration::from_millis(80));
-                registry.settle(
+                reg.settle(
                     &id,
                     Ok("It has 12 repos.".into()),
                     Vec::new(),
@@ -706,15 +680,7 @@ mod tests {
                 );
             })
         };
-        let waited = invoke(
-            &registry,
-            &CancelToken::new(),
-            None,
-            &call(
-                zeroth_tools::AGENT_OUTPUT_TOOL,
-                serde_json::json!({"agent_id": id, "wait": 30}),
-            ),
-        );
+        let waited = invoke(&reg, &look_request(&id, Some(30)));
         worker.join().unwrap();
         assert_eq!(
             waited.streamed,
@@ -723,9 +689,8 @@ mod tests {
                 "Bash(curl two)\n",
                 "— message received —\n"
             ],
-            "what the agent says, starts and reads while watched streams in \
-             its place, one line each — what it did before the wait is the \
-             report's"
+            "what it says, starts and reads while watched streams in place, one \
+             line each; earlier work stays in the report"
         );
         assert!(
             waited.outcome.output.contains(
@@ -741,16 +706,16 @@ mod tests {
     /// 一个完成通知发出去却没人看到的代理——等待刚错过的结束，或在主代理查看之前
     /// 就落地的结束。
     fn settled_unobserved() -> (AgentRegistry, String, BackgroundRegistry) {
-        let (registry, _rx) = registry();
-        let (id, _cancel) = registry.register_agent(GENERAL_PURPOSE, "d", "p");
-        registry.settle(
+        let reg = registry_only();
+        let (id, _cancel) = reg.register_agent(GENERAL_PURPOSE, "d", "p");
+        reg.settle(
             &id,
             Ok("It has 12 repos.".into()),
             vec![ChatMessage::user("p")],
             Some(StreamEvent::StreamDone),
         );
-        let background = background();
-        (registry, id, background)
+        let background = board();
+        (reg, id, background)
     }
 
     #[test]
@@ -758,15 +723,12 @@ mod tests {
         // 结束刚好在等待登记之前落地，于是通知发出去没人看到；报告把答案交给主
         // 代理，循环此后就不能再发任何东西
         // （docs/agents/agent-tools.md *One notice per answer*）。
-        let (registry, id, background) = settled_unobserved();
-        let looked = invoke(
-            &registry,
+        let (reg, id, background) = settled_unobserved();
+        let looked = invoke_with(
+            &reg,
             &CancelToken::new(),
             Some(&background),
-            &call(
-                zeroth_tools::AGENT_OUTPUT_TOOL,
-                serde_json::json!({"agent_id": id, "wait": 60}),
-            ),
+            &look_request(&id, Some(60)),
         );
         assert!(
             looked.outcome.output.ends_with("It has 12 repos."),
@@ -774,7 +736,7 @@ mod tests {
             looked.outcome.output
         );
         assert_eq!(
-            registry.post_notice(&id, 0, &background, Some("note".into())),
+            reg.post_notice(&id, 0, &background, Some("note".into())),
             crate::agents::NoticePost::Covered
         );
         assert!(background.take_pending_notices().is_empty());
@@ -782,20 +744,17 @@ mod tests {
 
     #[test]
     fn a_report_takes_back_a_notice_the_lead_has_not_read() {
-        let (registry, id, background) = settled_unobserved();
+        let (reg, id, background) = settled_unobserved();
         let crate::agents::NoticePost::Posted(Some(seq)) =
-            registry.post_notice(&id, 0, &background, Some("note".into()))
+            reg.post_notice(&id, 0, &background, Some("note".into()))
         else {
             panic!("the settle owed a notice");
         };
-        let looked = invoke(
-            &registry,
+        let looked = invoke_with(
+            &reg,
             &CancelToken::new(),
             Some(&background),
-            &call(
-                zeroth_tools::AGENT_OUTPUT_TOOL,
-                serde_json::json!({"agent_id": id}),
-            ),
+            &look_request(&id, None),
         );
         assert!(
             looked.outcome.output.ends_with("It has 12 repos."),
@@ -812,16 +771,16 @@ mod tests {
     /// 一个失败的代理，在主代理轮次进行中被用户用 “continue with React” 拉回来——
     /// “它又在跑了”的通知已发出但未被读走。
     fn resumed_by_user() -> (AgentRegistry, String, BackgroundRegistry, u64) {
-        let (registry, _rx) = registry();
-        let (id, _cancel) = registry.register_agent(GENERAL_PURPOSE, "d", "p");
-        registry.finish(&id, Err("refused".into()), vec![ChatMessage::user("p")]);
-        let background = background();
-        let _ = registry.begin_continuation(&id).expect("settled");
-        registry.note_user_message(&id, "continue with React");
-        let seq = registry
+        let reg = registry_only();
+        let (id, _cancel) = reg.register_agent(GENERAL_PURPOSE, "d", "p");
+        reg.finish(&id, Err("refused".into()), vec![ChatMessage::user("p")]);
+        let background = board();
+        let _ = reg.begin_continuation(&id).expect("settled");
+        reg.note_user_message(&id, "continue with React");
+        let seq = reg
             .post_resume_notice(&id, &background, "running again".into())
             .expect("the run is going");
-        (registry, id, background, seq)
+        (reg, id, background, seq)
     }
 
     #[test]
@@ -829,21 +788,18 @@ mod tests {
         // 续跑结束，而主代理在循环处理结束事件之前就看一眼：报告把答案交给它，
         // 于是“代理又在跑”的通知绝不能随后送到
         // （docs/agents/agent-tools.md *A resume is news when it starts*）。
-        let (registry, id, background, seq) = resumed_by_user();
-        registry.settle(
+        let (reg, id, background, seq) = resumed_by_user();
+        reg.settle(
             &id,
             Ok("Frontend created.".into()),
             vec![ChatMessage::user("p")],
             Some(StreamEvent::StreamDone),
         );
-        let looked = invoke(
-            &registry,
+        let looked = invoke_with(
+            &reg,
             &CancelToken::new(),
             Some(&background),
-            &call(
-                zeroth_tools::AGENT_OUTPUT_TOOL,
-                serde_json::json!({"agent_id": id}),
-            ),
+            &look_request(&id, None),
         );
         assert!(
             looked.outcome.output.ends_with("Frontend created."),
@@ -853,7 +809,7 @@ mod tests {
         assert!(background.take_pending_notices().is_empty());
         assert!(background.take_retracted(seq), "and its cell is not owed");
         assert_eq!(
-            registry.post_notice(&id, 1, &background, Some("note".into())),
+            reg.post_notice(&id, 1, &background, Some("note".into())),
             crate::agents::NoticePost::Covered
         );
     }
@@ -863,15 +819,12 @@ mod tests {
         // 主代理在读到通知之前就叫停了代理：停止的报告就是这次运行的结束（里面
         // 标出了用户那条消息），而主代理自己发起的停止之后不会再有通知，所以
         // “又在跑了，会通知你”绝不能随后送到（docs/agents/agent-tools.md）。
-        let (registry, id, background, seq) = resumed_by_user();
-        let killed = invoke(
-            &registry,
+        let (reg, id, background, seq) = resumed_by_user();
+        let killed = invoke_with(
+            &reg,
             &CancelToken::new(),
             Some(&background),
-            &call(
-                zeroth_tools::AGENT_KILL_TOOL,
-                serde_json::json!({"agent_id": id}),
-            ),
+            &stop_request(&id),
         );
         assert!(
             killed.outcome.output.starts_with("Stopped (agent"),
@@ -894,20 +847,17 @@ mod tests {
     fn agentkill_of_a_resumed_agent_already_done_takes_back_its_note() {
         // 续跑在主代理读到通知之前就结束了：kill 什么也没停，报告说代理已完成，
         // 于是“它又在跑”的通知不能跟在后面（docs/agents/agent-tools.md）。
-        let (registry, id, background, seq) = resumed_by_user();
-        registry.finish(
+        let (reg, id, background, seq) = resumed_by_user();
+        reg.finish(
             &id,
             Ok("Frontend created.".into()),
             vec![ChatMessage::user("p")],
         );
-        let killed = invoke(
-            &registry,
+        let killed = invoke_with(
+            &reg,
             &CancelToken::new(),
             Some(&background),
-            &call(
-                zeroth_tools::AGENT_KILL_TOOL,
-                serde_json::json!({"agent_id": id}),
-            ),
+            &stop_request(&id),
         );
         assert!(
             killed.outcome.output.contains("is not running"),
@@ -923,10 +873,10 @@ mod tests {
         // 报告覆盖的是最近一次运行；它之前那次结束得没人读，于是那份通知——已从
         // 板上取下——作为更早的回答跟在报告之后，而不是像从前那样被丢掉
         // （docs/agents/agent-tools.md *One notice per answer*）。
-        let (registry, _rx) = registry();
-        let (id, _cancel) = registry.register_agent(GENERAL_PURPOSE, "Create the frontend", "p");
-        let background = background();
-        registry.settle(
+        let reg = registry_only();
+        let (id, _cancel) = reg.register_agent(GENERAL_PURPOSE, "Create the frontend", "p");
+        let background = board();
+        reg.settle(
             &id,
             Ok("Frontend created.".into()),
             vec![ChatMessage::user("p")],
@@ -935,25 +885,22 @@ mod tests {
         let earlier = "[background agent] Agent \"Create the frontend\" completed.\n\
                        Final response:\nFrontend created.";
         let crate::agents::NoticePost::Posted(Some(seq)) =
-            registry.post_notice(&id, 0, &background, Some(earlier.into()))
+            reg.post_notice(&id, 0, &background, Some(earlier.into()))
         else {
             panic!("the first run owed a notice");
         };
-        let _ = registry.begin_continuation(&id).expect("settled");
-        registry.settle(
+        let _ = reg.begin_continuation(&id).expect("settled");
+        reg.settle(
             &id,
             Ok("Added tests.".into()),
             vec![ChatMessage::user("p")],
             Some(StreamEvent::StreamDone),
         );
-        let looked = invoke(
-            &registry,
+        let looked = invoke_with(
+            &reg,
             &CancelToken::new(),
             Some(&background),
-            &call(
-                zeroth_tools::AGENT_OUTPUT_TOOL,
-                serde_json::json!({"agent_id": id}),
-            ),
+            &look_request(&id, None),
         );
         let output = &looked.outcome.output;
         let own = output
@@ -972,19 +919,16 @@ mod tests {
 
     #[test]
     fn a_running_agents_report_cancels_no_notice() {
-        let (registry, _rx) = registry();
-        let (id, _cancel) = registry.register_agent(GENERAL_PURPOSE, "d", "p");
-        let background = background();
-        let _ = invoke(
-            &registry,
+        let reg = registry_only();
+        let (id, _cancel) = reg.register_agent(GENERAL_PURPOSE, "d", "p");
+        let background = board();
+        let _ = invoke_with(
+            &reg,
             &CancelToken::new(),
             Some(&background),
-            &call(
-                zeroth_tools::AGENT_OUTPUT_TOOL,
-                serde_json::json!({"agent_id": id}),
-            ),
+            &look_request(&id, None),
         );
-        registry.settle(
+        reg.settle(
             &id,
             Ok("later".into()),
             vec![ChatMessage::user("p")],
@@ -992,7 +936,7 @@ mod tests {
         );
         assert!(
             matches!(
-                registry.post_notice(&id, 0, &background, Some("note".into())),
+                reg.post_notice(&id, 0, &background, Some("note".into())),
                 crate::agents::NoticePost::Posted(Some(_))
             ),
             "the answer it did not report is still noticed"
@@ -1001,9 +945,9 @@ mod tests {
 
     #[test]
     fn ctrl_b_ends_a_wait_with_the_agent_running_on() {
-        let (registry, _rx) = registry();
-        let (id, _cancel) = registry.register_agent(GENERAL_PURPOSE, "d", "p");
-        let (bg_tx, _bg_rx) = tokio::sync::mpsc::unbounded_channel();
+        let reg = registry_only();
+        let (id, _cancel) = reg.register_agent(GENERAL_PURPOSE, "d", "p");
+        let (bg_tx, _bg_rx) = unbounded_channel();
         let dir = std::env::temp_dir().join("zeroth-agent-tools-test");
         let background = BackgroundRegistry::new(bg_tx, dir);
         let latch = background.clone();
@@ -1011,20 +955,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(80));
             latch.request_background();
         });
-        let started = Instant::now();
-        let waited = invoke(
-            &registry,
+        let clock = Instant::now();
+        let waited = invoke_with(
+            &reg,
             &CancelToken::new(),
             Some(&background),
-            &call(
-                zeroth_tools::AGENT_OUTPUT_TOOL,
-                serde_json::json!({"agent_id": id, "wait": 600}),
-            ),
+            &look_request(&id, Some(600)),
         );
         presser.join().unwrap();
         assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "the key ended it"
+            clock.elapsed() < Duration::from_secs(5),
+            "the key ended the wait early"
         );
         assert!(waited.outcome.ok, "{}", waited.outcome.output);
         assert!(
@@ -1037,32 +978,24 @@ mod tests {
             "{}",
             waited.outcome.output
         );
-        assert!(!registry.is_done(&id), "the agent runs on");
+        assert!(!reg.is_done(&id), "the agent runs on");
     }
 
     #[test]
     fn a_cancelled_wait_leaves_the_completion_notice_owed() {
-        let (registry, mut rx) = registry();
-        let (id, _cancel) = registry.register_agent(GENERAL_PURPOSE, "d", "p");
+        let (reg, mut rx) = registry();
+        let (id, _cancel) = reg.register_agent(GENERAL_PURPOSE, "d", "p");
         let cancel = CancelToken::new();
         cancel.cancel();
-        let _ = invoke(
-            &registry,
-            &cancel,
-            None,
-            &call(
-                zeroth_tools::AGENT_OUTPUT_TOOL,
-                serde_json::json!({"agent_id": id, "wait": 600}),
-            ),
-        );
-        registry.settle(
+        let _ = invoke_with(&reg, &cancel, None, &look_request(&id, Some(600)));
+        reg.settle(
             &id,
             Ok("done".into()),
             Vec::new(),
             Some(StreamEvent::StreamDone),
         );
         assert_eq!(
-            drain(&mut rx),
+            collect(&mut rx),
             [AgentEvent::Settled {
                 id,
                 event: StreamEvent::StreamDone,
@@ -1074,18 +1007,10 @@ mod tests {
 
     #[test]
     fn agentkill_stops_a_running_agent_and_reports_where_it_got_to() {
-        let (registry, mut rx) = registry();
-        let (id, agent_cancel) = registry.register_agent(GENERAL_PURPOSE, "Fetch profile", "p");
-        registry.record_call(&id, "Bash(curl one)");
-        let killed = invoke(
-            &registry,
-            &CancelToken::new(),
-            None,
-            &call(
-                zeroth_tools::AGENT_KILL_TOOL,
-                serde_json::json!({"agent_id": id}),
-            ),
-        );
+        let (reg, mut rx) = registry();
+        let (id, agent_cancel) = reg.register_agent(GENERAL_PURPOSE, "Fetch profile", "p");
+        reg.record_call(&id, "Bash(curl one)");
+        let killed = invoke(&reg, &stop_request(&id));
         assert!(killed.outcome.ok, "{}", killed.outcome.output);
         assert!(agent_cancel.is_cancelled(), "its loop is cancelled");
         assert!(
@@ -1103,51 +1028,38 @@ mod tests {
             "{}",
             killed.outcome.output
         );
-        assert_eq!(drain(&mut rx), [AgentEvent::Stopped { id }]);
+        assert_eq!(collect(&mut rx), [AgentEvent::Stopped { id }]);
     }
 
     #[test]
     fn agentkill_on_a_settled_agent_stops_nothing() {
-        let (registry, mut rx) = registry();
-        let (id, _cancel) = registry.register_agent(GENERAL_PURPOSE, "d", "p");
-        registry.finish(&id, Ok("done".into()), Vec::new());
-        let killed = invoke(
-            &registry,
-            &CancelToken::new(),
-            None,
-            &call(
-                zeroth_tools::AGENT_KILL_TOOL,
-                serde_json::json!({"agent_id": id}),
-            ),
-        );
+        let (reg, mut rx) = registry();
+        let (id, _cancel) = reg.register_agent(GENERAL_PURPOSE, "d", "p");
+        reg.finish(&id, Ok("done".into()), Vec::new());
+        let killed = invoke(&reg, &stop_request(&id));
         assert!(killed.outcome.ok, "{}", killed.outcome.output);
         assert!(
             killed.outcome.output.contains("not running"),
             "{}",
             killed.outcome.output
         );
-        assert!(drain(&mut rx).is_empty(), "nothing to tell the roster");
+        assert!(collect(&mut rx).is_empty(), "nothing to tell the roster");
         assert!(matches!(
-            registry.snapshot(&id).unwrap().state,
+            reg.snapshot(&id).unwrap().state,
             AgentState::Done(_)
         ));
     }
 
     #[test]
     fn agentlist_names_every_agent() {
-        let (registry, _rx) = registry();
-        let (first, _c1) = registry.register_agent(GENERAL_PURPOSE, "Fetch profile", "p");
-        let (second, _c2) = registry.register_agent("explore", "Search the repo", "p");
-        let listed = invoke(
-            &registry,
-            &CancelToken::new(),
-            None,
-            &call(zeroth_tools::AGENT_LIST_TOOL, serde_json::json!({})),
-        );
+        let reg = registry_only();
+        let (first, _c1) = reg.register_agent(GENERAL_PURPOSE, "Fetch profile", "p");
+        let (second, _c2) = reg.register_agent("explore", "Search the repo", "p");
+        let listed = invoke(&reg, &roster_request());
         assert!(listed.outcome.ok);
         assert_eq!(
             listed.outcome.output,
-            crate::agents::list_report(&registry.snapshots())
+            crate::agents::list_report(&reg.snapshots())
         );
         assert!(listed.outcome.output.contains(&first) && listed.outcome.output.contains(&second));
     }

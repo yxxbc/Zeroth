@@ -1,55 +1,78 @@
-//! `/secrets` 页面：列表、新增/编辑表单及其按键语法 —— 还有用户输入的文本
-//! 如何带着占位符进入对话（每个已存值都被换掉，
-//! `docs/state/secrets.md`）。
+//! The `/secrets` page — its list, its add/edit form, the key grammar — and
+//! how text the user types reaches the conversation with every stored value
+//! swapped for a placeholder (`docs/state/secrets.md`).
 
 use super::*;
 use zeroth_kernel::ask::{AskDecision, AskOption, AskQuestion, AskRequest};
 use zeroth_kernel::permission::{PermissionDecision, PermissionKind, PermissionRequest};
 use zeroth_model::secrets::{SecretDraft, SecretMeta, SecretRegistry, SecretStore, SecretValue};
 
-/// `ROOT_PASSWORD` 的值 —— 用户本来想直接输入 secret 的地方。
-const VALUE: &str = "hunter2-staging";
+/// The stored value for `ROOT_PASSWORD` — what the user would otherwise type.
+const RAW: &str = "hunter2-staging";
 
-/// 对话里保留的替身。
-const MASKED: &str = "<secret:ROOT_PASSWORD>";
+/// The stand-in that travels through the conversation.
+const PLACEHOLDER: &str = "<secret:ROOT_PASSWORD>";
 
 fn meta(name: &str, context: &str) -> SecretMeta {
     SecretMeta {
-        name: name.to_string(),
         context: context.to_string(),
+        name: name.to_string(),
     }
 }
 
-/// 存储里有 `secrets`、页面已打开的 App。
-fn page_with(secrets: &[(&str, &str)]) -> App {
+/// An app holding `secrets`, with the page already open.
+fn with_page(secrets: &[(&str, &str)]) -> App {
+    let metas: Vec<SecretMeta> = secrets.iter().map(|(n, c)| meta(n, c)).collect();
     let mut app = App::new();
-    app.set_secret_metas(secrets.iter().map(|(n, c)| meta(n, c)).collect());
+    app.set_secret_metas(metas);
     app.open_secrets_page();
     app
 }
 
-fn open_page(app: &App) -> &SecretsPage {
-    app.secrets_page.as_ref().expect("the page is open")
+/// A live turn with one chunk already on screen.
+fn turning() -> App {
+    let mut app = App::new();
+    app.begin_stream();
+    app.push_chunk("streaming…");
+    app
 }
 
-fn open_form(app: &App) -> &SecretForm {
-    open_page(app).form.as_ref().expect("the form is open")
+/// The `SaveSecret` action for a draft, spelled out for assertions.
+fn save_draft(original: Option<&str>, name: &str, value: Option<&str>, context: &str) -> Action {
+    Action::SaveSecret(SecretDraft {
+        original: original.map(str::to_string),
+        name: name.to_string(),
+        value: value.map(SecretValue::new),
+        context: context.to_string(),
+    })
 }
 
-fn type_keys(app: &mut App, text: &str) {
-    for c in text.chars() {
+fn page(app: &App) -> &SecretsPage {
+    app.secrets_page.as_ref().expect("the page should be open")
+}
+
+fn form(app: &App) -> &SecretForm {
+    page(app).form.as_ref().expect("the form should be open")
+}
+
+fn tapping(app: &mut App, text: &str) {
+    text.chars().for_each(|c| {
         app.on_key(key(KeyCode::Char(c)));
-    }
+    });
 }
 
-// ===== 命令 =====
+fn send(app: &mut App, code: KeyCode) -> Action {
+    app.on_key(key(code))
+}
+
+// ===== the command ==========================================================
 
 #[test]
 fn slash_secrets_opens_the_page() {
     let mut app = App::new();
-    type_chars(&mut app, "/secrets");
+    tapping(&mut app, "/secrets");
     assert!(app.command_menu.is_some());
-    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::OpenSecretsPage);
+    assert_eq!(send(&mut app, KeyCode::Enter), Action::OpenSecretsPage);
     assert!(app.secrets_page.is_some(), "the pure open happened");
     assert!(
         app.editor.input.is_empty(),
@@ -60,24 +83,26 @@ fn slash_secrets_opens_the_page() {
 
 #[test]
 fn the_palette_lists_secrets_before_quit() {
-    let cmd = COMMANDS
+    let entry = COMMANDS
         .iter()
         .find(|c| c.name == "secrets")
         .expect("/secrets is registered");
-    assert_eq!(cmd.effect, CommandEffect::Secrets);
-    assert!(cmd.description.len() <= 53, "{}", cmd.description);
+    assert_eq!(entry.effect, CommandEffect::Secrets);
+    assert!(
+        entry.description.chars().count() <= 53,
+        "{}",
+        entry.description
+    );
     assert_eq!(COMMANDS.last().map(|c| c.name.as_ref()), Some("quit"));
 }
 
 #[test]
 fn slash_secrets_works_mid_turn() {
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_chunk("streaming…");
-    type_chars(&mut app, "/secrets");
-    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::OpenSecretsPage);
-    assert!(app.secrets_page.is_some());
+    let mut app = turning();
+    tapping(&mut app, "/secrets");
+    assert_eq!(send(&mut app, KeyCode::Enter), Action::OpenSecretsPage);
     assert!(app.is_streaming(), "the turn was not touched");
+    assert!(app.secrets_page.is_some());
 }
 
 #[test]
@@ -85,270 +110,265 @@ fn opening_abandons_the_bands_that_share_the_composer() {
     let mut app = App::new();
     app.shortcuts_open = true;
     app.open_secrets_page();
-    assert!(!app.shortcuts_open);
     assert!(app.command_menu.is_none());
+    assert!(!app.shortcuts_open, "the shortcuts band is gone");
     assert!(app.overlays.file_search.is_none());
     assert!(app.secrets_page.is_some());
 }
 
-// ===== 列表 =====
+// ===== the list =============================================================
 
 #[test]
 fn the_list_is_every_secret_then_the_add_row_and_wraps() {
-    let mut app = page_with(&[("A", ""), ("B", "")]);
-    assert_eq!(open_page(&app).selected, 0);
-    app.on_key(key(KeyCode::Down));
-    app.on_key(key(KeyCode::Down));
-    assert_eq!(open_page(&app).selected, 2, "the add row closes the list");
-    app.on_key(key(KeyCode::Down));
-    assert_eq!(open_page(&app).selected, 0, "and wraps back to the top");
-    app.on_key(key(KeyCode::Up));
-    assert_eq!(open_page(&app).selected, 2);
-    app.on_key(key(KeyCode::Home));
-    assert_eq!(open_page(&app).selected, 0);
-    app.on_key(key(KeyCode::End));
-    assert_eq!(open_page(&app).selected, 2);
+    let mut app = with_page(&[("A", ""), ("B", "")]);
+    assert_eq!(page(&app).selected, 0);
+    // Down through both rows, onto the add row, and around to the top.
+    for (code, want, why) in [
+        (KeyCode::Down, 1, "the first secret"),
+        (KeyCode::Down, 2, "the add row closes the list"),
+        (KeyCode::Down, 0, "and wraps back to the top"),
+        (KeyCode::Up, 2, "Up wraps to the add row"),
+        (KeyCode::Home, 0, "Home jumps to the top"),
+        (KeyCode::End, 2, "End jumps to the add row"),
+    ] {
+        send(&mut app, code);
+        assert_eq!(page(&app).selected, want, "{why}");
+    }
 }
 
 #[test]
 fn an_empty_store_opens_on_the_add_row() {
-    let mut app = page_with(&[]);
-    assert_eq!(open_page(&app).selected, 0);
-    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
-    let form = open_form(&app);
-    assert_eq!(form.original, None);
-    assert_eq!(form.focus, SecretField::Name);
+    let mut app = with_page(&[]);
+    assert_eq!(page(&app).selected, 0);
+    assert_eq!(send(&mut app, KeyCode::Enter), Action::None);
+    let draft = form(&app);
+    assert_eq!(draft.focus, SecretField::Name);
+    assert_eq!(draft.original, None);
 }
 
 #[test]
 fn n_opens_a_new_secret_from_any_row() {
-    let mut app = page_with(&[("A", "")]);
-    app.on_key(key(KeyCode::Char('n')));
-    assert_eq!(open_form(&app).original, None);
-    assert!(open_form(&app).name.is_empty());
+    let mut app = with_page(&[("A", "")]);
+    send(&mut app, KeyCode::Char('n'));
+    assert_eq!(form(&app).original, None);
+    assert!(form(&app).name.is_empty());
 }
 
 #[test]
 fn a_shrinking_store_keeps_the_selection_on_the_page() {
-    let mut app = page_with(&[("A", ""), ("B", ""), ("C", "")]);
-    app.on_key(key(KeyCode::End));
+    let mut app = with_page(&[("A", ""), ("B", ""), ("C", "")]);
+    send(&mut app, KeyCode::End);
     app.set_secret_metas(vec![meta("A", "")]);
-    assert_eq!(open_page(&app).selected, 1, "clamped to the add row");
+    assert_eq!(page(&app).selected, 1, "clamped to the add row");
 }
 
-// ===== 表单 =====
+// ===== the form =============================================================
 
 #[test]
 fn a_typed_name_normalizes_as_it_goes() {
-    let mut app = page_with(&[]);
-    app.on_key(key(KeyCode::Enter));
-    type_keys(&mut app, "root password!");
-    assert_eq!(open_form(&app).name.text(), "ROOT_PASSWORD");
-    app.on_key(key(KeyCode::Backspace));
-    assert_eq!(open_form(&app).name.text(), "ROOT_PASSWOR");
+    let mut app = with_page(&[]);
+    send(&mut app, KeyCode::Enter);
+    tapping(&mut app, "root password!");
+    assert_eq!(form(&app).name.text(), "ROOT_PASSWORD");
+    send(&mut app, KeyCode::Backspace);
+    assert_eq!(form(&app).name.text(), "ROOT_PASSWOR");
 }
 
 #[test]
 fn the_value_takes_every_character() {
-    let mut app = page_with(&[]);
-    app.on_key(key(KeyCode::Enter));
-    app.on_key(key(KeyCode::Tab));
-    assert_eq!(open_form(&app).focus, SecretField::Value);
-    type_keys(&mut app, "p4ss word!");
-    assert_eq!(open_form(&app).value.expose(), "p4ss word!");
-    app.on_key(key(KeyCode::Backspace));
-    assert_eq!(open_form(&app).value.expose(), "p4ss word");
+    let mut app = with_page(&[]);
+    send(&mut app, KeyCode::Enter);
+    send(&mut app, KeyCode::Tab);
+    assert_eq!(form(&app).focus, SecretField::Value);
+    tapping(&mut app, "p4ss word!");
+    assert_eq!(form(&app).value.expose(), "p4ss word!");
+    send(&mut app, KeyCode::Backspace);
+    assert_eq!(form(&app).value.expose(), "p4ss word");
     app.on_key(ctrl('u'));
-    assert!(open_form(&app).value.is_empty(), "Ctrl+U clears the field");
+    assert!(
+        form(&app).value.expose().is_empty(),
+        "Ctrl+U clears the field"
+    );
 }
 
 #[test]
 fn tab_and_the_arrows_move_between_the_fields() {
-    let mut app = page_with(&[]);
-    app.on_key(key(KeyCode::Enter));
-    app.on_key(key(KeyCode::Tab));
-    app.on_key(key(KeyCode::Down));
-    assert_eq!(open_form(&app).focus, SecretField::Context);
-    app.on_key(key(KeyCode::Tab));
-    assert_eq!(open_form(&app).focus, SecretField::Name, "Tab wraps");
+    let mut app = with_page(&[]);
+    send(&mut app, KeyCode::Enter);
+    for (key, want, why) in [
+        (KeyCode::Tab, SecretField::Value, "Tab enters the value"),
+        (
+            KeyCode::Down,
+            SecretField::Context,
+            "Down continues to context",
+        ),
+        (KeyCode::Tab, SecretField::Name, "Tab wraps around"),
+    ] {
+        send(&mut app, key);
+        assert_eq!(form(&app).focus, want, "{why}");
+    }
     app.on_key(backtab());
-    assert_eq!(open_form(&app).focus, SecretField::Context);
-    app.on_key(key(KeyCode::Up));
-    assert_eq!(open_form(&app).focus, SecretField::Value);
+    assert_eq!(form(&app).focus, SecretField::Context);
+    send(&mut app, KeyCode::Up);
+    assert_eq!(form(&app).focus, SecretField::Value);
 }
 
 #[test]
 fn enter_moves_on_then_saves_from_the_last_field() {
-    let mut app = page_with(&[]);
-    app.on_key(key(KeyCode::Enter));
-    type_keys(&mut app, "TOKEN");
-    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
-    assert_eq!(open_form(&app).focus, SecretField::Value);
-    type_keys(&mut app, "sk-live-1234");
-    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
-    assert_eq!(open_form(&app).focus, SecretField::Context);
-    type_keys(&mut app, "The staging API key");
+    let mut app = with_page(&[]);
+    send(&mut app, KeyCode::Enter);
+    tapping(&mut app, "TOKEN");
+    assert_eq!(send(&mut app, KeyCode::Enter), Action::None);
+    assert_eq!(form(&app).focus, SecretField::Value);
+    tapping(&mut app, "sk-live-1234");
+    assert_eq!(send(&mut app, KeyCode::Enter), Action::None);
+    assert_eq!(form(&app).focus, SecretField::Context);
+    tapping(&mut app, "The staging API key");
     assert_eq!(
-        app.on_key(key(KeyCode::Enter)),
-        Action::SaveSecret(SecretDraft {
-            original: None,
-            name: "TOKEN".into(),
-            value: Some(SecretValue::new("sk-live-1234")),
-            context: "The staging API key".into(),
-        })
+        send(&mut app, KeyCode::Enter),
+        save_draft(None, "TOKEN", Some("sk-live-1234"), "The staging API key")
     );
     assert!(
-        open_page(&app).form.is_some(),
+        page(&app).form.is_some(),
         "the form waits for the boundary to confirm the save"
     );
 }
 
 #[test]
 fn a_refused_draft_says_why_and_moves_to_the_field_at_fault() {
-    let mut app = page_with(&[("TAKEN", "")]);
-    app.on_key(key(KeyCode::Char('n')));
-    type_keys(&mut app, "NEW");
-    app.on_key(key(KeyCode::Tab));
-    type_keys(&mut app, "abc");
-    app.on_key(key(KeyCode::Tab));
-    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
+    let mut app = with_page(&[("TAKEN", "")]);
+    send(&mut app, KeyCode::Char('n'));
+    tapping(&mut app, "NEW");
+    send(&mut app, KeyCode::Tab);
+    tapping(&mut app, "abc");
+    send(&mut app, KeyCode::Tab);
+    assert_eq!(send(&mut app, KeyCode::Enter), Action::None);
     assert_eq!(
-        open_form(&app).error.as_deref(),
+        form(&app).error.as_deref(),
         Some("Values need at least 4 characters.")
     );
-    assert_eq!(open_form(&app).focus, SecretField::Value);
-    // 继续输入即清掉抱怨。
-    type_keys(&mut app, "d");
-    assert_eq!(open_form(&app).error, None);
-    // 重名把焦点送回名字字段。
+    assert_eq!(form(&app).focus, SecretField::Value);
+    // A further keystroke withdraws the complaint.
+    tapping(&mut app, "d");
+    assert_eq!(form(&app).error, None);
+    // A duplicate name sends the focus back to the name field.
     app.on_key(key(KeyCode::BackTab));
     for _ in 0..3 {
-        app.on_key(key(KeyCode::Backspace));
+        send(&mut app, KeyCode::Backspace);
     }
-    type_keys(&mut app, "TAKEN");
-    app.on_key(key(KeyCode::Tab));
-    app.on_key(key(KeyCode::Tab));
-    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
+    tapping(&mut app, "TAKEN");
+    send(&mut app, KeyCode::Tab);
+    send(&mut app, KeyCode::Tab);
+    assert_eq!(send(&mut app, KeyCode::Enter), Action::None);
+    assert_eq!(form(&app).focus, SecretField::Name);
     assert_eq!(
-        open_form(&app).error.as_deref(),
+        form(&app).error.as_deref(),
         Some("<secret:TAKEN> already exists.")
     );
-    assert_eq!(open_form(&app).focus, SecretField::Name);
 }
 
 #[test]
 fn editing_prefills_everything_but_the_value() {
-    let mut app = page_with(&[("TOKEN", "The old context")]);
-    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
-    let form = open_form(&app);
-    assert_eq!(form.original.as_deref(), Some("TOKEN"));
-    assert_eq!(form.name.text(), "TOKEN");
-    assert_eq!(form.context.text(), "The old context");
-    assert!(form.value.is_empty(), "the value is never loaded back");
-    // 原样保存时沿用已存的值。
-    app.on_key(key(KeyCode::Tab));
-    app.on_key(key(KeyCode::Tab));
+    let mut app = with_page(&[("TOKEN", "The old context")]);
+    assert_eq!(send(&mut app, KeyCode::Enter), Action::None);
+    let draft = form(&app);
+    assert_eq!(draft.original.as_deref(), Some("TOKEN"));
+    assert_eq!(draft.name.text(), "TOKEN");
+    assert_eq!(draft.context.text(), "The old context");
+    assert!(draft.value.is_empty(), "the value is never loaded back");
+    // Saving unchanged reuses the stored value.
+    send(&mut app, KeyCode::Tab);
+    send(&mut app, KeyCode::Tab);
     assert_eq!(
-        app.on_key(key(KeyCode::Enter)),
-        Action::SaveSecret(SecretDraft {
-            original: Some("TOKEN".into()),
-            name: "TOKEN".into(),
-            value: None,
-            context: "The old context".into(),
-        })
+        send(&mut app, KeyCode::Enter),
+        save_draft(Some("TOKEN"), "TOKEN", None, "The old context")
     );
 }
 
 #[test]
 fn a_confirmed_save_returns_to_the_list_on_the_saved_row() {
-    let mut app = page_with(&[("A", "")]);
-    app.on_key(key(KeyCode::Char('n')));
+    let mut app = with_page(&[("A", "")]);
+    send(&mut app, KeyCode::Char('n'));
     app.set_secret_metas(vec![meta("A", ""), meta("B", "")]);
     app.secret_saved("B");
-    assert!(open_page(&app).form.is_none());
-    assert_eq!(open_page(&app).selected, 1);
+    assert_eq!(page(&app).selected, 1, "the row of the saved secret");
+    assert!(page(&app).form.is_none());
 }
 
 #[test]
 fn a_failed_save_keeps_the_draft_and_says_why() {
-    let mut app = page_with(&[]);
-    app.on_key(key(KeyCode::Enter));
-    type_keys(&mut app, "TOKEN");
+    let mut app = with_page(&[]);
+    send(&mut app, KeyCode::Enter);
+    tapping(&mut app, "TOKEN");
     app.secret_save_failed("secrets.json won't parse — fix or move it, then try again");
-    assert_eq!(open_form(&app).name.text(), "TOKEN", "the draft survives");
-    assert!(
-        open_form(&app)
-            .error
-            .as_deref()
-            .unwrap()
-            .contains("won't parse")
-    );
+    assert!(form(&app).error.as_deref().unwrap().contains("won't parse"));
+    assert_eq!(form(&app).name.text(), "TOKEN", "the draft survives");
 }
 
 #[test]
 fn esc_backs_out_of_the_form_then_closes_the_page() {
-    let mut app = page_with(&[("A", "")]);
-    app.on_key(key(KeyCode::Char('n')));
-    assert_eq!(app.on_key(key(KeyCode::Esc)), Action::None);
-    assert!(open_page(&app).form.is_none(), "back to the list");
-    assert_eq!(app.on_key(key(KeyCode::Esc)), Action::CloseSecretsPage);
+    let mut app = with_page(&[("A", "")]);
+    send(&mut app, KeyCode::Char('n'));
+    assert_eq!(send(&mut app, KeyCode::Esc), Action::None);
+    assert!(page(&app).form.is_none(), "back to the list");
+    assert_eq!(send(&mut app, KeyCode::Esc), Action::CloseSecretsPage);
     assert!(app.secrets_page.is_none());
 }
 
 #[test]
 fn ctrl_c_closes_the_page_from_anywhere_and_never_quits() {
-    let mut app = page_with(&[]);
-    app.on_key(key(KeyCode::Enter));
+    let mut app = with_page(&[]);
+    send(&mut app, KeyCode::Enter);
     assert_eq!(app.on_key(ctrl('c')), Action::CloseSecretsPage);
     assert!(app.secrets_page.is_none());
 }
 
-// ===== 删除与复制 =====
+// ===== deletion and copying ================================================
 
 #[test]
 fn d_asks_before_it_deletes() {
-    let mut app = page_with(&[("TOKEN", "")]);
-    assert_eq!(app.on_key(key(KeyCode::Char('d'))), Action::None);
-    assert_eq!(open_page(&app).confirm_delete.as_deref(), Some("TOKEN"));
+    let mut app = with_page(&[("TOKEN", "")]);
+    assert_eq!(send(&mut app, KeyCode::Char('d')), Action::None);
+    assert_eq!(page(&app).confirm_delete.as_deref(), Some("TOKEN"));
     assert_eq!(
-        app.on_key(key(KeyCode::Char('d'))),
+        send(&mut app, KeyCode::Char('d')),
         Action::DeleteSecret("TOKEN".into())
     );
-    assert_eq!(open_page(&app).confirm_delete, None);
-    // 任何其它键都撤回问题。
-    app.on_key(key(KeyCode::Delete));
-    assert!(open_page(&app).confirm_delete.is_some(), "Delete asks too");
-    app.on_key(key(KeyCode::Down));
-    assert_eq!(open_page(&app).confirm_delete, None);
+    assert_eq!(page(&app).confirm_delete, None);
+    // Any other key withdraws the question.
+    send(&mut app, KeyCode::Delete);
+    assert!(page(&app).confirm_delete.is_some(), "Delete asks too");
+    send(&mut app, KeyCode::Down);
+    assert_eq!(page(&app).confirm_delete, None);
 }
 
 #[test]
 fn nothing_to_delete_or_copy_on_the_add_row() {
-    let mut app = page_with(&[]);
-    assert_eq!(app.on_key(key(KeyCode::Char('d'))), Action::None);
-    assert_eq!(open_page(&app).confirm_delete, None);
-    assert_eq!(app.on_key(key(KeyCode::Char('c'))), Action::None);
+    let mut app = with_page(&[]);
+    assert_eq!(send(&mut app, KeyCode::Char('d')), Action::None);
+    assert_eq!(page(&app).confirm_delete, None);
+    assert_eq!(send(&mut app, KeyCode::Char('c')), Action::None);
 }
 
 #[test]
 fn c_copies_the_highlighted_placeholder() {
-    let mut app = page_with(&[("TOKEN", "")]);
+    let mut app = with_page(&[("TOKEN", "")]);
     assert_eq!(
-        app.on_key(key(KeyCode::Char('c'))),
+        send(&mut app, KeyCode::Char('c')),
         Action::CopySecretPlaceholder("TOKEN".into())
     );
     assert!(app.secrets_page.is_some(), "the page stays open");
 }
 
-// ===== 页面拥有什么 =====
+// ===== what the page owns ==================================================
 
 #[test]
 fn the_page_owns_every_key_and_the_composer_is_untouched() {
     let mut app = App::new();
-    type_str(&mut app, "draft in progress");
+    tapping(&mut app, "draft in progress");
     app.open_secrets_page();
     for code in [KeyCode::Char('x'), KeyCode::Char('/'), KeyCode::Backspace] {
-        app.on_key(key(code));
+        send(&mut app, code);
     }
     app.on_key(ctrl('o'));
     assert_eq!(
@@ -356,44 +376,44 @@ fn the_page_owns_every_key_and_the_composer_is_untouched() {
         View::Conversation,
         "Ctrl+O is the page's, not the overlay's"
     );
-    app.on_key(key(KeyCode::Char('n')));
-    type_keys(&mut app, "secret stuff");
+    send(&mut app, KeyCode::Char('n'));
+    tapping(&mut app, "secret stuff");
     assert_eq!(app.editor.input.text(), "draft in progress");
 }
 
 #[test]
 fn a_paste_lands_in_the_focused_field_and_never_the_composer() {
-    let mut app = page_with(&[]);
-    app.on_key(key(KeyCode::Enter));
+    let mut app = with_page(&[]);
+    send(&mut app, KeyCode::Enter);
     app.on_paste("my api-key");
-    assert_eq!(open_form(&app).name.text(), "MY_API_KEY");
-    app.on_key(key(KeyCode::Tab));
+    assert_eq!(form(&app).name.text(), "MY_API_KEY");
+    send(&mut app, KeyCode::Tab);
     app.on_paste("sk-live-1234\n");
-    assert_eq!(open_form(&app).value.expose(), "sk-live-1234\n");
-    app.on_key(key(KeyCode::Tab));
+    assert_eq!(form(&app).value.expose(), "sk-live-1234\n");
+    send(&mut app, KeyCode::Tab);
     app.on_paste("line one\nline two");
-    assert_eq!(open_form(&app).context.text(), "line one line two");
+    assert_eq!(form(&app).context.text(), "line one line two");
     assert!(app.editor.input.is_empty(), "nothing reached the draft");
     assert!(app.command_menu.is_none());
 }
 
 #[test]
 fn a_paste_on_the_list_goes_nowhere() {
-    let mut app = page_with(&[("A", "")]);
+    let mut app = with_page(&[("A", "")]);
     app.on_paste("sk-live-1234");
     assert!(app.editor.input.is_empty());
-    assert!(open_page(&app).form.is_none());
+    assert!(page(&app).form.is_none());
 }
 
 #[test]
 fn the_value_never_reaches_a_debug_print() {
-    let mut app = page_with(&[]);
-    app.on_key(key(KeyCode::Enter));
-    app.on_key(key(KeyCode::Tab));
-    type_keys(&mut app, "sk-live-1234");
+    let mut app = with_page(&[]);
+    send(&mut app, KeyCode::Enter);
+    send(&mut app, KeyCode::Tab);
+    tapping(&mut app, "sk-live-1234");
     assert!(!format!("{:?}", app.secrets_page).contains("sk-live-1234"));
-    app.on_key(key(KeyCode::Tab));
-    let action = app.on_key(key(KeyCode::Enter));
+    send(&mut app, KeyCode::Tab);
+    let action = send(&mut app, KeyCode::Enter);
     assert!(
         !format!("{action:?}").contains("sk-live-1234"),
         "{action:?}"
@@ -402,168 +422,161 @@ fn the_value_never_reaches_a_debug_print() {
 
 #[test]
 fn closing_the_page_forgets_the_draft() {
-    let mut app = page_with(&[]);
-    app.on_key(key(KeyCode::Enter));
-    app.on_key(key(KeyCode::Tab));
-    type_keys(&mut app, "sk-live-1234");
-    app.on_key(key(KeyCode::Esc));
-    app.on_key(key(KeyCode::Esc));
+    let mut app = with_page(&[]);
+    send(&mut app, KeyCode::Enter);
+    send(&mut app, KeyCode::Tab);
+    tapping(&mut app, "sk-live-1234");
+    send(&mut app, KeyCode::Esc);
+    send(&mut app, KeyCode::Esc);
     app.open_secrets_page();
-    assert!(open_page(&app).form.is_none());
+    assert!(page(&app).form.is_none());
 }
 
-// ===== 用户输入的文本（docs/state/secrets.md *What the user types*）=====
+// ===== text the user types (docs/state/secrets.md *What the user types*) ===
 
-/// 边界层留下的样子：`secrets` 已存，遮罩的那一半已交给 `App`
-/// （`tui::bootstrap` 的 `seed_app`）。
-fn redacting_app(secrets: &[(&str, &str)]) -> App {
+/// The state the boundary leaves behind: `secrets` stored, the masking half
+/// handed to `App` (`tui::bootstrap`'s `seed_app`).
+fn masked_app(secrets: &[(&str, &str)]) -> App {
     let mut store = SecretStore::new();
-    for (name, value) in secrets {
-        store
-            .apply(&SecretDraft {
-                original: None,
-                name: (*name).to_string(),
-                value: Some(SecretValue::new(*value)),
-                context: String::new(),
-            })
-            .expect("a valid secret");
-    }
+    secrets.iter().for_each(|(name, value)| {
+        let draft = SecretDraft {
+            value: Some(SecretValue::new(*value)),
+            context: String::new(),
+            name: (*name).to_string(),
+            original: None,
+        };
+        store.apply(&draft).expect("a valid secret");
+    });
     let mut app = App::new();
     app.set_secret_redactor(SecretRegistry::new(store).redactor());
     app
 }
 
-/// 存着 `ROOT_PASSWORD` = [`VALUE`] 的 [`redacting_app`]。
-fn root_app() -> App {
-    redacting_app(&[("ROOT_PASSWORD", VALUE)])
+/// [`masked_app`] holding `ROOT_PASSWORD` = [`RAW`].
+fn password_app() -> App {
+    masked_app(&[("ROOT_PASSWORD", RAW)])
 }
 
 #[test]
 fn enter_sends_a_typed_value_as_its_placeholder() {
-    let mut app = root_app();
-    type_str(
-        &mut app,
-        &format!("log in as root, the password is {VALUE}"),
-    );
-    let sent = format!("log in as root, the password is {MASKED}");
-    assert_eq!(
-        app.on_key(key(KeyCode::Enter)),
-        Action::Submit(sent.clone())
-    );
-    // 边界层的 toast 报出这次发送遮住了什么 —— 只报一次。
+    let mut app = password_app();
+    type_str(&mut app, &format!("log in as root, the password is {RAW}"));
+    let sent = format!("log in as root, the password is {PLACEHOLDER}");
+    assert_eq!(send(&mut app, KeyCode::Enter), Action::Submit(sent.clone()));
+    // The boundary's toast says what this send hid — exactly once.
     assert_eq!(app.take_masked_secrets(), ["ROOT_PASSWORD"]);
     assert!(app.take_masked_secrets().is_empty());
-    // history.jsonl 保留的、↑ 取回的，都是发出去的内容。
+    // history.jsonl keeps, and ↑ recalls, what was actually sent.
     assert_eq!(app.take_unpersisted_inputs(), std::slice::from_ref(&sent));
-    app.on_key(key(KeyCode::Up));
+    send(&mut app, KeyCode::Up);
     assert_eq!(app.editor.input.text(), sent);
 }
 
 #[test]
 fn a_placeholder_the_user_typed_goes_out_as_typed() {
-    // `secret` 本身是常见密码，也是每个占位符的一部分：用户从页面复制粘贴
-    // 的那个占位符必须原样幸免。
-    let mut app = redacting_app(&[("ROOT_PASSWORD", VALUE), ("DB_PASSWORD", "secret")]);
-    let text = format!("use {MASKED} for root");
+    // `secret` is itself a common password and part of every placeholder: the
+    // one the user copies from the page must survive untouched.
+    let mut app = masked_app(&[("ROOT_PASSWORD", RAW), ("DB_PASSWORD", "secret")]);
+    let text = format!("use {PLACEHOLDER} for root");
     type_str(&mut app, &text);
-    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::Submit(text));
+    assert_eq!(send(&mut app, KeyCode::Enter), Action::Submit(text));
     assert!(app.take_masked_secrets().is_empty(), "nothing was hidden");
 }
 
 #[test]
 fn enter_mid_turn_steers_the_placeholder_into_the_running_turn() {
-    let mut app = root_app();
+    let mut app = password_app();
     app.begin_stream();
-    type_str(&mut app, &format!("sudo wants {VALUE}"));
-    let sent = format!("sudo wants {MASKED}");
-    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::Steer(sent.clone()));
+    type_str(&mut app, &format!("sudo wants {RAW}"));
+    let sent = format!("sudo wants {PLACEHOLDER}");
+    assert_eq!(send(&mut app, KeyCode::Enter), Action::Steer(sent.clone()));
     assert_eq!(app.steered, [sent], "the row above the box shows it too");
     assert_eq!(app.take_masked_secrets(), ["ROOT_PASSWORD"]);
 }
 
 #[test]
 fn tab_queues_the_placeholder_as_a_follow_up_turn() {
-    let mut app = root_app();
+    let mut app = password_app();
     app.begin_stream();
-    type_str(&mut app, &format!("then rotate {VALUE}"));
-    assert_eq!(app.on_key(key(KeyCode::Tab)), Action::None);
-    let queued = format!("then rotate {MASKED}");
+    type_str(&mut app, &format!("then rotate {RAW}"));
+    assert_eq!(send(&mut app, KeyCode::Tab), Action::None);
+    let queued = format!("then rotate {PLACEHOLDER}");
     assert_eq!(app.composer.queued.back(), Some(&batch(&[queued.as_str()])));
     assert_eq!(app.take_masked_secrets(), ["ROOT_PASSWORD"]);
 }
 
 #[test]
 fn a_shell_command_is_recorded_with_the_placeholder() {
-    // 它的执行器会在 shell 看到之前把占位符展开回去（`tui::shell`），所以
-    // 命令仍按输入的样子运行。
-    let mut app = root_app();
-    type_str(&mut app, &format!("!mysql -u root -p{VALUE}"));
+    // Its executor expands the placeholder again before the shell sees it
+    // (`tui::shell`), so the command still runs as typed.
+    let mut app = password_app();
+    type_str(&mut app, &format!("!mysql -u root -p{RAW}"));
     assert!(app.shell_mode);
     assert_eq!(
-        app.on_key(key(KeyCode::Enter)),
-        Action::RunShell(format!("mysql -u root -p{MASKED}"))
+        send(&mut app, KeyCode::Enter),
+        Action::RunShell(format!("mysql -u root -p{PLACEHOLDER}"))
     );
     assert_eq!(
         app.take_unpersisted_inputs(),
-        [format!("!mysql -u root -p{MASKED}")]
+        [format!("!mysql -u root -p{PLACEHOLDER}")]
     );
     assert_eq!(app.take_masked_secrets(), ["ROOT_PASSWORD"]);
-    // ……排在运行中的 `!` 命令后面时也一样。
+    // …the same when it queues behind a running `!` command.
     app.begin_shell("sleep 5");
-    type_str(&mut app, &format!("!echo {VALUE}"));
-    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
+    type_str(&mut app, &format!("!echo {RAW}"));
+    assert_eq!(send(&mut app, KeyCode::Enter), Action::None);
     assert_eq!(
         app.composer.queued.back(),
-        Some(&QueuedTurn::Shell(format!("echo {MASKED}")))
+        Some(&QueuedTurn::Shell(format!("echo {PLACEHOLDER}")))
     );
     assert_eq!(app.take_masked_secrets(), ["ROOT_PASSWORD"]);
 }
 
 #[test]
 fn a_subagents_chat_and_follow_up_carry_the_placeholder() {
-    let mut app = root_app();
+    let mut app = password_app();
     app.begin_stream();
     app.start_agent_group(false, &agent_specs(false));
     app.open_agent_view("a1");
-    type_str(&mut app, &format!("the key is {VALUE}"));
+    type_str(&mut app, &format!("the key is {RAW}"));
     assert_eq!(
-        app.on_key(key(KeyCode::Enter)),
+        send(&mut app, KeyCode::Enter),
         Action::AgentChat {
             id: "a1".to_string(),
-            text: format!("the key is {MASKED}"),
+            text: format!("the key is {PLACEHOLDER}"),
         }
     );
     assert_eq!(app.take_masked_secrets(), ["ROOT_PASSWORD"]);
-    type_str(&mut app, &format!("then test {VALUE}"));
-    assert_eq!(app.on_key(key(KeyCode::Tab)), Action::None);
+    type_str(&mut app, &format!("then test {RAW}"));
+    assert_eq!(send(&mut app, KeyCode::Tab), Action::None);
     assert_eq!(
         app.agent("a1").expect("the row").followups,
-        [format!("then test {MASKED}")]
+        [format!("then test {PLACEHOLDER}")]
     );
     assert_eq!(app.take_masked_secrets(), ["ROOT_PASSWORD"]);
 }
 
 #[test]
 fn a_large_paste_is_spliced_back_before_it_is_redacted() {
-    let mut app = root_app();
+    let mut app = password_app();
     let filler = "x".repeat(zeroth_text::paste::LARGE_PASTE_CHAR_THRESHOLD);
-    app.on_paste(&format!("{filler}\nroot: {VALUE}"));
+    app.on_paste(&format!("{filler}\nroot: {RAW}"));
     assert!(
         app.editor.input.text().starts_with("[Pasted Content"),
         "{}",
         app.editor.input.text()
     );
     assert_eq!(
-        app.on_key(key(KeyCode::Enter)),
-        Action::Submit(format!("{filler}\nroot: {MASKED}"))
+        send(&mut app, KeyCode::Enter),
+        Action::Submit(format!("{filler}\nroot: {PLACEHOLDER}"))
     );
     assert_eq!(app.take_masked_secrets(), ["ROOT_PASSWORD"]);
 }
 
 #[test]
 fn a_cleared_draft_is_recalled_with_the_placeholder() {
-    let mut app = root_app();
-    type_str(&mut app, &format!("oops {VALUE}"));
+    let mut app = password_app();
+    type_str(&mut app, &format!("oops {RAW}"));
     assert_eq!(app.on_key(ctrl('c')), Action::None);
     assert!(
         app.editor.input.is_empty(),
@@ -573,94 +586,96 @@ fn a_cleared_draft_is_recalled_with_the_placeholder() {
         app.take_masked_secrets().is_empty(),
         "a cleared draft was never sent, so no toast says it was hidden"
     );
-    app.on_key(key(KeyCode::Up));
-    assert_eq!(app.editor.input.text(), format!("oops {MASKED}"));
+    send(&mut app, KeyCode::Up);
+    assert_eq!(app.editor.input.text(), format!("oops {PLACEHOLDER}"));
 }
 
-/// 一个单选问题；带 `previews` 时选项各自携带展开备注框的预览。
-fn ask_request(previews: bool) -> AskRequest {
+/// A single-select question; with `with_previews`, each option carries a
+/// preview that opens a notes box.
+fn login_prompt(with_previews: bool) -> AskRequest {
     let option = |label: &str| AskOption {
         label: label.to_string(),
         description: format!("{label} described"),
-        preview: previews.then(|| format!("{label} preview")),
+        preview: with_previews.then(|| format!("{label} preview")),
+    };
+    let question = AskQuestion {
+        options: vec![option("Key"), option("Agent"), option("None")],
+        multi_select: false,
+        header: "Login".to_string(),
+        question: "Which login should I use?".to_string(),
     };
     AskRequest {
+        questions: vec![question],
         id: "ask_0".to_string(),
-        questions: vec![AskQuestion {
-            question: "Which login should I use?".to_string(),
-            header: "Login".to_string(),
-            options: vec![option("Key"), option("Agent"), option("None")],
-            multi_select: false,
-        }],
     }
 }
 
-/// 一个敲定回答的按键交给边界层的内容。
-fn submitted(action: Action) -> Vec<zeroth_kernel::ask::AskAnswer> {
-    let Action::ResolveAsk { decision, .. } = action else {
-        panic!("expected the submission, got {action:?}");
-    };
-    let AskDecision::Submitted(answers) = decision else {
-        panic!("expected answers");
-    };
-    answers
+/// The answers a confirmed submission hands to the boundary.
+fn answers_of(action: Action) -> Vec<zeroth_kernel::ask::AskAnswer> {
+    if let Action::ResolveAsk { decision, .. } = action {
+        if let AskDecision::Submitted(list) = decision {
+            return list;
+        }
+        panic!("wanted submitted answers, found {decision:?}");
+    }
+    panic!("wanted a question resolution, found {action:?}");
 }
 
 #[test]
 fn an_answer_typed_into_a_question_carries_the_placeholder() {
-    let mut app = root_app();
-    app.open_ask(ask_request(false));
-    app.on_key(key(KeyCode::Char('4'))); // `Type something.` 行
+    let mut app = password_app();
+    app.open_ask(login_prompt(false));
+    send(&mut app, KeyCode::Char('4')); // the `Type something.` row
     assert!(app.ask().unwrap().editing());
-    type_str(&mut app, &format!("use {VALUE}"));
-    let answers = submitted(app.on_key(key(KeyCode::Enter)));
-    assert_eq!(answers[0].labels, [format!("use {MASKED}")]);
+    type_str(&mut app, &format!("use {RAW}"));
+    let answers = answers_of(send(&mut app, KeyCode::Enter));
+    assert_eq!(answers[0].labels, [format!("use {PLACEHOLDER}")]);
     assert_eq!(app.take_masked_secrets(), ["ROOT_PASSWORD"]);
 }
 
 #[test]
 fn a_note_typed_onto_a_question_carries_the_placeholder() {
-    let mut app = root_app();
-    app.open_ask(ask_request(true));
-    app.on_key(key(KeyCode::Char('n')));
-    type_str(&mut app, &format!("its passphrase is {VALUE}"));
-    app.on_key(key(KeyCode::Esc));
-    let note = format!("its passphrase is {MASKED}");
+    let mut app = password_app();
+    app.open_ask(login_prompt(true));
+    send(&mut app, KeyCode::Char('n'));
+    type_str(&mut app, &format!("its passphrase is {RAW}"));
+    send(&mut app, KeyCode::Esc);
+    let note = format!("its passphrase is {PLACEHOLDER}");
+    assert!(
+        app.take_masked_secrets().is_empty(),
+        "nothing is sent until the answer is"
+    );
     assert_eq!(
         app.ask().unwrap().answers[0].notes,
         note,
         "kept, and shown again, redacted"
     );
-    assert!(
-        app.take_masked_secrets().is_empty(),
-        "nothing is sent until the answer is"
-    );
-    let answers = submitted(app.on_key(key(KeyCode::Char('1'))));
+    let answers = answers_of(send(&mut app, KeyCode::Char('1')));
     assert_eq!(answers[0].notes.as_deref(), Some(note.as_str()));
     assert_eq!(app.take_masked_secrets(), ["ROOT_PASSWORD"]);
 }
 
 #[test]
 fn feedback_on_a_refused_call_carries_the_placeholder() {
-    let mut app = root_app();
+    let mut app = password_app();
     let request = PermissionRequest {
-        call_id: None,
-        id: "p1".to_string(),
         kind: PermissionKind::Bash,
         target: "mysql -u root".to_string(),
         body: String::new(),
+        id: "p1".to_string(),
+        call_id: None,
         detail: None,
         agent: None,
         agent_id: None,
     };
     app.open_permission(request.clone());
-    app.on_key(key(KeyCode::Tab));
-    type_str(&mut app, &format!("pass -p{VALUE}"));
+    send(&mut app, KeyCode::Tab);
+    type_str(&mut app, &format!("pass -p{RAW}"));
     assert_eq!(
-        app.on_key(key(KeyCode::Enter)),
+        send(&mut app, KeyCode::Enter),
         Action::ResolvePermission {
             request,
-            decision: PermissionDecision::Deny(Some(format!("pass -p{MASKED}"))),
+            decision: PermissionDecision::Deny(Some(format!("pass -p{PLACEHOLDER}"))),
         }
     );
     assert_eq!(app.take_masked_secrets(), ["ROOT_PASSWORD"]);
@@ -668,92 +683,92 @@ fn feedback_on_a_refused_call_carries_the_placeholder() {
 
 #[test]
 fn text_from_outside_the_composer_is_redacted_the_same_way() {
-    // 命令行给出的 `[PROMPT]`（`tui::turn`）。
-    let mut app = root_app();
+    // A `[PROMPT]` handed over by the command line (`tui::turn`).
+    let mut app = password_app();
     assert_eq!(
-        app.redact_typed(format!("fix the login, it is {VALUE}")),
-        format!("fix the login, it is {MASKED}")
+        app.redact_typed(format!("fix the login, it is {RAW}")),
+        format!("fix the login, it is {PLACEHOLDER}")
     );
     assert_eq!(app.take_masked_secrets(), ["ROOT_PASSWORD"]);
 }
 
 #[test]
 fn with_no_secrets_handed_over_what_the_user_types_is_untouched() {
-    // 单元测试的默认状态，也是从未存过 secret 的会话。
+    // The default state of a unit test, and of a session that never stored a
+    // secret.
     let mut app = App::new();
-    type_str(&mut app, &format!("the password is {VALUE}"));
+    type_str(&mut app, &format!("the password is {RAW}"));
     assert_eq!(
-        app.on_key(key(KeyCode::Enter)),
-        Action::Submit(format!("the password is {VALUE}"))
+        send(&mut app, KeyCode::Enter),
+        Action::Submit(format!("the password is {RAW}"))
     );
     assert!(app.take_masked_secrets().is_empty());
 }
 
 #[test]
 fn an_answer_kept_with_esc_is_announced_only_once_submitted() {
-    // Esc 保留用户敲的回答而不选中它 —— 什么都没发送，也就没什么可宣告 ——
-    // 但字段里已经是占位符，即智能体将读到的样子。
-    let mut app = root_app();
-    app.open_ask(ask_request(false));
-    app.on_key(key(KeyCode::Char('4')));
-    type_str(&mut app, &format!("use {VALUE}"));
-    app.on_key(key(KeyCode::Esc));
-    assert_eq!(app.ask().unwrap().answers[0].other, format!("use {MASKED}"));
+    // Esc keeps the user's answer without selecting it — nothing was sent, so
+    // nothing to announce — but the field already holds the placeholder, i.e.
+    // what the agent will read.
+    let mut app = password_app();
+    app.open_ask(login_prompt(false));
+    send(&mut app, KeyCode::Char('4'));
+    type_str(&mut app, &format!("use {RAW}"));
+    send(&mut app, KeyCode::Esc);
+    assert_eq!(
+        app.ask().unwrap().answers[0].other,
+        format!("use {PLACEHOLDER}")
+    );
     assert!(app.take_masked_secrets().is_empty());
-    // 重新打开并接受，唯一的问题随之落定：现在才算发出。
-    app.on_key(key(KeyCode::Char('4')));
-    assert_eq!(app.editor.input.text(), format!("use {MASKED}"));
-    let answers = submitted(app.on_key(key(KeyCode::Enter)));
-    assert_eq!(answers[0].labels, [format!("use {MASKED}")]);
+    // Reopening and accepting settles the lone question: only now is it sent.
+    send(&mut app, KeyCode::Char('4'));
+    assert_eq!(app.editor.input.text(), format!("use {PLACEHOLDER}"));
+    let answers = answers_of(send(&mut app, KeyCode::Enter));
+    assert_eq!(answers[0].labels, [format!("use {PLACEHOLDER}")]);
     assert_eq!(app.take_masked_secrets(), ["ROOT_PASSWORD"]);
 }
 
 #[test]
 fn an_answer_edited_away_from_its_placeholder_announces_nothing() {
-    let mut app = root_app();
-    app.open_ask(ask_request(false));
-    app.on_key(key(KeyCode::Char('4')));
-    type_str(&mut app, &format!("use {VALUE}"));
-    app.on_key(key(KeyCode::Esc));
-    app.on_key(key(KeyCode::Char('4')));
+    let mut app = password_app();
+    app.open_ask(login_prompt(false));
+    send(&mut app, KeyCode::Char('4'));
+    type_str(&mut app, &format!("use {RAW}"));
+    send(&mut app, KeyCode::Esc);
+    send(&mut app, KeyCode::Char('4'));
     app.on_key(ctrl('u'));
     type_str(&mut app, "use the agent");
-    let answers = submitted(app.on_key(key(KeyCode::Enter)));
-    assert_eq!(answers[0].labels, ["use the agent"]);
+    let answers = answers_of(send(&mut app, KeyCode::Enter));
     assert!(
         app.take_masked_secrets().is_empty(),
         "nothing it sends was hidden"
     );
+    assert_eq!(answers[0].labels, ["use the agent"]);
 }
 
 #[test]
 fn a_declined_question_announces_nothing() {
-    let mut app = root_app();
-    app.open_ask(ask_request(false));
-    app.on_key(key(KeyCode::Char('4')));
-    type_str(&mut app, &format!("use {VALUE}"));
-    app.on_key(key(KeyCode::Esc));
-    let action = app.on_key(key(KeyCode::Esc));
-    assert!(
-        matches!(
-            action,
-            Action::ResolveAsk {
-                decision: AskDecision::Declined,
-                ..
-            }
-        ),
-        "{action:?}"
-    );
+    let mut app = password_app();
+    app.open_ask(login_prompt(false));
+    send(&mut app, KeyCode::Char('4'));
+    type_str(&mut app, &format!("use {RAW}"));
+    send(&mut app, KeyCode::Esc);
+    let action = send(&mut app, KeyCode::Esc);
+    let Action::ResolveAsk { decision, .. } = action else {
+        panic!("Esc on a question must resolve it, got {action:?}");
+    };
+    assert!(matches!(decision, AskDecision::Declined), "{decision:?}");
     assert!(app.take_masked_secrets().is_empty());
 }
 
 #[test]
 fn a_question_that_times_out_announces_nothing() {
-    // 用户不在：开着没填的条目不算回答，也没人会在那里读 toast。
-    let mut app = root_app();
-    app.open_ask(ask_request(false));
-    app.on_key(key(KeyCode::Char('4')));
-    type_str(&mut app, &format!("use {VALUE}"));
+    // The user is away: an open, unaccepted entry is no answer, and nobody
+    // would read the toast anyway.
+    let mut app = password_app();
+    app.open_ask(login_prompt(false));
+    send(&mut app, KeyCode::Char('4'));
+    type_str(&mut app, &format!("use {RAW}"));
     let expired = app.expire_asks(std::time::Duration::from_secs(600));
     assert_eq!(expired.len(), 1);
     assert!(app.take_masked_secrets().is_empty());

@@ -372,7 +372,11 @@ smoke_begin() {
 	# (docs/ui/full-screen.md, *Default decision*). Pinning it keeps one
 	# launch string for the whole suite and prints nothing under `-p`, which
 	# has no viewport.
-	CFG_ENV="ZEROTH_CONFIG_DIR=$SMOKE_CFG ZEROTH_SESSIONS_DIR=$SMOKE_SESSIONS ZEROTH_CHECKPOINTS=0 ZEROTH_SKILLS_DIR=$SMOKE_SKILLS ZEROTH_AGENTS_DIR=$SMOKE_AGENTS ZEROTH_PROJECT_CONFIG=0 ZEROTH_UPDATE_CHECK=0 ZEROTH_TIPS=0 ZEROTH_PERMISSION_MODE=manual ZEROTH_TUI=inline ZEROTH_VERBOSE=1"
+	# No `ZEROTH_TUI=inline`: the program has one screen mode (AGENTS.md §0.2),
+	# and the suite must drive what a user gets. Setting it made every phase
+	# depend on a mode that is being deleted — and, once that mode stopped
+	# painting, on a blank screen that looked like an app that never started.
+	CFG_ENV="ZEROTH_CONFIG_DIR=$SMOKE_CFG ZEROTH_SESSIONS_DIR=$SMOKE_SESSIONS ZEROTH_CHECKPOINTS=0 ZEROTH_SKILLS_DIR=$SMOKE_SKILLS ZEROTH_AGENTS_DIR=$SMOKE_AGENTS ZEROTH_PROJECT_CONFIG=0 ZEROTH_UPDATE_CHECK=0 ZEROTH_TIPS=0 ZEROTH_PERMISSION_MODE=manual ZEROTH_VERBOSE=1"
 	# Persistence seeds input history from a file at startup; /dev/null gives
 	# each launch an EMPTY history, so the ↑/↓ and Ctrl+R checks are not
 	# affected by anything submitted earlier.
@@ -632,6 +636,18 @@ smoke_split_args() {
 		fi
 	done
 	if [ "$in_grep" -eq 0 ]; then
+		# No `--`: everything written is grep's. A capture option in there is a
+		# caller mistake (grep then dies with "invalid option -- S" and the
+		# check silently answers "no match"), so say it instead of hiding it.
+		for arg in ${SMOKE_CAP[@]+"${SMOKE_CAP[@]}"}; do
+			case "$arg" in
+			# Only tmux's own capture options: `-E`/`-e`/`-F` are grep's.
+			-S | -S[0-9]*)
+				echo "smoke: capture option '$arg' passed without a '--' separator" >&2
+				return 2
+				;;
+			esac
+		done
 		SMOKE_GREP=(${SMOKE_CAP[@]+"${SMOKE_CAP[@]}"})
 		SMOKE_CAP=()
 	fi

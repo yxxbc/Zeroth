@@ -80,15 +80,22 @@ pub const DEFAULT_SHELL: &str = "sh";
 /// `{entry}/{program}`。相对项和空项跳过：对 POSIX shell 来说空项就是当前
 /// 目录，而项目里埋一个程序绝不该变成每条命令的运行环境。
 #[must_use]
-pub fn find_on_path(
-    program: &str,
-    path: Option<&OsStr>,
-    installed: impl Fn(&Path) -> bool,
-) -> Option<PathBuf> {
-    std::env::split_paths(path?)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(program))
-        .find(|candidate| installed(candidate))
+pub fn find_on_path<F>(program: &str, path: Option<&OsStr>, installed: F) -> Option<PathBuf>
+where
+    F: Fn(&Path) -> bool,
+{
+    for dir in std::env::split_paths(path?) {
+        // 相对项和空项（POSIX 下即当前目录）一律不要：项目目录里的同名文件
+        // 不该悄悄接管每条命令。
+        if !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join(program);
+        if installed(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// 模型的命令所跑的 shell（`docs/tools/bash-tools.md`）：`PATH` 上第一个
@@ -98,14 +105,11 @@ pub fn find_on_path(
 /// 就是每条命令拿到的环境。
 #[must_use]
 pub fn tool_shell() -> &'static Path {
-    static SHELL: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    SHELL.get_or_init(|| {
-        find_on_path(
-            "bash",
-            std::env::var_os("PATH").as_deref(),
-            is_executable_file,
-        )
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_SHELL))
+    static RESOLVED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    RESOLVED.get_or_init(|| {
+        let found = std::env::var_os("PATH")
+            .and_then(|path| find_on_path("bash", Some(path.as_os_str()), is_executable_file));
+        found.unwrap_or_else(|| PathBuf::from(DEFAULT_SHELL))
     })
 }
 
@@ -116,13 +120,13 @@ pub fn is_executable_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path)
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        matches!(
+            std::fs::metadata(path),
+            Ok(meta) if meta.is_file() && meta.permissions().mode() & 0o111 != 0
+        )
     }
     #[cfg(not(unix))]
-    {
-        path.is_file()
-    }
+    path.is_file()
 }
 
 /// 测试启动辅助程序时用的那个二进制：cargo 建在运行中测试二进制旁边的
@@ -136,8 +140,9 @@ pub fn test_detach_helper() -> Option<&'static Path> {
     static HELPER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     HELPER
         .get_or_init(|| {
-            let test_exe = std::env::current_exe().ok()?;
-            built_binary_beside(&test_exe).filter(|bin| is_executable_file(bin))
+            let exe = std::env::current_exe().ok()?;
+            let beside = built_binary_beside(&exe)?;
+            is_executable_file(&beside).then_some(beside)
         })
         .as_deref()
 }
@@ -200,12 +205,10 @@ impl DetachTier<'_> {
 pub fn tiers(detach_helper: Option<&Path>) -> Vec<DetachTier<'_>> {
     #[cfg(unix)]
     {
-        let mut order = vec![DetachTier::SetsidBinary];
-        if let Some(helper) = detach_helper {
-            order.push(DetachTier::HelperReexec(helper));
-        }
-        order.push(DetachTier::Attached);
-        order
+        std::iter::once(DetachTier::SetsidBinary)
+            .chain(detach_helper.map(DetachTier::HelperReexec))
+            .chain(std::iter::once(DetachTier::Attached))
+            .collect()
     }
     #[cfg(not(unix))]
     {
@@ -230,19 +233,19 @@ pub fn command_in(tier: &DetachTier<'_>, shell: &Path, command: &str) -> Command
         // 而不是 exec——破坏 pgid == child.id()（见模块文档）。
         DetachTier::SetsidBinary => {
             let mut c = Command::new("setsid");
-            c.arg(shell).arg("-c").arg(command);
+            c.args([shell.as_os_str(), OsStr::new("-c"), OsStr::new(command)]);
             c
         }
         // 同理：辅助程序自己 setsid，所以不能把它当组首进程启动。
         DetachTier::HelperReexec(helper) => {
             let mut c = Command::new(helper);
-            c.arg(DETACH_ARG).arg(command);
+            c.args([OsStr::new(DETACH_ARG), OsStr::new(command)]);
             push_shell_arg(&mut c, shell);
             c
         }
         DetachTier::Attached => {
             let mut c = Command::new(shell);
-            c.arg("-c").arg(command);
+            c.args([OsStr::new("-c"), OsStr::new(command)]);
             // 自己的进程组（pgid == pid），组杀工具才能收拾整棵树——脱钩的层
             // 从 setsid 得到这一点。
             #[cfg(unix)]
@@ -261,9 +264,9 @@ pub fn command_in(tier: &DetachTier<'_>, shell: &Path, command: &str) -> Command
 /// 命令子进程共用的 stdio：stdin 读 `/dev/null`，stdout/stderr 交给调用方
 /// 读。
 fn pipe_stdio(cmd: &mut Command) {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
 }
 
 /// 从子进程环境里去掉不该继承的东西。herdr 的窗格是 TUI 自己的：嵌套 agent
@@ -302,19 +305,25 @@ pub fn tty_tiers(detach_helper: Option<&Path>) -> Vec<DetachTier<'_>> {
 #[must_use]
 pub fn tty_command_for(tier: &DetachTier<'_>, shell: &Path, command: &str) -> Option<Command> {
     match tier {
-        // 不设 process_group，理由同 `command_for`：组首进程无法 setsid(2)。
-        DetachTier::SetsidBinary => {
-            let mut c = Command::new("setsid");
-            c.arg("-c").arg(shell).arg("-c").arg(command);
-            Some(c)
-        }
+        // 附着的层没有 TTY 形态：它会把提示符交到用户的终端上。
+        DetachTier::Attached => None,
         DetachTier::HelperReexec(helper) => {
             let mut c = Command::new(helper);
-            c.arg(DETACH_TTY_ARG).arg(command);
+            c.args([OsStr::new(DETACH_TTY_ARG), OsStr::new(command)]);
             push_shell_arg(&mut c, shell);
             Some(c)
         }
-        DetachTier::Attached => None,
+        // 不设 process_group，理由同 `command_for`：组首进程无法 setsid(2)。
+        DetachTier::SetsidBinary => {
+            let mut c = Command::new("setsid");
+            c.args([
+                OsStr::new("-c"),
+                shell.as_os_str(),
+                OsStr::new("-c"),
+                OsStr::new(command),
+            ]);
+            Some(c)
+        }
     }
 }
 
@@ -410,22 +419,27 @@ pub fn spawn_detached_shell_in(
 }
 
 /// 所有脱钩 spawn 共用的层级遍历，跑在 `shell` 下。
-fn spawn_tiers(
+fn spawn_tiers<F>(
     detach_helper: Option<&Path>,
     shell: &Path,
     command: &str,
-    configure: impl Fn(&mut Command),
-) -> io::Result<Child> {
+    configure: F,
+) -> io::Result<Child>
+where
+    F: Fn(&mut Command),
+{
     let order = tiers(detach_helper);
-    let (last, rest) = order.split_last().expect("tiers is never empty");
-    for tier in rest {
+    let last = order.len().saturating_sub(1);
+    for (index, tier) in order.iter().enumerate() {
         match spawn_tier(tier, shell, command, &configure) {
             Ok(child) => return Ok(child),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {} // tier absent — fall through
+            // 只有“这一层不存在”才值得往下一层落；最后一层不存在则是最终
+            // 错误，照常抛出。
+            Err(err) if index < last && err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err),
         }
     }
-    spawn_tier(last, shell, command, &configure)
+    unreachable!("tiers() 永不为空")
 }
 
 /// 用一层建好的 `Command` 去 spawn。
@@ -457,11 +471,8 @@ fn spawn_tier(
 /// 走偏的副本。
 #[cfg(unix)]
 pub fn kill_process_group(child: &mut Child) {
-    let pgid = child.id();
-    let _ = Command::new("sh")
-        .arg("-c")
-        .arg(format!("kill -KILL -{pgid} 2>/dev/null"))
-        .status();
+    let signal = format!("kill -KILL -{} 2>/dev/null", child.id());
+    let _ = Command::new("sh").args(["-c", &signal]).status();
     let _ = child.kill(); // 直接子进程也收掉（已经没了就是空操作）
     let _ = child.wait();
 }
@@ -476,12 +487,13 @@ pub fn kill_process_group(child: &mut Child) {
 #[cfg(unix)]
 #[must_use]
 pub fn group_outlives(child: &Child) -> bool {
-    i32::try_from(child.id())
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-        .is_some_and(|pgid| {
-            rustix::process::test_kill_process_group(pgid).is_ok() && group_runs(child.id())
-        })
+    let Some(raw) = i32::try_from(child.id()).ok() else {
+        return false;
+    };
+    let Some(pgid) = rustix::process::Pid::from_raw(raw) else {
+        return false;
+    };
+    rustix::process::test_kill_process_group(pgid).is_ok() && group_runs(child.id())
 }
 
 #[cfg(target_os = "linux")]
@@ -551,11 +563,10 @@ fn member_may_run(entry: io::Result<std::fs::DirEntry>, pgid: u32) -> bool {
 /// stat 里的状态是不是“已退出/已死”。
 #[cfg(target_os = "linux")]
 fn thread_exited(stat: &str) -> bool {
-    matches!(
-        stat.rsplit_once(')')
-            .and_then(|(_, fields)| fields.split_whitespace().next()),
-        Some("Z" | "X")
-    )
+    let Some((_, fields)) = stat.rsplit_once(')') else {
+        return false;
+    };
+    matches!(fields.split_whitespace().next(), Some("Z" | "X"))
 }
 
 /// 别处没有进程表能确认组里只剩僵尸。
@@ -601,15 +612,18 @@ pub fn kill_process_group(child: &mut Child) {
 pub fn run_detached_exec_if_requested() {
     let mut args = std::env::args_os().skip(1);
     let tty = match args.next() {
-        Some(arg) if arg == DETACH_ARG => false,
-        Some(arg) if arg == DETACH_TTY_ARG => true,
+        Some(first) if first == DETACH_ARG => false,
+        Some(first) if first == DETACH_TTY_ARG => true,
         _ => return,
     };
-    let Some(command) = args.next() else {
+    let command = match args.next() {
+        Some(command) => command,
         // 畸形的辅助调用绝不能落下去、把 TUI 启动进调用方的管道里——让这次
         // spawn 失败。
-        eprintln!("zeroth: {DETACH_ARG} requires a command");
-        std::process::exit(2);
+        None => {
+            eprintln!("zeroth: {DETACH_ARG} requires a command");
+            std::process::exit(2);
+        }
     };
     let shell = args.next().unwrap_or_else(|| OsString::from(DEFAULT_SHELL));
     become_shell(&shell, &command, tty);
@@ -662,24 +676,36 @@ mod tests {
     use std::io::Read;
     use std::path::PathBuf;
 
-    /// 一个 `Command` 的程序名和参数。
-    fn argv(cmd: &Command) -> (String, Vec<OsString>) {
-        (
-            cmd.get_program().to_string_lossy().into_owned(),
-            cmd.get_args().map(OsStr::to_os_string).collect(),
-        )
+    /// 取出 `cmd` 的程序名和参数表。
+    fn parts(cmd: &Command) -> (String, Vec<OsString>) {
+        let program = cmd.get_program().to_string_lossy().into_owned();
+        let rest = cmd.get_args().map(OsStr::to_os_string).collect();
+        (program, rest)
     }
 
-    /// 把子进程的管道输出读到尾。
-    fn drain(child: &mut Child) -> String {
-        let mut out = String::new();
+    /// 把字面量参数表变成 `OsString` 列表，方便与 [`parts`] 比较。
+    fn expect_args(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    /// 读空子进程的 stdout 管道。
+    fn read_all(child: &mut Child) -> String {
+        let mut text = String::new();
         child
             .stdout
             .take()
-            .expect("piped")
-            .read_to_string(&mut out)
-            .expect("reads");
-        out
+            .expect("stdout must be piped")
+            .read_to_string(&mut text)
+            .expect("stdout must be readable");
+        text
+    }
+
+    fn tty_command(tier: &DetachTier<'_>, shell: &Path, command: &str) -> Command {
+        tty_command_for(tier, shell, command).expect("the tier has a tty form")
+    }
+
+    fn helper() -> &'static Path {
+        Path::new("/opt/bin/zeroth")
     }
 
     #[cfg(unix)]
@@ -687,14 +713,13 @@ mod tests {
     fn the_tier_order_is_setsid_helper_attached() {
         assert_eq!(
             tiers(None),
-            vec![DetachTier::SetsidBinary, DetachTier::Attached]
+            [DetachTier::SetsidBinary, DetachTier::Attached]
         );
-        let helper = Path::new("/opt/bin/zeroth");
         assert_eq!(
-            tiers(Some(helper)),
-            vec![
+            tiers(Some(helper())),
+            [
                 DetachTier::SetsidBinary,
-                DetachTier::HelperReexec(helper),
+                DetachTier::HelperReexec(helper()),
                 DetachTier::Attached,
             ]
         );
@@ -702,62 +727,57 @@ mod tests {
 
     #[test]
     fn setsid_wraps_the_shell_and_command() {
-        let (prog, args) = argv(&command_for(&DetachTier::SetsidBinary, "echo hi"));
-        assert_eq!(prog, "setsid");
-        assert_eq!(args, ["sh", "-c", "echo hi"].map(OsString::from));
+        let (program, rest) = parts(&command_for(&DetachTier::SetsidBinary, "echo hi"));
+        assert_eq!(program, "setsid");
+        assert_eq!(rest, expect_args(&["sh", "-c", "echo hi"]));
     }
 
     #[test]
     fn the_helper_tier_speaks_the_reexec_protocol() {
-        // main() 钩子解析的 argv 协议的启动方：`{helper} {DETACH_ARG}
-        // {command}`——一个命令字符串，原样。
-        let helper = Path::new("/opt/bin/zeroth");
-        let (prog, args) = argv(&command_for(
-            &DetachTier::HelperReexec(helper),
+        // 启动方必须说出 `main()` 钩子解析的 argv 协议：`{helper} {DETACH_ARG}
+        // {command}`，命令字符串原样传递。
+        let (program, rest) = parts(&command_for(
+            &DetachTier::HelperReexec(helper()),
             "sudo -v 'a b'",
         ));
-        assert_eq!(prog, "/opt/bin/zeroth");
-        assert_eq!(args, [DETACH_ARG, "sudo -v 'a b'"].map(OsString::from));
+        assert_eq!(program, "/opt/bin/zeroth");
+        assert_eq!(rest, expect_args(&[DETACH_ARG, "sudo -v 'a b'"]));
     }
 
     #[cfg(unix)]
     #[test]
     fn tty_tiers_stop_before_the_attached_fallback() {
-        // 附着的 shell 会把密码提示符交给**用户**的终端——脱钩链存在的理由
-        // ——所以找不到脱钩路线的 TTY 会话宁可被拒绝，也不附着
+        // 附着的 shell 会把密码提示符交给**用户**的终端——这正是脱钩链要
+        // 避免的——所以找不到脱钩路线的 TTY 会话宁可被拒绝，也不附着
         // （`docs/tools/interactive-shell.md`）。
-        assert_eq!(tty_tiers(None), vec![DetachTier::SetsidBinary]);
-        let helper = Path::new("/opt/bin/zeroth");
+        assert_eq!(tty_tiers(None), [DetachTier::SetsidBinary]);
         assert_eq!(
-            tty_tiers(Some(helper)),
-            vec![DetachTier::SetsidBinary, DetachTier::HelperReexec(helper)]
+            tty_tiers(Some(helper())),
+            [DetachTier::SetsidBinary, DetachTier::HelperReexec(helper()),]
         );
     }
 
     #[test]
     fn the_setsid_tty_tier_asks_for_the_ctty() {
-        let command = tty_command_for(&DetachTier::SetsidBinary, Path::new("sh"), "python3 -q")
-            .expect("a tier");
-        let (prog, args) = argv(&command);
-        assert_eq!(prog, "setsid");
-        assert_eq!(args, ["-c", "sh", "-c", "python3 -q"].map(OsString::from));
+        let cmd = tty_command(&DetachTier::SetsidBinary, Path::new("sh"), "python3 -q");
+        let (program, rest) = parts(&cmd);
+        assert_eq!(program, "setsid");
+        assert_eq!(rest, expect_args(&["-c", "sh", "-c", "python3 -q"]));
     }
 
     #[test]
     fn the_helper_tty_tier_has_its_own_sentinel() {
-        // 第二个哨兵，好让辅助程序知道在 setsid 之后把 stdin——伪终端——设成
-        // 控制终端。
-        let helper = Path::new("/opt/bin/zeroth");
-        let command = tty_command_for(
-            &DetachTier::HelperReexec(helper),
+        // 与 `DETACH_ARG` 分开的第二个哨兵：辅助程序据此知道 setsid 之后要把
+        // stdin（伪终端）设成控制终端。
+        let cmd = tty_command(
+            &DetachTier::HelperReexec(helper()),
             Path::new("sh"),
             "vim notes.txt",
-        )
-        .expect("a tier");
-        let (prog, args) = argv(&command);
-        assert_eq!(prog, "/opt/bin/zeroth");
-        assert_eq!(args, [DETACH_TTY_ARG, "vim notes.txt"].map(OsString::from));
-        assert_ne!(DETACH_TTY_ARG, DETACH_ARG);
+        );
+        let (program, rest) = parts(&cmd);
+        assert_eq!(program, "/opt/bin/zeroth");
+        assert_eq!(rest, expect_args(&[DETACH_TTY_ARG, "vim notes.txt"]));
+        assert_ne!(DETACH_ARG, DETACH_TTY_ARG);
     }
 
     #[test]
@@ -765,89 +785,96 @@ mod tests {
         assert!(tty_command_for(&DetachTier::Attached, Path::new("sh"), "sh").is_none());
     }
 
+    /// 在 `path` 放一个可执行占位文件（父目录按需创建）。
+    fn plant(path: &Path) {
+        std::fs::create_dir_all(path.parent().expect("path has a parent")).unwrap();
+        std::fs::write(path, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
     #[test]
     fn the_test_helper_is_found_in_both_cargo_layouts() {
-        // `main()` 把自己的二进制装成辅助程序；测试二进制的 `main` 是
-        // libtest 的，所以测试要用 cargo 建出的那个 `zeroth`。两代布局都要认：
-        // 经典 `target/<profile>/deps/`，以及构建目录布局
+        // `main()` 把自己的二进制装成辅助程序；测试二进制的 `main` 属于
+        // libtest，所以测试得用 cargo 建出的那个 `zeroth`。两代布局都要认：
+        // 经典 `target/<profile>/deps/` 和构建目录布局
         // `target/<profile>/build/<crate>/<hash>/out/`。
         //
-        // 查找的判据是“那里确实有一个可执行的 zeroth”，所以这里建真的目录树
-        // ——拿假路径去断言只会测到字符串拼接，而真正出错的地方正是拼接之外
-        // 的那一步。
-        let tmp = tempfile::tempdir().expect("tempdir");
+        // 判据是“那里确实有一个可执行文件 zeroth”，所以这里老老实实建目录树
+        // ——拿假路径断言只会测到字符串拼接，而真正会出错的是拼接之外那一步。
+        let tmp = tempfile::tempdir().expect("a tempdir");
         let root = tmp.path();
-        let bin = format!("zeroth{}", std::env::consts::EXE_SUFFIX);
-        let place = |path: &Path| {
-            std::fs::create_dir_all(path.parent().expect("a parent")).unwrap();
-            std::fs::write(path, b"#!/bin/sh\n").unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
-        };
-        let built = root.join("target/debug").join(&bin);
-        place(&built);
+        let exe = format!("zeroth{}", std::env::consts::EXE_SUFFIX);
+        let built = root.join("target/debug").join(&exe);
+        plant(&built);
 
-        // 经典布局：测试二进制在 `deps/` 里，二进位上跳一层。
-        let classic = root.join("target/debug/deps/zeroth-0123abcd");
-        std::fs::create_dir_all(classic.parent().expect("deps")).unwrap();
-        assert_eq!(built_binary_beside(&classic), Some(built.clone()));
+        // 经典布局：测试二进制位于 `deps/`，二进制的副本在其上一层。
+        let from_deps = root.join("target/debug/deps/zeroth-0123abcd");
+        std::fs::create_dir_all(from_deps.parent().expect("deps")).unwrap();
+        assert_eq!(built_binary_beside(&from_deps), Some(built.clone()));
 
-        // 构建目录布局：`build/<crate>/<hash>/out/`，要上跳四层。
+        // 构建目录布局：从 `build/<crate>/<hash>/out/` 上跳四层。
         let nested = root.join("target/debug/build/zeroth-kernel/abc123/out/zeroth_kernel-abc123");
         std::fs::create_dir_all(nested.parent().expect("out")).unwrap();
         assert_eq!(built_binary_beside(&nested), Some(built.clone()));
 
-        // 测试二进制旁边就有副本时，先用它。
-        let beside = root.join("bin").join(&bin);
-        place(&beside);
-        let copied = root.join("bin/zeroth-0123abcd");
-        assert_eq!(built_binary_beside(&copied), Some(beside));
+        // 测试二进制旁边已有副本时，优先用它。
+        let beside = root.join("bin").join(&exe);
+        plant(&beside);
+        assert_eq!(
+            built_binary_beside(&root.join("bin/zeroth-0123abcd")),
+            Some(beside)
+        );
 
-        // 一路走到 `target` 都没有，就是没有。
+        // 上溯到 `target` 也找不到，就是没有。
         std::fs::remove_file(&built).unwrap();
-        assert_eq!(built_binary_beside(&classic), None);
-        // 没有父目录的路径同样什么也不给。
+        assert_eq!(built_binary_beside(&from_deps), None);
+        // 连父目录都没有的路径同样给不出结果。
         assert_eq!(built_binary_beside(Path::new("/")), None);
     }
 
     #[test]
     fn tool_shell_takes_the_first_absolute_bash() {
         let path = OsString::from("relative:/opt/none::/usr/local/bin:/usr/bin");
-        let installed =
-            |p: &Path| p == Path::new("/usr/local/bin/bash") || p == Path::new("/usr/bin/bash");
+        // 只把这两个位置当作已安装 bash；`/opt/none` 不存在，空项应被跳过。
+        let installed_at = |candidate: &Path| {
+            candidate == Path::new("/usr/local/bin/bash") || candidate == Path::new("/usr/bin/bash")
+        };
         assert_eq!(
-            find_on_path("bash", Some(&path), installed),
+            find_on_path("bash", Some(&path), installed_at),
             Some(PathBuf::from("/usr/local/bin/bash"))
         );
-        // 只搜绝对路径项：对 POSIX shell 来说空项是当前目录，而项目里埋一个
-        // `bash` 绝不该变成每条命令的运行环境。
-        let planted = |p: &Path| p == Path::new("relative/bash") || p == Path::new("bash");
-        assert_eq!(find_on_path("bash", Some(&path), planted), None);
+        // 只搜绝对路径项：按 POSIX，空项等于当前目录；项目里埋一个 `bash`
+        // 绝不该成为每条命令的运行环境。
+        let anywhere = |candidate: &Path| {
+            candidate == Path::new("relative/bash") || candidate == Path::new("bash")
+        };
+        assert_eq!(find_on_path("bash", Some(&path), anywhere), None);
         assert_eq!(find_on_path("bash", None, |_| true), None);
     }
 
     #[test]
     fn a_child_never_inherits_the_herdr_pane() {
-        // 窗格是 TUI 的：往里报告的嵌套 agent 会把它接管，之后 herdr 丢掉
-        // zeroth 发的每一份报告（`docs/architecture/herdr.md`）。herdr 自己的
-        // 标记和 socket 保留——那是 herdr 给它弹窗的环境——所以它的 CLI 和
-        // agent skill 仍然可用。
-        for tier in tiers(Some(Path::new("/opt/bin/zeroth"))) {
-            let command = command_in(&tier, Path::new("sh"), "true");
-            let envs: Vec<_> = command.get_envs().collect();
+        // 窗格标记属于 TUI：往里报告的嵌套 agent 会把它抢走，之后 herdr 就
+        // 收不到 zeroth 的任何报告（`docs/architecture/herdr.md`）。herdr 自己
+        // 的标记和 socket 则保留——那是它给弹窗准备的环境，所以其 CLI 与 agent
+        // skill 仍然可用。
+        let pane = OsStr::new(zeroth_model::types::PANE_ID_ENV);
+        for tier in tiers(Some(helper())) {
+            let cmd = command_in(&tier, Path::new("sh"), "true");
+            let env: Vec<_> = cmd.get_envs().collect();
+            assert!(env.contains(&(pane, None)), "{tier:?}: {env:?}");
+            let herdr_keys = [
+                zeroth_model::types::HERDR_ENV,
+                zeroth_model::types::SOCKET_PATH_ENV,
+            ];
             assert!(
-                envs.contains(&(OsStr::new(zeroth_model::types::PANE_ID_ENV), None)),
-                "{tier:?}: {envs:?}"
-            );
-            assert!(
-                !envs
-                    .iter()
-                    .any(|(name, _)| *name == zeroth_model::types::HERDR_ENV
-                        || *name == zeroth_model::types::SOCKET_PATH_ENV),
-                "{tier:?}: {envs:?}"
+                !env.iter()
+                    .any(|(name, _)| herdr_keys.contains(&name.to_string_lossy().as_ref())),
+                "{tier:?}: {env:?}"
             );
         }
     }
@@ -855,142 +882,136 @@ mod tests {
     #[test]
     fn every_tier_runs_the_shell_it_is_handed() {
         let bash = Path::new("/usr/bin/bash");
-        let (prog, args) = argv(&command_in(&DetachTier::SetsidBinary, bash, "echo hi"));
-        assert_eq!(prog, "setsid");
-        assert_eq!(args, ["/usr/bin/bash", "-c", "echo hi"].map(OsString::from));
-        let (prog, args) = argv(&command_in(&DetachTier::Attached, bash, "echo hi"));
-        assert_eq!(prog, "/usr/bin/bash");
-        assert_eq!(args, ["-c", "echo hi"].map(OsString::from));
-        // 辅助程序要被告知变成哪个 shell——第三个参数，普通 `sh` 永远不需要，
-        // 所以 `!` shell 的协议没变。
-        let helper = Path::new("/opt/bin/zeroth");
-        let (_, args) = argv(&command_in(
-            &DetachTier::HelperReexec(helper),
+        let (program, rest) = parts(&command_in(&DetachTier::SetsidBinary, bash, "echo hi"));
+        assert_eq!(program, "setsid");
+        assert_eq!(rest, expect_args(&["/usr/bin/bash", "-c", "echo hi"]));
+
+        let (program, rest) = parts(&command_in(&DetachTier::Attached, bash, "echo hi"));
+        assert_eq!(program, "/usr/bin/bash");
+        assert_eq!(rest, expect_args(&["-c", "echo hi"]));
+
+        // 辅助程序还要知道该变成哪个 shell——作为第三个参数；普通的 `sh`
+        // 永远不需要，所以 `!` shell 的协议保持不变。
+        let (_, rest) = parts(&command_in(
+            &DetachTier::HelperReexec(helper()),
             bash,
             "echo hi",
         ));
-        assert_eq!(
-            args,
-            [DETACH_ARG, "echo hi", "/usr/bin/bash"].map(OsString::from)
-        );
-        let (_, args) = argv(&command_in(
-            &DetachTier::HelperReexec(helper),
+        assert_eq!(rest, expect_args(&[DETACH_ARG, "echo hi", "/usr/bin/bash"]));
+        let (_, rest) = parts(&command_in(
+            &DetachTier::HelperReexec(helper()),
             Path::new("sh"),
             "echo hi",
         ));
-        assert_eq!(args, [DETACH_ARG, "echo hi"].map(OsString::from));
+        assert_eq!(rest, expect_args(&[DETACH_ARG, "echo hi"]));
     }
 
     #[test]
     fn every_tty_tier_runs_the_shell_it_is_handed() {
         let bash = Path::new("/usr/bin/bash");
-        let command =
-            tty_command_for(&DetachTier::SetsidBinary, bash, "python3 -q").expect("a tier");
-        let (prog, args) = argv(&command);
-        assert_eq!(prog, "setsid");
+        let (program, rest) = parts(&tty_command(&DetachTier::SetsidBinary, bash, "python3 -q"));
+        assert_eq!(program, "setsid");
         assert_eq!(
-            args,
-            ["-c", "/usr/bin/bash", "-c", "python3 -q"].map(OsString::from)
+            rest,
+            expect_args(&["-c", "/usr/bin/bash", "-c", "python3 -q"])
         );
-        let helper = Path::new("/opt/bin/zeroth");
-        let command =
-            tty_command_for(&DetachTier::HelperReexec(helper), bash, "vim").expect("a tier");
-        let (_, args) = argv(&command);
-        assert_eq!(
-            args,
-            [DETACH_TTY_ARG, "vim", "/usr/bin/bash"].map(OsString::from)
-        );
+
+        let (_, rest) = parts(&tty_command(
+            &DetachTier::HelperReexec(helper()),
+            bash,
+            "vim",
+        ));
+        assert_eq!(rest, expect_args(&[DETACH_TTY_ARG, "vim", "/usr/bin/bash"]));
     }
 
     #[test]
     fn the_tool_shell_understands_bash_syntax() {
-        // 工具名字所承诺的（`docs/tools/bash-tools.md`）：`[[ ]]`、花括号
-        // 展开和 `source` 都是 bash，而 dash——Debian、Ubuntu、Kali 上的
-        // `/bin/sh`——三样都不认。
+        // 工具名承诺的语义（`docs/tools/bash-tools.md`）：`[[ ]]`、花括号展开
+        // 和 `source` 都是 bash 语法；dash（Debian、Ubuntu、Kali 的 `/bin/sh`）
+        // 三样都不认。
         if tool_shell() == Path::new(DEFAULT_SHELL) {
-            return; // 这台机器没有 bash：退回的是老 shell
+            return; // 本机没有 bash，退回的是老 shell
         }
         let mut child = spawn_detached_in(
             None,
             tool_shell(),
             "[[ 1 == 1 ]] && echo {1..3}; source /dev/null && echo sourced",
         )
-        .expect("spawns");
-        let out = drain(&mut child);
+        .expect("detached spawn succeeds");
+        let output = read_all(&mut child);
         let _ = child.wait();
-        assert_eq!(out, "1 2 3\nsourced\n");
+        assert_eq!(output, "1 2 3\nsourced\n");
     }
 
     #[test]
     fn the_attached_tier_is_plain_sh() {
-        let (prog, args) = argv(&command_for(&DetachTier::Attached, "echo hi"));
-        assert_eq!(prog, "sh");
-        assert_eq!(args, ["-c", "echo hi"].map(OsString::from));
+        let (program, rest) = parts(&command_for(&DetachTier::Attached, "echo hi"));
+        assert_eq!(program, "sh");
+        assert_eq!(rest, expect_args(&["-c", "echo hi"]));
     }
 
     #[test]
     fn spawn_shell_with_can_hand_back_a_stdin_pipe() {
-        // hooks 运行器的全部要求：共用 stdio 的 stdin 是 `/dev/null`，而
-        // `configure` 必须能替换它——负载就写在那里。用 `cat` 往返一行，
-        // 证明管道是真的，而且到达了命令。
+        // hooks 运行器的全部要求：共用的 stdin 是 `/dev/null`，而 `configure`
+        // 必须能把它换成管道——负载就写在管道里。让 `cat` 往返一行，证明管道
+        // 真实存在且抵达了命令。
         use std::io::Write;
+        let payload = "{\"hook_event_name\":\"PreToolUse\"}";
         let mut child = spawn_shell_with(None, "cat", |cmd| {
             cmd.stdin(Stdio::piped());
         })
-        .expect("spawns");
+        .expect("shell spawns");
         child
             .stdin
             .take()
-            .expect("configure asked for a stdin pipe")
-            .write_all(b"{\"hook_event_name\":\"PreToolUse\"}")
-            .expect("writes");
-        let out = child.wait_with_output().expect("waits");
-        assert!(out.status.success());
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout),
-            "{\"hook_event_name\":\"PreToolUse\"}"
-        );
+            .expect("configure requested a stdin pipe")
+            .write_all(payload.as_bytes())
+            .expect("the payload is written");
+        let output = child.wait_with_output().expect("the child exits");
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), payload);
     }
 
     #[test]
     fn spawn_shell_with_applies_cwd_and_environment() {
         let dir = std::env::temp_dir();
+        let probe = "seen";
         let mut child = spawn_shell_with(None, "pwd; printf '%s' \"$HOOK_PROBE\"", |cmd| {
-            cmd.current_dir(&dir).env("HOOK_PROBE", "seen");
+            cmd.current_dir(&dir).env("HOOK_PROBE", probe);
         })
-        .expect("spawns");
-        let out = drain(&mut child);
+        .expect("shell spawns");
+        let output = read_all(&mut child);
         let _ = child.wait();
         assert!(
-            out.contains("seen"),
-            "the env var reached the child: {out:?}"
+            output.contains(probe),
+            "HOOK_PROBE must reach the child: {output:?}"
         );
     }
 
     #[test]
     fn a_detached_child_still_reads_eof_on_stdin() {
-        // 其他子进程不能变：stdin 上的读看到 EOF，而不是阻塞。
-        let mut child = spawn_detached_shell(None, "cat; echo done").expect("spawns");
-        let out = drain(&mut child);
+        // 其他子进程的体验不能变：读 stdin 应立刻看到 EOF，而不是阻塞。
+        let mut child = spawn_detached_shell(None, "cat; echo done").expect("detached spawn");
+        let output = read_all(&mut child);
         let _ = child.wait();
-        assert_eq!(out.trim(), "done");
+        assert_eq!(output.trim(), "done");
     }
 
     #[test]
     fn the_attached_tier_really_runs() {
-        // 不只是 argv 的形状：最后一招必须真能 spawn 并报告退出
-        // （`exit 7` 什么都不写，所以等状态不会卡在被接管的 stdio 上）。
+        // 不止 argv 形状：最后一招必须真能 spawn 并带回退出码（`exit 7`
+        // 什么都不写，所以等状态时不会卡在被接管的 stdio 上）。
         let status = command_for(&DetachTier::Attached, "exit 7")
             .status()
-            .expect("spawns");
+            .expect("attached spawn runs");
         assert_eq!(status.code(), Some(7));
     }
 
     /// 整条链真正的产物：命令跑在**自己的会话**里（会话首进程的 `/proc`
-    /// session 字段等于它的 pid）——只有脱钩 spawn 才成立，也正是修复的全部
-    /// 意义。读 `/proc/$$/stat` 的 session 字段——括号里的 comm 之后第 4 个
-    /// 记号（`… (comm) state ppid pgrp session …`；pgrp 是第 3 个，附着层里
-    /// 也等于 `$$`，所以只有 session 字段能区分脱钩）——和 `$$` 比较。
+    /// session 字段等于自己的 pid）——只有脱钩 spawn 能给出这一点，也正是这次
+    /// 修复的意义。读取 `/proc/$$/stat` 的 session 字段：comm 括号之后第 4 个
+    /// 记号（`… (comm) state ppid pgrp session …`；pgrp 是第 3 个，附着层里也
+    /// 等于 `$$`，只有 session 能区分两者），再与 `$$` 比较。
     #[cfg(target_os = "linux")]
     #[test]
     fn a_detached_command_is_a_session_leader() {
@@ -998,29 +1019,29 @@ mod tests {
             test_detach_helper(),
             r#"stat=$(cat /proc/$$/stat); rest=${stat##*) }; set -- $rest; [ "$4" = "$$" ] && echo LEADER || echo MEMBER"#,
         )
-        .expect("spawns");
-        let out = drain(&mut child);
+        .expect("detached spawn succeeds");
+        let output = read_all(&mut child);
         let _ = child.wait();
         assert_eq!(
-            out.trim(),
+            output.trim(),
             "LEADER",
-            "a detached command must lead its own session (no controlling tty)"
+            "detached commands must lead their own session with no controlling tty"
         );
     }
 
-    /// 命令的 stdout 和**退出状态**要穿过 `setsid`/`sh` 各层。`setsid`（从
-    /// 不被当作组首进程启动）原地 exec `sh`——一个改成 fork 再 wait 的包装器
-    /// 会吞掉退出码，破坏模型读的 `Exit code: N` 框架。
+    /// 命令的 stdout 和**退出状态**要穿过 `setsid`/`sh` 各层。`setsid`（它
+    /// 从不以组首进程身份启动）原地 exec `sh`；若包装器改成 fork 再 wait，
+    /// 退出码就会被吞掉，模型读到的 `Exit code: N` 框架随之出错。
     #[test]
     fn output_and_exit_status_survive_the_chain() {
-        let mut child = spawn_detached_shell(None, "echo hi; exit 7").expect("spawns");
-        let out = drain(&mut child);
-        let status = child.wait().expect("waits");
-        assert_eq!(out.trim(), "hi");
-        assert_eq!(status.code(), Some(7), "the exit survives the layers");
+        let mut child = spawn_detached_shell(None, "echo hi; exit 7").expect("detached spawn");
+        let output = read_all(&mut child);
+        let status = child.wait().expect("child exits");
+        assert_eq!(output.trim(), "hi");
+        assert_eq!(status.code(), Some(7), "exit status crosses every tier");
     }
 
-    /// 起一个 python3 夹具；机器上没有 python3 时返回 `None`（测试跳过）。
+    /// 启动一个 python3 夹具；机器上没有 python3 时返回 `None`（测试跳过）。
     #[cfg(target_os = "linux")]
     fn python_fixture(script: &str) -> Option<Child> {
         use std::os::unix::process::CommandExt;
@@ -1033,51 +1054,66 @@ mod tests {
         {
             Ok(child) => Some(child),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => panic!("python3 fixture did not start: {error}"),
+            Err(error) => panic!("python3 fixture failed to start: {error}"),
         }
     }
 
+    /// 读到夹具打印的 `ready` 行。
     #[cfg(target_os = "linux")]
-    #[test]
-    fn a_zombie_only_group_has_no_work_left() {
-        use std::io::{BufRead, BufReader, Write};
-
-        // 让僵尸的父进程活在原组之外，好让测试自己回收它，而不是丢给 init。
-        // 那时 child.id() 指的组里只剩这个没被回收的子进程。
-        let script = r"import os, sys
-pid = os.fork()
-if pid == 0:
-    os._exit(0)
-os.setpgid(0, os.getpgid(os.getppid()))
-os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
-print('ready', flush=True)
-sys.stdin.buffer.read(1)
-os.waitpid(pid, 0)
-";
-        let Some(mut child) = python_fixture(script) else {
-            return;
-        };
-        let mut ready = String::new();
+    fn await_ready(child: &mut Child) -> String {
+        use std::io::{BufRead, BufReader};
+        let mut line = String::new();
         BufReader::new(child.stdout.take().expect("piped output"))
-            .read_line(&mut ready)
-            .expect("fixture reports readiness");
-        let outlives = group_outlives(&child);
+            .read_line(&mut line)
+            .expect("fixture announces readiness");
+        line
+    }
+
+    /// 给夹具的 stdin 写一个字节，放它继续跑。
+    #[cfg(target_os = "linux")]
+    fn release(child: &mut Child, why: &str) {
+        use std::io::Write;
         child
             .stdin
             .take()
             .expect("piped input")
             .write_all(b"x")
-            .expect("release the parent to reap its child");
+            .unwrap_or_else(|error| panic!("{why}: {error}"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_zombie_only_group_has_no_work_left() {
+        // 让僵尸的父进程活在原组之外，好让测试自己回收它，而不是丢给 init。
+        // 那时 child.id() 指向的组里只剩这个尚未回收的子进程。
+        let script = r"import os, sys
+parent = os.fork()
+if parent == 0:
+    os._exit(0)
+os.setpgid(0, os.getpgid(os.getppid()))
+os.waitid(os.P_PID, parent, os.WEXITED | os.WNOWAIT)
+print('ready', flush=True)
+sys.stdin.buffer.read(1)
+os.waitpid(parent, 0)
+";
+        let Some(mut child) = python_fixture(script) else {
+            return;
+        };
+        let ready = await_ready(&mut child);
+        let outlives = group_outlives(&child);
+        release(&mut child, "let the parent reap its child");
         let status = child.wait().expect("fixture exits");
-        assert_eq!(ready, "ready\n", "fixture reached zombie-only state");
-        assert!(status.success(), "fixture cleaned up: {status}");
-        assert!(!outlives, "a zombie-only group has no work to stop");
+        assert_eq!(ready, "ready\n", "fixture reached the zombie-only state");
+        assert!(
+            status.success(),
+            "fixture cleaned up after itself: {status}"
+        );
+        assert!(!outlives, "a group of zombies has no work left to stop");
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn a_live_worker_outlives_its_exited_main_thread() {
-        use std::io::{BufRead, BufReader, Write};
         use std::time::{Duration, Instant};
 
         let script = r"import ctypes, os, sys, threading
@@ -1091,34 +1127,32 @@ ctypes.CDLL(None).pthread_exit(None)
         let Some(mut child) = python_fixture(script) else {
             return;
         };
-        let mut ready = String::new();
-        BufReader::new(child.stdout.take().expect("piped output"))
-            .read_line(&mut ready)
-            .expect("fixture reports readiness");
+        let ready = await_ready(&mut child);
+        // 等到组首进程的主线程真正走到 pthread_exit（仍可能有活 worker）。
         let deadline = Instant::now() + Duration::from_secs(3);
-        let main_exited = loop {
+        let mut main_exited = false;
+        while Instant::now() < deadline {
             let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id()))
-                .expect("fixture remains alive");
+                .expect("fixture stays alive");
             if thread_exited(&stat) {
-                break true;
-            }
-            if Instant::now() >= deadline {
-                break false;
+                main_exited = true;
+                break;
             }
             std::thread::sleep(Duration::from_millis(10));
-        };
+        }
         let outlives = group_outlives(&child);
-        child
-            .stdin
-            .take()
-            .expect("piped input")
-            .write_all(b"x")
-            .expect("release the worker");
+        release(&mut child, "let the worker finish");
         let status = child.wait().expect("fixture exits");
         assert_eq!(ready, "ready\n");
-        assert!(status.success(), "fixture cleaned up: {status}");
+        assert!(
+            status.success(),
+            "fixture cleaned up after itself: {status}"
+        );
         assert!(main_exited, "main thread reached pthread_exit");
-        assert!(outlives, "an exited main thread does not end its workers");
+        assert!(
+            outlives,
+            "an exited main thread must not end its still-running workers"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1127,33 +1161,38 @@ ctypes.CDLL(None).pthread_exit(None)
         let proc_root = tempfile::tempdir().expect("proc fixture");
         let process = proc_root.path().join("11");
         let task = process.join("task/11");
-        std::fs::create_dir_all(&task).expect("task directory");
-        // comm 里可以有空格和右括号。
+        let root = proc_root.path();
+        std::fs::create_dir_all(&task).expect("create the task directory");
+
+        // comm 里可以出现空格和右括号。
         let exited = "11 (helper ) name) Z 1 55 55 0";
-        std::fs::write(process.join("stat"), exited).expect("process stat");
-        std::fs::write(task.join("stat"), exited).expect("task stat");
-        assert!(!group_runs_in(proc_root.path(), 55));
-        assert!(!group_runs_in(proc_root.path(), 66));
+        std::fs::write(process.join("stat"), exited).expect("write the process stat");
+        std::fs::write(task.join("stat"), exited).expect("write the task stat");
+        let runs = |pgid| group_runs_in(root, pgid);
+        assert!(!runs(55), "a fully exited group is gone");
+        assert!(!runs(66), "a foreign pgid is not this group");
 
-        std::fs::write(task.join("stat"), "11 (helper) S 1 55 55 0").expect("live task stat");
-        assert!(group_runs_in(proc_root.path(), 55));
-        std::fs::write(task.join("stat"), "unreadable fields").expect("bad task stat");
-        assert!(group_runs_in(proc_root.path(), 55));
+        std::fs::write(task.join("stat"), "11 (helper) S 1 55 55 0").expect("write a live task");
+        assert!(runs(55), "a live task keeps the group alive");
 
-        // 用目录顶替 stat 文件，即使 root 也读不出来，不像 chmod 造的权限
-        // 夹具。
-        std::fs::remove_file(task.join("stat")).expect("remove task stat");
-        std::fs::create_dir(task.join("stat")).expect("unreadable task stat");
-        assert!(group_runs_in(proc_root.path(), 55));
-        std::fs::remove_dir_all(process.join("task")).expect("hide tasks");
-        assert!(group_runs_in(proc_root.path(), 55));
-        std::fs::create_dir(process.join("task")).expect("empty task directory");
-        assert!(group_runs_in(proc_root.path(), 55));
+        std::fs::write(task.join("stat"), "unreadable fields").expect("write a broken task stat");
+        assert!(runs(55), "unparsable task state counts as alive");
 
-        std::fs::remove_file(process.join("stat")).expect("remove process stat");
-        std::fs::create_dir(process.join("stat")).expect("unreadable process stat");
-        assert!(group_runs_in(proc_root.path(), 55));
-        assert!(group_runs_in(&proc_root.path().join("missing"), 55));
+        // 用目录顶替 stat 文件，即使 root 也读不出来——比 chmod 造的权限夹具
+        // 可靠。
+        std::fs::remove_file(task.join("stat")).expect("drop the task stat");
+        std::fs::create_dir(task.join("stat")).expect("put a directory where stat was");
+        assert!(runs(55), "unreadable task stat counts as alive");
+
+        std::fs::remove_dir_all(process.join("task")).expect("hide the task directory");
+        assert!(runs(55), "missing task directory counts as alive");
+        std::fs::create_dir(process.join("task")).expect("create an empty task directory");
+        assert!(runs(55), "an empty task directory still counts as alive");
+
+        std::fs::remove_file(process.join("stat")).expect("drop the process stat");
+        std::fs::create_dir(process.join("stat")).expect("put a directory where stat was");
+        assert!(runs(55), "unreadable process stat counts as alive");
+        assert!(runs(55), "a missing /proc root counts as alive");
     }
 
     /// 脱钩层里同样 pgid == `child.id()`，所以 `kill -KILL -pgid` 能收拾放到
@@ -1162,18 +1201,12 @@ ctypes.CDLL(None).pthread_exit(None)
     #[cfg(unix)]
     #[test]
     fn the_group_kill_reaps_a_background_grandchild() {
-        let mut child = spawn_detached_shell(None, "sleep 30 & wait").expect("spawns");
-        let pgid = child.id();
+        let mut child = spawn_detached_shell(None, "sleep 30 & wait").expect("detached spawn");
         let start = std::time::Instant::now();
-        let _ = Command::new("sh")
-            .arg("-c")
-            .arg(format!("kill -KILL -{pgid} 2>/dev/null"))
-            .status();
-        let _ = child.kill();
-        let _ = child.wait();
+        kill_process_group(&mut child);
         assert!(
             start.elapsed() < std::time::Duration::from_secs(5),
-            "the whole process group must die on kill -pgid"
+            "the entire process group must die on kill -pgid"
         );
     }
 }

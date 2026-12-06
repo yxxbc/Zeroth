@@ -80,10 +80,12 @@ async fn headless_main(boot: Startup) -> i32 {
 
 #[tokio::main(flavor = "current_thread")]
 async fn tui_main(boot: Startup) -> io::Result<()> {
-    // The viewport (`docs/ui/full-screen.md`): an explicit flag first, then
-    // `ZEROTH_TUI`, then the default screen-owning mode. Inline stays one
-    // `--inline` away.
-    let full = boot
+    // The viewport (`docs/ui/full-screen.md`): there is one screen mode. The
+    // inline viewport is retired — `--inline` or `ZEROTH_TUI=inline` used to
+    // reach it, and a run that asks for it now gets the screen-owning one and a
+    // line on stderr saying so. Silently painting nothing would be the worst
+    // answer; refusing the whole run would be the second worst.
+    let requested = boot
         .fullscreen
         .map(|on| {
             if on {
@@ -92,9 +94,13 @@ async fn tui_main(boot: Startup) -> io::Result<()> {
                 zeroth::term::Viewport::Inline
             }
         })
-        .or_else(zeroth::term::viewport_requested)
-        .unwrap_or(zeroth::term::DEFAULT_VIEWPORT)
-        == zeroth::term::Viewport::Full;
+        .or_else(zeroth::term::viewport_requested);
+    if requested == Some(zeroth::term::Viewport::Inline) {
+        eprintln!(
+            "note: the inline viewport is retired; this run uses the full screen (drop --inline / ZEROTH_TUI=inline)"
+        );
+    }
+    let full = true;
     let timing = tui::timing::TimingGuard::new("startup.init");
     // No terminal (cron, CI, a pipe), or one that never answered the cursor
     // query: say so and point at print mode instead of ending on the
