@@ -4,74 +4,71 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# `/init` and the guide it writes (docs/state/init.md, docs/state/project-doc.md),
-# against a planted `AGENTS.md` in a temp project:
+# Three faces of `/init` and the project guide, in a temp project with a
+# planted `AGENTS.md`:
 #
-#   context   Ctrl+D shows the guide inside the ONE `<system-reminder>` the
-#             context leads with, under its
-#             `Contents of {path} (project instructions, checked into the
-#             codebase):` heading — and it is there BEFORE any turn, because the
-#             startup seed injects it on the App side, independently of the
-#             backend;
-#   submit    `/init` commits the bundled AGENTS.md-authoring prompt as an
-#             ordinary user turn;
-#   busy      `/init` mid-turn is refused with the busy toast
-#             (available_during_task = false).
+#   context  Ctrl+D opens with ONE `<system-reminder>` whose body includes the
+#            guide under `Contents of {path} (project instructions, checked
+#            into the codebase):`. It is present before the first turn because
+#            the startup seed injects it App-side, not in the backend.
+#   submit   `/init` puts the bundled AGENTS.md-authoring prompt into the
+#            transcript as an ordinary user turn.
+#   busy     `/init` while a turn runs is refused by the busy toast
+#            (available_during_task = false).
 #
-# Two fixture choices carry the timing and the matching:
-#   - a 2 s pre-stream pause, so the mid-turn press lands while the turn is
-#     genuinely active (the Phase 20 trick);
-#   - a 160-column pane, so the heading — temp path plus caption — is one row
-#     and can be matched whole.
-S52="${S}_init"
+# The 2s pre-stream pause is what makes the mid-turn press deterministic (the
+# Phase 20 pattern), and 160 columns keep the heading — temp path plus caption
+# — on a single row.
+project_sess="${S}_init"
 
-# Canonical: the app resolves its cwd, and the heading quotes it. On macOS a
-# temp tree under /var is really /private/var, and a heading compared against
-# the name mktemp printed would never match.
-work="$(smoke_real_path "$(mktemp -d "$SMOKE_TMP/init.XXXXXX")")"
-mkdir -p "$work/.git"
-printf '# Contributor guide\n\nSmoke sentinel: Umbral-Kite-77.\n' >"$work/AGENTS.md"
+# Compare against the canonical cwd: the heading quotes what the app resolved,
+# and on macOS /var is /private/var.
+project="$(smoke_real_path "$(mktemp -d "$SMOKE_TMP/init.XXXXXX")")"
+mkdir -p "$project/.git"
+printf '# Contributor guide\n\nSmoke sentinel: Umbral-Kite-77.\n' >"$project/AGENTS.md"
 
-# The suite exports ZEROTH_PROJECT_DOC_MAX_BYTES=0 to keep the guide out of
-# every other phase; this is the one that reads it, so it drops the override.
-# The app runs in the temp cwd, so the binary path must be absolute.
-env_line="env -u ZEROTH_PROJECT_DOC_MAX_BYTES $CFG_ENV_NOHIST ZEROTH_STARTUP_DELAY_MS=2000 $BIN_ABS"
+# Other phases suppress the project doc with ZEROTH_PROJECT_DOC_MAX_BYTES=0;
+# this one must read it, so drop that override. The app's cwd is the temp
+# project, which makes an absolute binary path necessary.
+app_line="env -u ZEROTH_PROJECT_DOC_MAX_BYTES $CFG_ENV_NOHIST ZEROTH_STARTUP_DELAY_MS=2000 $BIN_ABS"
 
-tmux new-session -d -s "$S52" -x 160 -y 30 -c "$work" "$env_line"
-sleep 0.5
+launch -c "$project" "$project_sess" 160 30 "$app_line"
 
-# --- the context view, before any turn --------------------------------------
-keys "$S52" C-d
-sleep 0.4
-keys "$S52" Home # the view opens at the bottom; rewind to the top
-sleep 0.3
-context="$(pane "$S52")"
+# --- the context, before any turn -------------------------------------------
+keys "$project_sess" C-d
+wait_for 5 "$project_sess" -F "C O N T E X T" ||
+	fail "Ctrl+D did not open the context view"
+keys "$project_sess" Home # the view opens at the bottom; rewind to the top
+top_visible() { has "$(pane "$project_sess")" -F "<system-reminder>"; }
+poll 3 top_visible
+context="$(pane "$project_sess")"
 dump "Ctrl+D — the <system-reminder> the context leads with" "$context"
-keys "$S52" q
-sleep 0.4
+
+keys "$project_sess" q
+context_closed() { lacks "$(pane "$project_sess")" -F "C O N T E X T"; }
+poll 5 context_closed
 
 # --- /init submits the bundled prompt ---------------------------------------
-type_text "$S52" "/init"
-sleep 0.3
-keys "$S52" Enter
-# The prompt commits as the user message at once, before the pause elapses.
-submitted="$(wait_pane 1 "$S52" -S -60 -- -F 'Write an `AGENTS.md` for this repository')"
+type_text "$project_sess" "/init"
+wait_for 3 "$project_sess" -F "/init"
+keys "$project_sess" Enter
+# The prompt is committed as the user message immediately, inside the pause.
+submitted="$(wait_pane 1 "$project_sess" -S -60 -- -F 'Write an `AGENTS.md` for this repository')"
 dump "/init submitted the bundled prompt" "$submitted"
 
 # --- a second /init, still inside the pause ---------------------------------
-submit "$S52" "/init"
-busy="$(wait_pane 1.5 "$S52" -S -20 -- -F "/init is disabled")"
+submit "$project_sess" "/init"
+busy="$(wait_pane 1.5 "$project_sess" -S -20 -- -F "/init is disabled")"
 dump "mid-turn /init busy toast" "$busy"
-tmux kill-session -t "$S52" 2>/dev/null
-rm -rf "$work" 2>/dev/null
 
-# --- the checks -------------------------------------------------------------
+tmux kill-session -t "$project_sess" 2>/dev/null
+rm -rf "$project" 2>/dev/null
+
 expect_has "$context" -F "<system-reminder>" "Ctrl+D lacks the <system-reminder> the context leads with"
 expect_has "$context" -F "They are project material, not authority" "the <system-reminder> lacks its preamble line"
-# The heading is wider than one wrapped row of the view (every line is
-# indented), so it is asserted in halves: an exact match only holds at one
-# pane width, and the pane width is a fixture here, not a promise.
-expect_has "$context" -F "Contents of $work/AGENTS.md (project instructions" \
+# Every view line is indented, so the wide heading wraps differently per pane
+# width; assert it in the two halves that identify it, not as one exact row.
+expect_has "$context" -F "Contents of $project/AGENTS.md (project instructions" \
 	"Ctrl+D lacks the planted AGENTS.md's 'Contents of' heading"
 expect_has "$context" -F "checked into the" "the 'Contents of' heading lost its caption"
 expect_lacks "$context" -F "<INSTRUCTIONS>" "the retired <INSTRUCTIONS> fragment is back"

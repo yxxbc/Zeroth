@@ -4,17 +4,109 @@
 use super::*;
 use zeroth_kernel::stream::{StreamEvent, TokenUsage, ToolCallFragment, ToolCallSummary};
 
+/// A blank app for one lifecycle case.
+fn fresh() -> App {
+    App::new()
+}
+
+/// One key press with no modifiers.
+fn press(code: KeyCode) -> KeyEvent {
+    key(code)
+}
+
+/// Submit `text` through the ordinary Enter path.
+fn send(app: &mut App, text: &str) {
+    submit(app, text);
+}
+
+/// The lifecycle steps a case strings together, named for what the test is
+/// describing rather than for the state machine underneath.
+trait RoundDriver {
+    fn start_round(&mut self);
+    fn chunk(&mut self, text: &str);
+    fn end_round(&mut self) -> Option<String>;
+    fn break_round(&mut self, error: &str) -> Option<StreamError>;
+    fn stop_round(&mut self, secs: u64) -> Option<InterruptedTurn>;
+    fn close_round(&mut self, secs: u64) -> Option<TurnSummary>;
+    fn add_user(&mut self, text: &str);
+    fn mark_prompt(&mut self, text: &str);
+    fn begin_tool(&mut self, name: &str, args: &str);
+    fn close_tool(&mut self, output: &str, ok: bool);
+    fn flush_segment(&mut self) -> Option<String>;
+    fn running(&self) -> bool;
+    fn snapshot(&self) -> Option<&TurnStatus>;
+    fn reply_so_far(&self) -> Option<&str>;
+}
+
+impl RoundDriver for App {
+    fn start_round(&mut self) {
+        self.begin_stream();
+    }
+
+    fn chunk(&mut self, text: &str) {
+        self.push_chunk(text);
+    }
+
+    fn end_round(&mut self) -> Option<String> {
+        self.finish_stream()
+    }
+
+    fn break_round(&mut self, error: &str) -> Option<StreamError> {
+        self.fail_stream(error)
+    }
+
+    fn stop_round(&mut self, secs: u64) -> Option<InterruptedTurn> {
+        self.interrupt_turn(secs)
+    }
+
+    fn close_round(&mut self, secs: u64) -> Option<TurnSummary> {
+        self.end_turn(secs)
+    }
+
+    fn add_user(&mut self, text: &str) {
+        self.record_user_message(text);
+    }
+
+    fn mark_prompt(&mut self, text: &str) {
+        self.count_user_input(text);
+    }
+
+    fn begin_tool(&mut self, name: &str, args: &str) {
+        self.start_tool(name, args, None);
+    }
+
+    fn close_tool(&mut self, output: &str, ok: bool) {
+        self.end_tool(output, ok);
+    }
+
+    fn flush_segment(&mut self) -> Option<String> {
+        self.flush_streaming_segment()
+    }
+
+    fn running(&self) -> bool {
+        self.turn_active()
+    }
+
+    fn snapshot(&self) -> Option<&TurnStatus> {
+        self.status()
+    }
+
+    fn reply_so_far(&self) -> Option<&str> {
+        self.streaming_text()
+    }
+}
+
 /// 流式进行中按 Ctrl+C 也只清草稿，不打断回合。
 #[test]
 fn ctrl_c_clears_the_draft_even_mid_stream() {
-    let mut app = App::new();
-    app.begin_stream();
+    let mut app = fresh();
+    app.start_round();
     app.editor.input = TextArea::from_text("draft");
     let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
     assert_eq!(app.on_key(ctrl_c), Action::None);
     assert!(app.editor.input.is_empty());
     assert!(
-        app.turn_active(),
+        app.running(),
         "clearing the draft never touches the turn"
     );
 }
@@ -24,9 +116,9 @@ fn ctrl_c_clears_the_draft_even_mid_stream() {
 fn a_resent_message_is_not_re_persisted_adjacently() {
     // 持久化流仍会合并相邻重复（与磁盘历史一致）：连续
     // 两次发送同一文本只写入一次。
-    let mut app = App::new();
-    submit(&mut app, "again");
-    submit(&mut app, "again");
+    let mut app = fresh();
+    send(&mut app, "again");
+    send(&mut app, "again");
     assert_eq!(
         app.take_unpersisted_inputs(),
         ["again"],
@@ -37,18 +129,18 @@ fn a_resent_message_is_not_re_persisted_adjacently() {
 /// 回合进行中，Esc 先关掉浮层，不会顺带中断回合。
 #[test]
 fn esc_dismissing_the_band_wins_over_interrupt_mid_turn() {
-    let mut app = App::new();
-    app.begin_stream();
-    app.on_key(key(KeyCode::Char('?'))); // the toggle works mid-turn too
+    let mut app = fresh();
+    app.start_round();
+    app.on_key(press(KeyCode::Char('?'))); // the toggle works mid-turn too
     assert!(app.shortcuts_open);
-    assert_eq!(app.on_key(key(KeyCode::Esc)), Action::None);
+    assert_eq!(app.on_key(press(KeyCode::Esc)), Action::None);
     assert!(!app.shortcuts_open);
     assert!(
-        app.turn_active(),
+        app.running(),
         "dismissing the band never touches the turn"
     );
     assert_eq!(
-        app.on_key(key(KeyCode::Esc)),
+        app.on_key(press(KeyCode::Esc)),
         Action::Interrupt,
         "the next Esc interrupts as usual"
     );
@@ -57,49 +149,49 @@ fn esc_dismissing_the_band_wins_over_interrupt_mid_turn() {
 /// begin_stream 建立空缓冲并进入流式状态。
 #[test]
 fn begin_stream_starts_empty_streaming_buffer() {
-    let mut app = App::new();
+    let mut app = fresh();
     assert!(!app.is_streaming());
-    app.begin_stream();
+    app.start_round();
     assert!(app.is_streaming());
-    assert_eq!(app.streaming_text(), Some(""));
+    assert_eq!(app.reply_so_far(), Some(""));
 }
 
 /// 多个 chunk 依次累积进流式缓冲区。
 #[test]
 fn push_chunk_accumulates_into_streaming_buffer() {
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_chunk("Hello, ");
-    app.push_chunk("world");
-    assert_eq!(app.streaming_text(), Some("Hello, world"));
+    let mut app = fresh();
+    app.start_round();
+    app.chunk("Hello, ");
+    app.chunk("world");
+    assert_eq!(app.reply_so_far(), Some("Hello, world"));
 }
 
 /// finish_stream 交回全文并清空流式状态。
 #[test]
 fn finish_stream_returns_text_and_clears_state() {
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_chunk("done");
-    let finished = app.finish_stream();
+    let mut app = fresh();
+    app.start_round();
+    app.chunk("done");
+    let finished = app.end_round();
     assert_eq!(finished, Some("done".to_string()));
     assert!(!app.is_streaming());
-    assert_eq!(app.streaming_text(), None);
+    assert_eq!(app.reply_so_far(), None);
 }
 
 /// 空闲时 finish_stream 返回 None。
 #[test]
 fn finish_stream_when_idle_returns_none() {
-    let mut app = App::new();
-    assert_eq!(app.finish_stream(), None);
+    let mut app = fresh();
+    assert_eq!(app.end_round(), None);
 }
 
 /// 正常结束把助手消息记入历史。
 #[test]
 fn finish_stream_records_the_assistant_message_in_history() {
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_chunk("hi there");
-    app.finish_stream();
+    let mut app = fresh();
+    app.start_round();
+    app.chunk("hi there");
+    app.end_round();
     assert_eq!(
         app.conversation.history.last(),
         Some(&HistoryItem::Message(Message {
@@ -114,31 +206,31 @@ fn finish_stream_records_the_assistant_message_in_history() {
 /// 空闲结束不留下任何历史记录。
 #[test]
 fn finish_stream_when_idle_records_nothing() {
-    let mut app = App::new();
-    app.finish_stream();
+    let mut app = fresh();
+    app.end_round();
     assert!(app.conversation.history.is_empty());
 }
 
 /// 完整回合按“用户、助手”的顺序记录。
 #[test]
 fn a_full_turn_records_user_then_assistant_in_order() {
-    let mut app = App::new();
-    app.record_user_message("q");
-    app.begin_stream();
-    app.push_chunk("a");
-    app.finish_stream();
+    let mut app = fresh();
+    app.add_user("q");
+    app.start_round();
+    app.chunk("a");
+    app.end_round();
     assert_eq!(roles(&app), vec![Role::User, Role::Assistant]);
 }
 
 /// 失败时先记部分输出再记错误，并清空状态。
 #[test]
 fn fail_stream_records_partial_then_error_and_clears_state() {
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_chunk("half a rep");
-    let failure = app.fail_stream("network down").expect("was streaming");
-    assert_eq!(failure.partial.as_deref(), Some("half a rep"));
-    assert_eq!(failure.error, "network down");
+    let mut app = fresh();
+    app.start_round();
+    app.chunk("half a rep");
+    let breakage = app.break_round("network down").expect("was streaming");
+    assert_eq!(breakage.partial.as_deref(), Some("half a rep"));
+    assert_eq!(breakage.error, "network down");
     assert!(!app.is_streaming());
     assert_eq!(roles(&app), vec![Role::Assistant, Role::Error]);
     assert_eq!(message_at(&app, 1).text, "network down");
@@ -147,18 +239,18 @@ fn fail_stream_records_partial_then_error_and_clears_state() {
 /// 没有部分输出时，失败只记错误。
 #[test]
 fn fail_stream_with_no_partial_records_only_the_error() {
-    let mut app = App::new();
-    app.begin_stream(); // errored before any chunk arrived
-    let failure = app.fail_stream("died early").expect("was streaming");
-    assert!(failure.partial.is_none());
+    let mut app = fresh();
+    app.start_round(); // errored before any chunk arrived
+    let breakage = app.break_round("died early").expect("was streaming");
+    assert!(breakage.partial.is_none());
     assert_eq!(roles(&app), vec![Role::Error]);
 }
 
 /// 空闲时 fail_stream 返回 None 且不记录。
 #[test]
 fn fail_stream_when_idle_returns_none_and_records_nothing() {
-    let mut app = App::new();
-    assert!(app.fail_stream("ignored").is_none());
+    let mut app = fresh();
+    assert!(app.break_round("ignored").is_none());
     assert!(app.conversation.history.is_empty());
 }
 
@@ -170,16 +262,16 @@ fn fail_stream_resolves_a_running_tool_as_failed() {
     // 回合死亡必须解决这个工具——让它停在
     // Running 会在预览条和转录里各卡一个幽灵，
     // 还会污染之后回合的中断记录。
-    let mut app = App::new();
-    app.begin_stream();
-    app.start_tool("Read", "src/app.rs", None);
-    let failure = app.fail_stream("network down").expect("was streaming");
-    assert!(app.current_tool().is_none(), "no phantom running tool");
-    let [tool] = failure.tools.as_slice() else {
-        panic!("the failed tool rides the failure: {:?}", failure.tools);
+    let mut app = fresh();
+    app.start_round();
+    app.begin_tool("Read", "src/app.rs");
+    let breakage = app.break_round("network down").expect("was streaming");
+    assert!(app.current_tool().is_none(), "no phantom running cell");
+    let [cell] = breakage.tools.as_slice() else {
+        panic!("the failed cell rides the breakage: {:?}", breakage.tools);
     };
-    assert_eq!(tool.status, ToolStatus::Failed);
-    assert_eq!(tool.output, ERROR_TOOL_OUTPUT);
+    assert_eq!(cell.status, ToolStatus::Failed);
+    assert_eq!(cell.output, ERROR_TOOL_OUTPUT);
     // 历史顺序：失败的工具栏在错误通知之前，
     // 与缩放重绘（及滚动区提交）画出的形状一致。
     assert!(matches!(
@@ -195,13 +287,13 @@ fn fail_stream_orders_partial_then_tool_then_notice() {
     // 工具启动前流出的缓冲文本（实际中
     // ToolStart 会冲刷它，但顺序无论如何成立）——沿用
     // interrupt_turn 的流顺序：部分文本、工具、错误通知。
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_chunk("half a rep");
-    app.start_tool("Bash", "ls", None);
-    let failure = app.fail_stream("boom").expect("was streaming");
-    assert_eq!(failure.partial.as_deref(), Some("half a rep"));
-    assert_eq!(failure.tools.len(), 1);
+    let mut app = fresh();
+    app.start_round();
+    app.chunk("half a rep");
+    app.begin_tool("Bash", "ls");
+    let breakage = app.break_round("boom").expect("was streaming");
+    assert_eq!(breakage.partial.as_deref(), Some("half a rep"));
+    assert_eq!(breakage.tools.len(), 1);
     assert!(matches!(
         (&app.conversation.history[0], &app.conversation.history[1], &app.conversation.history[2]),
         (HistoryItem::Message(p), HistoryItem::Tool(_), HistoryItem::Message(e))
@@ -212,10 +304,10 @@ fn fail_stream_orders_partial_then_tool_then_notice() {
 /// 没有工具时失败记录不带工具引用。
 #[test]
 fn fail_stream_without_a_tool_carries_none() {
-    let mut app = App::new();
-    app.begin_stream();
-    let failure = app.fail_stream("died early").expect("was streaming");
-    assert!(failure.tools.is_empty());
+    let mut app = fresh();
+    app.start_round();
+    let breakage = app.break_round("died early").expect("was streaming");
+    assert!(breakage.tools.is_empty());
 }
 
 // --- Esc 中断进行中的回合，风格（docs/input/interrupt.md） ---
@@ -223,9 +315,9 @@ fn fail_stream_without_a_tool_carries_none() {
 /// 回合进行中按 Esc 触发中断。
 #[test]
 fn esc_interrupts_while_a_turn_is_active() {
-    let mut app = App::new();
-    app.begin_stream();
-    assert_eq!(app.on_key(key(KeyCode::Esc)), Action::Interrupt);
+    let mut app = fresh();
+    app.start_round();
+    assert_eq!(app.on_key(press(KeyCode::Esc)), Action::Interrupt);
 }
 
 /// 命令面板开着时 Esc 只关面板，哪怕回合在跑。
@@ -233,13 +325,13 @@ fn esc_interrupts_while_a_turn_is_active() {
 fn esc_with_the_palette_open_only_dismisses_it_even_mid_turn() {
     // 的“浮层优先”规则：关掉面板优先于
     // 中断，回合继续跑。
-    let mut app = App::new();
-    app.begin_stream();
-    app.on_key(key(KeyCode::Char('/')));
+    let mut app = fresh();
+    app.start_round();
+    app.on_key(press(KeyCode::Char('/')));
     assert!(app.command_menu.is_some(), "the palette opened");
-    assert_eq!(app.on_key(key(KeyCode::Esc)), Action::None);
+    assert_eq!(app.on_key(press(KeyCode::Esc)), Action::None);
     assert!(app.command_menu.is_none(), "Esc closed the palette");
-    assert!(app.turn_active(), "the turn was not interrupted");
+    assert!(app.running(), "the turn was not interrupted");
 }
 
 /// 后端错误把每个在跑调用都标为随回合死亡。
@@ -248,17 +340,17 @@ fn a_backend_error_says_each_call_died_with_the_turn() {
     // docs/state/rollout-records.md：运行中的调用记录它跑了多久
     // （运行单元格显示的命令时钟）；从未启动的兄弟
     // 只记录失败原因。
-    let mut app = App::new();
-    app.begin_stream();
+    let mut app = fresh();
+    app.start_round();
     app.start_tool_batch(&ping_batch());
-    app.start_tool("Bash", "ping google.com", None);
+    app.begin_tool("Bash", "ping google.com");
     app.set_command_elapsed(Some(Duration::from_millis(2_500)));
-    let failure = app.fail_stream("network down").expect("was streaming");
+    let breakage = app.break_round("network down").expect("was streaming");
     let kind = Some(zeroth_kernel::stream::ToolErrorKind::BackendError);
-    assert_eq!(failure.tools[0].run.error_kind, kind);
-    assert_eq!(failure.tools[0].run.duration_ms, Some(2_500));
-    assert_eq!(failure.tools[0].run.exit_code, None);
-    for sibling in &failure.tools[1..] {
+    assert_eq!(breakage.tools[0].run.error_kind, kind);
+    assert_eq!(breakage.tools[0].run.duration_ms, Some(2_500));
+    assert_eq!(breakage.tools[0].run.exit_code, None);
+    for sibling in &breakage.tools[1..] {
         assert_eq!(
             sibling.run,
             zeroth_kernel::stream::ToolRun::refused(
@@ -272,12 +364,12 @@ fn a_backend_error_says_each_call_died_with_the_turn() {
 /// 中断把每个在跑调用都标为被打断。
 #[test]
 fn an_interrupt_says_each_call_was_interrupted() {
-    let mut app = App::new();
-    app.begin_stream();
+    let mut app = fresh();
+    app.start_round();
     app.start_tool_batch(&ping_batch());
-    app.start_tool("Bash", "ping google.com", None);
+    app.begin_tool("Bash", "ping google.com");
     app.set_command_elapsed(Some(Duration::from_millis(900)));
-    let InterruptedTurn::Kept { tools, .. } = app.interrupt_turn(1).expect("a turn was active")
+    let InterruptedTurn::Kept { tools, .. } = app.stop_round(1).expect("a turn was active")
     else {
         panic!("a running call is kept, not undone");
     };
@@ -307,23 +399,23 @@ fn an_interrupt_says_each_call_was_interrupted() {
 /// 中断保留部分输出，并记录中断通知。
 #[test]
 fn interrupt_turn_keeps_the_partial_and_records_the_notice() {
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_chunk("half a rep");
+    let mut app = fresh();
+    app.start_round();
+    app.chunk("half a rep");
     let InterruptedTurn::Kept {
         partial,
         tools,
-        notice,
+        notice: memo,
         ..
-    } = app.interrupt_turn(0).expect("a turn was active")
+    } = app.stop_round(0).expect("a turn was active")
     else {
         panic!("a streamed partial is kept, not undone");
     };
     assert_eq!(partial.as_deref(), Some("half a rep"));
-    assert!(tools.is_empty(), "no tool was running");
-    assert_eq!(notice, Some(INTERRUPT_NOTICE), "a normal turn's notice");
+    assert!(tools.is_empty(), "no cell was running");
+    assert_eq!(memo, Some(INTERRUPT_NOTICE), "a normal turn's memo");
     assert!(!app.is_streaming());
-    assert!(!app.turn_active(), "the live status cleared");
+    assert!(!app.running(), "the live status cleared");
     assert_eq!(roles(&app), vec![Role::Assistant, Role::Error]);
     assert_eq!(message_at(&app, 0).text, "half a rep");
     assert_eq!(message_at(&app, 1).text, INTERRUPT_NOTICE);
@@ -336,11 +428,11 @@ fn interrupt_turn_with_no_output_undoes_the_submission() {
     // 不出现 `Conversation interrupted` 通知，整个回合被
     // 撤销——“Hi”回到输入区并离开历史，
     // 什么也不记录（docs/input/interrupt.md 的“尚无输出”情形）。
-    let mut app = App::new();
-    app.record_user_message("Hi");
-    app.begin_stream();
-    app.count_user_input("Hi");
-    let outcome = app.interrupt_turn(0).expect("a turn was active");
+    let mut app = fresh();
+    app.add_user("Hi");
+    app.start_round();
+    app.mark_prompt("Hi");
+    let outcome = app.stop_round(0).expect("a turn was active");
     assert_eq!(outcome, InterruptedTurn::Undone);
     assert_eq!(
         app.editor.input.text(),
@@ -351,7 +443,7 @@ fn interrupt_turn_with_no_output_undoes_the_submission() {
         app.conversation.history.is_empty(),
         "the user message is dropped from history"
     );
-    assert!(!app.turn_active(), "the live status cleared");
+    assert!(!app.running(), "the live status cleared");
     assert!(!app.is_streaming());
 }
 
@@ -364,14 +456,14 @@ fn interrupt_between_tool_rounds_keeps_the_output_and_records_the_notice() {
     // 间隙按 Esc 绝不能撤销回合（那会丢掉通知、
     // 孤立已提交输出并抹掉草稿）——它
     // 必须走保留路径并记录中断通知。
-    let mut app = App::new();
-    app.record_user_message("fix the bug");
-    app.begin_stream();
+    let mut app = fresh();
+    app.add_user("fix the bug");
+    app.start_round();
     // 第 1 轮：一段助手文本，然后一个已完成的工具。
-    app.push_chunk("let me look");
-    app.flush_streaming_segment(); // records the segment, leaves streaming = Some("")
-    app.start_tool("Read", "src/app.rs", None);
-    app.end_tool("fn main() {}", true); // pushes HistoryItem::Tool, current_tool = None
+    app.chunk("let me look");
+    app.flush_segment(); // records the segment, leaves streaming = Some("")
+    app.begin_tool("Read", "src/app.rs");
+    app.close_tool("fn main() {}", true); // pushes HistoryItem::Tool, current_tool = None
     // 第 2 轮即将开始；本轮尚未流出任何内容。
     assert!(
         app.is_streaming(),
@@ -379,13 +471,13 @@ fn interrupt_between_tool_rounds_keeps_the_output_and_records_the_notice() {
     );
     assert!(app.current_tool().is_none());
 
-    let outcome = app.interrupt_turn(0).expect("a turn was active");
+    let outcome = app.stop_round(0).expect("a turn was active");
     match outcome {
-        InterruptedTurn::Kept { notice, .. } => {
+        InterruptedTurn::Kept { notice: memo, .. } => {
             assert_eq!(
-                notice,
+                memo,
                 Some(INTERRUPT_NOTICE),
-                "a turn that already produced output records the interrupt notice"
+                "a turn that already produced output records the interrupt memo"
             );
         }
         InterruptedTurn::Undone => panic!("must not undo a turn that already committed output"),
@@ -396,7 +488,7 @@ fn interrupt_between_tool_rounds_keeps_the_output_and_records_the_notice() {
             .history
             .iter()
             .any(|h| matches!(h, HistoryItem::Message(m) if m.role == Role::Error)),
-        "the interrupt notice is in history"
+        "the interrupt memo is in history"
     );
     assert!(
         app.editor.input.text().is_empty(),
@@ -410,11 +502,11 @@ fn interrupt_turn_undo_discards_a_mid_turn_drafts_attachments() {
     // recall_input 会覆盖回合中敲下的草稿；它的
     // 附件绝不能作为不可见配对残留——它们被丢弃
     // （临时文件交给边界删除）。
-    let mut app = App::new();
-    app.record_user_message("Hi");
-    app.begin_stream();
+    let mut app = fresh();
+    app.add_user("Hi");
+    app.start_round();
     app.attach_image(PathBuf::from("/tmp/draft.png")); // typed mid-turn
-    assert_eq!(app.interrupt_turn(0), Some(InterruptedTurn::Undone));
+    assert_eq!(app.stop_round(0), Some(InterruptedTurn::Undone));
     assert_eq!(app.editor.input.text(), "Hi");
     assert!(app.images.is_empty(), "no unanchored pairs survive");
     assert_eq!(
@@ -429,11 +521,11 @@ fn interrupt_turn_undo_discards_a_mid_turn_drafts_attachments() {
 fn interrupt_turn_undo_rejoins_a_batch_with_newlines() {
     // 排队批次把多条用户消息作为一个回合发出；撤销时
     // 按换行重新拼回。
-    let mut app = App::new();
-    app.record_user_message("first");
-    app.record_user_message("second");
-    app.begin_stream();
-    assert_eq!(app.interrupt_turn(0), Some(InterruptedTurn::Undone));
+    let mut app = fresh();
+    app.add_user("first");
+    app.add_user("second");
+    app.start_round();
+    assert_eq!(app.stop_round(0), Some(InterruptedTurn::Undone));
     assert_eq!(app.editor.input.text(), "first\nsecond");
     assert!(app.conversation.history.is_empty());
 }
@@ -443,12 +535,12 @@ fn interrupt_turn_undo_rejoins_a_batch_with_newlines() {
 fn interrupt_turn_undo_only_reclaims_the_current_turns_message() {
     // 已完成的上一回合不动；只回滚刚提交的
     // 消息（尾部用户消息属于当前回合）。
-    let mut app = App::new();
-    app.record_user_message("old");
+    let mut app = fresh();
+    app.add_user("old");
     app.record_message(Role::Assistant, "a reply");
-    app.record_user_message("new");
-    app.begin_stream();
-    assert_eq!(app.interrupt_turn(0), Some(InterruptedTurn::Undone));
+    app.add_user("new");
+    app.start_round();
+    assert_eq!(app.stop_round(0), Some(InterruptedTurn::Undone));
     assert_eq!(app.editor.input.text(), "new");
     assert_eq!(
         roles(&app),
@@ -461,26 +553,26 @@ fn interrupt_turn_undo_only_reclaims_the_current_turns_message() {
 /// 中断把运行中的工具标为失败。
 #[test]
 fn interrupt_turn_resolves_a_running_tool_as_failed() {
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_chunk("before the tool ");
-    app.start_tool("Bash", "sleep 100", None); // flush happens loop-side; buffer keeps streaming
-    let InterruptedTurn::Kept { tools, .. } = app.interrupt_turn(0).expect("a turn was active")
+    let mut app = fresh();
+    app.start_round();
+    app.chunk("before the cell ");
+    app.begin_tool("Bash", "sleep 100"); // flush happens loop-side; buffer keeps streaming
+    let InterruptedTurn::Kept { tools, .. } = app.stop_round(0).expect("a turn was active")
     else {
         panic!("streamed output is kept, not undone");
     };
-    let [tool] = tools.as_slice() else {
-        panic!("the running tool was resolved: {tools:?}");
+    let [cell] = tools.as_slice() else {
+        panic!("the running cell was resolved: {tools:?}");
     };
-    assert_eq!(tool.status, ToolStatus::Failed);
-    assert_eq!(tool.output, INTERRUPT_TOOL_OUTPUT);
-    assert!(app.current_tool().is_none(), "no tool left running");
+    assert_eq!(cell.status, ToolStatus::Failed);
+    assert_eq!(cell.output, INTERRUPT_TOOL_OUTPUT);
+    assert!(app.current_tool().is_none(), "no cell left running");
     assert!(
         app.conversation
             .history
             .iter()
             .any(|item| matches!(item, HistoryItem::Tool(t) if t.status == ToolStatus::Failed)),
-        "the cancelled tool is recorded in history"
+        "the cancelled cell is recorded in history"
     );
 }
 
@@ -490,7 +582,7 @@ fn tool_records(app: &App) -> Vec<&ToolCall> {
         .history
         .iter()
         .filter_map(|item| match item {
-            HistoryItem::Tool(tool) => Some(tool),
+            HistoryItem::Tool(cell) => Some(cell),
             _ => None,
         })
         .collect()
@@ -506,18 +598,18 @@ fn interrupt_mid_batch_resolves_the_running_call_and_every_waiting_sibling() {
     // 重放整轮（docs/input/interrupt.md、docs/tools/parallel-tools.md）。
     // 丢掉兄弟会把模型做过的调用从后续一切中抹去
     // （Esc 之后的内容）。
-    let mut app = App::new();
-    app.begin_stream();
+    let mut app = fresh();
+    app.start_round();
     app.start_tool_batch(&ping_batch());
-    app.start_tool("Bash", "ping google.com", None); // the front is now Running
-    let InterruptedTurn::Kept { tools, notice, .. } =
-        app.interrupt_turn(0).expect("a turn was active")
+    app.begin_tool("Bash", "ping google.com"); // the front is now Running
+    let InterruptedTurn::Kept { tools, notice: memo, .. } =
+        app.stop_round(0).expect("a turn was active")
     else {
-        panic!("a running tool means output streamed — kept, not undone");
+        panic!("a running cell means output streamed — kept, not undone");
     };
     let resolved: Vec<(&str, ToolStatus, &str)> = tools
         .iter()
-        .map(|tool| (tool.args.as_str(), tool.status, tool.output.as_str()))
+        .map(|cell| (cell.args.as_str(), cell.status, cell.output.as_str()))
         .collect();
     assert_eq!(
         resolved,
@@ -537,10 +629,10 @@ fn interrupt_mid_batch_resolves_the_running_call_and_every_waiting_sibling() {
         tools.iter().collect::<Vec<_>>(),
         "every call is recorded, in the batch's order"
     );
-    assert_eq!(notice, Some(INTERRUPT_NOTICE));
+    assert_eq!(memo, Some(INTERRUPT_NOTICE));
     assert!(
         matches!(app.conversation.history.last(), Some(HistoryItem::Message(m)) if m.role == Role::Error),
-        "the notice closes the turn, after every cell: {:?}",
+        "the memo closes the turn, after every cell: {:?}",
         app.conversation.history
     );
 }
@@ -553,22 +645,22 @@ fn interrupt_while_the_whole_batch_still_waits_resolves_every_call() {
     // 单元格仍显示 `⎿ Waiting…`（即报告的情形）。此处 Esc 也是
     // 普通中断：批次已在屏幕上，因此回合保留而
     // 不撤销，每个调用都解决，包括队首。
-    let mut app = App::new();
-    app.record_user_message("ping them all");
-    app.begin_stream();
+    let mut app = fresh();
+    app.add_user("ping them all");
+    app.start_round();
     app.start_tool_batch(&ping_batch());
-    let Some(InterruptedTurn::Kept { tools, notice, .. }) = app.interrupt_turn(0) else {
+    let Some(InterruptedTurn::Kept { tools, notice: memo, .. }) = app.stop_round(0) else {
         panic!("an announced batch is output — kept, not undone");
     };
     assert_eq!(tools.len(), 3, "{tools:?}");
     assert!(
         tools
             .iter()
-            .all(|tool| tool.status == ToolStatus::Failed && tool.output == INTERRUPT_TOOL_OUTPUT),
+            .all(|cell| cell.status == ToolStatus::Failed && cell.output == INTERRUPT_TOOL_OUTPUT),
         "{tools:?}"
     );
     assert_eq!(tool_records(&app).len(), 3);
-    assert_eq!(notice, Some(INTERRUPT_NOTICE));
+    assert_eq!(memo, Some(INTERRUPT_NOTICE));
     assert_eq!(
         app.editor.input.text(),
         "",
@@ -583,24 +675,24 @@ fn fail_stream_mid_batch_resolves_every_call_in_the_batch() {
     // 运行调用和每个 `⎿ Waiting…` 兄弟欠下永远不会到来的
     // ToolEnd。它们全部按 `Interrupted by a backend error` 解决，
     // 排在红色通知之前，而不是让兄弟消失。
-    let mut app = App::new();
-    app.begin_stream();
+    let mut app = fresh();
+    app.start_round();
     app.start_tool_batch(&ping_batch());
-    app.start_tool("Bash", "ping google.com", None);
-    let failure = app.fail_stream("network down").expect("was streaming");
-    let args: Vec<&str> = failure
+    app.begin_tool("Bash", "ping google.com");
+    let breakage = app.break_round("network down").expect("was streaming");
+    let args: Vec<&str> = breakage
         .tools
         .iter()
-        .map(|tool| tool.args.as_str())
+        .map(|cell| cell.args.as_str())
         .collect();
     assert_eq!(args, ["ping google.com", "ping facebook.com", "ping x.com"]);
     assert!(
-        failure
+        breakage
             .tools
             .iter()
-            .all(|tool| tool.status == ToolStatus::Failed && tool.output == ERROR_TOOL_OUTPUT),
+            .all(|cell| cell.status == ToolStatus::Failed && cell.output == ERROR_TOOL_OUTPUT),
         "{:?}",
-        failure.tools
+        breakage.tools
     );
     assert!(app.tool_queue().is_empty(), "no phantom waiting cell");
     let shape: Vec<bool> = app
@@ -612,20 +704,20 @@ fn fail_stream_mid_batch_resolves_every_call_in_the_batch() {
     assert_eq!(
         shape,
         [true, true, true, false],
-        "three cells, then the notice"
+        "three cells, then the memo"
     );
 }
 
 /// 中断一个流出过内容的回合，交回保留路径构造的
 /// 回执（`docs/input/interrupt.md`，“被中断的回合保留的
 /// 回执”）。
-fn kept_receipt(app: &mut App, elapsed_secs: u64) -> Option<TurnSummary> {
-    let InterruptedTurn::Kept { summary, .. } =
-        app.interrupt_turn(elapsed_secs).expect("a turn was active")
+fn finish_and_keep(app: &mut App, elapsed_secs: u64) -> Option<TurnSummary> {
+    let InterruptedTurn::Kept { summary: receipt, .. } =
+        app.stop_round(elapsed_secs).expect("a turn was active")
     else {
         panic!("a turn that produced output is kept, not undone");
     };
-    summary
+    receipt
 }
 
 /// 被中断的回合交回自己的回执。
@@ -635,24 +727,24 @@ fn an_interrupted_turn_hands_back_its_receipt() {
     // 该行所穿动词的过去式、边界的耗时，以及
     // 该行显示的计数——交给边界记录在通知下方，
     // 于是停止回合不再抹掉它已付出的代价。
-    let mut app = App::new();
+    let mut app = fresh();
     app.set_clock(|| STAMP.to_string());
-    app.record_user_message("Hi");
-    app.begin_stream();
-    app.count_user_input("Hi");
-    let done_verb = app.status().unwrap().done_verb;
-    app.push_chunk("half a rep");
-    let tally = app.status().unwrap().tokens;
-    let summary = kept_receipt(&mut app, 8).expect("a kept turn keeps its receipt");
-    assert_eq!(summary.verb, done_verb, "the verb the line wore");
-    assert_eq!(summary.secs, 8, "the boundary-supplied duration");
-    assert_eq!(summary.timestamp, STAMP, "stamped like every recorded item");
-    assert_eq!(summary.tokens, 0, "no usage frame reported anything");
+    app.add_user("Hi");
+    app.start_round();
+    app.mark_prompt("Hi");
+    let done_verb = app.snapshot().unwrap().done_verb;
+    app.chunk("half a rep");
+    let tally = app.snapshot().unwrap().tokens;
+    let receipt = finish_and_keep(&mut app, 8).expect("a kept turn keeps its receipt");
+    assert_eq!(receipt.verb, done_verb, "the verb the line wore");
+    assert_eq!(receipt.secs, 8, "the boundary-supplied duration");
+    assert_eq!(receipt.timestamp, STAMP, "stamped like every recorded item");
+    assert_eq!(receipt.tokens, 0, "no usage frame reported anything");
     assert_eq!(
-        summary.estimated, tally,
+        receipt.estimated, tally,
         "the line's whole tally, every token of it the app's estimate"
     );
-    assert!(!app.turn_active(), "the live status still clears");
+    assert!(!app.running(), "the live status still clears");
 }
 
 /// 中断回执只构造，不写进历史。
@@ -661,30 +753,30 @@ fn the_interrupted_receipt_is_built_not_recorded() {
     // take_turn_summary 的拆分：边界要等回合中扣住的
     // 后台完成记录结算之后才记录回执，这样它们就像
     // 落在正常回合摘要上方那样排在回执上方。
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_chunk("text");
-    let summary = kept_receipt(&mut app, 3).expect("a receipt");
+    let mut app = fresh();
+    app.start_round();
+    app.chunk("text");
+    let receipt = finish_and_keep(&mut app, 3).expect("a receipt");
     assert!(
         !app.conversation
             .history
             .iter()
             .any(|item| matches!(item, HistoryItem::Summary(_))),
-        "interrupt_turn records the notice, not the receipt"
+        "interrupt_turn records the memo, not the receipt"
     );
-    app.record_turn_summary(summary.clone());
+    app.record_turn_summary(receipt.clone());
     assert!(
         matches!(
             app.conversation.history.as_slice(),
             [
                 HistoryItem::Message(partial),
-                HistoryItem::Message(notice),
+                HistoryItem::Message(memo),
                 HistoryItem::Summary(closing),
             ] if partial.role == Role::Assistant
-                && notice.text == INTERRUPT_NOTICE
-                && *closing == summary
+                && memo.text == INTERRUPT_NOTICE
+                && *closing == receipt
         ),
-        "the partial, the notice, then the receipt closing the turn: {:?}",
+        "the partial, the memo, then the receipt closing the turn: {:?}",
         app.conversation.history
     );
 }
@@ -697,8 +789,8 @@ fn the_interrupted_receipt_keeps_reported_usage_apart_from_the_estimate() {
     // 上报，所以它那份只能是估算：回执保留
     // 提供方的 token 原值，其余记为 `estimated`，
     // 缓存两半只来自那一帧（docs/providers/prompt-caching.md）。
-    let mut app = App::new();
-    app.begin_stream();
+    let mut app = fresh();
+    app.start_round();
     app.apply_usage(&zeroth_kernel::stream::TokenUsage {
         input: 20_000,
         output: 300,
@@ -706,17 +798,17 @@ fn the_interrupted_receipt_keeps_reported_usage_apart_from_the_estimate() {
         cache_write: 1_200,
         ..zeroth_kernel::stream::TokenUsage::default()
     });
-    app.push_chunk("the next round's half a reply");
-    let tally = app.status().unwrap().tokens;
-    let summary = kept_receipt(&mut app, 41).expect("a receipt");
-    assert_eq!(summary.tokens, 20_300, "what the frame reported");
-    assert!(summary.estimated > 0, "the cut round streamed");
+    app.chunk("the next round's half a reply");
+    let tally = app.snapshot().unwrap().tokens;
+    let receipt = finish_and_keep(&mut app, 41).expect("a receipt");
+    assert_eq!(receipt.tokens, 20_300, "what the frame reported");
+    assert!(receipt.estimated > 0, "the cut round streamed");
     assert_eq!(
-        summary.tokens + summary.estimated,
+        receipt.tokens + receipt.estimated,
         tally,
         "the two halves add up to the line's tally"
     );
-    assert_eq!((summary.cached, summary.cache_write), (8_000, 1_200));
+    assert_eq!((receipt.cached, receipt.cache_write), (8_000, 1_200));
 }
 
 /// 自上次绘制后没有新内容时，中断不做估算。
@@ -726,14 +818,14 @@ fn an_interrupt_with_nothing_streamed_since_the_frame_estimates_nothing() {
     // 回执上每个 token 都来自提供方。若在调用解决后
     // 再取回执，就会把 `Interrupted by user` 的答复
     // 算进去——那是下一请求的上传，不是本回合的。
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_chunk("let me run it");
-    app.flush_streaming_segment();
+    let mut app = fresh();
+    app.start_round();
+    app.chunk("let me run it");
+    app.flush_segment();
     app.apply_usage(&usage_of(12_000, 150));
-    app.start_tool("Bash", "sleep 100", None);
-    let summary = kept_receipt(&mut app, 30).expect("a receipt");
-    assert_eq!((summary.tokens, summary.estimated), (12_150, 0));
+    app.begin_tool("Bash", "sleep 100");
+    let receipt = finish_and_keep(&mut app, 30).expect("a receipt");
+    assert_eq!((receipt.tokens, receipt.estimated), (12_150, 0));
 }
 
 /// 回执沿用最后一帧画出的动词。
@@ -741,27 +833,27 @@ fn an_interrupt_with_nothing_streamed_since_the_frame_estimates_nothing() {
 fn the_interrupted_receipt_names_the_verb_the_last_frame_drew() {
     // 正常回合的规则：边界时钟可能越过了没有帧画出的
     // 轮换，回执仍点名屏幕上那个动词。
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_chunk("text");
+    let mut app = fresh();
+    app.start_round();
+    app.chunk("text");
     verbs_at(&mut app, Duration::from_millis(29_990));
-    let summary = kept_receipt(&mut app, 30).expect("a receipt");
+    let receipt = finish_and_keep(&mut app, 30).expect("a receipt");
     assert_eq!(
-        summary.verb, "Worked",
+        receipt.verb, "Worked",
         "the line never showed `Generating…`"
     );
-    assert_eq!(summary.secs, 30, "the time is still the turn's own");
+    assert_eq!(receipt.secs, 30, "the time is still the turn's own");
 }
 
 /// 回执统计仍在运行的后台 shell。
 #[test]
 fn the_interrupted_receipt_counts_the_shells_still_running() {
     let mut app = app_with_shells(&["a", "b"]);
-    app.begin_stream();
-    app.push_chunk("text");
-    let summary = kept_receipt(&mut app, 5).expect("a receipt");
+    app.start_round();
+    app.chunk("text");
+    let receipt = finish_and_keep(&mut app, 5).expect("a receipt");
     assert_eq!(
-        summary.shells, 2,
+        receipt.shells, 2,
         "Worked for 5s · … · 2 shells still running"
     );
 }
@@ -772,29 +864,29 @@ fn a_finished_turn_estimates_nothing() {
     // 回执从不是猜测（docs/providers/prompt-caching.md）：正常
     // 回合的 token 只来自帧——没有帧就留空——所以它
     // 没有估算份额，无论实时计数曾显示什么。
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_chunk("a reply");
-    app.finish_stream();
-    assert_eq!(app.end_turn(4).expect("a summary").estimated, 0);
+    let mut app = fresh();
+    app.start_round();
+    app.chunk("a reply");
+    app.end_round();
+    assert_eq!(app.close_round(4).expect("a receipt").estimated, 0);
 }
 
 /// 空闲时中断返回 None 且不记录。
 #[test]
 fn interrupt_turn_when_idle_returns_none_and_records_nothing() {
-    let mut app = App::new();
-    assert!(app.interrupt_turn(0).is_none());
+    let mut app = fresh();
+    assert!(app.stop_round(0).is_none());
     assert!(app.conversation.history.is_empty());
 }
 
 /// 中断记录盖上时钟时间戳。
 #[test]
 fn interrupt_turn_stamps_the_records_with_the_clock() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.set_clock(|| "03:20 AM".to_string());
-    app.begin_stream();
-    app.push_chunk("partial");
-    app.interrupt_turn(0).expect("a turn was active");
+    app.start_round();
+    app.chunk("partial");
+    app.stop_round(0).expect("a turn was active");
     assert_eq!(message_at(&app, 0).timestamp, "03:20 AM");
     assert_eq!(message_at(&app, 1).timestamp, "03:20 AM");
 }
@@ -802,19 +894,19 @@ fn interrupt_turn_stamps_the_records_with_the_clock() {
 /// 冲刷流式段落记下文本，并重开一个空缓冲。
 #[test]
 fn flush_streaming_segment_records_text_and_reopens_an_empty_buffer() {
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_chunk("before the tool");
-    let flushed = app.flush_streaming_segment().expect("buffered text");
-    assert_eq!(flushed, "before the tool");
+    let mut app = fresh();
+    app.start_round();
+    app.chunk("before the cell");
+    let flushed = app.flush_segment().expect("buffered text");
+    assert_eq!(flushed, "before the cell");
     // 流保持打开，并换一个空缓冲给下一段。
     assert!(app.is_streaming());
-    assert_eq!(app.streaming_text(), Some(""));
+    assert_eq!(app.reply_so_far(), Some(""));
     assert_eq!(
         app.conversation.history.last(),
         Some(&HistoryItem::Message(Message {
             role: Role::Assistant,
-            text: "before the tool".to_string(),
+            text: "before the cell".to_string(),
             timestamp: String::new(),
             images: Vec::new(),
         }))
@@ -824,9 +916,9 @@ fn flush_streaming_segment_records_text_and_reopens_an_empty_buffer() {
 /// 空缓冲冲刷不记录。
 #[test]
 fn flush_streaming_segment_with_an_empty_buffer_records_nothing() {
-    let mut app = App::new();
-    app.begin_stream(); // empty buffer
-    assert!(app.flush_streaming_segment().is_none());
+    let mut app = fresh();
+    app.start_round(); // empty buffer
+    assert!(app.flush_segment().is_none());
     assert!(
         app.conversation.history.is_empty(),
         "nothing buffered, nothing recorded"
@@ -837,8 +929,8 @@ fn flush_streaming_segment_with_an_empty_buffer_records_nothing() {
 /// 空闲时冲刷返回 None。
 #[test]
 fn flush_streaming_segment_when_idle_returns_none() {
-    let mut app = App::new();
-    assert!(app.flush_streaming_segment().is_none());
+    let mut app = fresh();
+    assert!(app.flush_segment().is_none());
 }
 
 /// 结束时末段为空则不记录。
@@ -846,9 +938,9 @@ fn flush_streaming_segment_when_idle_returns_none() {
 fn finish_stream_with_an_empty_final_segment_records_nothing() {
     // 工具调用之后立刻结束的回合（没有尾随文本）不能
     // 留下幽灵般的空助手消息。
-    let mut app = App::new();
-    app.begin_stream();
-    assert!(app.finish_stream().is_none());
+    let mut app = fresh();
+    app.start_round();
+    assert!(app.end_round().is_none());
     assert!(app.conversation.history.is_empty());
     assert!(!app.is_streaming());
 }
@@ -858,25 +950,25 @@ fn finish_stream_with_an_empty_final_segment_records_nothing() {
 fn a_turn_interleaves_text_and_a_tool_call_in_order() {
     // 文本 → 工具 → 文本，和 dummy 后端流出的顺序一致。历史
     // 必须按顺序保存两段助手文本，工具夹在中间。
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_chunk("let me check");
-    app.flush_streaming_segment(); // text before the tool becomes its own message
-    app.start_tool("Bash", "ls", None);
-    app.end_tool("a\nb", true);
-    app.push_chunk("all done");
-    app.finish_stream();
+    let mut app = fresh();
+    app.start_round();
+    app.chunk("let me check");
+    app.flush_segment(); // text before the cell becomes its own message
+    app.begin_tool("Bash", "ls");
+    app.close_tool("a\nb", true);
+    app.chunk("all done");
+    app.end_round();
 
     match app.conversation.history.as_slice() {
         [
             HistoryItem::Message(first),
-            HistoryItem::Tool(tool),
+            HistoryItem::Tool(cell),
             HistoryItem::Message(last),
         ] => {
             assert_eq!(first.text, "let me check");
             assert_eq!(first.role, Role::Assistant);
-            assert_eq!(tool.name, "Bash");
-            assert_eq!(tool.status, ToolStatus::Ok);
+            assert_eq!(cell.name, "Bash");
+            assert_eq!(cell.status, ToolStatus::Ok);
             assert_eq!(last.text, "all done");
         }
         other => panic!("unexpected interleaving: {other:?}"),
@@ -889,12 +981,12 @@ fn tab_follow_ups_drain_one_turn_at_a_time() {
     // 每批自成一个回合：取队首先拿到被收回的消息
     // （它们属于刚结束的回合），然后是 Tab 后续项——
     // 顺序回合，而不是合并成一团。
-    let mut app = App::new();
-    app.begin_stream();
+    let mut app = fresh();
+    app.start_round();
     app.editor.input = TextArea::from_text("later");
-    app.on_key(key(KeyCode::Tab));
+    app.on_key(press(KeyCode::Tab));
     app.editor.input = TextArea::from_text("first");
-    app.on_key(key(KeyCode::Enter));
+    app.on_key(press(KeyCode::Enter));
     app.reclaim_steered();
     assert_eq!(
         app.drain_next_batch(),
@@ -912,9 +1004,9 @@ fn tab_follow_ups_drain_one_turn_at_a_time() {
 /// 回合中在空输入区按 Tab 什么也不做。
 #[test]
 fn tab_on_an_empty_composer_mid_turn_is_a_no_op() {
-    let mut app = App::new();
-    app.begin_stream();
-    assert_eq!(app.on_key(key(KeyCode::Tab)), Action::None);
+    let mut app = fresh();
+    app.start_round();
+    assert_eq!(app.on_key(press(KeyCode::Tab)), Action::None);
     assert!(
         app.composer.queued.is_empty(),
         "nothing to queue from an empty composer"
@@ -924,11 +1016,11 @@ fn tab_on_an_empty_composer_mid_turn_is_a_no_op() {
 /// Esc 的粘滞性：同一 token 内继续打字不会重开浮层。
 #[test]
 fn esc_is_sticky_typing_within_the_same_token_does_not_reopen() {
-    let mut app = App::new();
+    let mut app = fresh();
     type_str(&mut app, "/he");
-    app.on_key(key(KeyCode::Esc)); // dismiss
+    app.on_key(press(KeyCode::Esc)); // dismiss
     assert!(app.command_menu.is_none());
-    app.on_key(key(KeyCode::Char('l'))); // still within "/hel"
+    app.on_key(press(KeyCode::Char('l'))); // still within "/hel"
     assert!(
         app.command_menu.is_none(),
         "stays dismissed while editing the same token"
@@ -942,20 +1034,20 @@ fn clear_mid_turn_wipes_the_streaming_state_and_records_nothing() {
     // 后端（main.rs）；应用侧不能留下半点
     // 半途回合的痕迹——没有部分文本、运行中工具、实时状态
     // 或中断通知——否则新账面并不干净。
-    let mut app = App::new();
-    app.record_user_message("old message");
-    app.begin_stream();
-    app.push_chunk("half a rep");
-    app.start_tool("read_file", "src/app.rs", None);
+    let mut app = fresh();
+    app.add_user("old message");
+    app.start_round();
+    app.chunk("half a rep");
+    app.begin_tool("read_file", "src/app.rs");
     type_str(&mut app, "/clear");
-    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::Clear);
+    assert_eq!(app.on_key(press(KeyCode::Enter)), Action::Clear);
     assert!(
         app.conversation.history.is_empty(),
-        "no partial/notice/summary recorded"
+        "no partial/memo/receipt recorded"
     );
     assert!(!app.is_streaming(), "the streaming buffer was dropped");
-    assert!(!app.turn_active(), "the live status cleared");
-    assert!(app.current_tool().is_none(), "the running tool was dropped");
+    assert!(!app.running(), "the live status cleared");
+    assert!(app.current_tool().is_none(), "the running cell was dropped");
 }
 
 /// 撤销 /init 回合恢复命令行，而不是那段长提示词。
@@ -968,14 +1060,14 @@ fn esc_undo_of_an_init_turn_restores_the_command_not_the_prompt() {
     // 记进 ↑ 召回）会破坏“不召回”的保证，因此撤销
     // 恢复命令本身并重开面板：正是提交前的
     // 原状。
-    let mut app = App::new();
+    let mut app = fresh();
     type_str(&mut app, "/init");
-    let Action::Submit(text) = app.on_key(key(KeyCode::Enter)) else {
+    let Action::Submit(text) = app.on_key(press(KeyCode::Enter)) else {
         panic!("idle /init submits");
     };
-    app.record_user_message(&text); // mirror start_turn's recording
-    app.begin_stream();
-    assert_eq!(app.interrupt_turn(0), Some(InterruptedTurn::Undone));
+    app.add_user(&text); // mirror start_turn's recording
+    app.start_round();
+    assert_eq!(app.stop_round(0), Some(InterruptedTurn::Undone));
     assert_eq!(
         app.editor.input.text(),
         "/init",
@@ -999,17 +1091,17 @@ fn init_mid_turn_tab_cycles_instead_of_queueing_literal() {
     // 获胜，否则 `/init` 上按 Tab 会把字面文本悄悄排成
     // 给模型的消息。回车是接受键，繁忙时以
     // 提示拒绝。
-    let mut app = App::new();
-    app.record_user_message("hello");
-    app.begin_stream();
+    let mut app = fresh();
+    app.add_user("hello");
+    app.start_round();
     type_str(&mut app, "/init");
-    assert_eq!(app.on_key(key(KeyCode::Tab)), Action::None);
+    assert_eq!(app.on_key(press(KeyCode::Tab)), Action::None);
     assert!(
         app.composer.queued.is_empty(),
         "the literal \"/init\" was not queued as a message"
     );
     assert_eq!(
-        app.on_key(key(KeyCode::Enter)),
+        app.on_key(press(KeyCode::Enter)),
         Action::Toast(INIT_BUSY_NOTICE.to_string()),
     );
 }
@@ -1020,15 +1112,15 @@ fn init_mid_turn_is_rejected_with_a_toast() {
     // 里 /init 的 available_during_task 为 false——提交会
     // 与运行中的流赛跑出第二个回合。我们按
     // /compact 的提示模式拒绝；运行中的回合不受影响。
-    let mut app = App::new();
-    app.record_user_message("hello");
-    app.begin_stream();
+    let mut app = fresh();
+    app.add_user("hello");
+    app.start_round();
     type_str(&mut app, "/init");
     assert_eq!(
-        app.on_key(key(KeyCode::Enter)),
+        app.on_key(press(KeyCode::Enter)),
         Action::Toast(INIT_BUSY_NOTICE.to_string()),
     );
-    assert!(app.turn_active(), "the running turn is untouched");
+    assert!(app.running(), "the running turn is untouched");
 }
 
 /// apply_usage 用用量帧更新上下文大小。
@@ -1037,9 +1129,9 @@ fn apply_usage_tracks_the_context_size_from_the_usage_frame() {
     // 这一轮的 `input` 是整个重发的上下文，由提供方
     // 计数——在别的东西并入之前就是仪表读数
     // （docs/architecture/token-estimate.md）。
-    let mut app = App::new();
-    app.record_user_message("hello");
-    app.begin_stream();
+    let mut app = fresh();
+    app.add_user("hello");
+    app.start_round();
     app.apply_usage(&usage_of(5_000, 200));
     assert_eq!(app.context_used(), 5_000);
 }
@@ -1049,12 +1141,12 @@ fn apply_usage_tracks_the_context_size_from_the_usage_frame() {
 fn a_turn_with_no_usage_frame_estimates_the_context_at_turn_end() {
     // dummy 不发用量——估算顶上，让仪表（以及
     // 自动触发）离线也能工作。
-    let mut app = App::new();
-    app.record_user_message("hello there");
-    app.begin_stream();
-    app.push_chunk("a reply");
-    app.finish_stream();
-    app.end_turn(1);
+    let mut app = fresh();
+    app.add_user("hello there");
+    app.start_round();
+    app.chunk("a reply");
+    app.end_round();
+    app.close_round(1);
     assert!(app.context_used() > 0);
 }
 
@@ -1064,13 +1156,13 @@ fn the_context_estimate_counts_the_user_instructions() {
     // 指令随每个请求发送，所以底栏仪表的离线
     // 估算必须像系统提示词一样计入它们。
     let run_turn = |instructions: Option<&str>| {
-        let mut app = App::new();
+        let mut app = fresh();
         app.set_user_instructions(instructions.map(str::to_string));
-        app.record_user_message("hello there");
-        app.begin_stream();
-        app.push_chunk("a reply");
-        app.finish_stream();
-        app.end_turn(1);
+        app.add_user("hello there");
+        app.start_round();
+        app.chunk("a reply");
+        app.end_round();
+        app.close_round(1);
         app.context_used()
     };
     let without = run_turn(None);
@@ -1081,15 +1173,15 @@ fn the_context_estimate_counts_the_user_instructions() {
 /// 返回最后一条助手消息的文本。
 #[test]
 fn last_assistant_text_returns_the_last_assistant_message() {
-    let mut app = App::new();
-    app.record_user_message("q1");
-    app.begin_stream();
-    app.push_chunk("first answer");
-    app.finish_stream();
-    app.record_user_message("q2");
-    app.begin_stream();
-    app.push_chunk("second answer");
-    app.finish_stream();
+    let mut app = fresh();
+    app.add_user("q1");
+    app.start_round();
+    app.chunk("first answer");
+    app.end_round();
+    app.add_user("q2");
+    app.start_round();
+    app.chunk("second answer");
+    app.end_round();
     assert_eq!(app.last_assistant_text().as_deref(), Some("second answer"));
 }
 
@@ -1098,27 +1190,27 @@ fn last_assistant_text_returns_the_last_assistant_message() {
 fn last_assistant_text_skips_trailing_non_assistant_items() {
     // 后来的用户消息、工具调用或系统通知不能遮住
     // 最后一条*助手*消息——`/copy` 复制模型的最后回复。
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_chunk("the answer");
-    app.finish_stream();
-    app.start_tool("Read", "f", None);
-    app.end_tool("out", true);
-    app.record_user_message("a follow-up");
-    app.record_system_message("a notice");
+    let mut app = fresh();
+    app.start_round();
+    app.chunk("the answer");
+    app.end_round();
+    app.begin_tool("Read", "f");
+    app.close_tool("out", true);
+    app.add_user("a follow-up");
+    app.record_system_message("a memo");
     assert_eq!(app.last_assistant_text().as_deref(), Some("the answer"));
 }
 
 /// 回车执行 /copy，交回最后一条助手文本。
 #[test]
 fn enter_runs_copy_returning_the_last_assistant_text() {
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_chunk("copy this answer");
-    app.finish_stream();
+    let mut app = fresh();
+    app.start_round();
+    app.chunk("copy this answer");
+    app.end_round();
     type_str(&mut app, "/copy");
     assert_eq!(
-        app.on_key(key(KeyCode::Enter)),
+        app.on_key(press(KeyCode::Enter)),
         Action::Copy("copy this answer".to_string())
     );
     assert!(app.editor.input.is_empty(), "the command was consumed");
@@ -1131,11 +1223,11 @@ fn copy_with_no_assistant_message_is_a_toast() {
     // 无可复制与 `/export`、`/compact` 的空情形一样——软
     // 拒绝，用户不必保留，所以用同样的普通信息提示，
     // 而非红色失败（docs/ui/toast.md）。
-    let mut app = App::new();
-    app.record_user_message("just me");
+    let mut app = fresh();
+    app.add_user("just me");
     type_str(&mut app, "/copy");
     assert_eq!(
-        app.on_key(key(KeyCode::Enter)),
+        app.on_key(press(KeyCode::Enter)),
         Action::Toast(COPY_EMPTY_NOTICE.to_string())
     );
     assert!(app.editor.input.is_empty(), "the /copy token was consumed");
@@ -1147,15 +1239,15 @@ fn copy_dispatches_mid_turn_instead_of_queuing() {
     // `/copy` 在任务中可用：面板回车优先于
     // 回合中队列，复制最后一条*已完成*的回答（不是
     // 流式缓冲）。
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_chunk("earlier answer");
-    app.finish_stream();
-    app.begin_stream();
-    app.push_chunk("streaming, not yet recorded");
+    let mut app = fresh();
+    app.start_round();
+    app.chunk("earlier answer");
+    app.end_round();
+    app.start_round();
+    app.chunk("streaming, not yet recorded");
     type_str(&mut app, "/copy");
     assert_eq!(
-        app.on_key(key(KeyCode::Enter)),
+        app.on_key(press(KeyCode::Enter)),
         Action::Copy("earlier answer".to_string()),
         "the palette runs /copy mid-turn rather than queuing it"
     );
@@ -1167,12 +1259,12 @@ fn copy_dispatches_mid_turn_instead_of_queuing() {
 /// 空闲没有状态，begin_stream 才建立状态。
 #[test]
 fn idle_has_no_status_and_begin_stream_starts_one() {
-    let mut app = App::new();
-    assert!(!app.turn_active(), "no turn in flight when idle");
-    assert!(app.status().is_none());
-    app.begin_stream();
-    assert!(app.turn_active(), "a turn is in flight while streaming");
-    let status = app.status().expect("a status once streaming");
+    let mut app = fresh();
+    assert!(!app.running(), "no turn in flight when idle");
+    assert!(app.snapshot().is_none());
+    app.start_round();
+    assert!(app.running(), "a turn is in flight while streaming");
+    let status = app.snapshot().expect("a status once streaming");
     assert!(
         STATUS_VERBS.iter().any(|verb| verb.working == status.verb),
         "a working verb is chosen: {:?}",
@@ -1257,14 +1349,14 @@ fn the_summary_is_the_past_tense_of_the_verb_the_line_wore() {
     // 这是一致性，不是再掷一次骰子：显示 `Working…` 的行
     // 结算为 `Worked for …`，沿表依此类推，每个动词
     // 跑一个短回合（docs/ui/status-indicator.md）。
-    let mut app = App::new();
+    let mut app = fresh();
     for verb in STATUS_VERBS {
-        app.begin_stream();
-        assert_eq!(app.status().unwrap().verb, verb.working);
-        app.push_chunk("a reply");
-        app.finish_stream();
-        let summary = app.end_turn(12).expect("a turn was active");
-        assert_eq!(summary.verb, verb.done, "the past tense of {verb:?}");
+        app.start_round();
+        assert_eq!(app.snapshot().unwrap().verb, verb.working);
+        app.chunk("a reply");
+        app.end_round();
+        let receipt = app.close_round(12).expect("a turn was active");
+        assert_eq!(receipt.verb, verb.done, "the past tense of {verb:?}");
     }
 }
 
@@ -1273,13 +1365,13 @@ fn the_summary_is_the_past_tense_of_the_verb_the_line_wore() {
 fn the_per_turn_verb_changes_from_one_turn_to_the_next() {
     // 确定但有变化：连续回合依次选取注册表里的下一个
     // 动词，演示不至于单调。
-    let mut app = App::new();
-    app.begin_stream();
-    let first = app.status().unwrap().verb;
-    app.finish_stream();
-    app.end_turn(1);
-    app.begin_stream();
-    let second = app.status().unwrap().verb;
+    let mut app = fresh();
+    app.start_round();
+    let first = app.snapshot().unwrap().verb;
+    app.end_round();
+    app.close_round(1);
+    app.start_round();
+    let second = app.snapshot().unwrap().verb;
     assert_ne!(first, second, "the next turn picks a different verb");
     assert_eq!(first, STATUS_VERBS[0].working);
     assert_eq!(second, STATUS_VERBS[1].working);
@@ -1289,7 +1381,7 @@ fn the_per_turn_verb_changes_from_one_turn_to_the_next() {
 /// 随后显示的动词对。
 fn verbs_at(app: &mut App, elapsed: Duration) -> (&'static str, &'static str) {
     app.set_status_times(elapsed, None);
-    let status = app.status().expect("a turn in flight");
+    let status = app.snapshot().expect("a turn in flight");
     (status.verb, status.done_verb)
 }
 
@@ -1298,8 +1390,8 @@ fn verbs_at(app: &mut App, elapsed: Duration) -> (&'static str, &'static str) {
 fn the_status_verb_moves_on_every_thirty_seconds() {
     // 回合自己的时钟驱动轮换：短回合保持一个动词，
     // 长回合每半分钟换一个新词（docs/ui/status-indicator.md）。
-    let mut app = App::new();
-    app.begin_stream();
+    let mut app = fresh();
+    app.start_round();
     assert_eq!(
         verbs_at(&mut app, Duration::from_millis(29_999)),
         ("Working", "Worked"),
@@ -1318,8 +1410,8 @@ fn the_status_verb_moves_on_every_thirty_seconds() {
 /// 轮换绕动词表回环。
 #[test]
 fn the_rotation_wraps_around_the_table() {
-    let mut app = App::new();
-    app.begin_stream();
+    let mut app = fresh();
+    app.start_round();
     let lap = VERB_ROTATION * u32::try_from(STATUS_VERBS.len()).expect("a short table");
     assert_eq!(verbs_at(&mut app, lap).0, STATUS_VERBS[0].working);
     assert_eq!(
@@ -1331,13 +1423,13 @@ fn the_rotation_wraps_around_the_table() {
 /// 摘要跟随轮换到的那个动词。
 #[test]
 fn the_summary_follows_the_verb_the_line_rotated_to() {
-    let mut app = App::new();
-    app.begin_stream();
+    let mut app = fresh();
+    app.start_round();
     verbs_at(&mut app, Duration::from_secs(45));
-    app.finish_stream();
-    let summary = app.end_turn(45).expect("a turn was active");
+    app.end_round();
+    let receipt = app.close_round(45).expect("a turn was active");
     assert_eq!(
-        summary.verb, "Generated",
+        receipt.verb, "Generated",
         "the line last said `Generating…`"
     );
 }
@@ -1347,16 +1439,16 @@ fn the_summary_follows_the_verb_the_line_rotated_to() {
 fn the_summary_names_the_verb_the_last_frame_drew() {
     // 边界在回合结束时的时钟可能越过了没有帧画出的
     // 轮换；摘要仍点名屏幕上显示的东西。
-    let mut app = App::new();
-    app.begin_stream();
+    let mut app = fresh();
+    app.start_round();
     verbs_at(&mut app, Duration::from_millis(29_990));
-    app.finish_stream();
-    let summary = app.end_turn(30).expect("a turn was active");
+    app.end_round();
+    let receipt = app.close_round(30).expect("a turn was active");
     assert_eq!(
-        summary.verb, "Worked",
+        receipt.verb, "Worked",
         "the line never showed `Generating…`"
     );
-    assert_eq!(summary.secs, 30, "the time is still the turn's own");
+    assert_eq!(receipt.secs, 30, "the time is still the turn's own");
 }
 
 /// 下一回合从上次显示的动词之后开始。
@@ -1364,13 +1456,13 @@ fn the_summary_names_the_verb_the_last_frame_drew() {
 fn the_next_turn_opens_on_the_verb_after_the_last_one_shown() {
     // 轮换到 `Generating…` 的回合把 `Pondering…` 交给下一个——
     // 绝不复用上方摘要刚点名的动词。
-    let mut app = App::new();
-    app.begin_stream();
+    let mut app = fresh();
+    app.start_round();
     verbs_at(&mut app, Duration::from_secs(45));
-    app.finish_stream();
-    app.end_turn(45);
-    app.begin_stream();
-    assert_eq!(app.status().unwrap().verb, "Pondering");
+    app.end_round();
+    app.close_round(45);
+    app.start_round();
+    assert_eq!(app.snapshot().unwrap().verb, "Pondering");
 }
 
 /// 被中断的回合也把最后的动词交给下一回合。
@@ -1379,17 +1471,17 @@ fn an_interrupted_turn_hands_on_its_last_verb_too() {
     // 行走随行内容移动，而不是随哪个回合结束运行——
     // 被中断回合的回执也像正常回合摘要那样
     // 点名它移到的动词。
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_chunk("partial");
+    let mut app = fresh();
+    app.start_round();
+    app.chunk("partial");
     verbs_at(&mut app, Duration::from_secs(31));
-    let summary = kept_receipt(&mut app, 31).expect("a receipt");
+    let receipt = finish_and_keep(&mut app, 31).expect("a receipt");
     assert_eq!(
-        summary.verb, "Generated",
+        receipt.verb, "Generated",
         "the line last said `Generating…`"
     );
-    app.begin_stream();
-    assert_eq!(app.status().unwrap().verb, "Pondering");
+    app.start_round();
+    assert_eq!(app.snapshot().unwrap().verb, "Pondering");
 }
 
 /// 固定动词的回合不轮换，也不推进行走。
@@ -1398,31 +1490,31 @@ fn fixed_verb_turns_never_rotate_nor_move_the_walk() {
     // `Running…` 与 `Compacting…` 命名的是操作而非心情：时钟
     // 从不让它们前进，它们把行走停在最后一个 AI 回合
     // 离开的位置。
-    let mut app = App::new();
+    let mut app = fresh();
     app.begin_shell("sleep 95");
     assert_eq!(verbs_at(&mut app, Duration::from_secs(95)).0, SHELL_VERB);
-    app.end_tool("", true);
-    app.finish_stream();
-    app.end_turn(95);
+    app.close_tool("", true);
+    app.end_round();
+    app.close_round(95);
     app.begin_compact(false);
     assert_eq!(verbs_at(&mut app, Duration::from_secs(95)).0, COMPACT_VERB);
     app.finish_compact(95);
-    app.begin_stream();
-    assert_eq!(app.status().unwrap().verb, STATUS_VERBS[0].working);
+    app.start_round();
+    assert_eq!(app.snapshot().unwrap().verb, STATUS_VERBS[0].working);
 }
 
 /// 流式 chunk 让 ↓ 方向的 token 计数增长。
 #[test]
 fn push_chunk_grows_the_token_tally_pointing_down() {
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_chunk("some words here");
-    let before = app.status().unwrap().tokens;
+    let mut app = fresh();
+    app.start_round();
+    app.chunk("some words here");
+    let before = app.snapshot().unwrap().tokens;
     assert!(before > 0, "streamed text counts tokens");
-    assert_eq!(app.status().unwrap().arrow, TokenArrow::Down);
-    app.push_chunk(" and more");
+    assert_eq!(app.snapshot().unwrap().arrow, TokenArrow::Down);
+    app.chunk(" and more");
     assert!(
-        app.status().unwrap().tokens > before,
+        app.snapshot().unwrap().tokens > before,
         "the tally only grows"
     );
 }
@@ -1433,10 +1525,10 @@ fn count_user_input_adds_tokens_pointing_the_arrow_up() {
     // 用户刚发出的消息按上传输入计入计数
     // （箭头 ↑），于是模型在首个 chunk 前预热时
     // 状态显示 `↑ N tokens`。
-    let mut app = App::new();
-    app.begin_stream();
-    app.count_user_input("a user message worth several tokens");
-    let status = app.status().unwrap();
+    let mut app = fresh();
+    app.start_round();
+    app.mark_prompt("a user message worth several tokens");
+    let status = app.snapshot().unwrap();
     assert!(status.tokens > 0, "the user message is counted");
     assert_eq!(status.arrow, TokenArrow::Up, "uploaded input → ↑");
 }
@@ -1444,21 +1536,21 @@ fn count_user_input_adds_tokens_pointing_the_arrow_up() {
 /// 没有活动回合时，用户输入不计数。
 #[test]
 fn count_user_input_is_a_noop_when_no_turn_is_active() {
-    let mut app = App::new();
-    app.count_user_input("nothing is streaming yet");
+    let mut app = fresh();
+    app.mark_prompt("nothing is streaming yet");
     assert!(app.turn.status.is_none(), "no status to count into");
 }
 
 /// 用户输入之后，第一个 chunk 把箭头翻回 ↓。
 #[test]
 fn the_first_chunk_flips_the_arrow_back_down_after_the_user_input() {
-    let mut app = App::new();
-    app.begin_stream();
-    app.count_user_input("hello");
-    let input_tokens = app.status().unwrap().tokens;
-    assert_eq!(app.status().unwrap().arrow, TokenArrow::Up);
-    app.push_chunk("hi there");
-    let status = app.status().unwrap();
+    let mut app = fresh();
+    app.start_round();
+    app.mark_prompt("hello");
+    let input_tokens = app.snapshot().unwrap().tokens;
+    assert_eq!(app.snapshot().unwrap().arrow, TokenArrow::Up);
+    app.chunk("hi there");
+    let status = app.snapshot().unwrap();
     assert_eq!(status.arrow, TokenArrow::Down, "streaming output → ↓");
     assert!(
         status.tokens > input_tokens,
@@ -1471,32 +1563,32 @@ fn the_first_chunk_flips_the_arrow_back_down_after_the_user_input() {
 fn a_tool_adds_to_the_tally_and_flips_the_arrow_up_without_resetting() {
     // “不要从响应计数重置已有 token 数，只累加
     // 并使用上箭头”——工具输出被*加到*累计值上。
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_chunk("the streamed reply so far");
-    let after_text = app.status().unwrap().tokens;
-    app.start_tool("Read", "f", None);
-    app.end_tool("a multi line\ntool output blob", true);
-    let status = app.status().unwrap();
+    let mut app = fresh();
+    app.start_round();
+    app.chunk("the streamed reply so far");
+    let after_text = app.snapshot().unwrap().tokens;
+    app.begin_tool("Read", "f");
+    app.close_tool("a multi line\ntool output blob", true);
+    let status = app.snapshot().unwrap();
     assert!(
         status.tokens > after_text,
-        "the tool's output is added on top: {} !> {after_text}",
+        "the cell's output is added on top: {} !> {after_text}",
         status.tokens
     );
-    assert_eq!(status.arrow, TokenArrow::Up, "arrow flips up after a tool");
+    assert_eq!(status.arrow, TokenArrow::Up, "arrow flips up after a cell");
 }
 
 /// 工具之后恢复流式，箭头转回 ↓。
 #[test]
 fn streaming_again_after_a_tool_points_the_arrow_back_down() {
-    let mut app = App::new();
-    app.begin_stream();
-    app.start_tool("Read", "f", None);
-    app.end_tool("out", true);
-    assert_eq!(app.status().unwrap().arrow, TokenArrow::Up);
-    app.push_chunk("more reply text");
+    let mut app = fresh();
+    app.start_round();
+    app.begin_tool("Read", "f");
+    app.close_tool("out", true);
+    assert_eq!(app.snapshot().unwrap().arrow, TokenArrow::Up);
+    app.chunk("more reply text");
     assert_eq!(
-        app.status().unwrap().arrow,
+        app.snapshot().unwrap().arrow,
         TokenArrow::Down,
         "resuming the reply points the arrow back down"
     );
@@ -1508,19 +1600,19 @@ fn thinking_chunks_grow_the_tally_pointing_down_without_touching_the_reply() {
     // 推理增量像回复文本一样计入实时计数（它们也是
     // 流式输出，所以用 ↓——即便紧随工具的 ↑），但文本
     // 本身不透明：从不进入回复缓冲。
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_chunk("reply so far ");
-    app.start_tool("Read", "f", None);
-    app.end_tool("out", true);
-    let before = app.status().unwrap().tokens;
-    assert_eq!(app.status().unwrap().arrow, TokenArrow::Up);
+    let mut app = fresh();
+    app.start_round();
+    app.chunk("reply so far ");
+    app.begin_tool("Read", "f");
+    app.close_tool("out", true);
+    let before = app.snapshot().unwrap().tokens;
+    assert_eq!(app.snapshot().unwrap().arrow, TokenArrow::Up);
     app.push_thinking("weighing the options carefully");
-    let status = app.status().unwrap();
+    let status = app.snapshot().unwrap();
     assert!(status.tokens > before, "reasoning text counts tokens");
     assert_eq!(status.arrow, TokenArrow::Down, "thinking streams down");
     assert_eq!(
-        app.streaming_text(),
+        app.reply_so_far(),
         Some("reply so far "),
         "the reply buffer is untouched by reasoning text"
     );
@@ -1529,10 +1621,10 @@ fn thinking_chunks_grow_the_tally_pointing_down_without_touching_the_reply() {
 /// 空闲时 push_thinking 无效果。
 #[test]
 fn push_thinking_is_a_no_op_when_idle() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.push_thinking("stray reasoning after the turn ended");
-    assert!(app.status().is_none(), "no status conjured up");
-    assert_eq!(app.streaming_text(), None);
+    assert!(app.snapshot().is_none(), "no status conjured up");
+    assert_eq!(app.reply_so_far(), None);
 }
 
 /// 工具参数生成增长 ↓ 计数，且不改动回复。
@@ -1541,31 +1633,31 @@ fn push_tool_call_progress_grows_the_tally_pointing_down_without_touching_the_re
     // 模型*生成*工具调用时，流出的名称/参数
     // 片段计入计数（箭头 ↓——模型输出），让状态
     // 持续跳动，但不透明的 JSON 从不进入回复缓冲。
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_chunk("let me check ");
-    let before = app.status().unwrap().tokens;
+    let mut app = fresh();
+    app.start_round();
+    app.chunk("let me check ");
+    let before = app.snapshot().unwrap().tokens;
     app.push_tool_call_progress(r#"bash{"command":"ls -la"}"#);
-    let status = app.status().unwrap();
+    let status = app.snapshot().unwrap();
     assert!(
         status.tokens > before,
-        "the tool-call fragment counts tokens"
+        "the cell-call fragment counts tokens"
     );
     assert_eq!(status.arrow, TokenArrow::Down, "generation streams down");
     assert_eq!(
-        app.streaming_text(),
+        app.reply_so_far(),
         Some("let me check "),
-        "the reply buffer is untouched by tool-call JSON"
+        "the reply buffer is untouched by cell-call JSON"
     );
 }
 
 /// 空闲时工具参数生成无效果。
 #[test]
 fn push_tool_call_progress_is_a_no_op_when_idle() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.push_tool_call_progress(r#"{"command":"ls"}"#);
-    assert!(app.status().is_none(), "no status conjured up");
-    assert_eq!(app.streaming_text(), None);
+    assert!(app.snapshot().is_none(), "no status conjured up");
+    assert_eq!(app.reply_so_far(), None);
 }
 
 /// apply_usage 把计数吸附到真实总量。
@@ -1576,9 +1668,9 @@ fn apply_usage_snaps_the_tally_to_the_real_total() {
     // 而不是累加——之后的估算再叠在
     // 吸附后的基数上（docs/providers/prompt-caching.md）。
     use zeroth_kernel::stream::TokenUsage;
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_chunk("a streamed reply estimate ");
+    let mut app = fresh();
+    app.start_round();
+    app.chunk("a streamed reply estimate ");
     app.apply_usage(&TokenUsage {
         input: 8080,
         output: 20,
@@ -1587,14 +1679,14 @@ fn apply_usage_snaps_the_tally_to_the_real_total() {
         ..TokenUsage::default()
     });
     assert_eq!(
-        app.status().unwrap().tokens,
+        app.snapshot().unwrap().tokens,
         8100,
         "the tally snapped to the real input+output"
     );
-    let before = app.status().unwrap().tokens;
-    app.push_chunk("next round streaming ");
+    let before = app.snapshot().unwrap().tokens;
+    app.chunk("next round streaming ");
     assert!(
-        app.status().unwrap().tokens > before,
+        app.snapshot().unwrap().tokens > before,
         "the next round's estimate ticks on top of the snapped base"
     );
 }
@@ -1605,8 +1697,8 @@ fn apply_usage_accumulates_across_agent_rounds() {
     // 代理回合每轮上报一个用量帧；计数是
     // 计费总和，而非仅最后一轮。
     use zeroth_kernel::stream::TokenUsage;
-    let mut app = App::new();
-    app.begin_stream();
+    let mut app = fresh();
+    app.start_round();
     let round = |input, output, cached| TokenUsage {
         input,
         output,
@@ -1616,14 +1708,14 @@ fn apply_usage_accumulates_across_agent_rounds() {
     };
     app.apply_usage(&round(1000, 50, 0));
     app.apply_usage(&round(1200, 30, 900));
-    assert_eq!(app.status().unwrap().tokens, 2280, "both rounds billed");
+    assert_eq!(app.snapshot().unwrap().tokens, 2280, "both rounds billed");
 }
 
 /// 空闲时 apply_usage 无效果。
 #[test]
 fn apply_usage_is_a_no_op_when_idle() {
     use zeroth_kernel::stream::TokenUsage;
-    let mut app = App::new();
+    let mut app = fresh();
     app.apply_usage(&TokenUsage {
         input: 10,
         output: 10,
@@ -1631,10 +1723,10 @@ fn apply_usage_is_a_no_op_when_idle() {
         cache_write: 0,
         ..TokenUsage::default()
     });
-    assert!(app.status().is_none(), "no status conjured up");
-    app.begin_stream();
+    assert!(app.snapshot().is_none(), "no status conjured up");
+    app.start_round();
     assert_eq!(
-        app.status().unwrap().tokens,
+        app.snapshot().unwrap().tokens,
         0,
         "an idle report never leaks into the next turn"
     );
@@ -1647,8 +1739,8 @@ fn the_turn_summary_carries_the_real_usage() {
     // 缓存份额（若提供方上报了用量）——而下一
     // 回合从零开始（累加器按回合计）。
     use zeroth_kernel::stream::TokenUsage;
-    let mut app = App::new();
-    app.begin_stream();
+    let mut app = fresh();
+    app.start_round();
     app.apply_usage(&TokenUsage {
         input: 8080,
         output: 123,
@@ -1656,60 +1748,60 @@ fn the_turn_summary_carries_the_real_usage() {
         cache_write: 17,
         ..TokenUsage::default()
     });
-    let summary = app.end_turn(12).expect("a turn was active");
-    assert_eq!(summary.tokens, 8203);
-    assert_eq!(summary.cached, 8063);
+    let receipt = app.close_round(12).expect("a turn was active");
+    assert_eq!(receipt.tokens, 8203);
+    assert_eq!(receipt.cached, 8063);
     assert_eq!(
-        summary.cache_write, 17,
+        receipt.cache_write, 17,
         "the written share rides the receipt too"
     );
 
-    app.begin_stream();
-    let summary = app.end_turn(1).expect("second turn");
-    assert_eq!(summary.tokens, 0, "a usage-less turn reports none");
-    assert_eq!(summary.cached, 0);
-    assert_eq!(summary.cache_write, 0);
+    app.start_round();
+    let receipt = app.close_round(1).expect("second turn");
+    assert_eq!(receipt.tokens, 0, "a usage-less turn reports none");
+    assert_eq!(receipt.cached, 0);
+    assert_eq!(receipt.cache_write, 0);
 }
 
 /// set_status_times 把边界时间写进状态。
 #[test]
 fn set_status_times_writes_the_boundary_times_onto_the_status() {
-    let mut app = App::new();
-    app.begin_stream();
+    let mut app = fresh();
+    app.start_round();
     app.set_status_times(Duration::from_secs(7), Some(Duration::from_secs(2)));
-    let status = app.status().unwrap();
+    let status = app.snapshot().unwrap();
     assert_eq!(status.elapsed, Duration::from_secs(7));
     assert_eq!(status.thinking, Some(Duration::from_secs(2)));
     // 思考结束 → 后缀消失。
     app.set_status_times(Duration::from_secs(8), None);
-    assert_eq!(app.status().unwrap().thinking, None);
+    assert_eq!(app.snapshot().unwrap().thinking, None);
 }
 
 /// 空闲时 set_status_times 无效果。
 #[test]
 fn set_status_times_is_a_no_op_when_idle() {
-    let mut app = App::new();
+    let mut app = fresh();
     // 没有回合 → 无处可写。
     app.set_status_times(Duration::from_secs(5), Some(Duration::from_secs(1)));
-    assert!(app.status().is_none());
+    assert!(app.snapshot().is_none());
 }
 
 /// 新回合没有重试标记。
 #[test]
 fn a_fresh_turn_has_no_retry() {
-    let mut app = App::new();
-    app.begin_stream();
-    assert_eq!(app.status().unwrap().retry, None);
+    let mut app = fresh();
+    app.start_round();
+    assert_eq!(app.snapshot().unwrap().retry, None);
 }
 
 /// set_retry 在状态上记录当前是第几次尝试。
 #[test]
 fn set_retry_records_the_attempt_on_the_status() {
-    let mut app = App::new();
-    app.begin_stream();
+    let mut app = fresh();
+    app.start_round();
     app.set_retry(2, 3);
     assert_eq!(
-        app.status().unwrap().retry,
+        app.snapshot().unwrap().retry,
         Some(RetryInfo { attempt: 2, max: 3 })
     );
 }
@@ -1717,9 +1809,9 @@ fn set_retry_records_the_attempt_on_the_status() {
 /// 空闲时 set_retry 无效果。
 #[test]
 fn set_retry_is_a_no_op_when_idle() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.set_retry(1, 3);
-    assert!(app.status().is_none());
+    assert!(app.snapshot().is_none());
 }
 
 /// 一旦有流式内容就清掉重试标记。
@@ -1727,16 +1819,16 @@ fn set_retry_is_a_no_op_when_idle() {
 fn streamed_content_clears_the_retry_indicator() {
     // 重试意味着请求在出任何字节前失败；一旦内容流出，
     // 尝试就算成功，实时“重试中”指示必须清除。
-    let mut app = App::new();
-    app.begin_stream();
+    let mut app = fresh();
+    app.start_round();
     app.set_retry(1, 3);
-    app.push_chunk("hello");
-    assert_eq!(app.status().unwrap().retry, None, "a chunk clears it");
+    app.chunk("hello");
+    assert_eq!(app.snapshot().unwrap().retry, None, "a chunk clears it");
 
     app.set_retry(2, 3);
     app.push_thinking("hmm");
     assert_eq!(
-        app.status().unwrap().retry,
+        app.snapshot().unwrap().retry,
         None,
         "a reasoning delta clears it too"
     );
@@ -1747,17 +1839,17 @@ fn streamed_content_clears_the_retry_indicator() {
 /// 新回合不是离线状态。
 #[test]
 fn a_fresh_turn_is_not_offline() {
-    let mut app = App::new();
-    app.begin_stream();
-    assert_eq!(app.status().unwrap().offline, None);
+    let mut app = fresh();
+    app.start_round();
+    assert_eq!(app.snapshot().unwrap().offline, None);
     assert_eq!(app.offline(), None);
 }
 
 /// set_offline 记录主机、次数和等待起点。
 #[test]
 fn set_offline_records_the_host_the_count_and_when_the_wait_began() {
-    let mut app = App::new();
-    app.begin_stream();
+    let mut app = fresh();
+    app.start_round();
     app.set_status_times(Duration::from_secs(12), None);
     app.set_offline("api.venice.ai", 1);
     assert_eq!(
@@ -1785,9 +1877,9 @@ fn set_offline_records_the_host_the_count_and_when_the_wait_began() {
 /// 空闲时 set_offline 无效果。
 #[test]
 fn set_offline_is_a_no_op_when_idle() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.set_offline("api.venice.ai", 1);
-    assert!(app.status().is_none());
+    assert!(app.snapshot().is_none());
     assert_eq!(app.offline(), None);
 }
 
@@ -1799,9 +1891,9 @@ fn the_request_getting_through_ends_the_wait() {
     // 线路不先流增量）——都表示主机回应了。
     type Clear = fn(&mut App);
     let clears: [(&str, Clear); 5] = [
-        ("a chunk", |app| app.push_chunk("hello")),
+        ("a chunk", |app| app.chunk("hello")),
         ("a reasoning delta", |app| app.push_thinking("hmm")),
-        ("a tool-call delta", |app| {
+        ("a cell-call delta", |app| {
             app.push_tool_call_progress("{\"co")
         }),
         ("a batch announcement", |app| {
@@ -1811,11 +1903,11 @@ fn the_request_getting_through_ends_the_wait() {
                 args: "ls".into(),
             }]);
         }),
-        ("a lone call", |app| app.start_tool("Bash", "ls", None)),
+        ("a lone call", |app| app.begin_tool("Bash", "ls")),
     ];
     for (what, clear) in clears {
-        let mut app = App::new();
-        app.begin_stream();
+        let mut app = fresh();
+        app.start_round();
         app.set_offline("api.venice.ai", 3);
         assert!(app.offline().is_some());
         clear(&mut app);
@@ -1828,12 +1920,12 @@ fn the_request_getting_through_ends_the_wait() {
 fn a_lost_connection_and_a_bounded_retry_never_show_together() {
     // 二者是驱动的两种策略，一个请求同时只处于
     // 其中一种：最新公告即状态。
-    let mut app = App::new();
-    app.begin_stream();
+    let mut app = fresh();
+    app.start_round();
     app.set_retry(1, 3);
     app.set_offline("api.venice.ai", 1);
     assert_eq!(
-        app.status().unwrap().retry,
+        app.snapshot().unwrap().retry,
         None,
         "the outage replaces the retry clause"
     );
@@ -1845,7 +1937,7 @@ fn a_lost_connection_and_a_bounded_retry_never_show_together() {
         "the host answered: a retry replaces the wait"
     );
     assert_eq!(
-        app.status().unwrap().retry,
+        app.snapshot().unwrap().retry,
         Some(RetryInfo { attempt: 1, max: 3 })
     );
 }
@@ -1855,27 +1947,27 @@ fn a_lost_connection_and_a_bounded_retry_never_show_together() {
 /// 按边界（`tui::stream`）的方式折叠一个回复事件，覆盖这些测试
 /// 所流的那些事件：先由 [`App::track_attempt`] 记账，再
 /// 应用——开启思考显示，让一个阶段打开并结算。
-fn stream_event(app: &mut App, event: StreamEvent) {
+fn feed_event(app: &mut App, event: StreamEvent) {
     app.track_attempt(&event);
     match event {
-        StreamEvent::Chunk(text) => app.push_chunk(&text),
+        StreamEvent::Chunk(text) => app.chunk(&text),
         StreamEvent::ThinkingStart => {
-            app.flush_streaming_segment();
+            app.flush_segment();
             app.begin_reasoning();
         }
         StreamEvent::ThinkingChunk(text) => app.push_thinking(&text),
         StreamEvent::ThinkingEnd => {
-            app.flush_streaming_segment();
+            app.flush_segment();
             app.finish_reasoning(2);
         }
         StreamEvent::ToolCallDelta(piece) => {
             if app.push_tool_call_fragment(&piece) {
-                app.flush_streaming_segment();
+                app.flush_segment();
             }
         }
         StreamEvent::Usage(usage) => app.apply_usage(&usage),
         StreamEvent::ToolBatch(items) => {
-            app.flush_streaming_segment();
+            app.flush_segment();
             app.start_tool_batch(&items);
         }
         StreamEvent::ToolStart {
@@ -1884,11 +1976,11 @@ fn stream_event(app: &mut App, event: StreamEvent) {
             arguments,
             ..
         } => {
-            app.flush_streaming_segment();
+            app.flush_segment();
             app.start_tool(&name, &args, arguments.as_deref());
         }
         StreamEvent::ToolEnd { output, ok, .. } => {
-            app.end_tool(&output, ok);
+            app.close_tool(&output, ok);
         }
         other => panic!("these tests do not stream {other:?}"),
     }
@@ -1896,21 +1988,21 @@ fn stream_event(app: &mut App, event: StreamEvent) {
 
 /// 基于用户消息开启回合，第一个请求正在流式。
 fn streaming_turn() -> App {
-    let mut app = App::new();
-    app.record_user_message("explain the parser");
-    app.begin_stream();
+    let mut app = fresh();
+    app.add_user("explain the parser");
+    app.start_round();
     app
 }
 
 /// 历史，每项一行——撤回可以取回什么、不能取回什么。
-fn history_lines(app: &App) -> Vec<String> {
+fn transcript(app: &App) -> Vec<String> {
     app.conversation
         .history
         .iter()
         .map(|item| match item {
             HistoryItem::Message(message) => format!("{:?}: {}", message.role, message.text),
             HistoryItem::Reasoning(thought) => format!("thought: {}", thought.text),
-            HistoryItem::Tool(call) => format!("tool: {}", call.name),
+            HistoryItem::Tool(call) => format!("cell: {}", call.name),
             _ => "other".to_string(),
         })
         .collect()
@@ -1920,7 +2012,7 @@ fn history_lines(app: &App) -> Vec<String> {
 #[test]
 fn a_retry_withdraws_the_reply_the_failed_attempt_streamed() {
     let mut app = streaming_turn();
-    stream_event(&mut app, StreamEvent::Chunk("Half a rep".into()));
+    feed_event(&mut app, StreamEvent::Chunk("Half a rep".into()));
     assert_eq!(
         app.withdraw_attempt(),
         Withdrawn {
@@ -1929,14 +2021,14 @@ fn a_retry_withdraws_the_reply_the_failed_attempt_streamed() {
         }
     );
     assert_eq!(
-        app.streaming_text(),
+        app.reply_so_far(),
         Some(""),
         "the stream stays open for the attempt that follows"
     );
-    assert_eq!(history_lines(&app), ["User: explain the parser"]);
+    assert_eq!(transcript(&app), ["User: explain the parser"]);
     // 下一次尝试流进干净缓冲：没有可重复的东西。
-    stream_event(&mut app, StreamEvent::Chunk("The whole reply.".into()));
-    assert_eq!(app.streaming_text(), Some("The whole reply."));
+    feed_event(&mut app, StreamEvent::Chunk("The whole reply.".into()));
+    assert_eq!(app.reply_so_far(), Some("The whole reply."));
 }
 
 /// 重试收回失败尝试已经记录的内容。
@@ -1947,13 +2039,13 @@ fn a_retry_takes_back_what_the_failed_attempt_recorded() {
     // 是后续上下文唯一重放的内容。
     let mut app = streaming_turn();
     let generation = app.history_generation();
-    stream_event(&mut app, StreamEvent::Chunk("First, ".into()));
-    stream_event(&mut app, StreamEvent::ThinkingStart);
-    stream_event(&mut app, StreamEvent::ThinkingChunk("weighing it".into()));
-    stream_event(&mut app, StreamEvent::ThinkingEnd);
-    stream_event(&mut app, StreamEvent::Chunk("so the".into()));
+    feed_event(&mut app, StreamEvent::Chunk("First, ".into()));
+    feed_event(&mut app, StreamEvent::ThinkingStart);
+    feed_event(&mut app, StreamEvent::ThinkingChunk("weighing it".into()));
+    feed_event(&mut app, StreamEvent::ThinkingEnd);
+    feed_event(&mut app, StreamEvent::Chunk("so the".into()));
     assert_eq!(
-        history_lines(&app),
+        transcript(&app),
         [
             "User: explain the parser",
             "Assistant: First, ",
@@ -1967,8 +2059,8 @@ fn a_retry_takes_back_what_the_failed_attempt_recorded() {
             live: true
         }
     );
-    assert_eq!(history_lines(&app), ["User: explain the parser"]);
-    assert_eq!(app.streaming_text(), Some(""));
+    assert_eq!(transcript(&app), ["User: explain the parser"]);
+    assert_eq!(app.reply_so_far(), Some(""));
     assert!(
         app.history_generation() > generation,
         "a non-append mutation: the Ctrl+O cache and the rollout rewrite must see it"
@@ -1979,16 +2071,16 @@ fn a_retry_takes_back_what_the_failed_attempt_recorded() {
 #[test]
 fn a_retry_drops_an_open_thought_and_a_call_being_generated() {
     let mut app = streaming_turn();
-    stream_event(&mut app, StreamEvent::ThinkingStart);
-    stream_event(&mut app, StreamEvent::ThinkingChunk("weighing".into()));
+    feed_event(&mut app, StreamEvent::ThinkingStart);
+    feed_event(&mut app, StreamEvent::ThinkingChunk("weighing".into()));
     assert!(app.withdraw_attempt().live);
     assert_eq!(app.reasoning(), None, "dropped, never settled into a cell");
-    assert_eq!(history_lines(&app), ["User: explain the parser"]);
+    assert_eq!(transcript(&app), ["User: explain the parser"]);
 
     let arguments = r##"{"path": "notes.md", "content": "# Notes\n"}"##;
     let (head, tail) = arguments.split_at(arguments.len() / 2);
     for (name, piece) in [("write", head), ("", tail)] {
-        stream_event(
+        feed_event(
             &mut app,
             StreamEvent::ToolCallDelta(ToolCallFragment {
                 index: 0,
@@ -2015,8 +2107,8 @@ fn a_retry_never_reaches_back_into_an_earlier_round() {
     // 的请求随后断线。只撤回第二轮
     // 的回复。
     let mut app = streaming_turn();
-    stream_event(&mut app, StreamEvent::Chunk("Let me look.".into()));
-    stream_event(
+    feed_event(&mut app, StreamEvent::Chunk("Let me look.".into()));
+    feed_event(
         &mut app,
         StreamEvent::ToolBatch(vec![ToolCallSummary {
             call_id: None,
@@ -2024,7 +2116,7 @@ fn a_retry_never_reaches_back_into_an_earlier_round() {
             args: "ls".into(),
         }]),
     );
-    stream_event(
+    feed_event(
         &mut app,
         StreamEvent::ToolStart {
             call_id: None,
@@ -2034,7 +2126,7 @@ fn a_retry_never_reaches_back_into_an_earlier_round() {
             arguments: None,
         },
     );
-    stream_event(
+    feed_event(
         &mut app,
         StreamEvent::ToolEnd {
             call_id: None,
@@ -2044,7 +2136,7 @@ fn a_retry_never_reaches_back_into_an_earlier_round() {
             run: zeroth_kernel::stream::ToolRun::default(),
         },
     );
-    stream_event(&mut app, StreamEvent::Chunk("The tree has".into()));
+    feed_event(&mut app, StreamEvent::Chunk("The tree has".into()));
     assert_eq!(
         app.withdraw_attempt(),
         Withdrawn {
@@ -2053,11 +2145,11 @@ fn a_retry_never_reaches_back_into_an_earlier_round() {
         }
     );
     assert_eq!(
-        history_lines(&app),
+        transcript(&app),
         [
             "User: explain the parser",
             "Assistant: Let me look.",
-            "tool: Bash"
+            "cell: Bash"
         ]
     );
 }
@@ -2070,12 +2162,12 @@ fn a_round_boundary_closes_the_mark_even_when_it_records_nothing() {
     // 是另一个请求，它的撤回不会动已完成轮次的文本
     // 和思考。
     let mut app = streaming_turn();
-    stream_event(&mut app, StreamEvent::Chunk("Part one.".into()));
-    stream_event(&mut app, StreamEvent::ThinkingStart);
-    stream_event(&mut app, StreamEvent::ThinkingChunk("weighing".into()));
-    stream_event(&mut app, StreamEvent::ThinkingEnd);
-    stream_event(&mut app, StreamEvent::Usage(TokenUsage::default()));
-    stream_event(&mut app, StreamEvent::Chunk("Half".into()));
+    feed_event(&mut app, StreamEvent::Chunk("Part one.".into()));
+    feed_event(&mut app, StreamEvent::ThinkingStart);
+    feed_event(&mut app, StreamEvent::ThinkingChunk("weighing".into()));
+    feed_event(&mut app, StreamEvent::ThinkingEnd);
+    feed_event(&mut app, StreamEvent::Usage(TokenUsage::default()));
+    feed_event(&mut app, StreamEvent::Chunk("Half".into()));
     assert_eq!(
         app.withdraw_attempt(),
         Withdrawn {
@@ -2084,7 +2176,7 @@ fn a_round_boundary_closes_the_mark_even_when_it_records_nothing() {
         }
     );
     assert_eq!(
-        history_lines(&app),
+        transcript(&app),
         [
             "User: explain the parser",
             "Assistant: Part one.",
@@ -2101,10 +2193,10 @@ fn the_settled_history_stops_where_a_retry_could_take_back() {
     // 它们；之前的一切都已定稿。
     let mut app = streaming_turn();
     assert_eq!(app.settled_history_len(), 1, "the prompt is settled");
-    stream_event(&mut app, StreamEvent::Chunk("First, ".into()));
-    stream_event(&mut app, StreamEvent::ThinkingStart);
-    stream_event(&mut app, StreamEvent::ThinkingChunk("weighing it".into()));
-    stream_event(&mut app, StreamEvent::ThinkingEnd);
+    feed_event(&mut app, StreamEvent::Chunk("First, ".into()));
+    feed_event(&mut app, StreamEvent::ThinkingStart);
+    feed_event(&mut app, StreamEvent::ThinkingChunk("weighing it".into()));
+    feed_event(&mut app, StreamEvent::ThinkingEnd);
     assert_eq!(
         app.conversation.history.len(),
         3,
@@ -2131,7 +2223,7 @@ fn a_retry_before_any_content_withdraws_nothing() {
     let withdrawn = app.withdraw_attempt();
     assert_eq!(withdrawn, Withdrawn::default());
     assert!(!withdrawn.anything());
-    assert_eq!(history_lines(&app), ["User: explain the parser"]);
+    assert_eq!(transcript(&app), ["User: explain the parser"]);
     assert_eq!(app.history_generation(), generation);
 }
 
@@ -2141,15 +2233,15 @@ fn a_withdrawn_thought_is_no_snap_target_for_the_round_that_replaces_it() {
     // 提供方的推理 token 属于成功送出的那次尝试：
     // 被撤回的思考不能继续占用它们。
     let mut app = streaming_turn();
-    stream_event(&mut app, StreamEvent::ThinkingStart);
-    stream_event(&mut app, StreamEvent::ThinkingChunk("first try".into()));
-    stream_event(&mut app, StreamEvent::ThinkingEnd);
-    stream_event(&mut app, StreamEvent::Chunk("Half".into()));
+    feed_event(&mut app, StreamEvent::ThinkingStart);
+    feed_event(&mut app, StreamEvent::ThinkingChunk("first try".into()));
+    feed_event(&mut app, StreamEvent::ThinkingEnd);
+    feed_event(&mut app, StreamEvent::Chunk("Half".into()));
     let _ = app.withdraw_attempt();
-    stream_event(&mut app, StreamEvent::ThinkingStart);
-    stream_event(&mut app, StreamEvent::ThinkingChunk("second try".into()));
-    stream_event(&mut app, StreamEvent::ThinkingEnd);
-    stream_event(
+    feed_event(&mut app, StreamEvent::ThinkingStart);
+    feed_event(&mut app, StreamEvent::ThinkingChunk("second try".into()));
+    feed_event(&mut app, StreamEvent::ThinkingEnd);
+    feed_event(
         &mut app,
         StreamEvent::Usage(TokenUsage {
             input: 100,
@@ -2179,17 +2271,17 @@ fn a_withdrawn_thought_is_no_snap_target_for_the_round_that_replaces_it() {
 fn a_retry_restarts_a_compaction_summary() {
     // 摘要不可见地流入自己的缓冲；被丢弃的摘要
     // 重新开始，而不是让半份摘要粘在整份上。
-    let mut app = App::new();
-    app.record_user_message("hello");
+    let mut app = fresh();
+    app.add_user("hello");
     app.begin_compact(false);
-    stream_event(&mut app, StreamEvent::Chunk("Half a summ".into()));
+    feed_event(&mut app, StreamEvent::Chunk("Half a summ".into()));
     assert!(
         !app.withdraw_attempt().anything(),
         "nothing the user could see went"
     );
-    stream_event(&mut app, StreamEvent::Chunk("The whole summary.".into()));
-    let compaction = app.finish_compact(3).expect("the summary lands");
-    assert_eq!(compaction.summary, "The whole summary.");
+    feed_event(&mut app, StreamEvent::Chunk("The whole receipt.".into()));
+    let compaction = app.finish_compact(3).expect("the receipt lands");
+    assert_eq!(compaction.summary, "The whole receipt.");
 }
 
 /// 撤回绝不弹出没有尝试记录过的条目。
@@ -2200,18 +2292,18 @@ fn a_withdrawal_never_pops_an_item_no_attempt_records() {
     // 会停在第一条其它类型的项：它可能取得太少，
     // 但绝不取走工具单元格、通知或用户自己的消息。
     let mut app = streaming_turn();
-    stream_event(&mut app, StreamEvent::Chunk("Let me look.".into()));
-    app.flush_streaming_segment();
-    app.start_tool("Bash", "ls", None);
-    app.end_tool("src\n", true);
-    app.push_chunk("The tree has");
+    feed_event(&mut app, StreamEvent::Chunk("Let me look.".into()));
+    app.flush_segment();
+    app.begin_tool("Bash", "ls");
+    app.close_tool("src\n", true);
+    app.chunk("The tree has");
     let _ = app.withdraw_attempt();
     assert_eq!(
-        history_lines(&app),
+        transcript(&app),
         [
             "User: explain the parser",
             "Assistant: Let me look.",
-            "tool: Bash"
+            "cell: Bash"
         ]
     );
 }
@@ -2219,27 +2311,27 @@ fn a_withdrawal_never_pops_an_item_no_attempt_records() {
 /// end_turn 记录摘要并清除状态。
 #[test]
 fn end_turn_records_a_summary_and_clears_the_status() {
-    let mut app = App::new();
-    app.begin_stream();
-    let done_verb = app.status().unwrap().done_verb;
-    app.push_chunk("a reply");
-    app.finish_stream();
-    let summary = app.end_turn(20).expect("a turn was active");
-    assert_eq!(summary.verb, done_verb, "the summary uses the done verb");
-    assert_eq!(summary.secs, 20, "the boundary-supplied duration");
+    let mut app = fresh();
+    app.start_round();
+    let done_verb = app.snapshot().unwrap().done_verb;
+    app.chunk("a reply");
+    app.end_round();
+    let receipt = app.close_round(20).expect("a turn was active");
+    assert_eq!(receipt.verb, done_verb, "the receipt uses the done verb");
+    assert_eq!(receipt.secs, 20, "the boundary-supplied duration");
     assert_eq!(
         app.conversation.history.last(),
-        Some(&HistoryItem::Summary(summary.clone())),
-        "the summary is recorded in history so it survives a resize"
+        Some(&HistoryItem::Summary(receipt.clone())),
+        "the receipt is recorded in history so it survives a resize"
     );
-    assert!(!app.turn_active(), "the status clears when the turn ends");
+    assert!(!app.running(), "the status clears when the turn ends");
 }
 
 /// 空闲时 end_turn 返回 None 且不记录。
 #[test]
 fn end_turn_when_idle_returns_none_and_records_nothing() {
-    let mut app = App::new();
-    assert!(app.end_turn(3).is_none());
+    let mut app = fresh();
+    assert!(app.close_round(3).is_none());
     assert!(app.conversation.history.is_empty());
 }
 
@@ -2251,21 +2343,21 @@ fn take_turn_summary_builds_without_recording_then_record_pushes() {
     // 边界可以在两者之间结算回合结束时待处理的后台
     // 完成记录——让通知在历史里落在 Done 摘要之上。
     // 随后 record_turn_summary 才把它压入。
-    let mut app = App::new();
-    app.begin_stream();
-    let summary = app.take_turn_summary(5).expect("a turn was active");
-    assert!(!app.turn_active(), "the status is cleared");
+    let mut app = fresh();
+    app.start_round();
+    let receipt = app.take_turn_summary(5).expect("a turn was active");
+    assert!(!app.running(), "the status is cleared");
     assert!(
         !app.conversation
             .history
             .iter()
             .any(|i| matches!(i, HistoryItem::Summary(_))),
-        "take_turn_summary does not record the summary"
+        "take_turn_summary does not record the receipt"
     );
-    app.record_turn_summary(summary.clone());
+    app.record_turn_summary(receipt.clone());
     assert_eq!(
         app.conversation.history.last(),
-        Some(&HistoryItem::Summary(summary)),
+        Some(&HistoryItem::Summary(receipt)),
         "record_turn_summary pushes it into history"
     );
 }
@@ -2273,15 +2365,15 @@ fn take_turn_summary_builds_without_recording_then_record_pushes() {
 /// 空闲或 shell 回合没有可取的摘要。
 #[test]
 fn take_turn_summary_is_none_for_an_idle_or_shell_turn() {
-    let mut idle = App::new();
+    let mut idle = fresh();
     assert!(idle.take_turn_summary(1).is_none(), "no turn active");
-    let mut shell = App::new();
+    let mut shell = fresh();
     shell.begin_shell("sleep 1");
     assert!(
         shell.take_turn_summary(1).is_none(),
-        "a `!` shell turn has no Done summary — its cell is the record"
+        "a `!` shell turn has no Done receipt — its cell is the record"
     );
-    assert!(!shell.turn_active(), "but the status still clears");
+    assert!(!shell.running(), "but the status still clears");
 }
 
 /// 回合结束时的待结算完成记录排在摘要之上。
@@ -2293,10 +2385,10 @@ fn a_completion_pending_at_turn_end_records_above_the_summary() {
     // 之上，历史与（按同一顺序）滚动区都是，
     // 与回合中工具边界的放置一致。这里重放
     // StreamDone 分支运行的确切应用调用序列。
-    let mut app = App::new();
+    let mut app = fresh();
     app.set_clock(|| STAMP.to_string());
-    app.record_user_message("start the server then stop it");
-    app.begin_stream();
+    app.add_user("start the server then stop it");
+    app.start_round();
     app.bg_started(
         "bash_1",
         "python3 server.py",
@@ -2306,24 +2398,24 @@ fn a_completion_pending_at_turn_end_records_above_the_summary() {
     );
     let completion = app.bg_exited("bash_1", None, false).expect("it finished");
     app.defer_bg_completion(completion, Some(1));
-    app.push_chunk("Done — the server was stopped.");
-    let _ = app.finish_stream();
+    app.chunk("Done — the server was stopped.");
+    let _ = app.end_round();
     // StreamDone 序列：构造摘要（状态已清、尚未
     // 记录），结算扣住的完成记录，再记录摘要。
-    let summary = app.take_turn_summary(7).expect("a turn was active");
+    let receipt = app.take_turn_summary(7).expect("a turn was active");
     for held in app.take_pending_bg_completions() {
         app.record_background_notice(&held.notice);
     }
-    app.record_turn_summary(summary);
+    app.record_turn_summary(receipt);
     let kinds: Vec<&str> = app
         .conversation
         .history
         .iter()
         .map(|item| match item {
             HistoryItem::Message(_) => "message",
-            HistoryItem::Tool(_) => "tool",
+            HistoryItem::Tool(_) => "cell",
             HistoryItem::Background(_) => "background",
-            HistoryItem::Summary(_) => "summary",
+            HistoryItem::Summary(_) => "receipt",
             HistoryItem::AgentGroup(_) => "agent_group",
             HistoryItem::AgentNotice(_) => "agent_notice",
             HistoryItem::Compaction(_) => "compaction",
@@ -2334,48 +2426,48 @@ fn a_completion_pending_at_turn_end_records_above_the_summary() {
         .collect();
     assert_eq!(
         kinds,
-        vec!["message", "message", "background", "summary"],
-        "user, assistant reply, THEN the notice, THEN the Done summary"
+        vec!["message", "message", "background", "receipt"],
+        "user, assistant reply, THEN the memo, THEN the Done receipt"
     );
 }
 
 /// end_turn 用时钟作为摘要时间戳。
 #[test]
 fn end_turn_uses_the_clock_for_the_summary_timestamp() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.set_clock(|| STAMP.to_string());
-    app.begin_stream();
-    app.finish_stream();
-    let summary = app.end_turn(5).unwrap();
-    assert_eq!(summary.timestamp, STAMP, "stamped like every recorded item");
+    app.start_round();
+    app.end_round();
+    let receipt = app.close_round(5).unwrap();
+    assert_eq!(receipt.timestamp, STAMP, "stamped like every recorded item");
 }
 
 /// 失败清掉状态，但不留摘要。
 #[test]
 fn fail_stream_clears_the_status_without_a_summary() {
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_chunk("half a reply");
-    app.fail_stream("network down").expect("was streaming");
-    assert!(!app.turn_active(), "an error clears the live status");
+    let mut app = fresh();
+    app.start_round();
+    app.chunk("half a reply");
+    app.break_round("network down").expect("was streaming");
+    assert!(!app.running(), "an error clears the live status");
     assert!(
         !app.conversation
             .history
             .iter()
             .any(|i| matches!(i, HistoryItem::Summary(_))),
-        "no Done summary is recorded for a failed turn"
+        "no Done receipt is recorded for a failed turn"
     );
 }
 
 /// 完整回合按用户、助手、摘要的顺序记录。
 #[test]
 fn a_full_turn_records_user_assistant_then_a_summary_in_order() {
-    let mut app = App::new();
-    app.record_user_message("q");
-    app.begin_stream();
-    app.push_chunk("a");
-    app.finish_stream();
-    app.end_turn(3);
+    let mut app = fresh();
+    app.add_user("q");
+    app.start_round();
+    app.chunk("a");
+    app.end_round();
+    app.close_round(3);
     match app.conversation.history.as_slice() {
         [
             HistoryItem::Message(u),
@@ -2418,10 +2510,10 @@ fn ctrl_u_clears_the_query_back_to_idle_and_restores_the_draft() {
 #[test]
 fn esc_mid_turn_cancels_the_search_not_the_turn() {
     let mut app = searchable_app(&["git status"]);
-    app.begin_stream();
+    app.start_round();
     app.on_key(ctrl('r'));
     assert_eq!(
-        app.on_key(key(KeyCode::Esc)),
+        app.on_key(press(KeyCode::Esc)),
         Action::None,
         "search-cancel wins over interrupt, like palette-dismiss"
     );
@@ -2444,9 +2536,9 @@ fn highlight_ranges_cover_the_query_in_the_preview_case_insensitively() {
 /// begin_shell 记录命令，并把它当作本回合的工具来跑。
 #[test]
 fn begin_shell_records_the_command_and_runs_it_as_the_turn_tool() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.begin_shell("ls -la");
-    assert!(app.turn_active(), "the status strip shows");
+    assert!(app.running(), "the status strip shows");
     assert!(
         app.is_streaming(),
         "an empty stream buffer so the strip shows and mid-run Enter queues"
@@ -2460,11 +2552,11 @@ fn begin_shell_records_the_command_and_runs_it_as_the_turn_tool() {
         }
         other => panic!("unexpected history: {other:?}"),
     }
-    let tool = app.current_tool().expect("the command runs as a tool");
-    assert_eq!(tool.name, "ls -la");
-    assert!(tool.shell, "marked shell so it renders headerless (⎿ only)");
-    assert_eq!(tool.status, ToolStatus::Running);
-    let status = app.status().expect("a live status");
+    let cell = app.current_tool().expect("the command runs as a cell");
+    assert_eq!(cell.name, "ls -la");
+    assert!(cell.shell, "marked shell so it renders headerless (⎿ only)");
+    assert_eq!(cell.status, ToolStatus::Running);
+    let status = app.snapshot().expect("a live status");
     assert_eq!(status.verb, SHELL_VERB);
     assert!(status.shell);
 }
@@ -2472,15 +2564,15 @@ fn begin_shell_records_the_command_and_runs_it_as_the_turn_tool() {
 /// shell 回合结束不留摘要，也不留幽灵消息。
 #[test]
 fn a_shell_turn_ends_without_a_summary_or_phantom_message() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.begin_shell("echo hi");
-    app.end_tool("hi", true);
-    assert!(app.finish_stream().is_none(), "no assistant text to record");
+    app.close_tool("hi", true);
+    assert!(app.end_round().is_none(), "no assistant text to record");
     assert!(
-        app.end_turn(2).is_none(),
+        app.close_round(2).is_none(),
         "no `Ran for Ns` line — the cell itself is the record"
     );
-    assert!(!app.turn_active(), "the status is still cleared");
+    assert!(!app.running(), "the status is still cleared");
     // history = [Message(Shell), Tool]——mock 的两行单元格。
     match app.conversation.history.as_slice() {
         [HistoryItem::Message(m), HistoryItem::Tool(t)] => {
@@ -2494,24 +2586,24 @@ fn a_shell_turn_ends_without_a_summary_or_phantom_message() {
 /// 中断 shell 回合会把命令标为失败。
 #[test]
 fn interrupting_a_shell_turn_resolves_the_command_as_failed() {
-    let mut app = App::new();
+    let mut app = fresh();
     app.begin_shell("sleep 5");
-    let InterruptedTurn::Kept { tools, notice, .. } =
-        app.interrupt_turn(0).expect("a turn was in flight")
+    let InterruptedTurn::Kept { tools, notice: memo, .. } =
+        app.stop_round(0).expect("a turn was in flight")
     else {
-        panic!("a shell turn has a running tool, so it is kept, not undone");
+        panic!("a shell turn has a running cell, so it is kept, not undone");
     };
-    let [tool] = tools.as_slice() else {
+    let [cell] = tools.as_slice() else {
         panic!("the running command is resolved: {tools:?}");
     };
-    assert_eq!(tool.name, "sleep 5");
-    assert_eq!(tool.status, ToolStatus::Failed);
-    assert_eq!(tool.output, INTERRUPT_TOOL_OUTPUT);
+    assert_eq!(cell.name, "sleep 5");
+    assert_eq!(cell.status, ToolStatus::Failed);
+    assert_eq!(cell.output, INTERRUPT_TOOL_OUTPUT);
     assert!(app.current_tool().is_none());
-    assert!(!app.turn_active());
+    assert!(!app.running());
     // 需求 2：`⎿ Interrupted by user` 单元格就是记录——shell 回合
     // 不提交多余的 `Conversation interrupted` 通知。
-    assert_eq!(notice, None, "shell interrupt commits no notice");
+    assert_eq!(memo, None, "shell interrupt commits no memo");
     assert!(
         !roles(&app).contains(&Role::Error),
         "no `Conversation interrupted` error message for a shell interrupt"
@@ -2523,9 +2615,9 @@ fn interrupting_a_shell_turn_resolves_the_command_as_failed() {
 fn an_interrupted_shell_turn_keeps_no_receipt() {
     // 这里同样以单元格为记录：完成的 `!` 命令也没有摘要
     // （docs/input/shell-command.md）。
-    let mut app = App::new();
+    let mut app = fresh();
     app.begin_shell("sleep 5");
-    assert_eq!(kept_receipt(&mut app, 4), None);
+    assert_eq!(finish_and_keep(&mut app, 4), None);
 }
 
 /// 历史里只有非用户记录时，Esc 仍然退出。
@@ -2533,21 +2625,21 @@ fn an_interrupted_shell_turn_keeps_no_receipt() {
 fn esc_with_only_non_user_history_still_quits() {
     // 没有可回溯的内容——只有摘要/错误/系统记录的历史里
     // 没有用户提示可编辑，所以 Esc 保持旧的空闲含义：退出。
-    let mut app = App::new();
-    app.begin_stream();
-    app.finish_stream();
-    app.end_turn(1); // history holds just the turn summary
-    assert_eq!(app.on_key(key(KeyCode::Esc)), Action::Quit);
+    let mut app = fresh();
+    app.start_round();
+    app.end_round();
+    app.close_round(1); // history holds just the turn receipt
+    assert_eq!(app.on_key(press(KeyCode::Esc)), Action::Quit);
     assert!(!app.composer.backtrack.primed);
 }
 
 /// 回合中 Esc 依旧中断，而不是进入双击预备。
 #[test]
 fn esc_mid_turn_still_interrupts_not_primes() {
-    let mut app = App::new();
+    let mut app = fresh();
     exchange(&mut app, "hello", "hi");
-    app.begin_stream();
-    assert_eq!(app.on_key(key(KeyCode::Esc)), Action::Interrupt);
+    app.start_round();
+    assert_eq!(app.on_key(press(KeyCode::Esc)), Action::Interrupt);
     assert!(
         !app.composer.backtrack.primed,
         "interrupt wins while a turn runs"
@@ -2560,11 +2652,11 @@ fn esc_in_the_overlay_still_closes_it_mid_turn() {
     // 回合流式期间转录不能在飞行中倒回；
     // Esc 仍表示“回到对话”（中断始终是
     // 对话视图的手势）。
-    let mut app = App::new();
+    let mut app = fresh();
     exchange(&mut app, "hello", "hi");
-    app.begin_stream();
+    app.start_round();
     app.on_key(ctrl('o'));
-    assert_eq!(app.on_key(key(KeyCode::Esc)), Action::ToggleToolView);
+    assert_eq!(app.on_key(press(KeyCode::Esc)), Action::ToggleToolView);
     assert_eq!(app.nav.view, View::Conversation);
     assert_eq!(app.composer.backtrack.selected, None);
 }
@@ -2572,7 +2664,7 @@ fn esc_in_the_overlay_still_closes_it_mid_turn() {
 /// set_thinking 播种思考状态。
 #[test]
 fn set_thinking_seeds_the_state() {
-    let mut app = App::new();
+    let mut app = fresh();
     assert!(app.thinking.is_none(), "unknown/unsupported by default");
     app.set_thinking(Some((
         trio_support(),
@@ -2594,7 +2686,7 @@ fn set_thinking_seeds_the_state() {
 /// Ctrl+T 绝不选中后端未宣告的模式。
 #[test]
 fn ctrl_t_never_selects_a_mode_the_backend_did_not_advertise() {
-    let mut app = App::new();
+    let mut app = fresh();
     let support = ReasoningSupport {
         efforts: vec![ReasoningEffort::Low, ReasoningEffort::High],
         can_disable: false,
@@ -2622,7 +2714,7 @@ fn ctrl_t_never_selects_a_mode_the_backend_did_not_advertise() {
 fn ctrl_t_cycles_the_thinking_mode() {
     // Ctrl+T——循环从 Shift+Tab 移了过来，后者现在循环
     // 权限模式（docs/providers/reasoning.md）。
-    let mut app = App::new();
+    let mut app = fresh();
     app.set_thinking(Some((
         trio_support(),
         ThinkingMode::Effort(ReasoningEffort::Medium),
@@ -2654,7 +2746,7 @@ fn ctrl_t_cycles_the_thinking_mode() {
 fn backtab_keeps_the_draft_intact() {
     // 模式循环只读取会话状态——已输入的草稿不受影响，
     // 无论 Shift+Tab 的两种写法还是 Ctrl+T。
-    let mut app = App::new();
+    let mut app = fresh();
     app.set_permission_mode(Some(PermissionMode::Manual));
     app.set_thinking(Some((trio_support(), ThinkingMode::Off)));
     type_chars(&mut app, "keep me");
@@ -2669,17 +2761,17 @@ fn backtab_keeps_the_draft_intact() {
 fn ctrl_t_mid_turn_cycles_for_the_next_turn() {
     // 和 /model 一样，循环从不碰运行中的回合——新模式
     // 只是搭上下一请求。
-    let mut app = App::new();
+    let mut app = fresh();
     app.set_thinking(Some((
         trio_support(),
         ThinkingMode::Effort(ReasoningEffort::Medium),
     )));
-    app.begin_stream();
+    app.start_round();
     assert_eq!(
         app.on_key(ctrl('t')),
         Action::SetThinking(ThinkingMode::Effort(ReasoningEffort::High))
     );
-    assert!(app.turn_active(), "the turn keeps running underneath");
+    assert!(app.running(), "the turn keeps running underneath");
 }
 
 /// 回合中 `/model` 照样打开选择器。
@@ -2687,24 +2779,24 @@ fn ctrl_t_mid_turn_cycles_for_the_next_turn() {
 fn slash_model_opens_the_picker_mid_turn() {
     // /model 只替换输入区，从不碰运行回合，所以无论回合
     // 状态都会打开（docs/ui/toast.md）。抓取由*循环*完成。
-    let mut app = App::new();
-    app.begin_stream();
+    let mut app = fresh();
+    app.start_round();
     type_chars(&mut app, "/model");
-    assert_eq!(app.on_key(key(KeyCode::Enter)), Action::OpenModelPicker);
-    assert!(app.turn_active(), "the turn keeps running underneath");
+    assert_eq!(app.on_key(press(KeyCode::Enter)), Action::OpenModelPicker);
+    assert!(app.running(), "the turn keeps running underneath");
 }
 
 /// end_turn 快照当时运行中的 shell 数量。
 #[test]
 fn end_turn_snapshots_the_running_shell_count() {
     let mut app = app_with_shells(&["a", "b", "c"]);
-    app.begin_stream();
-    let summary = app.end_turn(22).expect("a summary");
-    assert_eq!(summary.shells, 3, "Done for 22s · 3 shells still running");
+    app.start_round();
+    let receipt = app.close_round(22).expect("a receipt");
+    assert_eq!(receipt.shells, 3, "Done for 22s · 3 shells still running");
     // 没有运行中的 shell 时后缀保持关闭。
-    let mut idle = App::new();
-    idle.begin_stream();
-    assert_eq!(idle.end_turn(2).unwrap().shells, 0);
+    let mut idle = fresh();
+    idle.start_round();
+    assert_eq!(idle.close_round(2).unwrap().shells, 0);
 }
 
 /// hook 记录排在已冲刷的段落之后。
@@ -2713,14 +2805,14 @@ fn record_hook_note_slots_after_the_flushed_segment() {
     // Stop 续跑的舞步（docs/tools/hooks.md）：循环冲刷
     // 流式文本、记录备注，下一轮再流一个新段落——
     // 三条历史项按顺序排列，缓冲保持打开。
-    let mut app = App::new();
-    app.record_user_message("fix it");
-    app.begin_stream();
-    app.push_chunk("first answer");
-    app.flush_streaming_segment();
+    let mut app = fresh();
+    app.add_user("fix it");
+    app.start_round();
+    app.chunk("first answer");
+    app.flush_segment();
     app.record_hook_note("Stop hook", "Stop hook feedback:\ntests are red", None);
-    app.push_chunk("second answer");
-    app.finish_stream();
+    app.chunk("second answer");
+    app.end_round();
     let kinds: Vec<String> = app
         .conversation
         .history
@@ -2749,9 +2841,9 @@ fn block_prompt_rolls_the_submission_back_and_keeps_hook_notes() {
     // （被 hook 审查掉的内容不会进入后续上下文），文本回到
     // 输入区，其后记录的 SessionStart hook 备注
     // 保留，红色通知只携带原因。
-    let mut app = App::new();
-    app.record_user_message("here is my secret");
-    app.begin_stream();
+    let mut app = fresh();
+    app.add_user("here is my secret");
+    app.start_round();
     app.record_hook_note("SessionStart hook", "the build id is ZX-4417", None);
     let generation = app.history_generation();
     assert!(app.block_prompt("no secrets in prompts"));
@@ -2776,14 +2868,14 @@ fn block_prompt_rolls_the_submission_back_and_keeps_hook_notes() {
             "hook:SessionStart hook".to_string(),
             "Error:Prompt blocked by UserPromptSubmit hook: no secrets in prompts".to_string(),
         ],
-        "the prompt is gone, the note and the reason-only notice remain"
+        "the prompt is gone, the note and the reason-only memo remain"
     );
     assert!(
         app.history_generation() > generation,
         "a non-append mutation bumps the transcript cache's generation"
     );
     assert!(!app.is_streaming(), "the turn is over");
-    assert!(app.turn.status.is_none(), "no summary will be recorded");
+    assert!(app.turn.status.is_none(), "no receipt will be recorded");
     // 过期事件（没有打开的回合）不产生回滚。
     assert!(!app.block_prompt("again"));
 }

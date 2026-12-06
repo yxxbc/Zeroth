@@ -5,58 +5,58 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# Two behaviours, both about leaving the composer:
-#
-#   clear  Ctrl+C with text in the box empties it and keeps the app running —
-#          it is the first rung of the interrupt ladder, not a quit;
-#   quit   `/quit` (and its `/exit` alias) exits. The alias resolves to the
-#          same registry row, so the palette still lists ONE entry: the counter
-#          under the list reads `(1/N)`.
-S9="${S}_quit"
+# First Ctrl+C with a non-empty composer is a CLEAR, not a quit: the draft
+# disappears and the process stays up. Only a second one (on an empty box)
+# would leave. Then `/quit`, run from the palette, must end the process — and
+# with it the tmux session. `/exit` is an alias: same single palette row, same
+# exit.
+draft_sess="${S}_quit"
+launch "$draft_sess" 80 24
 
-# exited SESSION — true once the app has taken the tmux session down, waiting up
-# to ~2s for it.
-exited() {
-	poll 2 eval '! tmux has-session -t "$1" 2>/dev/null'
-}
+type_text "$draft_sess" "a draft the user wants gone"
+wait_for 3 "$draft_sess" -F "a draft the user"
 
-# --- clear, then quit -------------------------------------------------------
-launch "$S9" 80 24
-type_text "$S9" "a draft the user wants gone"
-sleep 0.3
-keys "$S9" C-c
-sleep 0.4
-cleared="$(pane "$S9")"
+keys "$draft_sess" C-c
+draft_gone() { lacks "$(pane "$draft_sess")" -F "a draft the user"; }
+poll 3 draft_gone
+cleared="$(pane "$draft_sess")"
 dump "draft cleared by Ctrl+C" "$cleared"
-alive=0
-tmux has-session -t "$S9" 2>/dev/null && alive=1
 
-type_text "$S9" "/quit"
-sleep 0.3
-keys "$S9" Enter
+still_running=0
+tmux has-session -t "$draft_sess" 2>/dev/null && still_running=1
+
+type_text "$draft_sess" "/quit"
+wait_for 3 "$draft_sess" -F "/quit"
+keys "$draft_sess" Enter
 quit_exited=0
-exited "$S9" && quit_exited=1
-echo "==== Phase 9: alive after the Ctrl+C clear=$alive, exited after /quit=$quit_exited ===="
-tmux kill-session -t "$S9" 2>/dev/null
+wait_gone 5 "$draft_sess" && quit_exited=1
+
+note "alive after Ctrl+C clear=$still_running, exited after /quit=$quit_exited"
+tmux kill-session -t "$draft_sess" 2>/dev/null
 
 expect_lacks "$cleared" -F "a draft the user" "Ctrl+C did not clear the typed draft from the input box"
-[ "$alive" = 1 ] || fail "the app quit on the first Ctrl+C instead of clearing the non-empty input"
-[ "$quit_exited" = 1 ] || fail "running /quit did not exit the app"
+[ "$still_running" -eq 1 ] ||
+	fail "the app quit on the first Ctrl+C instead of clearing the non-empty input"
+[ "$quit_exited" -eq 1 ] ||
+	fail "running /quit did not exit the app"
 
-# --- the alias --------------------------------------------------------------
-S9B="${S}_exit"
-launch "$S9B" 80 24
-type_text "$S9B" "/exit"
-sleep 0.3
-palette="$(pane "$S9B")"
-dump "the palette for /exit" "$(printf '%s\n' "$palette" | tail -12)"
-expect_has "$palette" -F "/quit" "typing /exit did not highlight the /quit row (the alias IS the row)"
-# One row matched, so the counter reads 1 of N: the alias lookup, not a second
-# registry entry (which would read 2).
-expect_has "$palette" -E "^\(1/[0-9]+\)| *\(1/[0-9]+\)" "the /exit query did not match exactly one command"
+# `/exit` resolves to the same palette row. The row is still labelled /quit —
+# one registry entry, reached by alias — and the counter under the list reads
+# `(1/N)`, so a second row would show 2.
+alias_sess="${S}_exit"
+launch "$alias_sess" 80 24
 
-keys "$S9B" Enter
-exit_exited=0
-exited "$S9B" && exit_exited=1
-tmux kill-session -t "$S9B" 2>/dev/null
-[ "$exit_exited" = 1 ] || fail "running /exit did not exit the app"
+type_text "$alias_sess" "/exit"
+alias_pane="$(wait_pane 3 "$alias_sess" -F "/quit")"
+dump "the palette for /exit" "$(printf '%s\n' "$alias_pane" | tail -12)"
+
+expect_has "$alias_pane" -F "/quit" "typing /exit did not highlight the /quit row (the alias is the row)"
+expect_has "$alias_pane" -E "^\(1/[0-9]+\)| *\(1/[0-9]+\)" "the /exit query did not match exactly one command"
+
+keys "$alias_sess" Enter
+alias_exited=0
+wait_gone 5 "$alias_sess" && alias_exited=1
+tmux kill-session -t "$alias_sess" 2>/dev/null
+
+[ "$alias_exited" -eq 1 ] ||
+	fail "running /exit did not exit the app"

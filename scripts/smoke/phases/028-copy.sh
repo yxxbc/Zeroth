@@ -4,78 +4,58 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# This phase's fixture is the ABSENCE of a native clipboard: the app's
-# OSC 52 fallback is what it reads back, out of tmux's paste buffer. A macOS
-# GUI login HAS a pasteboard — the native path wins, nothing is written as
-# OSC 52, and making the fallback fire would mean overwriting the developer's
-# real clipboard (the suite's rule: never). So skip, loudly, rather than fail
-# a check about a mechanism this machine cannot reach. The clipboard's macOS
-# half is covered by `tests/clipboard_macos.rs`, which CI runs on a macOS
-# runner with `--ignored`.
+# The fixture this phase needs is the ABSENCE of a native clipboard, so that
+# the app's OSC 52 fallback is what carries the text and tmux's paste buffer is
+# where it can be read back. On a macOS GUI login a pasteboard exists: the
+# native path wins, nothing is written as OSC 52, and forcing the fallback
+# would mean clobbering the developer's real clipboard — never. Skip loudly
+# instead of failing a mechanism this machine cannot reach; the native half is
+# covered by `tests/clipboard_macos.rs` under `--ignored` in CI.
 if [ "$(uname -s)" = Darwin ] && command -v launchctl >/dev/null 2>&1 &&
 	[ "$(launchctl managername 2>/dev/null)" = Aqua ]; then
 	smoke_skip "a GUI login has a native clipboard, so the OSC 52 fallback this phase reads cannot fire (set-clipboard would not see it)"
 fi
 
-# /copy copies the last assistant response to the clipboard
-# (docs/ui/copy.md). Headless here — the display variables are unset for the whole
-# suite, so this holds on a developer's desktop as well as on CI — so arboard
-# has no clipboard server and the OSC 52 fallback fires, which tmux
-# (set-clipboard on, on the suite's own server) captures into its paste buffer,
-# so `show-buffer` reads it back. With a display reaching the app the native
-# path wins instead: nothing lands in tmux's buffer and the copy goes to the
-# user's real clipboard. First an empty conversation: /copy
-# reports "No agent response to copy". Then after a reply finishes, /copy writes
-# the reply's tail to the clipboard and confirms "Copied last message to
-# clipboard".
-S25="${S}_copy"
-tmux new-session -d -s "$S25" -x 80 -y 24 "$APP"
-# tmux must capture OSC 52 from the app into its own buffer (default is
-# `external`: forward-only, not stored) — `on` stores it so show-buffer sees it.
+# Headless (the display variables are unset suite-wide), arboard finds no
+# clipboard server, so /copy falls back to OSC 52. The suite's tmux server runs
+# with `set-clipboard on`, which stores the sequence in a paste buffer instead
+# of merely forwarding it; `show-buffer` then reads it back. Two cases:
+#   - nothing has been answered yet → the info toast "No agent response to
+#     copy", styled dim like /export's "Nothing to export";
+#   - after a finished reply → the toast "Copied last message to clipboard",
+#     and the buffer holds the reply's tail.
+copy_sess="${S}_copy"
+launch "$copy_sess" 80 24
 tmux set-option -g set-clipboard on
-sleep 0.4
-# Empty conversation: nothing to copy → "No agent response to copy", an info
-# toast like /export's "Nothing to export" (nothing failed — docs/ui/toast.md).
-tmux send-keys -t "$S25" -l "/copy"
-sleep 0.3
-tmux send-keys -t "$S25" Enter
-copy_empty="$(wait_pane 3 "$S25" -S -20 -- -F "No agent response to copy")" # up to ~3s
-copy_empty_styled="$(pane "$S25" -e)"
-echo "==== captured pane (/copy with nothing to copy) ===="
-printf '%s\n' "$copy_empty"
-# Now send a message and let the dummy reply finish (its closing hand-off
-# committed AND the screen settled, so the final segment is in history).
-submit "$S25" "hello there"
-copy_prev=""
-for _ in $(seq 1 60); do # up to ~12s
-	copy_cur="$(tmux capture-pane -t "$S25" -p)"
-	if printf '%s' "$copy_cur" | grep -qF "$SETTLED_REPLY" && [ "$copy_cur" = "$copy_prev" ]; then
-		break
-	fi
-	copy_prev="$copy_cur"
-	sleep 0.2
-done
-# Clear any pre-existing tmux paste buffers so show-buffer reflects *our* copy.
-while tmux delete-buffer 2>/dev/null; do :; done
-tmux send-keys -t "$S25" -l "/copy"
-sleep 0.3
-tmux send-keys -t "$S25" Enter
-copy_ok="$(wait_pane 3 "$S25" -S -20 -- -F "Copied last message to clipboard")" # up to ~3s
-copy_clip="$(tmux show-buffer 2>/dev/null)"
-echo "==== captured pane (after /copy) ===="
-printf '%s\n' "$copy_ok"
-echo "==== tmux clipboard buffer (the OSC 52 fallback landed here) ===="
-printf '%s\n' "$copy_clip"
-tmux kill-session -t "$S25" 2>/dev/null
 
-# Phase 28: /copy reports the empty case, confirms the copy, and the OSC 52
-# fallback actually reached the clipboard — tmux's buffer holds the reply tail
-# (docs/ui/copy.md).
-expect_has "$copy_empty" -F "No agent response to copy" "/copy with no assistant message did not show 'No agent response to copy'"
-# Zeroth is the fixture's default theme: an info toast wears its dim (#7f849c),
-# the footer's colour — Phase 120's check for /diff's info toast.
-if ! printf '%s\n' "$copy_empty_styled" | grep -F 'No agent response to copy' | grep -qF '38;2;108;112;149'; then
+# --- empty conversation ------------------------------------------------------
+submit "$copy_sess" "/copy"
+empty_toast="$(wait_pane 3 "$copy_sess" -S -20 -- -F "No agent response to copy")"
+empty_styled="$(pane "$copy_sess" -e)"
+dump "/copy with nothing to copy" "$empty_toast"
+
+# --- a reply to copy ---------------------------------------------------------
+submit "$copy_sess" "hello there"
+# The closing hand-off must be committed AND the screen at rest, so the final
+# segment has moved into history before /copy looks for it.
+settled="$(wait_settled 15 "$copy_sess" -F "$SETTLED_REPLY")"
+
+# Drop pre-existing buffers so show-buffer can only be showing OUR copy.
+until ! tmux delete-buffer 2>/dev/null; do :; done
+
+submit "$copy_sess" "/copy"
+copied_toast="$(wait_pane 3 "$copy_sess" -S -20 -- -F "Copied last message to clipboard")"
+clipboard="$(tmux show-buffer 2>/dev/null)"
+dump "after /copy" "$copied_toast"
+dump "tmux clipboard buffer (the OSC 52 fallback landed here)" "$clipboard"
+
+tmux kill-session -t "$copy_sess" 2>/dev/null
+
+expect_has "$empty_toast" -F "No agent response to copy" "/copy with no assistant message did not show 'No agent response to copy'"
+# Zeroth, the default theme, paints info toasts with its dim colour #7f849c
+# (rgb 108;112;149) — the same check Phase 120 makes for /diff's info toast.
+if ! has "$(grep -F 'No agent response to copy' <<<"$empty_styled")" -F '38;2;108;112;149'; then
 	fail "/copy with nothing to copy is not styled as a dim info toast"
 fi
-expect_has "$copy_ok" -F "Copied last message to clipboard" "/copy did not confirm with 'Copied last message to clipboard'"
-expect_has "$copy_clip" -F "$SETTLED_REPLY" "/copy's OSC 52 fallback did not put the reply on the clipboard (tmux buffer missing the reply tail)"
+expect_has "$copied_toast" -F "Copied last message to clipboard" "/copy did not confirm with 'Copied last message to clipboard'"
+expect_has "$clipboard" -F "$SETTLED_REPLY" "/copy's OSC 52 fallback did not put the reply on the clipboard (tmux buffer missing the reply tail)"

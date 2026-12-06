@@ -1,28 +1,30 @@
-//! Thin terminal shell around the [`zeroth`] library.
+//! Entry point: a slim terminal shell over the [`zeroth`] library.
 //!
-//! This binary does four things and delegates the rest: run the detached-exec
-//! hook, resolve the CLI arguments, open the inline viewport, and run the event
-//! loop — or, with `-p`, run the same session headless, with no viewport at all
-//! (`docs/cli/headless.md`). Everything it drives lives in [`tui`] — one module per area, the way
-//! `app/` and `ui/` are split (see `docs/architecture/module-layout.md`) — and the real logic
-//! lives in the library, in pure functions the unit tests can reach.
+//! Only four jobs belong here — the detached-exec hook, CLI resolution,
+//! opening the inline viewport, and driving the event loop. With `-p` the same
+//! session runs headless instead, without any viewport
+//! (`docs/cli/headless.md`). The machinery it drives sits in [`tui`], laid out
+//! one module per area like `app/` and `ui/` (see
+//! `docs/architecture/module-layout.md`); the actual logic lives in the
+//! library as pure functions that unit tests can reach.
 //!
-//! The order below is not arbitrary. Two rules govern it:
+//! Ordering below is deliberate, for two reasons:
 //!
-//! **The detached-exec hook must stay the first statement of [`main`].** When
-//! this process was spawned as `{exe} __zeroth-detached-exec {cmd}` it is a
-//! shell runner's child, not a TUI: it has to `setsid` away from the controlling
-//! terminal and `exec` `sh` before it ever touches stdin/stdout or spawns a
-//! thread — the tokio runtime and the cursor query included — or it would boot a
-//! TUI into the caller's pipes and the tty detach would silently break
+//! **The detached-exec hook must be [`main`]'s first statement.** A process
+//! spawned as `{exe} __zeroth-detached-exec {cmd}` is a shell runner's child,
+//! not a TUI. It has to `setsid` away from the controlling terminal and
+//! `exec` `sh` before touching stdin/stdout or starting any thread (the tokio
+//! runtime and cursor query included); otherwise it would start a TUI into the
+//! caller's pipes and the tty detach would silently fail
 //! (`docs/tools/tty-detach.md`).
 //!
-//! **Invariant 1 (stdin):** [`InlineViewport::init`] queries the cursor position
-//! over stdin *once, synchronously*, before any `EventStream` exists (any other
-//! question for the terminal rides in that read) — so the loop's `EventStream`
-//! is then the **sole** stdin reader; the reply backend's thread only *sends* on
-//! its channel. A second stdin reader would steal the cursor-position (DSR)
-//! reply — the source of the "cursor position could not be read" error.
+//! **stdin invariant:** [`InlineViewport::init`] asks for the cursor position
+//! over stdin exactly once, synchronously, before any `EventStream` is created
+//! (every other terminal question rides in that same read). Afterwards the
+//! loop's `EventStream` is the **only** stdin reader; the reply backend's
+//! thread merely *sends* on its channel. A second reader would swallow the
+//! cursor-position (DSR) reply, which is what produces the "cursor position
+//! could not be read" error.
 //!
 //! [`InlineViewport::init`]: zeroth::term::InlineViewport::init
 
@@ -37,59 +39,58 @@ mod tui;
 use tui::startup::{Startup, resolve_cli};
 
 fn main() -> io::Result<()> {
-    // The detached-exec helper hook FIRST (see the module doc): a helper re-exec
-    // never returns from here, so nothing above it may touch the terminal.
+    // Hook first, per the module doc: a helper re-exec never comes back, so
+    // nothing may touch the terminal before this point.
     zeroth::subprocess::run_detached_exec_if_requested();
-    // 尽早固定分配器参数（尚未起 tokio/工作线程），防止大块内存滞留在线程 arena。
+    // Fix the allocator's parameters early, before tokio or worker threads
+    // exist, so large blocks are not stranded in a thread arena.
     let _ = zeroth_heap::tune();
-    // The UI's language from the environment (`ZEROTH_LANG` first, then the
-    // locale vars). The library defaults to English so tests stay portable.
+    // Pick the UI language from the environment (`ZEROTH_LANG` wins, then the
+    // locale variables). English stays the library default so tests are
+    // portable.
     zeroth::i18n::set_lang(zeroth::i18n::detect());
-    // --continue/--resume resolve to a rollout *path* here — and a quoted
-    // [PROMPT] rides along to become the first turn — before the tokio
-    // runtime and the terminal boot (docs/cli/cli.md): --help/--version and every
-    // resolution failure print to normal cooked-mode stdio and exit — no TUI
-    // flash, no raw mode to restore.
-    let startup = match resolve_cli() {
-        Ok(startup) => startup,
+    // --continue/--resume turn into a rollout *path* here, and a quoted
+    // [PROMPT] tags along as the first turn, all before the tokio runtime or
+    // the terminal starts (docs/cli/cli.md). That way --help/--version and any
+    // resolution failure print on normal cooked-mode stdio and exit: no TUI
+    // flash, no raw mode to unwind.
+    let boot = match resolve_cli() {
+        Ok(boot) => boot,
         Err(code) => std::process::exit(code),
     };
-    // `-p --jobs`: several sessions in one process (docs/cli/batch.md). The
-    // same headless run per job, on a bounded worker pool; it does its own
-    // thread and runtime management, so it never enters the async main.
-    if startup
+    // `-p --jobs`: several sessions in one process (docs/cli/batch.md) — the
+    // same headless run per job on a bounded pool. It manages its own threads
+    // and runtime, so it never enters the async mains.
+    if boot
         .print
         .as_ref()
-        .is_some_and(|options| options.jobs.is_some())
+        .is_some_and(|opts| opts.jobs.is_some())
     {
-        std::process::exit(tui::batch::run(startup));
+        std::process::exit(tui::batch::run(boot));
     }
-    // `-p`: the same session with no screen (docs/cli/headless.md) — no viewport,
-    // no raw mode, no cursor query, no key reader; its exit status is the
-    // run's. Every line it wrote was flushed as it went.
-    if startup.print.is_some() {
-        std::process::exit(headless_main(startup));
+    // `-p`: the same session without a screen (docs/cli/headless.md) — no
+    // viewport, raw mode, cursor query or key reader; the run's status is the
+    // process status, and every line was flushed as it was written.
+    if boot.print.is_some() {
+        std::process::exit(headless_main(boot));
     }
-    tui_main(startup)
+    tui_main(boot)
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn headless_main(startup: Startup) -> i32 {
-    tui::headless::run(startup).await
+async fn headless_main(boot: Startup) -> i32 {
+    tui::headless::run(boot).await
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn tui_main(startup: Startup) -> io::Result<()> {
-    // No terminal behind us (cron, CI, a pipe), or one that never answered
-    // the cursor query: say so and name print mode rather than end on the
-    // io::Error's Debug form. init unwinds the modes it set before it fails.
-    // The viewport (`docs/ui/full-screen.md`): an explicit flag wins, then
-    // `ZEROTH_TUI`, then the default — the screen-owning mode. Inline is still
-    // one `--inline` away.
-    let fullscreen = startup
+async fn tui_main(boot: Startup) -> io::Result<()> {
+    // The viewport (`docs/ui/full-screen.md`): an explicit flag first, then
+    // `ZEROTH_TUI`, then the default screen-owning mode. Inline stays one
+    // `--inline` away.
+    let full = boot
         .fullscreen
-        .map(|full| {
-            if full {
+        .map(|on| {
+            if on {
                 zeroth::term::Viewport::Full
             } else {
                 zeroth::term::Viewport::Inline
@@ -98,36 +99,40 @@ async fn tui_main(startup: Startup) -> io::Result<()> {
         .or_else(zeroth::term::viewport_requested)
         .unwrap_or(zeroth::term::DEFAULT_VIEWPORT)
         == zeroth::term::Viewport::Full;
-    let init_timing = tui::timing::TimingGuard::new("startup.init");
-    let mut term = match if fullscreen {
+    let timing = tui::timing::TimingGuard::new("startup.init");
+    // No terminal (cron, CI, a pipe), or one that never answered the cursor
+    // query: say so and point at print mode instead of ending on the
+    // io::Error's Debug form. init has already unwound whatever modes it set.
+    let mut term = match if full {
         InlineViewport::init_full()
     } else {
         InlineViewport::init(ui::LIVE_MIN_HEIGHT)
     } {
         Ok(term) => term,
         Err(err) => {
-            let arg0 = std::env::args().next();
+            let argv0 = std::env::args().next();
             eprintln!(
                 "{}",
-                cli::no_terminal_error(&cli::bin_name(arg0.as_deref()), &err.to_string())
+                cli::no_terminal_error(&cli::bin_name(argv0.as_deref()), &err.to_string())
             );
             std::process::exit(1);
         }
     };
-    drop(init_timing);
-    let result = tui::event_loop::run(&mut term, startup).await;
-    // Always restore the terminal (raw mode off, cursor below the box), even if
-    // the loop bailed out with an I/O error — then surface the first error.
+    drop(timing);
+    let result = tui::event_loop::run(&mut term, boot).await;
+    // Restore the terminal unconditionally (raw mode off, cursor below the
+    // box) even when the loop failed with an I/O error, then report the first
+    // error.
     let restored = term.restore();
-    // The exit hint (docs/cli/cli.md): printed AFTER restore so its two lines land
-    // below the box in normal terminal flow — only when the session recorded a
-    // conversation (`run` returns the active rollout's id then), echoing the
-    // bin name the user actually invoked (`argv[0]`'s basename).
+    // Exit hint (docs/cli/cli.md): printed after restore so both lines land in
+    // normal terminal flow below the box. Only shown when the session recorded
+    // a conversation (`run` then returns the active rollout id), and it echoes
+    // the bin name the user invoked (`argv[0]`'s basename).
     if let Ok(Some(session_id)) = &result {
-        let arg0 = std::env::args().next();
+        let argv0 = std::env::args().next();
         println!(
             "\n{}",
-            cli::resume_hint(&cli::bin_name(arg0.as_deref()), session_id)
+            cli::resume_hint(&cli::bin_name(argv0.as_deref()), session_id)
         );
     }
     result.map(|_| ()).and(restored)

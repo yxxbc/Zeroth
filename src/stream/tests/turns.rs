@@ -1,319 +1,385 @@
-//! 纯脚本回合：`turn_events` 的整个事件顺序。
+//! 纯脚本回合的契约：`turn_events` 产出的完整事件序列。
+//!
+//! 这些用例只走纯路径（不带闸门、提问通道或子代理注册表），因此每个
+//! prompt 都确定地落到某个脚本回合；判定的细节归 `scenario` 的测试，
+//! 这里关心的是回合本身长什么样。
 
 use super::*;
 use zeroth_model::tools::PathDisplay;
 
+/// 不带图片的默认 `turn_events`，省去每个用例都写一个 `0`。
+fn turn(prompt: &str) -> Vec<StreamEvent> {
+    turn_events(prompt, 0)
+}
+
+/// 一轮里所有 `Chunk` 拼成的用户可见正文。
+fn reply(prompt: &str) -> String {
+    chunk_text(&turn(prompt))
+}
+
+/// 一轮里第一个 `ToolBatch` 宣告的调用表。
+fn announced_batch(trace: &[StreamEvent]) -> &[ToolCallSummary] {
+    trace
+        .iter()
+        .find_map(|ev| match ev {
+            StreamEvent::ToolBatch(calls) => Some(calls.as_slice()),
+            _ => None,
+        })
+        .expect("this turn announces a tool batch")
+}
+
+/// 第一个满足 `want` 的事件下标。
+fn first_at(trace: &[StreamEvent], want: impl Fn(&StreamEvent) -> bool) -> Option<usize> {
+    trace.iter().position(|ev| want(ev))
+}
+
+/// 满足 `want` 的事件个数。
+fn count_where(trace: &[StreamEvent], want: impl Fn(&StreamEvent) -> bool) -> usize {
+    trace.iter().filter(|ev| want(ev)).count()
+}
+
+/// 从一批事件里捞出所有正在生成的调用碎片。
+fn collect_deltas(trace: &[StreamEvent]) -> Vec<&zeroth_model::events::ToolCallFragment> {
+    trace
+        .iter()
+        .filter_map(|ev| match ev {
+            StreamEvent::ToolCallDelta(piece) => Some(piece),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
 fn a_table_prompt_streams_a_pure_table_turn() {
-    // 提到 "table" 的 prompt 演 markdown 表格演示：纯文本回合——没有思考
-    // 阶段、没有工具调用（工具会把回复切开、提前冲刷这个块）——碎片拼起来
-    // 就是回复，最后是 StreamDone。回复里是多行 GFM 表格，表格**后面**还有
-    // 正文，所以块在推流中途闭合：正是冒烟套件守着的条带收缩几何。
-    let events = turn_events("show me a table", 0);
-    let text = chunk_text(&events);
-    assert_eq!(text, dummy_response("show me a table"));
-    assert!(text.contains("| ID | Name |"), "carries the table: {text}");
+    // 提到 "table" 的 prompt 演一场纯文本表格回合：只有 `Chunk` 和收尾，
+    // 用来演示增量表格渲染。页面上下两条文案是产品输出，逐字比对。
+    let trace = turn("show me a table");
+    let text = chunk_text(&trace);
+    assert!(text.contains("| ID | Name |"), "the table header: {text}");
     let tail = text
         .split_once("| 10 | Regex |")
-        .expect("the table's last row")
+        .expect("the demo table has ten rows")
         .1;
     assert!(
         tail.contains("properly in Markdown.") && tail.contains("/model"),
-        "prose follows the table so the block closes mid-stream: {tail}"
+        "the closing notes follow the last row: {tail}"
     );
+    assert_eq!(text, dummy_response("show me a table"));
     assert!(
-        !events.iter().any(|e| matches!(
-            e,
-            StreamEvent::ToolBatch(_) | StreamEvent::ToolStart { .. } | StreamEvent::ThinkingStart
-        )),
-        "a table turn is text-only"
+        count_where(&trace, |ev| matches!(
+            ev,
+            StreamEvent::ToolBatch(_)
+                | StreamEvent::ToolStart { .. }
+                | StreamEvent::ThinkingStart
+                | StreamEvent::StreamDone
+        )) == 1,
+        "a table turn carries no thinking or tools at all"
     );
-    assert!(matches!(events.last(), Some(StreamEvent::StreamDone)));
+    assert_eq!(trace.last(), Some(&StreamEvent::StreamDone));
+}
+
+#[test]
+fn turn_events_ends_with_stream_done() {
+    for prompt in ["x", "hello there", "show me a table", "call agents for weather"] {
+        assert_eq!(
+            turn(prompt).last(),
+            Some(&StreamEvent::StreamDone),
+            "the turn for {prompt:?} hands off at the end"
+        );
+    }
 }
 
 #[test]
 fn turn_events_chunks_still_reconstruct_the_reply() {
-    // 工具事件夹在中间，但只看 Chunk 事件，拼起来必须恰好是 dummy 的回复。
+    // 工具事件夹在中间，但只取 `Chunk` 拼起来，必须恰好等于那段罐头回复。
     let prompt = "tell me something";
-    let text = chunk_text(&turn_events(prompt, 0));
-    assert_eq!(text, dummy_response(prompt));
+    assert_eq!(chunk_text(&turn_events(prompt, 0)), dummy_response(prompt));
+}
+
+#[test]
+fn turn_events_without_images_streams_just_the_reply() {
+    // 没有附件时保持老行为：碎片拼起来就是那段罐头回复。
+    let prompt = "hello";
+    assert_eq!(reply(prompt), dummy_response(prompt));
+}
+
+#[test]
+fn turn_events_acknowledges_attached_images_up_front() {
+    // 离线后端没有视觉，只能用一句话确认附件；这句放在回复最前面，
+    // 证明打字的图片通道确实走到了后端。
+    let prompt = "what is this";
+    let plain = reply(prompt);
+    assert_eq!(plain, dummy_response(prompt), "the plain reply is untouched");
+    let with_images = format!("Looking at your 2 images. {plain}");
+    assert_eq!(chunk_text(&turn_events(prompt, 2)), with_images);
+}
+
+#[test]
+fn image_acknowledgement_is_singular_for_one_image() {
+    let text = chunk_text(&turn_events("x", 1));
+    assert!(
+        text.starts_with("Looking at your 1 image. "),
+        "one attachment is acknowledged in the singular: {text}"
+    );
+    assert!(
+        !text.starts_with("Looking at your 1 images."),
+        "no plural after a single image: {text}"
+    );
 }
 
 #[test]
 fn a_compact_prompt_plays_a_text_only_summary_turn() {
-    // `/compact` 的总结 prompt 绝不能触发脚本化的工具批次或思考阶段——
-    // 发总结请求时不带工具，离线路径（以及 smoke.sh）驱动的正是这一
-    // 支。
-    let events = turn_events(crate::context::SUMMARIZATION_PROMPT, 0);
+    // `/compact` 的固定 prompt 走摘要回合：纯文本，没有思考也没有工具。
+    let trace = turn(crate::context::SUMMARIZATION_PROMPT);
+    let text = chunk_text(&trace);
+    assert!(!text.is_empty(), "the summary has a body");
     assert!(
-        events
-            .iter()
-            .all(|e| matches!(e, StreamEvent::Chunk(_) | StreamEvent::StreamDone)),
-        "text-only: {events:?}"
+        trace.iter().all(|ev| matches!(
+            ev,
+            StreamEvent::Chunk(_) | StreamEvent::StreamDone
+        )),
+        "a compact turn is text only: {trace:?}"
     );
-    assert!(matches!(events.last(), Some(StreamEvent::StreamDone)));
-    let text = chunk_text(&events);
-    assert!(
-        !text.trim().is_empty(),
-        "a non-empty canned summary streams"
-    );
+    assert_eq!(trace.last(), Some(&StreamEvent::StreamDone));
 }
 
 #[test]
 fn turn_events_interleaves_at_least_one_tool_call() {
-    let events = turn_events("hi", 0);
-    let starts = events
-        .iter()
-        .filter(|e| matches!(e, StreamEvent::ToolStart { .. }))
-        .count();
-    // 定案是 `ToolEnd`，或者——文件工具，它们的模型侧确认行与单元格上的
-    // 编号正文不同——`ToolAnswered`。
-    let ends = events
-        .iter()
-        .filter(|e| {
-            matches!(
-                e,
-                StreamEvent::ToolEnd { .. } | StreamEvent::ToolAnswered { .. }
-            )
-        })
-        .count();
-    assert!(starts >= 1, "a turn runs at least one tool");
-    assert_eq!(starts, ends, "every ToolStart has a matching resolution");
+    // 任何普通回合都至少跑一个工具，而且每一次 `ToolStart` 都会有恰好
+    // 一个定案事件与之配对。
+    let trace = turn("hello there");
+    let starts = count_where(&trace, |ev| matches!(ev, StreamEvent::ToolStart { .. }));
+    let resolutions = count_where(&trace, |ev| {
+        matches!(
+            ev,
+            StreamEvent::ToolEnd { .. } | StreamEvent::ToolAnswered { .. }
+        )
+    });
+    assert!(starts >= 1, "the default turn runs at least one tool");
+    assert_eq!(
+        resolutions, starts,
+        "every tool start is resolved exactly once"
+    );
 }
 
 #[test]
 fn turn_events_announces_a_parallel_batch_before_its_tools() {
-    // dummy 脚本化一个并行 `Bash` 批次：一个 `ToolBatch`（≥2 个调用）在
-    // 第一个 `ToolStart` *之前*发出，UI 因此把还没轮到的调用显示成
-    // `⎿ Waiting…`。批次条目里的 `(name, args)` 按顺序等于随后运行它们的
-    // `ToolStart`。
-    let events = turn_events("hi", 0);
-    let batch_pos = events
-        .iter()
-        .position(|e| matches!(e, StreamEvent::ToolBatch(_)))
-        .expect("the dummy announces a parallel batch");
-    let StreamEvent::ToolBatch(items) = &events[batch_pos] else {
-        unreachable!()
-    };
-    assert!(items.len() >= 2, "the batch has several parallel calls");
-    let first_start = events
-        .iter()
-        .position(|e| matches!(e, StreamEvent::ToolStart { .. }))
-        .expect("the batch runs its tools");
+    // 默认回合的并行 `Bash` 批次会先发一个 `ToolBatch`（至少两个调用），
+    // 再逐个 `ToolStart`。界面前置显示 `⎿ Waiting…`，靠的正是这个顺序；
+    // 宣告表里的 `(name, args)` 也应当和随后启动的调用逐项一致。
+    let trace = turn("hi");
+    let batch_at = first_at(&trace, |ev| matches!(ev, StreamEvent::ToolBatch(_)))
+        .expect("the dummy announces a batch");
+    let calls = announced_batch(&trace);
+    assert!(calls.len() >= 2, "the batch holds several parallel calls: {calls:?}");
+    let first_start =
+        first_at(&trace, |ev| matches!(ev, StreamEvent::ToolStart { .. })).expect("tools run");
     assert!(
-        batch_pos < first_start,
-        "the batch is announced before any call starts"
+        first_start > batch_at,
+        "the announcement precedes the first call"
     );
-    // 批次条目等于随后 `ToolStart` 的名字/参数。
-    let following_starts: Vec<ToolCallSummary> = events[batch_pos + 1..]
+    let later: Vec<ToolCallSummary> = trace[batch_at + 1..]
         .iter()
-        .filter_map(|e| match e {
+        .filter_map(|ev| match ev {
             StreamEvent::ToolStart { name, args, .. } => Some(ToolCallSummary {
-                call_id: None,
-                name: name.clone(),
                 args: args.clone(),
+                name: name.clone(),
+                call_id: None,
             }),
             _ => None,
         })
-        .take(items.len())
+        .take(calls.len())
         .collect();
     assert_eq!(
-        *items, following_starts,
-        "each announced call matches its ToolStart"
+        later, calls,
+        "each announced call reappears as its own ToolStart"
     );
 }
 
 #[test]
 fn a_parallel_prompt_triggers_the_vivid_three_call_bash_batch() {
-    // 提到 "parallel" 的 prompt 选那出醒目的演示：一个 `ToolBatch` 里三条
-    // `Bash(ping …)` 调用提前宣告（没轮到的显示 `⎿ Waiting…`），再按序
-    // 运行。默认回合保持紧凑的两调用批次。
-    let events = turn_events("run three pings in parallel", 0);
-    let StreamEvent::ToolBatch(items) = events
-        .iter()
-        .find(|e| matches!(e, StreamEvent::ToolBatch(_)))
-        .expect("a parallel prompt announces a batch")
-    else {
-        unreachable!()
-    };
-    assert_eq!(items.len(), 3, "three parallel calls: {items:?}");
+    // "parallel" 选那出醒目的演示：三条 `Bash(ping …)` 一起宣告、按序运行。
+    let trace = turn("run three pings in parallel");
+    let calls = announced_batch(&trace);
+    assert_eq!(calls.len(), 3, "three parallel calls: {calls:?}");
     assert!(
-        items
-            .iter()
-            .all(|s| s.name == "Bash" && s.args.contains("ping")),
-        "every call is a Bash ping: {items:?}"
+        calls.iter().all(|c| c.name == "Bash"),
+        "all three are Bash calls: {calls:?}"
     );
-    let ends = events
-        .iter()
-        .filter(|e| matches!(e, StreamEvent::ToolEnd { .. }))
-        .count();
-    assert_eq!(ends, 3, "all three calls run");
+    assert!(
+        calls.iter().all(|c| c.args.contains("ping")),
+        "each ping argument is there: {calls:?}"
+    );
+    let ends = count_where(&trace, |ev| matches!(ev, StreamEvent::ToolEnd { .. }));
+    assert_eq!(ends, 3, "all three calls resolve");
 }
 
 #[test]
 fn the_default_turn_is_one_errand_in_three_steps() {
-    // 回答一切的回合是一个*故事*，不是样品柜：读脚本、改它、跑它——同一个
-    // 文件上的三次调用，按这个顺序，最后一条的输出就是中间那条落地的证据。
-    // 互相不相干的单元格只是把同样的控件再演一遍，什么也教不会。
-    let events = turn_events("hello there", 0);
-    let StreamEvent::ToolBatch(items) = events
-        .iter()
-        .find(|e| matches!(e, StreamEvent::ToolBatch(_)))
-        .expect("the default turn still announces a batch")
-    else {
-        unreachable!()
-    };
-    let names: Vec<&str> = items.iter().map(|s| s.name.as_str()).collect();
+    // 默认回合讲的是一件完整的差事：读脚本、改脚本、再跑它。三次调用落在
+    // 同一个文件上，最后一次的输出就是中间那次改动的证据——这比并排放
+    // 三个互不相干的控件更能教人看懂界面。
+    let trace = turn("hello there");
+    let calls = announced_batch(&trace);
+    let names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(
         names,
         ["Read", "Edit", "Bash"],
-        "read, edit, run: {items:?}"
+        "the errand reads, edits, then runs: {calls:?}"
     );
-    let path = &items[0].args;
+    let target = &calls[0].args;
     assert_eq!(
-        &items[1].args, path,
-        "the edit changes the file it just read"
+        &calls[1].args, target,
+        "the edit touches the file that was just read"
     );
     assert!(
-        items[2].args.contains(path.as_str()),
-        "the command runs that same file: {items:?}"
+        calls[2].args.contains(target.as_str()),
+        "the command runs the same file: {calls:?}"
     );
 }
 
-/// 一轮里工具按顺序定案的全部 `(name, args, output)`——`output` 是**展示**
-/// 文本，所以两段式定案（`ToolAnswered`：文件工具的编号正文压过一行确认）
-/// 贡献它的 `display`，跟普通 `ToolEnd` 贡献 `output` 一样。
-fn settled_calls(events: &[StreamEvent]) -> Vec<(String, String, String)> {
+/// 一轮里所有已定案调用的 `(name, args, output)`。`output` 是**展示**
+/// 文本：普通 `ToolEnd` 取 `output`，两段式 `ToolAnswered` 取 `display`。
+fn settled_calls(trace: &[StreamEvent]) -> Vec<(String, String, String)> {
+    let mut pending: Option<(String, String)> = None;
     let mut settled = Vec::new();
-    let mut open: Option<(String, String)> = None;
-    for event in events {
-        match event {
+    for ev in trace {
+        let (name, args, shown) = match ev {
             StreamEvent::ToolStart { name, args, .. } => {
-                open = Some((name.clone(), args.clone()));
+                pending = Some((name.clone(), args.clone()));
+                continue;
             }
-            StreamEvent::ToolEnd { output, .. }
-            | StreamEvent::ToolAnswered {
-                display: output, ..
-            } => {
-                let (name, args) = open.take().expect("a resolution closes a ToolStart");
-                settled.push((name, args, output.clone()));
+            StreamEvent::ToolEnd { output, .. } => {
+                let (name, args) = pending.take().expect("a ToolEnd closes a ToolStart");
+                (name, args, output.clone())
             }
-            _ => {}
-        }
+            StreamEvent::ToolAnswered { display, .. } => {
+                let (name, args) = pending.take().expect("a ToolAnswered closes a ToolStart");
+                (name, args, display.clone())
+            }
+            _ => continue,
+        };
+        settled.push((name, args, shown));
     }
     settled
 }
 
-/// 一轮里名为 `name` 的那次调用（参数与输出）。
-fn one_call(events: &[StreamEvent], name: &str) -> (String, String) {
-    settled_calls(events)
+/// 一轮里名为 `wanted` 的那次调用，返回 `(args, output)`。
+fn one_call(trace: &[StreamEvent], wanted: &str) -> (String, String) {
+    match settled_calls(trace)
         .into_iter()
-        .find(|(n, ..)| n == name)
-        .map(|(_, args, output)| (args, output))
-        .unwrap_or_else(|| panic!("the turn ran no {name} call"))
+        .find(|(name, _, _)| name == wanted)
+    {
+        Some((_, args, output)) => (args, output),
+        None => panic!("the turn ran no {wanted} call"),
+    }
 }
 
 #[test]
 fn the_read_cell_carries_the_executor_s_numbered_output() {
-    // 演示的全部意义就是渲染得跟真代理一样，所以脚本化的 `read` 以**真
-    // 执行器的输出**定案：`format_read` 的 `{n:>W} {text}` 行号栏。UI 把
-    // 它解析成带编号、带高亮的文件单元格；换成罐头散文就只能落成纯文本
-    // 一瞥，用户看到的就是这个差别。
-    let (args, output) = one_call(&turn_events("hello there", 0), "Read");
+    // 演示的价值在于跟真代理长得一样：脚本化的 `read` 以真执行器的输出
+    // 定案，也就是 `format_read` 的 `{n:>W} {text}` 行号栏。界面的文件
+    // 单元格靠它解析出编号与高亮；换成一段散文，就只能退化成纯文本一瞥。
+    let (path, body) = one_call(&turn("hello there"), "Read");
     assert!(
-        args.ends_with(".py"),
-        "the demo reads the script it goes on to edit and run: {args}"
+        path.ends_with(".py"),
+        "the demo reads the script it later edits and runs: {path}"
     );
-    let width = output.lines().count().to_string().len().max(1);
-    for (i, line) in output.lines().enumerate() {
-        let (gutter, rest) = line.split_at(width);
+    let gutter_width = body.lines().count().to_string().len().max(1);
+    for (index, row) in body.lines().enumerate() {
+        let (number, rest) = row.split_at(gutter_width);
         assert_eq!(
-            gutter.trim_start().parse::<usize>().ok(),
-            Some(i + 1),
-            "line {} is not numbered like format_read: {line:?}",
-            i + 1
+            number.trim_start().parse::<usize>().ok(),
+            Some(index + 1),
+            "row {} does not match format_read's numbering: {row:?}",
+            index + 1
         );
-        assert!(
-            rest.starts_with(' '),
-            "a single space separates number from text: {line:?}"
+        assert_eq!(
+            rest.chars().next(),
+            Some(' '),
+            "exactly one space follows the number: {row:?}"
         );
     }
-    // 文件单元格的内联预览最多十行，演示的脚本故意多跑几行：提交后的单元
-    // 格因此带着 `… +N lines (ctrl+o to expand)` 尾巴——回答任何问题的回合
-    // 顺带教了这个键，转录里也留着内联单元格不显示的行，正是 `smoke.sh`
-    // 要翻到的。
+    // 文件单元格的内联预览只到十行，演示脚本故意多写几行，因此提交后的
+    // 单元格一定带 `… +N lines (ctrl+o to expand)` 尾巴——顺带教了 ctrl+o，
+    // 也给 `smoke.sh` 留了可翻的折叠内容。
     assert!(
-        output.lines().count() > 10,
-        "the demo's read caps, so its cell shows the ctrl+o tail"
+        body.lines().count() > 10,
+        "the read must exceed the ten-line preview"
     );
 }
 
-/// 循环为 `prompt` 回合里名为 `name` 的调用会建的单元格，按 80 列渲染。
-fn cell_lines(prompt: &str, name: &str) -> Vec<ratatui::text::Line<'static>> {
-    let (args, output) = one_call(&turn_events(prompt, 0), name);
+/// 按 80 列渲染 `prompt` 回合里 `wanted` 调用会生成的单元格。
+fn cell_lines(prompt: &str, wanted: &str) -> Vec<ratatui::text::Line<'static>> {
+    let (args, output) = one_call(&turn(prompt), wanted);
     let call = zeroth_model::tools::ToolCall {
-        name: name.to_string(),
-        args,
-        status: zeroth_model::tools::ToolStatus::Ok,
         output,
-        timestamp: String::new(),
+        args,
+        name: wanted.to_string(),
+        status: zeroth_model::tools::ToolStatus::Ok,
+        call_id: None,
         shell: false,
+        timestamp: String::new(),
         truncated: false,
-        context_output: None,
         arguments: None,
+        context_output: None,
         approval_note: None,
         batch: None,
-        call_id: None,
         position: None,
         run: crate::stream::ToolRun::default(),
     };
     crate::ui::tool_lines(&call, 80, &PathDisplay::VERBATIM)
 }
 
-/// 一行渲染出来的文字，样式丢掉。
+/// 去掉样式，只留一行渲染文字。
 fn text_of(line: &ratatui::text::Line<'_>) -> String {
-    line.spans.iter().map(|s| s.content.to_string()).collect()
+    line.spans.iter().map(|span| span.content.as_ref()).collect()
+}
+
+/// 把单元格逐行渲染成纯文本，尾部空白先去掉。
+fn rows_of<'a>(lines: impl IntoIterator<Item = &'a ratatui::text::Line<'a>>) -> Vec<String> {
+    lines
+        .into_iter()
+        .map(|line| text_of(line).trim_end().to_string())
+        .collect()
 }
 
 #[test]
 fn the_hooks_demo_s_refusal_names_the_event_the_hook_and_its_file() {
-    // 离线拒绝就是线上那一条：红色单元格说清是哪个事件的钩子拒的、哪个
-    // 钩子、配在哪个 `hooks.json` 里——三行全内联，从不折进提示后面——
-    // 而“别重试”的指示只给模型。
-    let events = turn_events("show me the hooks demo", 0);
-    let (display, result) = events
+    // 离线拒绝要跟线上那条一样：红色单元格说清哪个事件的钩子拒的、钩子
+    // 脚本在哪、配置在哪——三行全内联，不折进提示后面；"别重试"只说给
+    // 模型看。
+    let trace = turn("show me the hooks demo");
+    let (display, result) = trace
         .iter()
-        .find_map(|e| match e {
+        .find_map(|ev| match ev {
             StreamEvent::ToolRejected {
                 display, result, ..
             } => Some((display.clone(), result.clone())),
             _ => None,
         })
-        .expect("the demo refuses one call");
+        .expect("the demo refuses exactly one call");
     assert!(
         result.ends_with("\nDo not retry the same call; address the reason or ask the user."),
-        "{result}"
+        "the model is told not to retry: {result}"
     );
     let call = zeroth_model::tools::ToolCall {
-        name: "Bash".to_string(),
         args: "rm -rf build/".to_string(),
-        status: zeroth_model::tools::ToolStatus::Failed,
+        name: "Bash".to_string(),
         output: display,
+        context_output: Some(result),
+        status: zeroth_model::tools::ToolStatus::Failed,
         timestamp: String::new(),
+        call_id: None,
         shell: false,
         truncated: false,
-        context_output: Some(result),
         arguments: None,
         approval_note: None,
         batch: None,
-        call_id: None,
         position: None,
         run: crate::stream::ToolRun::default(),
     };
-    let rows: Vec<String> = crate::ui::tool_lines(&call, 80, &PathDisplay::VERBATIM)
-        .iter()
-        .map(text_of)
-        .collect();
+    let rows = rows_of(crate::ui::tool_lines(&call, 80, &PathDisplay::VERBATIM).iter());
     assert_eq!(
         rows,
         [
@@ -323,120 +389,113 @@ fn the_hooks_demo_s_refusal_names_the_event_the_hook_and_its_file() {
             "     Config: ~/.zeroth/hooks.json",
         ]
     );
-    // 真跑的那次调用带着 PostToolUse 钩子的那一行，事件名跟线上运行器一样。
+    // 真正跑起来的那次调用带着 PostToolUse 钩子的备注，文本跟线上运行器
+    // 生成的一致。
+    let post = crate::llm::hooks::context_added_note("PostToolUse");
+    assert_eq!(post, "Context added by PostToolUse hook");
     assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, StreamEvent::ToolNote { note: n, .. }
-            if *n == crate::llm::hooks::context_added_note("PostToolUse"))),
-        "{events:?}"
-    );
-    assert_eq!(
-        crate::llm::hooks::context_added_note("PostToolUse"),
-        "Context added by PostToolUse hook"
+        trace.iter().any(|ev| matches!(
+            ev,
+            StreamEvent::ToolNote { note, .. } if *note == post
+        )),
+        "the live call carries the PostToolUse note: {trace:?}"
     );
 }
 
 #[test]
 fn the_hooks_demo_s_stop_hook_keeps_it_going_under_the_live_cell() {
-    // 演示收尾的 Stop 钩子跟真的一样拦一下：反馈是线上那两段文本，单元格
-    // 是线上构建器的报告、线上渲染器画的——它换来的那一轮紧随其后推流，
-    // 以交接收尾。
-    let events = turn_events("show me the hooks demo", 0);
-    let at = events
-        .iter()
-        .position(|e| matches!(e, StreamEvent::HookNote { .. }))
-        .expect("the demo's Stop hook speaks");
+    // 收尾的 Stop 钩子跟线上一样会拦一下：反馈文本、报告单元格都来自线上
+    // 构建器与渲染器；它换来的续跑回合紧随其后，最后以交接收尾。
+    let trace = turn("show me the hooks demo");
+    let at = first_at(&trace, |ev| matches!(ev, StreamEvent::HookNote { .. }))
+        .expect("the Stop hook speaks");
     let StreamEvent::HookNote {
         label,
         text,
         report,
-    } = &events[at]
+    } = &trace[at]
     else {
-        unreachable!("found above");
+        unreachable!("matched HookNote above");
     };
     assert_eq!(label, "Stop hook");
     assert!(
-        text.starts_with("Stop hook feedback: ")
-            && text.ends_with("\nHook: ~/.zeroth/hooks/stop.sh\nConfig: ~/.zeroth/hooks.json"),
-        "the model's feedback, naming the hook: {text}"
+        text.starts_with("Stop hook feedback: "),
+        "the feedback is labelled: {text}"
     );
-    let report = report.as_ref().expect("the block is shown");
-    let rows: Vec<String> = crate::ui::hook_report_lines(report, 100)
-        .iter()
-        .map(|line| text_of(line).trim_end().to_string())
-        .collect();
+    assert!(
+        text.ends_with("\nHook: ~/.zeroth/hooks/stop.sh\nConfig: ~/.zeroth/hooks.json"),
+        "the feedback names the hook and its config: {text}"
+    );
+    let report = report.as_ref().expect("the report block is shown");
+    let rows = rows_of(crate::ui::hook_report_lines(report, 100).iter());
     assert_eq!(rows[0], "● Ran 1 Stop hook (ctrl+o to expand)");
     assert_eq!(
         rows[1],
         format!("  ⎿  {}", text.lines().next().unwrap()),
-        "the row is the first line the model reads"
+        "the row summarizes the first line the model reads"
     );
     assert!(
-        events[at + 1..]
+        trace[at + 1..]
             .iter()
-            .any(|e| matches!(e, StreamEvent::Chunk(_))),
-        "the block bought a round: {events:?}"
+            .any(|ev| matches!(ev, StreamEvent::Chunk(_))),
+        "the hook bought another round: {trace:?}"
     );
-    assert!(matches!(events.last(), Some(StreamEvent::StreamDone)));
+    assert_eq!(trace.last(), Some(&StreamEvent::StreamDone));
 }
 
 #[test]
 fn the_demo_s_read_really_renders_as_a_numbered_file_cell() {
-    // 上面那条链的终点：脚本化的输出必须扛得住文件单元格的解析，否则单元格
-    // 会悄悄退回老式纯文本一瞥，演示就画错了设计。
+    // 上面那条链的终点：脚本输出必须经得起文件单元格的解析，否则它会
+    // 悄悄退回纯文本一瞥，演示就画错了。
     let lines = cell_lines("hello there", "Read");
     assert_eq!(text_of(&lines[0]), "● Read(about.py)");
     assert_eq!(
         text_of(&lines[1]),
         "  ⎿  Read 16 lines",
-        "the synthesized file-cell summary, not a text peek"
+        "the summary comes from the file cell, not a text peek"
     );
-    // 行号是暗的，源码按语法高亮（Catppuccin Mocha，按路径的 `.py` 后缀）
-    // ——这两条样式事实把文件单元格跟纯文本一瞥区分开。
-    let row = &lines[11]; // 源码第 10 行：`def card() -> str:`
-    assert_eq!(row.spans[1].content.trim(), "10", "a dim line number");
-    let keyword = row
+    // 行号是暗的，源码按路径后缀做语法高亮；这两点把文件单元格和纯文本
+    // 一瞥区分开。
+    let source_row = &lines[11]; // 源码第 10 行：`def card() -> str:`
+    assert_eq!(source_row.spans[1].content.trim(), "10", "a dim line number");
+    let keyword = source_row
         .spans
         .iter()
-        .find(|s| s.content.as_ref() == "def")
-        .expect("the `def` keyword is its own segment");
+        .find(|span| span.content.as_ref() == "def")
+        .expect("`def` is its own span");
     assert!(keyword.style.fg.is_some(), "the keyword is coloured");
     assert_ne!(
-        keyword.style.fg, row.spans[1].style.fg,
-        "the keyword and the dim line number are distinct colours"
+        keyword.style.fg, source_row.spans[1].style.fg,
+        "keyword and line number use different colours"
     );
-    // 预览截到十行，尾巴教 ctrl+o：其余内容留在转录里（冒烟套件翻到的
-    // `if __name__` 守卫）。
+    // 预览只显示十行，尾巴提示 ctrl+o；其余内容留在转录里。
     assert_eq!(
         lines.len(),
-        2 + 10 + 1,
-        "header + summary + the ten-row peek + the more-lines tail"
+        13,
+        "header + summary + ten peek rows + the more-lines tail"
     );
+    let tail = text_of(lines.last().expect("the tail row"));
     assert!(
-        text_of(lines.last().expect("the tail")).contains("+6 lines (ctrl+o to expand)"),
-        "{:?}",
-        text_of(lines.last().unwrap())
+        tail.contains("+6 lines (ctrl+o to expand)"),
+        "the tail counts the hidden rows: {tail:?}"
     );
 }
 
 #[test]
 fn the_file_change_demo_renders_a_capped_write_and_a_tinted_diff() {
-    // 可选演示才是*高*文件正文的住处：一个截到预览、带 `… +N lines
-    // (ctrl+o to expand)` 尾巴的 `Write`，以及一个 `+`/`-` 行带 diff 底色的
-    // `Edit`。
+    // 可选演示才是渲染大段文件正文的地方：一个截断并带 `… +N lines
+    // (ctrl+o to expand)` 尾巴的 `Write`，加上一个 `+`/`-` 行带底色的 `Edit`。
     let write = cell_lines("show me a diff", "Write");
     assert_eq!(text_of(&write[0]), "● Write(fizzbuzz.py)");
+    let head = text_of(&write[1]);
     assert!(
-        text_of(&write[1]).starts_with("  ⎿  Wrote ")
-            && text_of(&write[1]).ends_with(" lines to fizzbuzz.py"),
-        "the executor's written head: {:?}",
-        text_of(&write[1])
+        head.starts_with("  ⎿  Wrote ") && head.ends_with(" lines to fizzbuzz.py"),
+        "the executor's written head: {head:?}"
     );
     assert!(
         text_of(write.last().expect("a capped cell has a tail"))
             .contains("lines (ctrl+o to expand)"),
-        "the capped body's tail teaches ctrl+o: {:?}",
+        "the capped body teaches ctrl+o: {:?}",
         text_of(write.last().unwrap())
     );
 
@@ -445,39 +504,35 @@ fn the_file_change_demo_renders_a_capped_write_and_a_tinted_diff() {
     assert_eq!(text_of(&edit[1]), "  ⎿  Updated fizzbuzz.py (+3 -1)");
     let added = edit
         .iter()
-        .find(|l| text_of(l).contains("print(\"FizzBuzz\")"))
-        .expect("the added row");
+        .find(|line| text_of(line).contains("print(\"FizzBuzz\")"))
+        .expect("the added row is rendered");
     let removed = edit
         .iter()
-        .find(|l| text_of(l).contains("if i % 3 == 0:") && text_of(l).contains('-'))
-        .expect("the removed row");
-    let bg = |line: &ratatui::text::Line<'_>| line.spans.iter().find_map(|s| s.style.bg);
-    assert!(bg(added).is_some(), "the added row carries the green tint");
-    assert!(
-        bg(removed).is_some(),
-        "the removed row carries the red tint"
-    );
-    assert_ne!(bg(added), bg(removed), "the two tints differ");
+        .find(|line| text_of(line).contains("if i % 3 == 0:") && text_of(line).contains('-'))
+        .expect("the removed row is rendered");
+    let tint = |line: &ratatui::text::Line<'_>| line.spans.iter().find_map(|span| span.style.bg);
+    assert!(tint(added).is_some(), "the added row has the green tint");
+    assert!(tint(removed).is_some(), "the removed row has the red tint");
+    assert_ne!(tint(added), tint(removed), "the two tints are distinct");
 }
 
 #[test]
 fn every_bash_cell_carries_the_executor_s_exit_code_frame() {
-    // 真 `bash` 结果是 `Exit code: N\n{output}` 的外框——外框是模型读的，
-    // 单元格不管码值都把它去掉，圆点说明成败。自己发明脚注（"exit status
-    // 68"）的脚本命令会把脚注印进单元格，还给离线 Ctrl+D 一份真执行器从不
-    // 发的结果。
+    // 真 `bash` 结果是 `Exit code: N\n{output}` 的外框：模型读它，单元格
+    // 去掉它并改用圆点表示成败。自己编脚注（比如 "exit status 68"）会把
+    // 脚注印进单元格，也会让离线 Ctrl+D 看到真执行器从不产生的结果。
     for prompt in ["hello there", "run three pings in parallel"] {
-        for (name, args, output) in settled_calls(&turn_events(prompt, 0)) {
+        for (name, args, output) in settled_calls(&turn(prompt)) {
             if name != "Bash" {
                 continue;
             }
             let code = output
                 .strip_prefix("Exit code: ")
                 .and_then(|rest| rest.split('\n').next())
-                .unwrap_or_else(|| panic!("Bash({args}) is unframed: {output}"));
+                .unwrap_or_else(|| panic!("Bash({args}) lacks the executor frame: {output}"));
             assert!(
                 code.parse::<u8>().is_ok(),
-                "Bash({args}) has no numeric exit code: {output}"
+                "Bash({args}) has a non-numeric exit code: {output}"
             );
         }
     }
@@ -485,43 +540,41 @@ fn every_bash_cell_carries_the_executor_s_exit_code_frame() {
 
 #[test]
 fn the_scripted_file_calls_carry_their_arguments_and_resolve_with_the_ack() {
-    // 单元格之外的演示/线上一致性：脚本化的 `Write`/`Edit` 带着真调用会有
-    // 的逐字参数（离线 Ctrl+D 因此回放出同样的形状），并以真执行器发的
-    // 两段式 `ToolAnswered` 定案——编号正文留在单元格，一行给模型。
-    let events = turn_events("show me a diff", 0);
-    let mut seen = Vec::new();
+    // 单元格之外还要跟线上一致：脚本化的 `Write`/`Edit` 带着真调用那样的
+    // 逐字参数（离线 Ctrl+D 才能回放出同样形状），并用真执行器的两段式
+    // `ToolAnswered` 定案——编号正文留在单元格，一行给模型。
+    let trace = turn("show me a diff");
+    let mut answers = Vec::new();
     let mut open: Option<(String, String)> = None;
-    for event in &events {
-        match event {
+    for ev in &trace {
+        match ev {
             StreamEvent::ToolStart {
                 name, arguments, ..
             } => {
                 let arguments = arguments
                     .clone()
-                    .unwrap_or_else(|| panic!("a scripted {name} call carries its arguments"));
+                    .unwrap_or_else(|| panic!("the scripted {name} call carries arguments"));
                 open = Some((name.clone(), arguments));
             }
             StreamEvent::ToolAnswered {
                 display, result, ..
             } => {
                 let (name, arguments) = open.take().expect("a resolution closes a start");
-                seen.push((name, arguments, display.clone(), result.clone()));
+                answers.push((name, arguments, display.clone(), result.clone()));
             }
-            StreamEvent::ToolEnd { .. } => {
-                open = None;
-            }
+            StreamEvent::ToolEnd { .. } => open = None,
             _ => {}
         }
     }
-    let names: Vec<&str> = seen.iter().map(|(n, ..)| n.as_str()).collect();
+    let names: Vec<&str> = answers.iter().map(|(name, ..)| name.as_str()).collect();
     assert_eq!(
         names,
         ["Write", "Edit"],
-        "only the file tools split: {seen:?}"
+        "only the two file tools split their result: {answers:?}"
     );
-    for (name, arguments, display, result) in &seen {
+    for (name, arguments, display, result) in &answers {
         let parsed: serde_json::Value =
-            serde_json::from_str(arguments).unwrap_or_else(|e| panic!("{name} args: {e}"));
+            serde_json::from_str(arguments).unwrap_or_else(|err| panic!("{name} args: {err}"));
         assert!(
             parsed
                 .get("path")
@@ -529,68 +582,74 @@ fn the_scripted_file_calls_carry_their_arguments_and_resolve_with_the_ack() {
                 .is_some(),
             "{name} carries its path: {arguments}"
         );
-        let payload = if name == "Write" {
+        let body_key = if name == "Write" {
             "content"
         } else {
             "old_string"
         };
         assert!(
-            parsed.get(payload).is_some(),
-            "{name} carries its {payload} — the whole point: {arguments}"
+            parsed.get(body_key).is_some(),
+            "{name} carries {body_key}, the whole point: {arguments}"
         );
         assert!(
             display.lines().count() > 1,
-            "the cell keeps the numbered body: {display:?}"
+            "the cell keeps every numbered row: {display:?}"
         );
         assert_eq!(
             result.lines().count(),
             1,
-            "the model reads one line: {result:?}"
+            "the model reads a single line: {result:?}"
         );
         assert!(
             result.ends_with(crate::llm::tools::FILE_STATE_NOTE),
-            "…closing on the in-context claim: {result:?}"
+            "and it closes on the in-context claim: {result:?}"
         );
     }
 }
 
 #[test]
 fn the_file_demo_says_which_mode_would_have_asked() {
-    // 演示的调用是脚本化的，所以回复要说清真调用什么时候会先问：手动模式，
-    // 不是默认。会话从 auto 开始，那里的文件变更不问就跑，而这条回复以前
-    // 承诺的提示，用户的会话根本不会出现。
-    let text = chunk_text(&turn_events("show me a diff", 0));
-    assert!(text.contains("default **auto** mode"), "{text}");
-    assert!(text.contains("**manual** mode"), "{text}");
+    // 文件调用是脚本化的，所以回复得说清真调用何时会先问：是手动模式，
+    // 不是默认。会话从 auto 起步，那里的文件变更不问就跑；旧文案承诺的
+    // 提示，用户的会话根本不会出现。
+    let text = reply("show me a diff");
+    assert!(
+        text.contains("default **auto** mode"),
+        "the default mode does not ask: {text}"
+    );
+    assert!(
+        text.contains("**manual** mode"),
+        "manual mode is the one that asks: {text}"
+    );
 }
 
 #[test]
 fn a_diff_prompt_scripts_the_write_then_edit_demo() {
-    // 文件变更设计否则没有离线演示：`Write` 把整个新文件编号列出，`Edit`
-    // 只给改动的 hunk，带单元格染绿染红的 `+`/`-`。脚本化的输出由执行器
-    // 自己的渲染器生成，所以单元格就是线上那些。
-    let events = turn_events("show me a diff", 0);
-    let tools = settled_calls(&events);
-    let names: Vec<&str> = tools.iter().map(|(n, ..)| n.as_str()).collect();
+    // 文件变更设计需要一个离线演示：`Write` 列出整个新文件，`Edit` 只给
+    // 改动的 hunk，界面再把 `+`/`-` 行染绿染红。输出由执行器自己的渲染器
+    // 生成，所以单元格就是线上那些。
+    let tools = settled_calls(&turn("show me a diff"));
+    let names: Vec<&str> = tools.iter().map(|(name, ..)| name.as_str()).collect();
     assert_eq!(
         names,
         ["Write", "Edit", "Bash"],
-        "the demo writes a file, edits it, then runs it"
+        "the demo writes, edits, then runs: {tools:?}"
     );
     let (_, path, created) = &tools[0];
     assert!(
-        created.starts_with("Wrote ")
-            && created
-                .lines()
-                .next()
-                .is_some_and(|head| head.ends_with(&format!(" lines to {path}"))),
-        "the Write reports the executor's written head: {created}"
+        created.starts_with("Wrote "),
+        "the Write reports the executor's head: {created}"
+    );
+    let first_line = created.lines().next().unwrap_or_default();
+    assert!(
+        first_line.ends_with(&format!(" lines to {path}")),
+        "the head names the written path: {first_line}"
     );
     assert!(
         created
             .lines()
             .skip(1)
-            .all(|l| l.trim_start().starts_with(|c: char| c.is_ascii_digit())),
+            .all(|line| line.trim_start().starts_with(|c: char| c.is_ascii_digit())),
         "the created body is numbered content: {created}"
     );
     let (_, _, updated) = &tools[1];
@@ -599,96 +658,69 @@ fn a_diff_prompt_scripts_the_write_then_edit_demo() {
         "the Edit reports the executor's updated head: {updated}"
     );
     let body: Vec<&str> = updated.lines().skip(1).collect();
-    assert!(
-        body.iter().any(|l| l
-            .trim_start()
-            .trim_start_matches(char::is_numeric)
-            .starts_with(" +")),
-        "the diff body carries an added row: {updated}"
-    );
-    assert!(
-        body.iter().any(|l| l
-            .trim_start()
-            .trim_start_matches(char::is_numeric)
-            .starts_with(" -")),
-        "the diff body carries a removed row: {updated}"
-    );
+    let hunk_row = |prefix: &str| {
+        body.iter().any(|line| {
+            line.trim_start()
+                .trim_start_matches(char::is_numeric)
+                .starts_with(prefix)
+        })
+    };
+    assert!(hunk_row(" +"), "the diff has an added row: {updated}");
+    assert!(hunk_row(" -"), "the diff has a removed row: {updated}");
 }
 
 #[test]
 fn turn_events_includes_one_paired_thinking_phase_before_the_tools() {
-    let events = turn_events("hi", 0);
-    let starts = events
-        .iter()
-        .filter(|e| matches!(e, StreamEvent::ThinkingStart))
-        .count();
-    let ends = events
-        .iter()
-        .filter(|e| matches!(e, StreamEvent::ThinkingEnd))
-        .count();
-    assert_eq!(starts, 1, "the turn thinks exactly once");
-    assert_eq!(ends, 1, "every ThinkingStart has a matching ThinkingEnd");
+    let trace = turn("hi");
+    let starts = count_where(&trace, |ev| matches!(ev, StreamEvent::ThinkingStart));
+    let ends = count_where(&trace, |ev| matches!(ev, StreamEvent::ThinkingEnd));
+    assert_eq!(starts, 1, "exactly one thinking phase");
+    assert_eq!(ends, starts, "thinking starts and ends in pairs");
 
-    let start = events
-        .iter()
-        .position(|e| matches!(e, StreamEvent::ThinkingStart))
-        .unwrap();
-    let end = events
-        .iter()
-        .position(|e| matches!(e, StreamEvent::ThinkingEnd))
-        .unwrap();
-    let first_tool = events
-        .iter()
-        .position(|e| matches!(e, StreamEvent::ToolStart { .. }))
-        .unwrap();
-    assert!(start < end, "thinking starts before it ends");
+    let begin = first_at(&trace, |ev| matches!(ev, StreamEvent::ThinkingStart)).unwrap();
+    let finish = first_at(&trace, |ev| matches!(ev, StreamEvent::ThinkingEnd)).unwrap();
+    let tool_at = first_at(&trace, |ev| matches!(ev, StreamEvent::ToolStart { .. })).unwrap();
+    assert!(begin < finish, "the phase ends after it starts");
     assert!(
-        end < first_tool,
-        "thinking resolves before the first tool, so tool start/end stay adjacent"
+        finish < tool_at,
+        "thinking resolves before the first tool, keeping tool start/end adjacent"
     );
 }
 
 #[test]
 fn turn_events_streams_thinking_chunks_inside_the_thinking_phase() {
-    // 推理文本以 ThinkingChunk 事件严格走在 Start/End 之间——对渲染器不透明
-    // （从不显示），但会计进活的 token 统计，跟真 API 的 reasoning delta
-    // 一样。
-    let events = turn_events("hi", 0);
-    let start = events
-        .iter()
-        .position(|e| matches!(e, StreamEvent::ThinkingStart))
-        .unwrap();
-    let end = events
-        .iter()
-        .position(|e| matches!(e, StreamEvent::ThinkingEnd))
-        .unwrap();
-    let chunk_positions: Vec<usize> = events
+    // 推理文本以 `ThinkingChunk` 严格走在 Start/End 之间：渲染器不显示它，
+    // 但它计入活的 token 统计，跟真 API 的 reasoning delta 一样。
+    let trace = turn("hi");
+    let begin = first_at(&trace, |ev| matches!(ev, StreamEvent::ThinkingStart)).unwrap();
+    let finish = first_at(&trace, |ev| matches!(ev, StreamEvent::ThinkingEnd)).unwrap();
+    let inside: Vec<usize> = trace
         .iter()
         .enumerate()
-        .filter(|(_, e)| matches!(e, StreamEvent::ThinkingChunk(_)))
-        .map(|(i, _)| i)
+        .filter(|(_, ev)| matches!(ev, StreamEvent::ThinkingChunk(_)))
+        .map(|(at, _)| at)
         .collect();
     assert!(
-        !chunk_positions.is_empty(),
+        !inside.is_empty(),
         "the dummy streams reasoning text while it thinks"
     );
     assert!(
-        chunk_positions.iter().all(|&i| start < i && i < end),
-        "every ThinkingChunk sits inside the Start/End pair"
+        inside.iter().all(|at| begin < *at && *at < finish),
+        "every reasoning chunk sits inside the pair: {inside:?}"
     );
 }
 
 #[test]
 fn turn_events_resolve_each_tool_before_the_next_starts() {
-    // 工具不嵌套：`ToolStart` 之后、定案的 `ToolEnd` 之前，只允许出现它自己
-    // 的实时 `ToolOutput`，绝不会有第二个 `ToolStart`——循环因此同一时刻
-    // 只跟一个运行中的工具。
-    let events = turn_events("anything", 0);
+    // 工具不嵌套：一个 `ToolStart` 之后、定案之前，只允许它自己的
+    // `ToolOutput`，绝不能出现第二个 `ToolStart`，所以界面同一时刻只跟
+    // 一个运行中的工具。
+    let trace = turn("anything");
     let mut running = false;
-    for event in &events {
-        match event {
+    for ev in &trace {
+        match ev {
             StreamEvent::ToolStart { .. } => {
-                assert!(!running, "a tool starts only after the previous one ended");
+                assert!(!running, "a tool starts only after the previous settled");
                 running = true;
             }
             StreamEvent::ToolEnd { .. } | StreamEvent::ToolAnswered { .. } => {
@@ -696,63 +728,62 @@ fn turn_events_resolve_each_tool_before_the_next_starts() {
                 running = false;
             }
             StreamEvent::ToolOutput { .. } => {
-                assert!(running, "live output only streams while a tool runs");
+                assert!(running, "live output only flows while a tool runs");
             }
             _ => {}
         }
     }
-    assert!(!running, "every tool that started also ended");
+    assert!(!running, "no tool is left hanging at the end");
 }
 
 #[test]
 fn turn_events_streams_each_bash_output_before_its_end() {
-    // 每次 `Bash` 调用在 Start 与 End 之间把输出以 `ToolOutput` 碎片推出去。
-    // 推的是命令*打印*的东西——执行器只在定案时才加上 `Exit code: N` 外框，
-    // 所以实时尾巴只显示命令输出。`ToolEnd` 再带上加了外框的正文（权威的
-    // 完整单元格）。
-    let events = turn_events("run three pings in parallel", 0);
-    let mut streamed = String::new();
+    // 每次 `Bash` 调用都在 Start 与 End 之间用 `ToolOutput` 碎片推输出；
+    // 推的是命令打印的内容，外框只在定案时加上。`ToolEnd` 的正文再带上
+    // 外框，作为完整的权威单元格。
+    let trace = turn("run three pings in parallel");
+    let mut live = String::new();
     let mut resolved = 0;
-    for event in &events {
-        match event {
-            StreamEvent::ToolOutput { chunk, .. } => streamed.push_str(chunk),
+    for ev in &trace {
+        match ev {
+            StreamEvent::ToolOutput { chunk, .. } => live.push_str(chunk),
             StreamEvent::ToolEnd { output, .. } => {
                 let (frame, body) = output
                     .split_once('\n')
                     .expect("a framed command result has a body");
-                assert!(frame.starts_with("Exit code: "), "unframed: {output}");
-                assert_eq!(streamed, body, "the tail reconstructs the final cell");
-                streamed.clear();
+                assert!(
+                    frame.starts_with("Exit code: "),
+                    "every Bash result is framed: {output}"
+                );
+                assert_eq!(live, body, "the live tail rebuilds the final cell");
+                live.clear();
                 resolved += 1;
             }
             _ => {}
         }
     }
-    assert_eq!(resolved, 3, "all three Bash cells streamed then resolved");
+    assert_eq!(resolved, 3, "all three Bash cells stream and resolve");
 }
 
 #[test]
 fn turn_events_generates_each_tool_call_before_it_starts() {
-    // 每个 `ToolStart` 之前都有 `ToolCallDelta` 碎片（模型在“生成”调用），
-    // 且绝不夹在 Start 与它的 End 之间——统计在生成期间增长，工具仍一次
+    // 每个 `ToolStart` 之前都有 `ToolCallDelta` 碎片，模拟模型正在生成调用；
+    // 这些碎片也绝不夹在 Start 与 End 之间——生成期统计增长，工具仍一次
     // 只定案一个。
-    let events = turn_events("anything", 0);
-    let deltas = events
-        .iter()
-        .filter(|e| matches!(e, StreamEvent::ToolCallDelta(_)))
-        .count();
+    let trace = turn("anything");
+    let deltas = collect_deltas(&trace);
     assert!(
-        deltas >= 1,
-        "the dummy streams tool-call generation fragments"
+        !deltas.is_empty(),
+        "the dummy streams tool-call generation pieces"
     );
     let mut running = false;
-    for event in &events {
-        match event {
+    for ev in &trace {
+        match ev {
             StreamEvent::ToolStart { .. } => running = true,
             StreamEvent::ToolEnd { .. } => running = false,
             StreamEvent::ToolCallDelta(_) => assert!(
                 !running,
-                "a generation fragment never streams while a tool is running"
+                "a generation piece never streams while a tool runs"
             ),
             _ => {}
         }
@@ -761,117 +792,98 @@ fn turn_events_generates_each_tool_call_before_it_starts() {
 
 #[test]
 fn the_demo_shows_both_a_success_and_a_failure() {
-    // 演示得把两种单元格颜色都演到，但它们属于不同的回合。默认回合是一件
-    // *办得成*的差事——读/改/跑中间硬塞一个失败的调用只会搅乱它讲的故事
-    // ——所以红色住在并行批次里，第三条 ping 解析不了主机。
-    let outcomes = |prompt: &str| -> (usize, usize) {
-        let events = turn_events(prompt, 0);
-        (
-            events
-                .iter()
-                .filter(|e| matches!(e, StreamEvent::ToolEnd { ok: true, .. }))
-                .count(),
-            events
-                .iter()
-                .filter(|e| matches!(e, StreamEvent::ToolEnd { ok: false, .. }))
-                .count(),
-        )
+    // 两种单元格颜色都要演到，但分属不同回合。默认回合是一件办得成的
+    // 差事，硬塞失败会破坏它的叙事；红色住在并行批次里，第三条 ping
+    // 解析不了主机。
+    let successes = |prompt: &str| {
+        count_where(&turn(prompt), |ev| {
+            matches!(ev, StreamEvent::ToolEnd { ok: true, .. })
+        })
     };
-    let (oks, fails) = outcomes("x");
-    assert!(oks >= 1, "the default turn's steps succeed (green)");
-    assert_eq!(fails, 0, "and none of them fails: the errand works");
-    let (oks, fails) = outcomes("run three pings in parallel");
-    assert!(oks >= 1, "the parallel batch has a green cell");
-    assert!(fails >= 1, "and a red one");
-}
-
-#[test]
-fn turn_events_ends_with_stream_done() {
-    assert_eq!(turn_events("x", 0).last(), Some(&StreamEvent::StreamDone));
-}
-
-#[test]
-fn turn_events_without_images_streams_just_the_reply() {
-    // image_count 为 0 是老行为：碎片拼起来就是回复。
-    let prompt = "hello";
-    assert_eq!(chunk_text(&turn_events(prompt, 0)), dummy_response(prompt));
-}
-
-#[test]
-fn turn_events_acknowledges_attached_images_up_front() {
-    // dummy 没有视觉，于是改为确认附件——开头一块，证明打字的图片通道真的
-    // 到了后端。
-    let prompt = "what is this";
-    assert_eq!(
-        chunk_text(&turn_events(prompt, 2)),
-        format!("Looking at your 2 images. {}", dummy_response(prompt))
+    let failures = |prompt: &str| {
+        count_where(&turn(prompt), |ev| {
+            matches!(ev, StreamEvent::ToolEnd { ok: false, .. })
+        })
+    };
+    assert!(successes("x") >= 1, "the default errand has a green cell");
+    assert_eq!(failures("x"), 0, "and nothing in it fails");
+    assert!(
+        successes("run three pings in parallel") >= 1,
+        "the parallel batch has a green cell"
+    );
+    assert!(
+        failures("run three pings in parallel") >= 1,
+        "and a red one"
     );
 }
 
 #[test]
-fn image_acknowledgement_is_singular_for_one_image() {
-    assert!(chunk_text(&turn_events("x", 1)).starts_with("Looking at your 1 image. "));
-}
-
-#[test]
 fn an_agents_prompt_scripts_the_two_agent_demo() {
-    let events = turn_events("call agents for weather", 0);
-    let batch = events.iter().find_map(|e| match e {
-        StreamEvent::AgentBatch { background, agents } => Some((background, agents)),
-        _ => None,
-    });
-    let (background, agents) = batch.expect("the demo announces a group");
+    let trace = turn("call agents for weather");
+    let (background, agents) = trace
+        .iter()
+        .find_map(|ev| match ev {
+            StreamEvent::AgentBatch { background, agents } => Some((*background, agents)),
+            _ => None,
+        })
+        .expect("the demo announces a group");
     assert!(!background, "foreground by default");
-    assert_eq!(agents.len(), 2);
+    assert_eq!(agents.len(), 2, "two subagents are launched");
     assert!(agents[0].description.contains("Warsaw"));
     assert!(agents[0].id.starts_with('a'));
-    let done = events.iter().find_map(|e| match e {
-        StreamEvent::AgentGroupDone { agents, .. } => Some(agents),
-        _ => None,
-    });
-    let done = done.expect("the demo resolves the group");
+    let done = trace
+        .iter()
+        .find_map(|ev| match ev {
+            StreamEvent::AgentGroupDone { agents, .. } => Some(agents),
+            _ => None,
+        })
+        .expect("the demo resolves the group");
     assert_eq!(done.len(), 2);
-    assert!(done.iter().all(|d| d.ok));
-    assert_eq!(events.last(), Some(&StreamEvent::StreamDone));
-    // 带 "background" 的 prompt 以后台模式启动，给的是启动文本。
-    let events = turn_events("call background agents", 0);
-    assert!(events.iter().any(|e| matches!(
-        e,
+    assert!(done.iter().all(|entry| entry.ok));
+    assert_eq!(trace.last(), Some(&StreamEvent::StreamDone));
+
+    // 带 "background" 的 prompt 以后台模式启动，给出的是启动文本。
+    let background_trace = turn("call background agents");
+    assert!(background_trace.iter().any(|ev| matches!(
+        ev,
         StreamEvent::AgentBatch {
             background: true,
             ..
         }
     )));
+
     // `/init` 的固定 prompt 写着 AGENTS.md——永远不演这出。
-    let events = turn_events("Generate a file named AGENTS.md", 0);
+    let init_trace = turn("Generate a file named AGENTS.md");
     assert!(
-        !events
+        !init_trace
             .iter()
-            .any(|e| matches!(e, StreamEvent::AgentBatch { .. }))
+            .any(|ev| matches!(ev, StreamEvent::AgentBatch { .. })),
+        "the init prompt does not launch agents"
     );
 }
 
 #[test]
 fn a_markdown_prompt_streams_a_long_structured_document_token_by_token() {
-    // 慢速推流压力演示：提到 "markdown" 的 prompt 演纯文本回合——没有思考
-    // 阶段、没有工具调用，整份文档是**一条**消息，增量渲染器因此从第一个
-    // 字符到最后一个都带着每种块——碎片是 token 大小而不是词，边界落在
-    // 标记内部、跨过换行，跟真模型的 token 一样。渲染器认识的每种 markdown
-    // 元素都在里面，而且跟每个面向用户的演示一样以交接收尾。
-    let events = turn_events("stream some markdown to me", 0);
-    let text = chunk_text(&events);
-    assert_eq!(text, MARKDOWN_TOUR, "the chunks reconstruct the document");
+    // 慢速推流压力演示：提到 "markdown" 的 prompt 走纯文本回合——无思考、
+    // 无工具，整份文档是**一条**消息，增量渲染器从第一个字符到最后一个
+    // 都带着每种块。碎片是 token 大小而非词，边界会落在标记内部、跨过
+    // 换行，跟真模型的 token 一样。文档里包含渲染器认识的每种 markdown
+    // 元素，并以交接收尾。
+    let trace = turn("stream some markdown to me");
+    let text = chunk_text(&trace);
+    assert_eq!(text, MARKDOWN_TOUR, "the chunks rebuild the document");
     assert!(
-        events
-            .iter()
-            .all(|e| matches!(e, StreamEvent::Chunk(_) | StreamEvent::StreamDone)),
-        "a markdown turn is text-only: {events:?}"
+        trace.iter().all(|ev| matches!(
+            ev,
+            StreamEvent::Chunk(_) | StreamEvent::StreamDone
+        )),
+        "a markdown turn is text only: {trace:?}"
     );
-    assert!(matches!(events.last(), Some(StreamEvent::StreamDone)));
-    let pieces = events.len() - 1;
+    assert_eq!(trace.last(), Some(&StreamEvent::StreamDone));
+    let pieces = trace.len() - 1;
     assert!(
         pieces > chunks(MARKDOWN_TOUR).len(),
-        "the document streams in token-sized pieces, finer than words ({pieces} pieces)"
+        "the document streams finer than words ({pieces} pieces)"
     );
     for needle in [
         "# ",
@@ -884,8 +896,7 @@ fn a_markdown_prompt_streams_a_long_structured_document_token_by_token() {
         "](https://",
         "\n- ",
         "\n  - ",
-        // 一份重复 `8.` 的有序列表：的重编号画出 8、9、10，所以它
-        // 也带着两位数序号。
+        // 重复 `8.` 的有序列表会重编号成 8、9、10，因此也带两位数序号。
         "\n8. ",
         "- [x] ",
         "- [ ] ",
@@ -903,22 +914,22 @@ fn a_markdown_prompt_streams_a_long_structured_document_token_by_token() {
             "the tour is missing the {needle:?} element"
         );
     }
-    // 围栏**内部**的空行（是内容，绝不是段落分隔）与一条在八十列处折行的
-    // 代码行（被扣住的多行）：条带必须整块接住的两种形状。
+    // 围栏内部的空行（内容，不是段落分隔）和一条八十列处折行的代码行
+    // （被扣住的多行）：条带必须整块接住的两种形状。
     assert!(
         MARKDOWN_TOUR.contains("\n\n    return"),
         "a blank line inside a fence"
     );
     assert!(
-        MARKDOWN_TOUR.lines().any(|l| l.chars().count() > 80),
-        "a code line that wraps at eighty columns"
+        MARKDOWN_TOUR.lines().any(|line| line.chars().count() > 80),
+        "a code line long enough to wrap at eighty columns"
     );
 }
 
 #[test]
 fn the_markdown_tour_acknowledges_images_and_hands_off() {
-    // 两张图片让回复以确认开头，排在文档前面（每个演示都守的图片通道
-    // 规矩）。
+    // 两张图片让回复以确认开头，排在文档前面——每个演示都守的图片通道
+    // 规矩。
     let text = chunk_text(&turn_events("stream some markdown to me", 2));
     assert!(text.starts_with("Looking at your 2 images. "));
     assert!(text.ends_with(MARKDOWN_TOUR));
@@ -926,9 +937,9 @@ fn the_markdown_tour_acknowledges_images_and_hands_off() {
 
 #[test]
 fn every_content_line_of_the_markdown_tour_is_distinct() {
-    // 冒烟套件靠给定案转录的每一行各数一次，证明没有东西推了两遍：这只在
-    // 没有两行源码渲染相同时成立，所以文档里每条非空行都不同——表格分隔
-    // 行与围栏标记除外，它们是结构。
+    // 冒烟套件靠“定案转录的每行各数一次”证明没有内容推了两遍，这只有在
+    // 没有两行源码渲染相同时才成立，所以文档里每条非空行都必须不同；
+    // 表格分隔行与围栏标记是结构，例外。
     let mut seen = std::collections::HashSet::new();
     for line in MARKDOWN_TOUR.lines() {
         let trimmed = line.trim();
@@ -937,47 +948,48 @@ fn every_content_line_of_the_markdown_tour_is_distinct() {
         }
         assert!(
             seen.insert(trimmed),
-            "a repeated line in the tour: {trimmed:?}"
+            "the tour repeats a content line: {trimmed:?}"
         );
     }
 }
 
 #[test]
 fn the_file_change_demo_streams_its_write_like_a_live_model() {
-    // 离线演示必须把文件流进单元格的样子演出来，所以它的 `write` 按真模型
-    // 的生成方式生成：调用在自己的槽位下点名，然后是 token 大小的真 JSON
-    // 参数碎片——解出来正是这次调用随后写下的那个文件。
-    let events = turn_events("show me a diff", 0);
+    // 离线演示也要演出“文件流进单元格”的过程，所以它的 `write` 按真模型
+    // 的生成方式来：先在自己的槽位下点名调用，再推 token 大小的 JSON
+    // 参数碎片——解出来正是这次调用随后写下的文件。
+    let trace = turn("show me a diff");
     let mut drafts = zeroth_model::drafts::ToolDrafts::default();
     let mut pieces = 0usize;
-    for event in &events {
-        if matches!(event, StreamEvent::ToolBatch(_)) {
+    for ev in &trace {
+        if matches!(ev, StreamEvent::ToolBatch(_)) {
             break;
         }
-        if let StreamEvent::ToolCallDelta(piece) = event {
+        if let StreamEvent::ToolCallDelta(piece) = ev {
             pieces += 1;
             drafts.push(piece);
         }
     }
     let write = drafts.previews().next().expect("the write previews");
     assert_eq!(write.path(), Some("fizzbuzz.py"));
-    let written = events
+    let written = trace
         .iter()
-        .find_map(|event| match event {
+        .find_map(|ev| match ev {
             StreamEvent::ToolStart {
                 name, arguments, ..
             } if name == "Write" => arguments.clone(),
             _ => None,
         })
         .expect("the write runs");
-    let content: serde_json::Value = serde_json::from_str(&written).expect("JSON arguments");
+    let content: serde_json::Value =
+        serde_json::from_str(&written).expect("the write arguments are JSON");
     assert_eq!(
         write.content(),
         content["content"].as_str().expect("content")
     );
-    assert!(write.finished(), "the content closed before the batch");
+    assert!(write.finished(), "the content closes before the batch");
     assert!(
         pieces > 40,
-        "the content streams in many small pieces, not one ({pieces})"
+        "the content arrives as many small pieces, not one ({pieces})"
     );
 }

@@ -1,13 +1,13 @@
-//! The startup review's boundary half (`docs/state/config-review.md`): reading what
-//! it decides on — the user's hooks and the project's hooks —
-//! and `trust.json`; building its pages; applying each answer live; and the
-//! `/hooks` toggles that change a decision later. Every decision
-//! is applied to the session's own copy of the store first, so a session
-//! with nowhere to write still remembers what it was told, then recorded
-//! over `trust.json` **as it is on disk at that moment**
-//! (`trust::update_store`) — never over the copy read at startup, which
-//! would erase whatever another session recorded since — and never over a
-//! file that will not parse.
+//! The startup review where it meets the filesystem
+//! (`docs/state/config-review.md`): it reads the hooks it is asked about —
+//! the user's file and the project's — along with `trust.json`, renders the
+//! pages, applies answers as they arrive, and handles the later `/hooks`
+//! toggles. Each decision lands in the session's in-memory copy first, so a
+//! session with no writable config home still honours what it was told; only
+//! then is it written over `trust.json` **as the file stands at that
+//! instant** (`trust::update_store`). Writing the startup copy instead would
+//! wipe whatever another session recorded meanwhile, so the write re-reads
+//! and refuses a file that will not parse.
 
 use std::path::{Path, PathBuf};
 
@@ -21,228 +21,229 @@ use zeroth::trust::{self, HookIdentity, HookTrust, TrustFile};
 use super::Session;
 use super::config;
 
-/// A project config file as read at bootstrap: where, the fingerprint of
-/// its bytes, and its parse.
+/// A project config file as bootstrap found it: location, byte
+/// fingerprint, and parse result.
 #[derive(Debug, Clone)]
 pub(crate) struct ProjectFile<T> {
     pub(crate) path: PathBuf,
-    /// What the `/trust` era pinned an approval to (`trust::fingerprint` of
-    /// the bytes) — what carrying one over compares against.
+    /// The approval key `/trust` used (`trust::fingerprint` of the bytes);
+    /// carrying an old approval over compares against this.
     pub(crate) fingerprint: String,
     pub(crate) parsed: Result<T, String>,
 }
 
 impl<T: Clone> ProjectFile<T> {
-    /// `(path, fingerprint, parse)` — the file as the `/trust` era's
-    /// approvals are carried over against — when it parsed.
-    fn pinned(&self) -> Option<(String, String, T)> {
+    /// The triple `/trust`'s approvals are carried over against —
+    /// `(path, fingerprint, parse)` — but only for a file that parsed.
+    fn approval_basis(&self) -> Option<(String, String, T)> {
         let parsed = self.parsed.as_ref().ok()?.clone();
-        Some((
-            self.path.display().to_string(),
-            self.fingerprint.clone(),
-            parsed,
-        ))
+        Some((self.path.display().to_string(), self.fingerprint.clone(), parsed))
     }
 }
 
-/// The project's `.zeroth` layer, read once at bootstrap
+/// The project's `.zeroth` layer, read once at startup
 /// (`docs/state/project-config.md`).
 #[derive(Debug, Clone)]
 pub(crate) struct ProjectLayer {
-    /// The project root — the `/trust` era's key for its approvals.
+    /// Project root; also the key `/trust`-era approvals were stored under.
     pub(crate) root: PathBuf,
-    /// `{root}/.zeroth/hooks.json`, when present.
+    /// `{root}/.zeroth/hooks.json` if it exists.
     pub(crate) hooks: Option<ProjectFile<hooks::HooksFile>>,
 }
 
-/// What the review decides over: `trust.json` and the files it is about.
+/// Everything the review decides over: the trust store and the files it
+/// concerns.
 #[derive(Debug, Default)]
 pub(crate) struct TrustState {
-    /// `trust.json` as the session knows it: what it read at startup — empty
-    /// (nothing trusted) when the file would not parse, the guard failing
-    /// closed — plus every decision made since.
-    store: TrustFile,
-    /// Where the store lives; `None` without a config home, when decisions
-    /// hold for the session only.
-    store_path: Option<PathBuf>,
-    /// The user's hooks file: its path and parse (empty when absent or
-    /// broken — the broken one's toast is `report_hooks_error`'s).
-    user_hooks: Option<(PathBuf, hooks::HooksFile)>,
-    /// The project layer; `None` when `ZEROTH_PROJECT_CONFIG` is off or
-    /// the cwd resolves to the home directory.
+    /// The trust store as this session sees it: the startup read — empty
+    /// when the file will not parse, failing closed — plus decisions made
+    /// since.
+    ledger: TrustFile,
+    /// Location of the store; `None` without a config home, in which case
+    /// decisions live only as long as the session.
+    ledger_path: Option<PathBuf>,
+    /// The user's hooks file and its parse. Absent when there is no file or
+    /// it is broken (the broken case is toasted by `report_hooks_error`).
+    user_file: Option<(PathBuf, hooks::HooksFile)>,
+    /// The project layer; `None` if `ZEROTH_PROJECT_CONFIG` is off or the
+    /// working directory turns out to be the home directory.
     pub(crate) project: Option<ProjectLayer>,
 }
 
 impl TrustState {
-    /// Read `trust.json` and hold the user's hooks file and the project
-    /// layer beside it, carrying the project's `/trust`-era approvals over
-    /// first. The second return is the error to toast, if any — a
-    /// malformed store is loud.
+    /// Load `trust.json`, keeping the user's hooks file and the project
+    /// layer alongside; first, carry over the project's `/trust`-era
+    /// approvals. The optional second value is a toast-worthy error — a
+    /// store that does not parse must be said out loud.
     pub(crate) fn load(
         user_hooks: Option<(PathBuf, hooks::HooksFile)>,
         project: Option<ProjectLayer>,
     ) -> (Self, Option<String>) {
-        let store_path = config::trust_json_path();
-        let (store, error) = config::load_trust_file(store_path.as_deref());
+        let ledger_path = config::trust_json_path();
+        let (ledger, read_error) = config::load_trust_file(ledger_path.as_deref());
         let mut state = Self {
-            store,
-            store_path,
-            user_hooks,
+            ledger,
+            ledger_path,
+            user_file: user_hooks,
             project,
         };
-        let migrated = state.migrate_legacy().err();
-        (state, error.or(migrated))
+        let carry_error = state.carry_over_legacy().err();
+        (state, read_error.or(carry_error))
     }
 
-    /// Carry over what `/trust` approved in this project at exactly the
-    /// files' current bytes (`TrustFile::migrate_legacy`), so an upgrade
-    /// does not ask about it again; written back only when something was.
-    fn migrate_legacy(&mut self) -> Result<(), String> {
-        let Some(project) = &self.project else {
+    /// Move approvals `/trust` granted for this project onto the current
+    /// bytes of its files (`TrustFile::migrate_legacy`), so upgrading does
+    /// not re-ask. Written back only if something actually moved.
+    fn carry_over_legacy(&mut self) -> Result<(), String> {
+        let Some(project) = self.project.as_ref() else {
             return Ok(());
         };
         let root = project.root.display().to_string();
-        let hooks = project.hooks.as_ref().and_then(ProjectFile::pinned);
-        let migrate = |store: &mut TrustFile| {
-            let hooks = hooks
+        let basis = project.hooks.as_ref().and_then(ProjectFile::approval_basis);
+        let apply = |ledger: &mut TrustFile| {
+            let hooks = basis
                 .as_ref()
                 .map(|(path, fingerprint, file)| (path.as_str(), fingerprint.as_str(), file));
-            store.migrate_legacy(&root, hooks)
+            ledger.migrate_legacy(&root, hooks)
         };
-        if !migrate(&mut self.store) {
+        if !apply(&mut self.ledger) {
             return Ok(());
         }
-        self.persist(|store| {
-            migrate(store);
+        self.flush_to_disk(|ledger| {
+            apply(ledger);
         })
     }
 
-    /// Every hooks file that parsed, with its absolute path and scope word —
-    /// the user's first, the project's after it (the merge's order).
-    fn hook_layers(&self) -> Vec<(String, &hooks::HooksFile, &'static str)> {
-        let mut out = Vec::new();
-        if let Some((path, file)) = &self.user_hooks {
-            out.push((
+    /// All hooks files that parsed, as `(absolute path, parse, scope)` —
+    /// user's first, then the project's, which is also the merge order.
+    fn layers(&self) -> Vec<(String, &hooks::HooksFile, &'static str)> {
+        let mut layers = Vec::new();
+        if let Some((path, file)) = &self.user_file {
+            layers.push((
                 path.display().to_string(),
                 file,
                 zeroth::i18n::tui::trust_scope_user(),
             ));
         }
-        if let Some(file) = self.project.as_ref().and_then(|p| p.hooks.as_ref())
+        let project_hooks = self.project.as_ref().and_then(|project| project.hooks.as_ref());
+        if let Some(file) = project_hooks
             && let Ok(parsed) = &file.parsed
         {
-            out.push((
+            layers.push((
                 file.path.display().to_string(),
                 parsed,
                 zeroth::i18n::tui::trust_scope_project(),
             ));
         }
-        out
+        layers
     }
 
-    /// Every configured hook, trusted or not: the user's file with the
-    /// project's unioned in after it (`HooksFile::merged`) — what `/hooks`
-    /// browses and the `/settings` row's availability asks about.
+    /// Every configured hook whether trusted or not: the user's file with
+    /// the project's merged in behind it (`HooksFile::merged`). `/hooks`
+    /// browses this, and the `/settings` row asks whether it is non-empty.
     pub(crate) fn configured_hooks(&self) -> hooks::HooksFile {
-        self.hook_layers()
-            .into_iter()
-            .fold(hooks::HooksFile::default(), |merged, (_, file, _)| {
-                merged.merged(file)
-            })
+        let mut merged = hooks::HooksFile::default();
+        for (_, file, _) in self.layers() {
+            merged = merged.merged(file);
+        }
+        merged
     }
 
-    /// The hooks the session runs: the configured ones the user trusts
-    /// (`trust::trusted_only`), each layer filtered against its own file's
-    /// record.
+    /// The hooks the session actually runs: configured ones filtered by
+    /// trust (`trust::trusted_only`), each layer checked against its own
+    /// file's records.
     pub(crate) fn runner_hooks(&self) -> hooks::HooksFile {
-        self.hook_layers().into_iter().fold(
-            hooks::HooksFile::default(),
-            |merged, (source, file, _)| {
-                merged.merged(&trust::trusted_only(file, &|identity| {
-                    self.store.is_hook_trusted(&source, identity)
-                }))
-            },
-        )
+        let mut merged = hooks::HooksFile::default();
+        for (source, file, _) in self.layers() {
+            let trusted = trust::trusted_only(file, &|identity| {
+                self.ledger.is_hook_trusted(&source, identity)
+            });
+            merged = merged.merged(&trusted);
+        }
+        merged
     }
 
-    /// Is `identity` trusted in the hooks file `source`?
+    /// Whether `identity` is trusted in the hooks file `source`.
     pub(crate) fn is_hook_trusted(&self, source: &str, identity: &HookIdentity) -> bool {
-        self.store.is_hook_trusted(source, identity)
+        self.ledger.is_hook_trusted(source, identity)
     }
 
-    /// The hooks page: every new or changed hook, under its file.
+    /// Build the hooks review page: newly seen and changed hooks, grouped
+    /// under their file.
     pub(crate) fn hooks_page(&self, home: Option<&Path>) -> Option<ReviewPage> {
         let mut sections = Vec::new();
-        for (source, file, scope) in self.hook_layers() {
-            let items: Vec<ReviewItem> = self
-                .store
-                .review_hooks(&source, file)
-                .into_iter()
-                .filter_map(|review| {
-                    let change = match review.trust {
-                        HookTrust::Trusted => return None,
-                        HookTrust::New => None,
-                        HookTrust::Changed { previous } => Some(ItemChange::Was(previous)),
-                    };
-                    Some(ReviewItem {
-                        title: review.identity.label(),
-                        detail: vec![review.identity.command.clone()],
-                        change,
-                        checked: true,
-                        key: ReviewKey::Hook {
-                            source: source.clone(),
-                            identity: review.identity,
-                        },
-                    })
-                })
-                .collect();
-            if !items.is_empty() {
-                sections.push(ReviewSection {
-                    scope: Some(scope.to_string()),
-                    path: zeroth::ui::display_cwd(Path::new(&source), home),
-                    items,
+        for (source, file, scope) in self.layers() {
+            let mut items = Vec::new();
+            for review in self.ledger.review_hooks(&source, file) {
+                let change = match review.trust {
+                    HookTrust::Trusted | HookTrust::New => continue,
+                    HookTrust::Changed { previous } => ItemChange::Was(previous),
+                };
+                items.push(ReviewItem {
+                    title: review.identity.label(),
+                    detail: vec![review.identity.command.clone()],
+                    change: Some(change),
+                    checked: true,
+                    key: ReviewKey::Hook {
+                        source: source.clone(),
+                        identity: review.identity,
+                    },
                 });
             }
+            if items.is_empty() {
+                continue;
+            }
+            sections.push(ReviewSection {
+                scope: Some(scope.to_string()),
+                path: zeroth::ui::display_cwd(Path::new(&source), home),
+                items,
+            });
         }
-        (!sections.is_empty()).then(|| ReviewPage::new(ReviewKind::Hooks, sections))
+        if sections.is_empty() {
+            None
+        } else {
+            Some(ReviewPage::new(ReviewKind::Hooks, sections))
+        }
     }
 
-    /// Record a hooks decision for the file `source`. `Err` names a write
-    /// that did not happen: the decision still holds for the session.
+    /// Persist a hooks decision for the file named `source`. An `Err` means
+    /// the write failed; the decision still stands for this session.
     fn record_hooks(
         &mut self,
         source: &str,
         trusted: &[HookIdentity],
         distrusted: &[HookIdentity],
     ) -> Result<(), String> {
-        let Some(file) = self
-            .hook_layers()
+        let file = self
+            .layers()
             .into_iter()
             .find(|(path, _, _)| path == source)
-            .map(|(_, file, _)| file.clone())
-        else {
+            .map(|(_, file, _)| file.clone());
+        let Some(file) = file else {
             return Ok(());
         };
-        self.record(|store| store.record_hooks(source, &file, trusted, distrusted))
+        self.commit(|ledger| ledger.record_hooks(source, &file, trusted, distrusted))
     }
 
-    /// Apply `change` to the session's copy, then record it in `trust.json`.
-    fn record(&mut self, change: impl Fn(&mut TrustFile)) -> Result<(), String> {
-        change(&mut self.store);
-        self.persist(change)
+    /// Apply `change` to the in-memory store, then write it through.
+    fn commit(&mut self, change: impl Fn(&mut TrustFile)) -> Result<(), String> {
+        change(&mut self.ledger);
+        self.flush_to_disk(change)
     }
 
-    /// Record `change` over `trust.json` as it is on disk **now** — read
-    /// afresh, so what another session recorded since startup survives — and
-    /// never over a file that will not parse (`trust::update_store`): a typo
-    /// costs this session's choices their persistence, not every earlier
-    /// decision. `Ok` with nowhere to write (no config home).
-    fn persist(&self, change: impl FnOnce(&mut TrustFile)) -> Result<(), String> {
-        let Some(path) = &self.store_path else {
+    /// Write `change` over `trust.json` as it stands **right now**: the file
+    /// is read again, so records another session added since startup
+    /// survive, and a file that will not parse is left untouched
+    /// (`trust::update_store`). A typo should cost this session's choices
+    /// their persistence, not every decision ever made. `Ok` when there is
+    /// nowhere to write.
+    fn flush_to_disk(&self, change: impl FnOnce(&mut TrustFile)) -> Result<(), String> {
+        let Some(path) = self.ledger_path.as_ref() else {
             return Ok(());
         };
-        let not_saved =
-            |err: &dyn std::fmt::Display| zeroth::i18n::tui::trust_not_saved(&err.to_string());
+        let not_saved = |err: &dyn std::fmt::Display| {
+            zeroth::i18n::tui::trust_not_saved(&err.to_string())
+        };
         let existing = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -257,9 +258,10 @@ impl TrustState {
     }
 }
 
-/// Gather the project layer at bootstrap: resolve the root and read each
-/// project file. `None` when `ZEROTH_PROJECT_CONFIG` is off, or the
-/// root is the home directory (never a project, `trust::is_project_root`).
+/// Resolve the project layer at bootstrap: locate the root and read its
+/// files. `None` when `ZEROTH_PROJECT_CONFIG` is disabled or the root is the
+/// home directory, which is never treated as a project
+/// (`trust::is_project_root`).
 pub(crate) fn load_project_layer(cwd: &Path) -> Option<ProjectLayer> {
     if !config::project_config_enabled() {
         return None;
@@ -269,11 +271,11 @@ pub(crate) fn load_project_layer(cwd: &Path) -> Option<ProjectLayer> {
     if !trust::is_project_root(&root, home.as_deref()) {
         return None;
     }
-    // A project path that IS the user layer's file (an
-    // `ZEROTH_CONFIG_DIR` pointed inside the project) is already loaded
-    // as the user's — never read twice.
+    // When `ZEROTH_CONFIG_DIR` points inside the project, a project path can
+    // equal the user layer's own file; that file is already loaded as the
+    // user's and must not be read a second time.
     let user_file = config::user_hooks_path();
-    let guard = |path: PathBuf| (user_file.as_ref() != Some(&path)).then_some(path);
+    let not_user_file = |path: PathBuf| (user_file.as_ref() != Some(&path)).then_some(path);
     let read = |path: PathBuf| -> Option<(PathBuf, String, Result<String, String>)> {
         match std::fs::read_to_string(&path) {
             Ok(text) => Some((path, trust::fingerprint(text.as_bytes()), Ok(text))),
@@ -281,39 +283,37 @@ pub(crate) fn load_project_layer(cwd: &Path) -> Option<ProjectLayer> {
             Err(err) => Some((path, String::new(), Err(err.to_string()))),
         }
     };
-    let hooks =
-        guard(trust::project_hooks_file(&root))
-            .and_then(read)
-            .map(|(path, fingerprint, text)| ProjectFile {
-                // Every handler remembers the project's file, so a verdict can
-                // name it beside the user's own.
-                parsed: text.and_then(|text| {
-                    hooks::HooksFile::parse(&text).map(|file| file.with_source(&path))
-                }),
-                fingerprint,
-                path,
-            });
+    let hooks = not_user_file(trust::project_hooks_file(&root))
+        .and_then(read)
+        .map(|(path, fingerprint, text)| ProjectFile {
+            // The parse remembers where the file lives, so a verdict can
+            // name it next to the user's file.
+            parsed: text.and_then(|text| {
+                hooks::HooksFile::parse(&text).map(|file| file.with_source(&path))
+            }),
+            fingerprint,
+            path,
+        });
     Some(ProjectLayer { root, hooks })
 }
 
 impl Session<'_> {
-    /// The startup toasts for what the review reads, least severe first so
-    /// the one toast slot ends on what matters most: a project hooks file
-    /// that would not parse (red), then a malformed `trust.json` (red — the guard
-    /// file limits everything).
+    /// Startup toasts for the files the review reads, least severe first so
+    /// the single toast slot ends on the worst news: a project hooks file
+    /// that failed to parse (red), then a malformed `trust.json` (also red —
+    /// the guard file limits everything).
     pub(crate) fn report_trust_state(&mut self, trust_error: Option<String>) {
         let hooks_error = self
             .trust
             .project
             .as_ref()
             .and_then(|project| project.hooks.as_ref())
-            .and_then(|file| {
-                file.parsed.as_ref().err().map(|err| {
-                    zeroth::i18n::tui::project_hooks_off(
-                        &file.path.display().to_string(),
-                        &err.to_string(),
-                    )
-                })
+            .and_then(|file| match &file.parsed {
+                Err(err) => Some(zeroth::i18n::tui::project_hooks_off(
+                    &file.path.display().to_string(),
+                    &err.to_string(),
+                )),
+                Ok(_) => None,
             });
         if let Some(message) = hooks_error {
             self.toast(message, ToastKind::Error);
@@ -323,46 +323,47 @@ impl Session<'_> {
         }
     }
 
-    /// The review's hooks page while hooks are enabled and await trust.
+    /// The hooks page for the startup review, when hooks are enabled and at
+    /// least one waits for a decision.
     pub(crate) fn review_pages(&self, hooks: bool) -> Vec<ReviewPage> {
         let home = zeroth_model::paths::home_dir();
         let mut pages = Vec::new();
-        if hooks
-            && self.conversation.models.hooks_enabled()
-            && let Some(page) = self.trust.hooks_page(home.as_deref())
-        {
+        if !hooks || !self.conversation.models.hooks_enabled() {
+            return pages;
+        }
+        if let Some(page) = self.trust.hooks_page(home.as_deref()) {
             pages.push(page);
         }
         pages
     }
 
-    /// Open the startup review over whatever waits for a decision, holding
-    /// `SessionStart` until it closes (`docs/state/config-review.md`). Whether it
-    /// opened — the caller holds a `[PROMPT]` the same way.
+    /// Open the startup review over everything awaiting a decision, holding
+    /// `SessionStart` until it closes (`docs/state/config-review.md`). The
+    /// return says whether it opened; the caller holds a `[PROMPT]` likewise.
     pub(crate) fn open_startup_review(&mut self) -> bool {
         let pages = self.review_pages(true);
         self.conversation.app.open_config_review(pages);
-        let open = self.conversation.app.menus.config_review.is_some();
-        if open {
+        let opened = self.conversation.app.menus.config_review.is_some();
+        if opened {
             self.conversation.models.hold_session_start();
         }
-        open
+        opened
     }
 
-    /// Open the hooks page alone — the `/settings` **Hooks** row turned on
-    /// over hooks that wait for trust.
+    /// Open only the hooks page — the `/settings` **Hooks** row switched on
+    /// while hooks still wait for trust.
     pub(crate) fn open_hooks_review(&mut self) {
         let pages = self.review_pages(true);
         self.conversation.app.open_requested_review(pages);
     }
 
-    /// Apply one page's answer (`docs/state/config-review.md`), then — once the
-    /// review has closed — let what it held go.
+    /// Apply one page's answer (`docs/state/config-review.md`) and, once the
+    /// whole review has closed, release whatever it held.
     pub(crate) fn apply_review_answer(&mut self, answer: ReviewAnswer) {
-        let result = match answer.kind {
+        let outcome = match answer.kind {
             ReviewKind::Hooks => self.apply_hooks_answer(&answer),
         };
-        if let Err(error) = result {
+        if let Err(error) = outcome {
             self.toast(error, ToastKind::Error);
         }
         if self.conversation.app.menus.config_review.is_none() {
@@ -371,36 +372,38 @@ impl Session<'_> {
         self.frame.schedule_frame();
     }
 
-    /// Hooks: a confirmed page records the selected hooks as trusted, and
-    /// they run from now on; the rest stay untrusted, unrecorded, asked
-    /// about again at the next launch — as is everything on a declined page.
+    /// Hooks page: a confirmed answer records the selected hooks as trusted
+    /// and they run from now on. Everything else stays untrusted and
+    /// unrecorded, so the next launch asks about it again; a declined page
+    /// treats everything that way.
     fn apply_hooks_answer(&mut self, answer: &ReviewAnswer) -> Result<(), String> {
         if !answer.confirmed {
             return Ok(());
         }
-        let mut by_file: Vec<(String, Vec<HookIdentity>)> = Vec::new();
+        let mut per_file: Vec<(String, Vec<HookIdentity>)> = Vec::new();
         for (key, checked) in &answer.choices {
-            if let (ReviewKey::Hook { source, identity }, true) = (key, checked) {
-                match by_file.iter_mut().find(|(file, _)| file == source) {
-                    Some((_, list)) => list.push(identity.clone()),
-                    None => by_file.push((source.clone(), vec![identity.clone()])),
-                }
+            let (ReviewKey::Hook { source, identity }, true) = (key, checked) else {
+                continue;
+            };
+            match per_file.iter_mut().find(|(file, _)| file == source) {
+                Some((_, list)) => list.push(identity.clone()),
+                None => per_file.push((source.clone(), vec![identity.clone()])),
             }
         }
-        let mut result = Ok(());
-        for (source, trusted) in &by_file {
+        let mut outcome = Ok(());
+        for (source, trusted) in &per_file {
             if let Err(error) = self.trust.record_hooks(source, trusted, &[]) {
-                result = Err(error);
+                outcome = Err(error);
             }
         }
         self.conversation
             .models
             .set_hooks_file(self.trust.runner_hooks());
-        result
+        outcome
     }
 
-    /// The review has closed: fire the held `SessionStart` with the hooks it
-    /// trusted, and submit a held `[PROMPT]` with those hooks active.
+    /// The review closed: fire the held `SessionStart` with the hooks that
+    /// were trusted, and submit a held `[PROMPT]` with those hooks active.
     fn finish_review(&mut self) {
         self.conversation.models.release_session_start();
         if let Some(prompt) = self.conversation.held_prompt.take() {
@@ -408,19 +411,21 @@ impl Session<'_> {
         }
     }
 
-    /// `/hooks`: trust a hook, or stop trusting it — recorded, and the hooks
-    /// the session runs rebound at once.
+    /// `/hooks`: trust a hook or withdraw trust. The decision is recorded
+    /// and the session's running hooks are rebound immediately.
     pub(crate) fn set_hook_trust(&mut self, source: &str, identity: HookIdentity, trusted: bool) {
-        let (trust, distrust) = if trusted {
-            (vec![identity], Vec::new())
+        let mut trust = Vec::new();
+        let mut distrust = Vec::new();
+        if trusted {
+            trust.push(identity);
         } else {
-            (Vec::new(), vec![identity])
-        };
-        let result = self.trust.record_hooks(source, &trust, &distrust);
+            distrust.push(identity);
+        }
+        let outcome = self.trust.record_hooks(source, &trust, &distrust);
         self.conversation
             .models
             .set_hooks_file(self.trust.runner_hooks());
-        match result {
+        match outcome {
             Err(error) => self.toast(error, ToastKind::Error),
             Ok(()) if trusted => self.toast(zeroth::i18n::tui::hook_trusted(), ToastKind::Info),
             Ok(()) => self.toast(zeroth::i18n::tui::hook_untrusted(), ToastKind::Info),

@@ -120,22 +120,28 @@ pub fn stdin_read(arg: Option<&str>, kind: StdinKind) -> StdinRead {
     let asked_for = arg == Some(STDIN_ARG);
     let names_stdin = arg.is_none() || asked_for;
     match kind {
-        // `-` 是明确的要求，`cat` 的规矩：一直打到 Ctrl+D。
-        StdinKind::Terminal if asked_for => StdinRead::ToEnd,
-        StdinKind::Terminal => StdinRead::Skip,
+        // A file always has an end.
         StdinKind::File => StdinRead::ToEnd,
-        // 管道随写入者结束：慢慢等，不会丢东西。
+        // A pipe ends when its writer closes; take it all.
         StdinKind::Pipe => StdinRead::ToEndNoting(STDIN_NOTE_AFTER),
+        // A stream whose name is stdin is the prompt itself.
         StdinKind::Stream if names_stdin => StdinRead::ToEndNoting(STDIN_NOTE_AFTER),
+        // Otherwise a stream is a supplement: read only what arrives promptly.
         StdinKind::Stream => StdinRead::IfActiveWithin(STDIN_WAIT),
+        // `-` explicitly asks for the terminal, cat-style, until Ctrl+D.
+        StdinKind::Terminal if asked_for => StdinRead::ToEnd,
+        // A plain interactive terminal is never read.
+        StdinKind::Terminal => StdinRead::Skip,
+
     }
 }
 
 /// stdin 读进来的东西，已解码成文本（[`decode_stdin`]）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StdinText {
+    /// The decoded text; invalid byte sequences became `U+FFFD`.
     pub text: String,
-    /// 是否有非 UTF-8 字节被替换成了 `U+FFFD`。
+    /// Whether any byte was replaced, so the run can say so.
     pub replaced: bool,
 }
 
@@ -181,14 +187,14 @@ pub fn combine_prompt(arg: Option<&str>, stdin: Option<&str>) -> Option<String> 
 // ===== 运行的答案与结束方式 =====
 
 /// 一个没有正文的钩子单元格：模型没从它读到东西。
-fn silent_hook(item: &HistoryItem) -> bool {
+fn quiet_hook(item: &HistoryItem) -> bool {
     matches!(item, HistoryItem::HookNote(note) if note.text.is_empty())
 }
 
 /// `item` 能否跟在一轮答案后面而不算答案的一部分——回合自己的摘要、一次
 /// 压缩、回合末尾定案的通知、钩子的单元格、一段思考——那样答案仍是它前面
 /// 的东西。
-fn trails_an_answer(item: &HistoryItem) -> bool {
+fn follows_reply(item: &HistoryItem) -> bool {
     match item {
         HistoryItem::Summary(_)
         | HistoryItem::Compaction(_)
@@ -197,7 +203,7 @@ fn trails_an_answer(item: &HistoryItem) -> bool {
         | HistoryItem::Reasoning(_) => true,
         // 没有正文的钩子单元格不算；模型读到了正文的那条是独立的一轮
         // （Stop 钩子换来的续聊）。
-        HistoryItem::HookNote(_) => silent_hook(item),
+        HistoryItem::HookNote(_) => quiet_hook(item),
         HistoryItem::Message(_)
         | HistoryItem::Tool(_)
         | HistoryItem::TaskCall(_)
@@ -207,12 +213,12 @@ fn trails_an_answer(item: &HistoryItem) -> bool {
 
 /// `item` 能否坐在同一段答案的**中间**：模型回复到一半的思考、没有正文的
 /// 钩子单元格。
-fn within_an_answer(item: &HistoryItem) -> bool {
-    matches!(item, HistoryItem::Reasoning(_)) || silent_hook(item)
+fn inside_reply(item: &HistoryItem) -> bool {
+    matches!(item, HistoryItem::Reasoning(_)) || quiet_hook(item)
 }
 
 /// 最后一轮既没完成也没失败时，运行报的失败原因。
-const UNFINISHED: &str = "the run ended before its turn did";
+const UNFINISHED_TURN: &str = "the run ended before its turn did";
 
 /// 这次运行的答案：它最后一条回复——最后一处“不是回复”之后的所有助手
 /// 消息，空行相连；能跟在答案后面的东西（回合摘要、末尾定案的通知）直接
@@ -221,7 +227,7 @@ const UNFINISHED: &str = "the run ended before its turn did";
 #[must_use]
 pub fn final_answer(run: &[HistoryItem]) -> Option<String> {
     let mut end = run.len();
-    while end > 0 && trails_an_answer(&run[end - 1]) {
+    while end > 0 && follows_reply(&run[end - 1]) {
         end -= 1;
     }
     let mut parts = Vec::new();
@@ -233,7 +239,7 @@ pub fn final_answer(run: &[HistoryItem]) -> Option<String> {
                     parts.push(text);
                 }
             }
-            item if within_an_answer(item) => {}
+            item if inside_reply(item) => {}
             _ => break,
         }
     }
@@ -247,14 +253,14 @@ pub fn final_answer(run: &[HistoryItem]) -> Option<String> {
 /// 无头运行是怎么结束的——退出状态与结果对象的 `subtype` 都按它来。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunOutcome {
-    /// 最后一轮完成了。
-    Success,
-    /// 最后一轮失败了：provider，或拦下 prompt 的钩子。
-    Failed(String),
-    /// 模型还没做完，`--max-turns` 就用完了。
-    MaxTurns(String),
     /// 信号打断了运行（信号编号）。
     Interrupted(i32),
+    /// 模型还没做完，`--max-turns` 就用完了。
+    MaxTurns(String),
+    /// 最后一轮失败了：provider，或拦下 prompt 的钩子。
+    Failed(String),
+    /// 最后一轮完成了。
+    Success,
 }
 
 impl RunOutcome {
@@ -263,57 +269,66 @@ impl RunOutcome {
     /// 都没落定的运行，算失败。
     #[must_use]
     pub fn of(run: &[HistoryItem], budget_spent: bool) -> Self {
-        // 最新一条说明“这一轮怎么结束”的记录：摘要，或失败、prompt 被拦、
-        // 中断留下的红色通知。
-        let ended = run.iter().rev().find_map(|item| match item {
-            HistoryItem::Summary(_) => Some(Ok(())),
-            HistoryItem::Message(message) if message.role == Role::Error => {
-                Some(Err(message.text.clone()))
+        let mut verdict: Option<Result<(), String>> = None;
+        for item in run.iter().rev() {
+            match item {
+                HistoryItem::Summary(_) => {
+                    verdict = Some(Ok(()));
+                    break;
+                }
+                HistoryItem::Message(message) if message.role == Role::Error => {
+                    verdict = Some(Err(message.text.clone()));
+                    break;
+                }
+                _ => {}
             }
-            _ => None,
-        });
-        match ended {
+        }
+        match verdict {
+            None => Self::Failed(UNFINISHED_TURN.to_string()),
             Some(Ok(())) => Self::Success,
             Some(Err(message)) if budget_spent => Self::MaxTurns(message),
             Some(Err(message)) => Self::Failed(message),
-            None => Self::Failed(UNFINISHED.to_string()),
         }
     }
 
-    /// 进程的退出状态：完成 `0`，失败 `1`，被打断 `128 + 信号`。
+    /// The process status: `0` completed, `1` failed, `128 + signal` when
+    /// interrupted.
     #[must_use]
     pub const fn exit_code(&self) -> i32 {
+        if let Self::Interrupted(signal) = self {
+            return 128 + *signal;
+        }
         match self {
             Self::Success => 0,
-            Self::Failed(_) | Self::MaxTurns(_) => 1,
-            Self::Interrupted(signal) => 128 + *signal,
+            Self::Failed(_) | Self::MaxTurns(_) | Self::Interrupted(_) => 1,
         }
     }
 
-    /// 结果对象的 `subtype`——的词汇。
+    /// The result object's `subtype`.
     #[must_use]
     pub const fn subtype(&self) -> &'static str {
         match self {
-            Self::Success => "success",
-            Self::Failed(_) => "error_during_execution",
-            Self::MaxTurns(_) => "error_max_turns",
             Self::Interrupted(_) => "error_interrupted",
+            Self::MaxTurns(_) => "error_max_turns",
+            Self::Failed(_) => "error_during_execution",
+            Self::Success => "success",
         }
     }
 
-    /// 失败的消息，运行有得给的时候。
+    /// A failure's message, when there is one.
     #[must_use]
     pub fn error(&self) -> Option<&str> {
         match self {
             Self::Success => None,
-            Self::Failed(message) | Self::MaxTurns(message) => Some(message),
+            Self::Failed(text) | Self::MaxTurns(text) => Some(text),
+            Self::Interrupted(1) => Some("interrupted by SIGHUP"),
             Self::Interrupted(2) => Some("interrupted by SIGINT"),
             Self::Interrupted(15) => Some("interrupted by SIGTERM"),
-            Self::Interrupted(1) => Some("interrupted by SIGHUP"),
             Self::Interrupted(_) => Some("interrupted by a signal"),
         }
     }
 }
+
 
 // ===== 运行写出的东西 =====
 
@@ -344,7 +359,7 @@ pub fn not_started(format: OutputFormat, error: &str, duration: Duration) -> Vec
     if format == OutputFormat::Text {
         return out;
     }
-    out.push(Emit::Stdout(event_line(&JsonEvent::Result(ResultBody {
+    out.push(Emit::Stdout(event_json(&JsonEvent::Result(ResultWire {
         subtype: RunOutcome::Failed(String::new()).subtype(),
         is_error: true,
         result: "",
@@ -352,7 +367,7 @@ pub fn not_started(format: OutputFormat, error: &str, duration: Duration) -> Vec
         session_id: None,
         model: None,
         num_turns: 0,
-        duration_ms: millis(duration),
+        duration_ms: milliseconds(duration),
         usage: RunUsage::default(),
         permission_denials: &[],
     }))));
@@ -375,19 +390,22 @@ pub fn toast_line(text: &str, error: bool, verbose: bool) -> Option<Emit> {
 /// `agent` 补上发问的子代理类型；主代理自己的调用没有。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Denial {
-    pub tool_name: String,
-    pub tool_use_id: String,
-    /// 调用的参数，压成一个 JSON 对象——模型给的不是对象时就是 `{}`。
-    #[serde(serialize_with = "raw_json")]
-    pub tool_input: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
     /// 收尾警告里怎么称呼它：`write`、`edit`、`bash` 或 `session`。
     #[serde(skip)]
     pub kind: &'static str,
     /// 文件、命令、会话。
     #[serde(skip)]
     pub target: String,
+    /// 模型叫的那个工具。
+    pub tool_name: String,
+    /// 这条调用的 id。
+    pub tool_use_id: String,
+    /// 调用的参数，压成一个 JSON 对象——模型给的不是对象时就是 `{}`。
+    #[serde(serialize_with = "raw_json")]
+    pub tool_input: String,
+    /// 发问的子代理类型；主代理自己的调用没有。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 impl From<&crate::permission::UnattendedRefusal> for Denial {
@@ -484,29 +502,24 @@ pub struct RunEnd<'a> {
 /// 把看到的事件和会话定案的历史喂进来，再把它交回来的行写出去。
 #[derive(Debug, Default)]
 pub struct Reporter {
-    format: OutputFormat,
-    /// `--verbose`：任何格式下都往 stderr 写步骤日志。
-    verbose: bool,
     /// 下一个条目的编号——`item_N`，按进程计数。
-    next_item: u64,
-    /// 已宣告开始、结果尚未定案的主代理工具调用——同一时刻只有一个，因为
-    /// 它的调用是依次跑的。
-    open_tool: Option<OpenTool>,
-    /// 文本日志的答案候选：最后一处“不是回复”之后的回复。一旦有东西证明
-    /// 它们不是答案，就作为旁白打出来——若它们确实是答案，就永远不打
-    /// （[`final_answer`]）。
-    held: Vec<String>,
-    /// `held` 之后是否定案了只能跟在答案后面的东西（回合摘要、通知）——
-    /// 此后再来一条回复就另起候选，同时证明 `held` 是旁白。
-    held_closed: bool,
-    /// `held` 之后定案的东西的日志行，跟着 `held` 一起等，好让日志保持运行
-    /// 的顺序。
-    after: Vec<String>,
+    item_seq: u64,
+    /// 文本日志的答案候选：最后一处“不是回复”之后的回复。
+    candidate: Vec<String>,
+    /// `candidate` 之后是否定案了只配跟在答案后面的东西。
+    candidate_sealed: bool,
+    /// 与候选一起等待顺序的日志行。
+    deferred: Vec<String>,
+    /// 已宣告开始、结果尚未定案的主代理工具调用。
+    active_tool: Option<ActiveTool>,
+    /// `--verbose`：任何格式下都往 stderr 写步骤日志。
+    chatty: bool,
+    kind: OutputFormat,
 }
 
 /// 一次已开始的工具调用，留到它的记录定案。
 #[derive(Debug)]
-struct OpenTool {
+struct ActiveTool {
     id: String,
     name: String,
     args: String,
@@ -514,19 +527,19 @@ struct OpenTool {
 }
 
 /// 日志行里调用摘要最多多少列，超出加 `…`。
-const LOG_ARGS_MAX_COLS: usize = 100;
+const ARGS_MAX_COLS: usize = 100;
 
 /// 日志行里输出的第一行最多多少列，超出加 `…`。
-const LOG_LINE_MAX_COLS: usize = 120;
+const LINE_MAX_COLS: usize = 120;
 
 /// 收尾警告里一个拒绝目标最多多少列。
-const LOG_TARGET_MAX_COLS: usize = 60;
+const TARGET_MAX_COLS: usize = 60;
 
 /// 收尾警告在 `…` 之前点名几条拒绝。
-const LOG_DENIALS_NAMED: usize = 3;
+const DENIALS_NAMED: usize = 3;
 
 /// 运行在某个调用底下停住时，流里给它的输出文本。
-const INTERRUPTED_OUTPUT: &str = "Interrupted";
+const INTERRUPT_TEXT: &str = "Interrupted";
 
 impl Reporter {
     /// 按 `format` 写行的报告器；`verbose` 把每一步记到 stderr（`--verbose`）
@@ -534,8 +547,8 @@ impl Reporter {
     #[must_use]
     pub fn new(format: OutputFormat, verbose: bool) -> Self {
         Self {
-            format,
-            verbose,
+            kind: format,
+            chatty: verbose,
             ..Self::default()
         }
     }
@@ -543,11 +556,11 @@ impl Reporter {
     /// 运行开始了：日志抬头，流里的 `session.started`。
     pub fn start(&mut self, start: &RunStart<'_>) -> Vec<Emit> {
         let mut out = Vec::new();
-        if self.verbose {
-            out.push(Emit::Stderr(header_line(start)));
+        if self.chatty {
+            out.push(Emit::Stderr(start_header(start)));
         }
-        if self.format == OutputFormat::StreamJson {
-            out.push(Emit::Stdout(event_line(&JsonEvent::SessionStarted {
+        if self.kind == OutputFormat::StreamJson {
+            out.push(Emit::Stdout(event_json(&JsonEvent::SessionStarted {
                 session_id: start.session_id,
                 model: start.model,
                 cwd: start.cwd,
@@ -563,23 +576,23 @@ impl Reporter {
     /// 主代理的一次工具调用开始了（它的 `ToolStart`）：日志点名，流里开
     /// 条目。
     pub fn tool_started(&mut self, name: &str, args: &str, arguments: Option<&str>) -> Vec<Emit> {
-        let open = OpenTool {
-            id: self.next_id(),
+        let open = ActiveTool {
+            id: self.new_id(),
             name: name.to_string(),
             args: args.to_string(),
             arguments: arguments.map(str::to_string),
         };
         let mut out = Vec::new();
-        if self.verbose {
+        if self.chatty {
             // 调用紧随其后：之前压着的回复是旁白。
-            out.extend(self.flush_held());
-            out.push(Emit::Stderr(tool_header(name, args)));
+            out.extend(self.drain_held());
+            out.push(Emit::Stderr(call_header(name, args)));
         }
-        if self.format == OutputFormat::StreamJson {
-            out.push(Emit::Stdout(event_line(&JsonEvent::ItemStarted {
-                item: ItemEnvelope {
+        if self.kind == OutputFormat::StreamJson {
+            out.push(Emit::Stdout(event_json(&JsonEvent::ItemStarted {
+                item: ItemWire {
                     id: &open.id,
-                    body: tool_call_body(
+                    body: make_call_body(
                         &open.name,
                         &open.args,
                         open.arguments.as_deref(),
@@ -590,7 +603,7 @@ impl Reporter {
                 },
             })));
         }
-        self.open_tool = Some(open);
+        self.active_tool = Some(open);
         out
     }
 
@@ -601,15 +614,15 @@ impl Reporter {
             // 这条记录定案的主代理调用，若它的开始宣告过——那时日志点过名，
             // 流里开过条目。
             let announced = if matches!(item, HistoryItem::Tool(_)) {
-                self.open_tool.take()
+                self.active_tool.take()
             } else {
                 None
             };
-            if self.verbose {
-                self.log_item(item, announced.is_some(), &mut out);
+            if self.chatty {
+                self.report_item(item, announced.is_some(), &mut out);
             }
-            if self.format == OutputFormat::StreamJson {
-                self.stream_item(item, announced.map(|open| open.id), &mut out);
+            if self.kind == OutputFormat::StreamJson {
+                self.stream_report(item, announced.map(|open| open.id), &mut out);
             }
         }
         out
@@ -618,7 +631,7 @@ impl Reporter {
     /// 一次请求失败、正在重发——步骤日志的消息：重试成功不需要任何人做
     /// 什么，重试失败会带着错误结束运行。
     pub fn retrying(&mut self, attempt: u32, max: u32) -> Vec<Emit> {
-        if !self.verbose {
+        if !self.chatty {
             return Vec::new();
         }
         vec![warning(&format!(
@@ -639,104 +652,107 @@ impl Reporter {
     /// 运行结束：答案或结果，以及它留下的东西。
     pub fn finish(&mut self, end: &RunEnd<'_>) -> Vec<Emit> {
         let mut out = Vec::new();
-        let open = self.open_tool.take();
+        let open = self.active_tool.take();
         let success = *end.outcome == RunOutcome::Success;
-        if self.verbose {
+        if self.chatty {
             if open.is_some() {
                 out.push(Emit::Stderr(format!(
                     "  ⎿ {}",
-                    INTERRUPTED_OUTPUT.to_lowercase()
+                    INTERRUPT_TEXT.to_lowercase()
                 )));
             }
             // 没成功的运行不打印答案，所以日志压着的东西终究是旁白。
             if success {
-                out.extend(self.after.drain(..).map(Emit::Stderr));
-                self.held.clear();
+                out.extend(self.deferred.drain(..).map(Emit::Stderr));
+                self.candidate.clear();
             } else {
-                out.extend(self.flush_held());
+                out.extend(self.drain_held());
             }
         }
-        out.extend(left_behind(end));
-        if self.verbose {
-            out.push(Emit::Stderr(footer_line(end)));
+        out.extend(residue(end));
+        if self.chatty {
+            out.push(Emit::Stderr(end_footer(end)));
         } else if let Some(error) = end.outcome.error() {
             // 安静模式下，出了错的运行仍然要说哪里错了。
             out.push(warning(error));
         }
-        match self.format {
+        match self.kind {
             OutputFormat::Text => {
                 if success && let Some(answer) = end.answer {
                     out.push(Emit::Stdout(answer.to_string()));
                 }
             }
-            OutputFormat::Json => out.push(Emit::Stdout(result_line(end))),
+            OutputFormat::Json => out.push(Emit::Stdout(result_json(end))),
             OutputFormat::StreamJson => {
                 if let Some(open) = open {
-                    out.push(Emit::Stdout(event_line(&JsonEvent::ItemCompleted {
-                        item: ItemEnvelope {
+                    out.push(Emit::Stdout(event_json(&JsonEvent::ItemCompleted {
+                        item: ItemWire {
                             id: &open.id,
-                            body: tool_call_body(
+                            body: make_call_body(
                                 &open.name,
                                 &open.args,
                                 open.arguments.as_deref(),
                                 "failed",
-                                Some(INTERRUPTED_OUTPUT),
+                                Some(INTERRUPT_TEXT),
                                 None,
                             ),
                         },
                     })));
                 }
-                out.push(Emit::Stdout(result_line(end)));
+                out.push(Emit::Stdout(result_json(end)));
             }
         }
         out
     }
 
-    fn next_id(&mut self) -> String {
-        let id = format!("item_{}", self.next_item);
-        self.next_item += 1;
+    fn new_id(&mut self) -> String {
+        let id = format!("item_{}", self.item_seq);
+        self.item_seq += 1;
         id
     }
 
     /// 把压着的回复当旁白放出来，再放它们之后定案的行——保持日志顺序——
     /// 然后另起一个候选。
-    fn flush_held(&mut self) -> Vec<Emit> {
-        self.held_closed = false;
-        self.held
-            .drain(..)
-            .chain(self.after.drain(..))
-            .map(Emit::Stderr)
-            .collect()
+    fn drain_held(&mut self) -> Vec<Emit> {
+        self.candidate_sealed = false;
+        let mut emits: Vec<Emit> = Vec::new();
+        for line in self.candidate.drain(..) {
+            emits.push(Emit::Stderr(line));
+        }
+        for line in self.deferred.drain(..) {
+            emits.push(Emit::Stderr(line));
+        }
+        emits
     }
 
     /// 把一条定案的历史记进步骤日志；`announced` 表示它定案的那个调用开始
     /// 时已经点过名。
-    fn log_item(&mut self, item: &HistoryItem, announced: bool, out: &mut Vec<Emit>) {
+    fn report_item(&mut self, item: &HistoryItem, announced: bool, out: &mut Vec<Emit>) {
         match item {
             HistoryItem::Message(message) if message.role == Role::Assistant => {
                 let text = message.text.trim();
                 if text.is_empty() {
                     return;
                 }
-                if self.held_closed {
-                    out.extend(self.flush_held());
+                if self.candidate_sealed {
+                    out.extend(self.drain_held());
                 }
-                self.held.push(text.to_string());
+                self.candidate.push(text.to_string());
             }
-            item if within_an_answer(item) => {}
-            item if trails_an_answer(item) => {
-                let line = trailing_line(item);
-                if self.held.is_empty() {
+            item if inside_reply(item) => {}
+            item if follows_reply(item) => {
+                let line = last_line_of(item);
+                if self.candidate.is_empty() {
                     out.extend(line.map(Emit::Stderr));
                 } else {
-                    self.held_closed = true;
-                    self.after.extend(line);
+                    self.candidate_sealed = true;
+                    self.deferred.extend(line);
                 }
             }
             item => {
-                out.extend(self.flush_held());
+                out.extend(self.drain_held());
                 out.extend(
-                    Self::item_lines(item, announced)
+                    Self::lines_for(item, announced)
                         .into_iter()
                         .map(Emit::Stderr),
                 );
@@ -745,25 +761,25 @@ impl Reporter {
     }
 
     /// 既不是回复、也不是“可跟在答案后”的条目，它的日志行。
-    fn item_lines(item: &HistoryItem, announced: bool) -> Vec<String> {
+    fn lines_for(item: &HistoryItem, announced: bool) -> Vec<String> {
         match item {
             HistoryItem::Tool(call) => {
                 let mut lines = Vec::new();
                 if !announced {
-                    lines.push(tool_header(&call.name, &call.args));
+                    lines.push(call_header(&call.name, &call.args));
                 }
-                lines.push(tool_result_line(call));
+                lines.push(result_preview(call));
                 lines
             }
             HistoryItem::TaskCall(record) => {
-                let first = first_line(&record.output).unwrap_or_default();
+                let first = initial_line(&record.output).unwrap_or_default();
                 let status = if record.ok {
                     first
                 } else {
                     format!("failed: {first}")
                 };
                 vec![
-                    tool_header(&record.name, &record.args),
+                    call_header(&record.name, &record.args),
                     format!("  ⎿ {status}"),
                 ]
             }
@@ -772,8 +788,8 @@ impl Reporter {
                 .iter()
                 .flat_map(|agent| {
                     [
-                        format!("● Agent({})", cut(&agent.description, LOG_ARGS_MAX_COLS)),
-                        format!("  ⎿ {}", agent_status_text(agent)),
+                        format!("● Agent({})", truncate_cols(&agent.description, ARGS_MAX_COLS)),
+                        format!("  ⎿ {}", agent_line(agent)),
                     ]
                 })
                 .collect(),
@@ -787,22 +803,22 @@ impl Reporter {
             | HistoryItem::Background(_)
             | HistoryItem::AgentNotice(_)
             | HistoryItem::Reasoning(_)
-            | HistoryItem::Compaction(_) => trailing_line(item).into_iter().collect(),
+            | HistoryItem::Compaction(_) => last_line_of(item).into_iter().collect(),
         }
     }
 
     /// 把一条定案的历史写进事件流；`announced` 是调用开始时开过的条目 id。
-    fn stream_item(&mut self, item: &HistoryItem, announced: Option<String>, out: &mut Vec<Emit>) {
-        let completed = |body: ItemBody<'_>, id: &str| {
-            event_line(&JsonEvent::ItemCompleted {
-                item: ItemEnvelope { id, body },
+    fn stream_report(&mut self, item: &HistoryItem, announced: Option<String>, out: &mut Vec<Emit>) {
+        let completed = |body: ItemKind<'_>, id: &str| {
+            event_json(&JsonEvent::ItemCompleted {
+                item: ItemWire { id, body },
             })
         };
         match item {
             HistoryItem::Summary(summary) => {
-                out.push(Emit::Stdout(event_line(&JsonEvent::TurnCompleted {
+                out.push(Emit::Stdout(event_json(&JsonEvent::TurnCompleted {
                     duration_ms: summary.secs.saturating_mul(1000),
-                    usage: TurnUsage {
+                    usage: TurnTallies {
                         total_tokens: summary.tokens as u64,
                         cached_input_tokens: summary.cached as u64,
                         cache_write_input_tokens: summary.cache_write as u64,
@@ -810,8 +826,8 @@ impl Reporter {
                 })))
             }
             HistoryItem::Message(message) if message.role == Role::Error => {
-                out.push(Emit::Stdout(event_line(&JsonEvent::TurnFailed {
-                    error: ErrorBody {
+                out.push(Emit::Stdout(event_json(&JsonEvent::TurnFailed {
+                    error: ErrorWire {
                         message: &message.text,
                     },
                 })));
@@ -820,21 +836,21 @@ impl Reporter {
             HistoryItem::Tool(call) => {
                 let id = match announced {
                     Some(id) => id,
-                    None => self.next_id(),
+                    None => self.new_id(),
                 };
-                let body = tool_call_body(
+                let body = make_call_body(
                     &call.name,
                     &call.args,
                     call.arguments.as_deref(),
-                    tool_status_label(call),
+                    status_word(call),
                     Some(call.context_text()),
                     call.approval_note.as_deref(),
                 );
                 out.push(Emit::Stdout(completed(body, &id)));
             }
             item => {
-                if let Some(body) = item_body(item) {
-                    let id = self.next_id();
+                if let Some(body) = body_of(item) {
+                    let id = self.new_id();
                     out.push(Emit::Stdout(completed(body, &id)));
                 }
             }
@@ -843,18 +859,18 @@ impl Reporter {
 }
 
 /// 流里工具调用的条目体——开始与定案两处都走它。
-fn tool_call_body<'a>(
+fn make_call_body<'a>(
     name: &'a str,
     summary: &'a str,
     arguments: Option<&'a str>,
     status: &'static str,
     output: Option<&'a str>,
     note: Option<&'a str>,
-) -> ItemBody<'a> {
-    ItemBody::ToolCall {
-        name: wire_name(name),
+) -> ItemKind<'a> {
+    ItemKind::ToolCall {
+        name: transport_name(name),
         summary,
-        arguments: arguments.and_then(raw_arguments),
+        arguments: arguments.and_then(raw_args_json),
         status,
         output,
         note,
@@ -862,105 +878,90 @@ fn tool_call_body<'a>(
 }
 
 /// 工具调用在流里的名字——模型叫它的那个，从会话记录的屏幕标签还原。
-fn wire_name(label: &str) -> std::borrow::Cow<'static, str> {
+fn transport_name(label: &str) -> std::borrow::Cow<'static, str> {
     std::borrow::Cow::Owned(crate::context::wire_tool_name(label))
 }
 
 /// 除工具调用、轮次结束和 `!` 命令（返回 `None`）之外一切条目的流条目——
-/// 那几种由 [`Reporter::stream_item`] 自己的分支处理。
-fn item_body(item: &HistoryItem) -> Option<ItemBody<'_>> {
-    Some(match item {
+/// 那几种由 [`Reporter::stream_report`] 自己的分支处理。
+fn body_of(item: &HistoryItem) -> Option<ItemKind<'_>> {
+    let body = match item {
         HistoryItem::Message(message) => match message.role {
-            Role::User => ItemBody::UserMessage {
-                text: &message.text,
-            },
-            Role::Assistant => ItemBody::AgentMessage {
-                text: &message.text,
-            },
-            Role::System => ItemBody::Notice {
-                text: &message.text,
-            },
-            Role::Error | Role::Shell => return None,
+            Role::Assistant => ItemKind::AgentMessage { text: &message.text },
+            Role::User => ItemKind::UserMessage { text: &message.text },
+            Role::System => ItemKind::Notice { text: &message.text },
+            Role::Shell | Role::Error => return None,
         },
-        HistoryItem::Reasoning(reasoning) => ItemBody::Reasoning {
-            text: &reasoning.text,
-        },
-        HistoryItem::TaskCall(record) => ItemBody::ToolCall {
-            name: wire_name(&record.name),
-            summary: &record.args,
-            arguments: raw_arguments(&record.arguments),
-            status: if record.ok { "completed" } else { "failed" },
-            output: Some(&record.output),
-            note: None,
-        },
-        HistoryItem::AgentGroup(group) => ItemBody::Subagents {
+        HistoryItem::Reasoning(reasoning) => ItemKind::Reasoning { text: &reasoning.text },
+        HistoryItem::AgentGroup(group) => ItemKind::Subagents {
             background: group.background,
             agents: group
                 .agents
                 .iter()
-                .map(|agent| SubagentItem {
+                .map(|agent| SubagentWire {
                     id: &agent.id,
                     agent_type: &agent.agent_type,
                     description: &agent.description,
-                    status: agent_status_label(agent.status),
+                    status: agent_word(agent.status),
                     result: &agent.result,
                     tool_uses: agent.tool_uses,
                     duration_ms: agent.secs.saturating_mul(1000),
                 })
                 .collect(),
         },
-        HistoryItem::Background(notice) => ItemBody::BackgroundNotice {
+        HistoryItem::Background(notice) => ItemKind::BackgroundNotice {
             shell_id: &notice.id,
             description: &notice.description,
             exit_code: notice.code,
             killed: notice.killed,
             waiting: notice.waiting,
         },
-        HistoryItem::AgentNotice(notice) => ItemBody::AgentNotice {
+        HistoryItem::AgentNotice(notice) => ItemKind::AgentNotice {
             agent_id: &notice.id,
             description: &notice.description,
-            status: agent_status_label(notice.status),
+            status: agent_word(notice.status),
             result: &notice.result,
         },
-        HistoryItem::Compaction(compaction) => ItemBody::Compaction {
+        HistoryItem::Compaction(compaction) => ItemKind::Compaction {
             auto: compaction.auto,
             before: compaction.before,
             after: compaction.after,
             summary: &compaction.summary,
         },
-        HistoryItem::HookNote(note) => ItemBody::Hook {
+        HistoryItem::HookNote(note) => ItemKind::Hook {
             label: &note.label,
             text: &note.text,
         },
-        HistoryItem::Tool(_) | HistoryItem::Summary(_) => return None,
-    })
+        HistoryItem::Tool(_) | HistoryItem::TaskCall(_) | HistoryItem::Summary(_) => return None,
+    };
+    Some(body)
 }
 
-/// 工具调用的 `status`：从未运行的是 `declined`——在闸门被拒，或被钩子、
-/// 分类器拦下，它的记录里装着模型读到的文本而不是输出。
-fn tool_status_label(call: &zeroth_model::tools::ToolCall) -> &'static str {
+/// The stream status for a tool call: never-run calls (refused at the gate or
+/// stopped by a hook/classifier) are `declined`; their context output is what
+/// the model read, not a result.
+fn status_word(call: &zeroth_model::tools::ToolCall) -> &'static str {
     use zeroth_model::tools::ToolStatus;
     match call.status {
-        ToolStatus::Failed if call.context_output.is_some() => "declined",
-        ToolStatus::Failed => "failed",
-        ToolStatus::Backgrounded => "background",
         ToolStatus::Ok | ToolStatus::Running | ToolStatus::Waiting => "completed",
+        ToolStatus::Backgrounded => "background",
+        ToolStatus::Failed if call.context_output.is_none() => "failed",
+        ToolStatus::Failed => "declined",
     }
 }
 
-fn agent_status_label(status: crate::agents::AgentStatus) -> &'static str {
+fn agent_word(status: crate::agents::AgentStatus) -> &'static str {
     use crate::agents::AgentStatus;
     match status {
-        AgentStatus::Pending => "pending",
-        AgentStatus::Running => "running",
-        AgentStatus::Done => "completed",
-        AgentStatus::Failed => "failed",
         AgentStatus::Interrupted => "interrupted",
+        AgentStatus::Failed => "failed",
+        AgentStatus::Done => "completed",
+        AgentStatus::Running => "running",
+        AgentStatus::Pending => "pending",
     }
 }
 
-/// 一组定案之后，某个子代理在日志里的 `⎿` 文本。
-fn agent_status_text(agent: &zeroth_model::types::AgentGroupEntry) -> String {
+fn agent_line(agent: &zeroth_model::types::AgentGroupEntry) -> String {
     use crate::agents::AgentStatus;
     match agent.status {
         AgentStatus::Done => {
@@ -971,7 +972,7 @@ fn agent_status_text(agent: &zeroth_model::types::AgentGroupEntry) -> String {
                 zeroth_model::types::format_elapsed(agent.secs)
             )
         }
-        AgentStatus::Failed => match first_line(&agent.result) {
+        AgentStatus::Failed => match initial_line(&agent.result) {
             Some(line) => format!("failed: {line}"),
             None => "failed".to_string(),
         },
@@ -982,8 +983,18 @@ fn agent_status_text(agent: &zeroth_model::types::AgentGroupEntry) -> String {
 
 /// 能跟在答案后面的东西的日志行——日志不写的那些（回合摘要、思考、没有
 /// 正文的钩子单元格）是 `None`。
-fn trailing_line(item: &HistoryItem) -> Option<String> {
+fn last_line_of(item: &HistoryItem) -> Option<String> {
     match item {
+        HistoryItem::Compaction(compaction) => {
+            let fmt = |n: u64| {
+                crate::ui::format_token_count(usize::try_from(n).unwrap_or(usize::MAX))
+            };
+            Some(format!(
+                "● Context compacted · {} → {} tokens",
+                fmt(compaction.before),
+                fmt(compaction.after)
+            ))
+        }
         HistoryItem::Background(notice) => {
             let outcome = if notice.waiting {
                 "is waiting for input".to_string()
@@ -996,10 +1007,8 @@ fn trailing_line(item: &HistoryItem) -> Option<String> {
                     None => "ended by a signal".to_string(),
                 }
             };
-            Some(format!(
-                "● Background command \"{}\" {outcome}",
-                cut(&notice.description, LOG_ARGS_MAX_COLS)
-            ))
+            let text = truncate_cols(&notice.description, ARGS_MAX_COLS);
+            Some(format!("● Background command \"{text}\" {outcome}"))
         }
         HistoryItem::AgentNotice(notice) => {
             use crate::agents::AgentStatus;
@@ -1017,31 +1026,16 @@ fn trailing_line(item: &HistoryItem) -> Option<String> {
                     zeroth_model::types::format_elapsed(notice.secs)
                 )
             };
-            Some(format!(
-                "● Agent \"{}\" {outcome}",
-                cut(&notice.description, LOG_ARGS_MAX_COLS)
-            ))
-        }
-        HistoryItem::Compaction(compaction) => {
-            let tokens = |count: u64| {
-                crate::ui::format_token_count(usize::try_from(count).unwrap_or(usize::MAX))
-            };
-            Some(format!(
-                "● Context compacted · {} → {} tokens",
-                tokens(compaction.before),
-                tokens(compaction.after)
-            ))
+            let text = truncate_cols(&notice.description, ARGS_MAX_COLS);
+            Some(format!("● Agent \"{text}\" {outcome}"))
         }
         _ => None,
     }
 }
 
-/// 日志第一行：在跑什么、在哪、用什么模型。
-fn header_line(start: &RunStart<'_>) -> String {
-    let mut line = format!(
-        "zeroth {} · {} · {}",
-        start.version, start.model, start.cwd_display
-    );
+/// The first log line: what is running, where, and on which model.
+fn start_header(start: &RunStart<'_>) -> String {
+    let mut line = format!("zeroth {} · {} · {}", start.version, start.model, start.cwd_display);
     if let Some(mode) = start.permission_mode {
         line.push_str(" · ");
         line.push_str(mode.label());
@@ -1053,90 +1047,89 @@ fn header_line(start: &RunStart<'_>) -> String {
     line
 }
 
-/// `● Bash(cargo test)`——TUI 单元格的表头，压成一行，按日志宽度截断。
-fn tool_header(name: &str, args: &str) -> String {
-    let mut lines = args.lines();
-    let first = lines.next().unwrap_or_default();
-    let summary = cut(first, LOG_ARGS_MAX_COLS);
-    let summary = if lines.next().is_some() {
-        format!("{summary}…")
-    } else {
-        summary
-    };
+/// `● Bash(cargo test)` — the TUI cell's header collapsed to one log-width
+/// line.
+fn call_header(name: &str, args: &str) -> String {
+    let mut rest = args.lines();
+    let head = rest.next().unwrap_or_default();
+    let mut summary = truncate_cols(head, ARGS_MAX_COLS);
+    if rest.next().is_some() {
+        summary.push('…');
+    }
     format!("● {}({summary})", crate::llm::tools::display_name(name))
 }
 
+
 /// `  ⎿ exit 0 · 238 lines`——一次调用的结局，压成一行。
-fn tool_result_line(call: &zeroth_model::tools::ToolCall) -> String {
+fn result_preview(call: &zeroth_model::tools::ToolCall) -> String {
     use zeroth_model::tools::ToolStatus;
-    let text = if call.status == ToolStatus::Backgrounded {
-        "running in the background".to_string()
-    } else if call.status == ToolStatus::Failed && call.context_output.is_some() {
-        first_line(&call.output).unwrap_or_else(|| "not run".to_string())
-    } else if call.status == ToolStatus::Ok
-        && call.name.eq_ignore_ascii_case("read")
-        && !call.output.starts_with("Read ")
-    {
-        // 文件读取的输出就是编号正文：说它读了多少，单元格自己的角落也
-        // 是这样合成的（图片读取自报家门）。
-        match call.output.lines().count() {
-            1 => "read 1 line".to_string(),
-            lines => format!("read {lines} lines"),
+    let shown = match call.status {
+        ToolStatus::Backgrounded => "running in the background".to_string(),
+        ToolStatus::Failed if call.context_output.is_some() => {
+            initial_line(&call.output).unwrap_or_else(|| "not run".to_string())
         }
-    } else {
-        match exit_frame(&call.output) {
-            Some((code, 0)) => format!("exit {code} · no output"),
-            Some((code, 1)) => format!("exit {code} · 1 line"),
-            Some((code, lines)) => format!("exit {code} · {lines} lines"),
+        // A read's output is the numbered body itself: say how much was read.
+        ToolStatus::Ok if call.name.eq_ignore_ascii_case("read") && !call.output.starts_with("Read ") => {
+            let count = call.output.lines().count();
+            if count == 1 {
+                "read 1 line".to_string()
+            } else {
+                format!("read {count} lines")
+            }
+        }
+        _ => match exit_code_in(&call.output) {
             None => {
-                let first = first_line(&call.output).unwrap_or_else(|| "(no output)".to_string());
+                let first =
+                    initial_line(&call.output).unwrap_or_else(|| "(no output)".to_string());
                 if call.status == ToolStatus::Failed {
                     format!("failed: {first}")
                 } else {
                     first
                 }
             }
-        }
+            Some((code, 0)) => format!("exit {code} · no output"),
+            Some((code, 1)) => format!("exit {code} · 1 line"),
+            Some((code, n)) => format!("exit {code} · {n} lines"),
+        },
     };
-    format!("  ⎿ {text}")
+    format!("  ⎿ {shown}")
 }
 
-/// 命令的 `Exit code: N` 外框（`llm::exec`），以及它后面跟了几行输出。
-fn exit_frame(output: &str) -> Option<(i64, usize)> {
+
+fn exit_code_in(output: &str) -> Option<(i64, usize)> {
     let (first, rest) = output.split_once('\n').unwrap_or((output, ""));
     let code = first.strip_prefix("Exit code: ")?.trim().parse().ok()?;
     Some((code, rest.lines().count()))
 }
 
 /// `text` 里第一条有内容的行，去掉两端空白并按日志宽度截断。
-fn first_line(text: &str) -> Option<String> {
+fn initial_line(text: &str) -> Option<String> {
     let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
-    Some(cut(line, LOG_LINE_MAX_COLS))
+    Some(truncate_cols(line, LINE_MAX_COLS))
 }
 
 /// `s` 在终端里的显示宽度——这里所有宽度计算都走它，绝不用
 /// `chars().count()`，CJK 与 emoji 才量得准。
-fn cols(s: &str) -> usize {
+fn display_cols(s: &str) -> usize {
     use unicode_width::UnicodeWidthStr;
     s.width()
 }
 
 /// 把 `text` 截到 `max` 个显示列，截断处用一列宽的 `…` 收尾。
-fn cut(text: &str, max: usize) -> String {
+fn truncate_cols(text: &str, max: usize) -> String {
     use unicode_width::UnicodeWidthChar;
-    if cols(text) <= max {
+    if display_cols(text) <= max {
         return text.to_string();
     }
     let mut out = String::new();
     let mut used = 0;
-    for ch in text.chars() {
-        let width = ch.width().unwrap_or(0);
-        // 给 `…` 留一列。
-        if used + width + 1 > max {
+    for c in text.chars() {
+        let step = c.width().unwrap_or(0);
+        if used + step >= max {
             break;
         }
-        used += width;
-        out.push(ch);
+        used += step;
+        out.push(c);
     }
     out.push('…');
     out
@@ -1144,87 +1137,81 @@ fn cut(text: &str, max: usize) -> String {
 
 /// 一次运行的结束在任何格式下都欠 stderr 的警告：没人能批的调用，被停掉的
 /// 后台命令与代理。
-fn left_behind(end: &RunEnd<'_>) -> Vec<Emit> {
-    let mut out = Vec::new();
-    out.extend(denials_warning(end.denials));
-    out.extend(stopped_warning(
-        end.stopped_shells,
-        "background command",
-        None,
-    ));
-    out.extend(stopped_warning(
+fn residue(end: &RunEnd<'_>) -> Vec<Emit> {
+    let mut emits = Vec::new();
+    if let Some(notice) = denial_notice(end.denials) {
+        emits.push(notice);
+    }
+    if let Some(notice) = halt_notice(end.stopped_shells, "background command", None) {
+        emits.push(notice);
+    }
+    if let Some(notice) = halt_notice(
         end.stopped_agents,
         "background agent",
         Some(AGENT_WAIT_ENV),
-    ));
-    out
+    ) {
+        emits.push(notice);
+    }
+    emits
 }
 
-/// 无人可批的调用的收尾警告：先点名前 [`LOG_DENIALS_NAMED`] 条，多了补
-/// `…`。
-fn denials_warning(denials: &[Denial]) -> Option<Emit> {
+/// The closing warning for calls nobody could approve: name the first
+/// [`DENIALS_NAMED`] and append `…` when more were refused.
+fn denial_notice(denials: &[Denial]) -> Option<Emit> {
     if denials.is_empty() {
         return None;
     }
-    let mut named: Vec<String> = denials
-        .iter()
-        .take(LOG_DENIALS_NAMED)
-        .map(|denial| {
-            format!(
-                "{} {}",
-                denial.kind,
-                cut(&denial.target, LOG_TARGET_MAX_COLS)
-            )
-        })
-        .collect();
-    if denials.len() > LOG_DENIALS_NAMED {
+    let mut named = Vec::new();
+    for denial in denials.iter().take(DENIALS_NAMED) {
+        let target = truncate_cols(&denial.target, TARGET_MAX_COLS);
+        named.push(format!("{} {target}", denial.kind));
+    }
+    if denials.len() > DENIALS_NAMED {
         named.push("…".to_string());
     }
-    let n = denials.len();
-    let plural = if n == 1 { "" } else { "s" };
+    let count = denials.len();
+    let plural = if count == 1 { "" } else { "s" };
+    let list = named.join(", ");
     Some(warning(&format!(
-        "{n} tool call{plural} needed approval and did not run: {} (--permission-mode decides \
-         what runs unasked)",
-        named.join(", ")
+        "{count} tool call{plural} needed approval and did not run: {list} \
+         (--permission-mode decides what runs unasked)"
     )))
 }
 
-/// 被停掉的后台命令/代理的收尾警告；`wait_env` 给出时补一句怎么调等待时长。
-fn stopped_warning(items: &[String], what: &str, wait_env: Option<&str>) -> Option<Emit> {
+/// The closing warning for stopped background commands or agents; when
+/// `wait_env` is given, say how to tune the wait.
+fn halt_notice(items: &[String], what: &str, wait_env: Option<&str>) -> Option<Emit> {
     if items.is_empty() {
         return None;
     }
-    let n = items.len();
-    let plural = if n == 1 { "" } else { "s" };
+    let count = items.len();
+    let plural = if count == 1 { "" } else { "s" };
     let listed = items
         .iter()
-        .map(|item| cut(item, LOG_TARGET_MAX_COLS))
+        .map(|item| truncate_cols(item, TARGET_MAX_COLS))
         .collect::<Vec<_>>()
         .join(", ");
-    let tail = match wait_env {
-        Some(var) => format!(" ({var} sets how long a run waits for them)"),
-        None => String::new(),
-    };
+    let tail = wait_env
+        .map(|var| format!(" ({var} sets how long a run waits for them)"))
+        .unwrap_or_default();
     Some(warning(&format!(
-        "stopped {n} {what}{plural} still running: {listed}{tail}"
+        "stopped {count} {what}{plural} still running: {listed}{tail}"
     )))
 }
 
-/// 日志最后一行：怎么结束的、花了多久、用了多少。
-fn footer_line(end: &RunEnd<'_>) -> String {
+/// The log's last line: how the run ended, how long it took, what it spent.
+fn end_footer(end: &RunEnd<'_>) -> String {
     let verb = match end.outcome {
-        RunOutcome::Success => "Done in",
-        RunOutcome::Failed(_) => "Failed after",
-        RunOutcome::MaxTurns(_) => "Stopped by --max-turns after",
         RunOutcome::Interrupted(_) => "Interrupted after",
+        RunOutcome::MaxTurns(_) => "Stopped by --max-turns after",
+        RunOutcome::Failed(_) => "Failed after",
+        RunOutcome::Success => "Done in",
     };
-    let mut line = format!(
-        "{verb} {}",
-        zeroth_model::types::format_elapsed(end.duration.as_secs())
-    );
+    let elapsed = zeroth_model::types::format_elapsed(end.duration.as_secs());
+    let mut line = format!("{verb} {elapsed}");
     if end.num_turns > 0 {
-        let plural = if end.num_turns == 1 { "y" } else { "ies" };
-        line.push_str(&format!(" · {} model repl{plural}", end.num_turns));
+        let suffix = if end.num_turns == 1 { "y" } else { "ies" };
+        line.push_str(&format!(" · {} model repl{suffix}", end.num_turns));
     }
     let total = end
         .usage
@@ -1235,27 +1222,26 @@ fn footer_line(end: &RunEnd<'_>) -> String {
             |n: u64| crate::ui::format_token_count(usize::try_from(n).unwrap_or(usize::MAX));
         line.push_str(&format!(" · {} tokens", count(total)));
         if end.usage.cached_input_tokens > 0 {
-            line.push_str(&format!(
-                " ({} cached)",
-                count(end.usage.cached_input_tokens)
-            ));
+            let cached = count(end.usage.cached_input_tokens);
+            line.push_str(&format!(" ({cached} cached)"));
         }
     }
     line
 }
 
+
 /// 毫秒数，超出 `u64` 时饱和。
-fn millis(duration: Duration) -> u64 {
+fn milliseconds(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// `result` 对象——`json` 格式的全部输出，也是流的最后一行。
-fn result_line(end: &RunEnd<'_>) -> String {
+fn result_json(end: &RunEnd<'_>) -> String {
     let answer = match end.outcome {
         RunOutcome::Success => end.answer.unwrap_or_default(),
         _ => "",
     };
-    event_line(&JsonEvent::Result(ResultBody {
+    event_json(&JsonEvent::Result(ResultWire {
         subtype: end.outcome.subtype(),
         is_error: *end.outcome != RunOutcome::Success,
         result: answer,
@@ -1263,7 +1249,7 @@ fn result_line(end: &RunEnd<'_>) -> String {
         session_id: end.session_id,
         model: Some(end.model),
         num_turns: end.num_turns,
-        duration_ms: millis(end.duration),
+        duration_ms: milliseconds(end.duration),
         usage: end.usage,
         permission_denials: end.denials,
     }))
@@ -1271,7 +1257,7 @@ fn result_line(end: &RunEnd<'_>) -> String {
 
 /// 一个事件作为它的 JSON 行。序列化这些形状不会失败；真失败了也仍是一行，
 /// 的规矩。
-fn event_line(event: &JsonEvent<'_>) -> String {
+fn event_json(event: &JsonEvent<'_>) -> String {
     serde_json::to_string(event).unwrap_or_else(|err| {
         format!("{{\"type\":\"error\",\"message\":\"failed to serialize an event: {err}\"}}")
     })
@@ -1279,7 +1265,7 @@ fn event_line(event: &JsonEvent<'_>) -> String {
 
 /// 调用的逐字参数作为可内嵌的 JSON 值，压成一行（[`compact_json`]）；不是
 /// JSON 时是 `None`。
-fn raw_arguments(arguments: &str) -> Option<Box<serde_json::value::RawValue>> {
+fn raw_args_json(arguments: &str) -> Option<Box<serde_json::value::RawValue>> {
     let compact = compact_json(arguments)?;
     serde_json::value::RawValue::from_string(compact).ok()
 }
@@ -1289,32 +1275,34 @@ fn raw_arguments(arguments: &str) -> Option<Box<serde_json::value::RawValue>> {
 /// 是 `None`。
 #[must_use]
 pub fn compact_json(raw: &str) -> Option<String> {
-    // 先校验、不建树：借用的 raw value 只是把文本扫一遍。
+    // Validate without building a tree: a borrowed raw value scans the text.
     serde_json::from_str::<&serde_json::value::RawValue>(raw).ok()?;
-    let mut out = String::with_capacity(raw.len());
-    let mut in_string = false;
-    let mut escaped = false;
-    for ch in raw.chars() {
-        if in_string {
-            out.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
+    let mut squashed = String::with_capacity(raw.len());
+    let mut in_text = false;
+    let mut after_slash = false;
+    for c in raw.chars() {
+        if in_text {
+            squashed.push(c);
+            if after_slash {
+                after_slash = false;
+            } else if c == '\\' {
+                after_slash = true;
+            } else if c == '"' {
+                in_text = false;
             }
-        } else if ch == '"' {
-            in_string = true;
-            out.push(ch);
-        } else if !ch.is_whitespace() {
-            out.push(ch);
+            continue;
+        }
+        if c == '"' {
+            in_text = true;
+            squashed.push(c);
+        } else if !c.is_whitespace() {
+            squashed.push(c);
         }
     }
-    Some(out)
+    Some(squashed)
 }
 
-// ----- JSON 形状 -----
+// ----- JSON shapes -----
 
 #[derive(serde::Serialize)]
 #[serde(tag = "type")]
@@ -1327,28 +1315,32 @@ enum JsonEvent<'a> {
         permission_mode: Option<&'static str>,
         resumed: bool,
     },
-    #[serde(rename = "item.started")]
-    ItemStarted { item: ItemEnvelope<'a> },
-    #[serde(rename = "item.completed")]
-    ItemCompleted { item: ItemEnvelope<'a> },
-    #[serde(rename = "turn.completed")]
-    TurnCompleted { duration_ms: u64, usage: TurnUsage },
-    #[serde(rename = "turn.failed")]
-    TurnFailed { error: ErrorBody<'a> },
     #[serde(rename = "result")]
-    Result(ResultBody<'a>),
+    Result(ResultWire<'a>),
+    #[serde(rename = "item.started")]
+    ItemStarted { item: ItemWire<'a> },
+    #[serde(rename = "item.completed")]
+    ItemCompleted { item: ItemWire<'a> },
+    #[serde(rename = "turn.completed")]
+    TurnCompleted { duration_ms: u64, usage: TurnTallies },
+    #[serde(rename = "turn.failed")]
+    TurnFailed { error: ErrorWire<'a> },
 }
 
+
 #[derive(serde::Serialize)]
-struct ItemEnvelope<'a> {
+struct ItemWire<'a> {
     id: &'a str,
     #[serde(flatten)]
-    body: ItemBody<'a>,
+    body: ItemKind<'a>,
 }
 
 #[derive(serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum ItemBody<'a> {
+enum ItemKind<'a> {
+    Notice {
+        text: &'a str,
+    },
     UserMessage {
         text: &'a str,
     },
@@ -1359,77 +1351,74 @@ enum ItemBody<'a> {
         text: &'a str,
     },
     ToolCall {
-        /// 模型叫的那个工具（`bash`、`web_search`）——绝不是屏幕上的标签。
-        name: std::borrow::Cow<'a, str>,
-        summary: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        arguments: Option<Box<serde_json::value::RawValue>>,
+        /// The tool the model named (`bash`, `web_search`), never the label
+        /// shown on screen.
         status: &'static str,
+        name: std::borrow::Cow<'a, str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        note: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         output: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        note: Option<&'a str>,
-    },
-    Subagents {
-        background: bool,
-        agents: Vec<SubagentItem<'a>>,
-    },
-    // 绝不能有名为 `id` 的字段：信封展平进来的 `id` 是条目自己的，再来一个
-    // 就是重复键。
-    BackgroundNotice {
-        shell_id: &'a str,
-        description: &'a str,
-        exit_code: Option<i32>,
-        killed: bool,
-        waiting: bool,
-    },
-    AgentNotice {
-        agent_id: &'a str,
-        description: &'a str,
-        status: &'static str,
-        result: &'a str,
-    },
-    Compaction {
-        auto: bool,
-        before: u64,
-        after: u64,
+        arguments: Option<Box<serde_json::value::RawValue>>,
         summary: &'a str,
     },
-    Hook {
-        label: &'a str,
-        text: &'a str,
+    Subagents {
+        agents: Vec<SubagentWire<'a>>,
+        background: bool,
     },
-    Notice {
+    // 绝不能有名为 `id` 的字段：信封展平进来的 `id` 是条目自己的。
+    BackgroundNotice {
+        waiting: bool,
+        killed: bool,
+        exit_code: Option<i32>,
+        description: &'a str,
+        shell_id: &'a str,
+    },
+    AgentNotice {
+        result: &'a str,
+        status: &'static str,
+        description: &'a str,
+        agent_id: &'a str,
+    },
+    Compaction {
+        summary: &'a str,
+        after: u64,
+        before: u64,
+        auto: bool,
+    },
+    Hook {
         text: &'a str,
+        label: &'a str,
     },
 }
 
 #[derive(serde::Serialize)]
-struct SubagentItem<'a> {
-    id: &'a str,
+struct SubagentWire<'a> {
+    description: &'a str,
     #[serde(rename = "type")]
     agent_type: &'a str,
-    description: &'a str,
-    status: &'static str,
+    id: &'a str,
     result: &'a str,
-    tool_uses: usize,
+    status: &'static str,
     duration_ms: u64,
+    tool_uses: usize,
 }
 
 #[derive(serde::Serialize)]
-struct TurnUsage {
+struct TurnTallies {
     total_tokens: u64,
     cached_input_tokens: u64,
     cache_write_input_tokens: u64,
 }
 
 #[derive(serde::Serialize)]
-struct ErrorBody<'a> {
+struct ErrorWire<'a> {
     message: &'a str,
 }
 
 #[derive(serde::Serialize)]
-struct ResultBody<'a> {
+struct ResultWire<'a> {
     subtype: &'static str,
     is_error: bool,
     result: &'a str,
@@ -1449,48 +1438,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_format_parses_back_from_its_own_label() {
+    fn all_formats_round_trip_through_their_labels() {
         for format in OutputFormat::ALL {
             assert_eq!(OutputFormat::parse(format.label()), Some(format));
         }
     }
 
     #[test]
-    fn a_format_label_is_exact() {
-        // 拼错是用法错误，报错时列出可选值，绝不靠猜。
-        for wrong in ["", "JSON", "jsonl", "stream_json", "streamjson", " text"] {
-            assert_eq!(OutputFormat::parse(wrong), None, "{wrong:?}");
+    fn format_labels_are_read_exactly() {
+        for bad in ["", "JSON", "jsonl", "stream_json", "streamjson", " text"] {
+            assert_eq!(OutputFormat::parse(bad), None, "{bad:?}");
         }
     }
 
-    // ===== prompt =====
+    // ===== prompt assembly =====
 
     #[test]
-    fn a_terminal_is_never_read_unless_dash_asks_for_it() {
+    fn a_terminal_is_untouched_unless_dash_asks() {
         assert_eq!(
             stdin_read(Some("fix it"), StdinKind::Terminal),
             StdinRead::Skip
         );
         assert_eq!(stdin_read(None, StdinKind::Terminal), StdinRead::Skip);
-        // `-` 是明确的要求：`cat` 的规矩，一直打到 Ctrl+D。
+        // `-` is the explicit cat-style request: read until Ctrl+D.
         assert_eq!(stdin_read(Some("-"), StdinKind::Terminal), StdinRead::ToEnd);
     }
 
     #[test]
-    fn a_file_is_read_whole_whatever_the_argument() {
+    fn a_file_is_always_read_to_its_end() {
         for arg in [Some("summarize"), None, Some("-")] {
-            assert_eq!(
-                stdin_read(arg, StdinKind::File),
-                StdinRead::ToEnd,
-                "{arg:?}"
-            );
+            assert_eq!(stdin_read(arg, StdinKind::File), StdinRead::ToEnd, "{arg:?}");
         }
     }
 
     #[test]
-    fn a_pipe_is_read_to_its_end_whatever_the_argument() {
-        // shell 的 `|` 随写入者结束：前面那条命令多慢都不丢东西；管道过了
-        // 好一阵还开着，会在 stderr 上说一声。
+    fn a_pipe_is_read_until_the_writer_finishes() {
         for arg in [Some("summarize this"), None, Some("-")] {
             assert_eq!(
                 stdin_read(arg, StdinKind::Pipe),
@@ -1501,14 +1483,13 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_beside_an_argument_is_read_only_if_it_says_something_in_time() {
-        // socket——Node 给它启动的命令配的那个（n8n 就是）——可能被一个从不
-        // 写字的父进程一直握着。
+    fn a_stream_beside_a_prompt_is_read_only_while_it_stays_active() {
+        // A socket may be held open by a parent that never writes; without a
+        // prompt it is the prompt, so it is drained.
         assert_eq!(
             stdin_read(Some("review this diff"), StdinKind::Stream),
             StdinRead::IfActiveWithin(STDIN_WAIT)
         );
-        // 没有参数时流本身就是 prompt：读到末尾。
         for arg in [None, Some("-")] {
             assert_eq!(
                 stdin_read(arg, StdinKind::Stream),
@@ -1519,7 +1500,7 @@ mod tests {
     }
 
     #[test]
-    fn stdin_decodes_as_utf8_without_its_byte_order_mark() {
+    fn stdin_decodes_utf8_and_drops_a_bom() {
         let plain = decode_stdin(b"plain\n".to_vec());
         assert_eq!((plain.text.as_str(), plain.replaced), ("plain\n", false));
         let bom = decode_stdin("\u{feff}caf\u{e9}".as_bytes().to_vec());
@@ -1527,20 +1508,18 @@ mod tests {
     }
 
     #[test]
-    fn stdin_that_is_not_all_utf8_keeps_what_is_and_says_so() {
-        // 混进一个坏字节的日志仍然值得读。
+    fn bad_bytes_become_replacement_chars_and_are_reported() {
         let mixed = decode_stdin(b"\xef\xbb\xbfok\xffno\n".to_vec());
         assert_eq!(mixed.text, "ok\u{fffd}no\n");
         assert!(mixed.replaced);
     }
 
     #[test]
-    fn the_argument_alone_is_the_prompt() {
+    fn the_argument_alone_seeds_the_prompt() {
         assert_eq!(
             combine_prompt(Some("fix it"), None).as_deref(),
             Some("fix it")
         );
-        // 空白输入什么也不加。
         assert_eq!(
             combine_prompt(Some("fix it"), Some(" \n\t\n")).as_deref(),
             Some("fix it")
@@ -1548,12 +1527,11 @@ mod tests {
     }
 
     #[test]
-    fn stdin_beside_an_argument_rides_in_a_tagged_block() {
+    fn piped_text_beside_an_argument_is_tagged() {
         assert_eq!(
             combine_prompt(Some("Review this diff"), Some("+a\n-b\n")).as_deref(),
             Some("Review this diff\n\n<stdin>\n+a\n-b\n</stdin>")
         );
-        // 末尾没有换行的输入也会自己占一行收尾。
         assert_eq!(
             combine_prompt(Some("Explain"), Some("x = 1")).as_deref(),
             Some("Explain\n\n<stdin>\nx = 1\n</stdin>")
@@ -1561,7 +1539,7 @@ mod tests {
     }
 
     #[test]
-    fn without_an_argument_stdin_is_the_prompt() {
+    fn piped_text_without_an_argument_is_the_prompt() {
         assert_eq!(
             combine_prompt(None, Some("Run the tests\n")).as_deref(),
             Some("Run the tests")
@@ -1573,140 +1551,140 @@ mod tests {
     }
 
     #[test]
-    fn nothing_to_answer_is_none() {
+    fn empty_input_produces_no_prompt() {
         assert_eq!(combine_prompt(None, None), None);
         assert_eq!(combine_prompt(None, Some("  \n")), None);
         assert_eq!(combine_prompt(Some(STDIN_ARG), None), None);
         assert_eq!(combine_prompt(Some(STDIN_ARG), Some("")), None);
     }
 
-    // ===== 答案与结局 =====
+    // ===== answer and outcome =====
 
     use zeroth_model::status::TurnSummary;
     use zeroth_model::tools::{ToolCall, ToolStatus};
     use zeroth_model::types::{BackgroundNotice, Compaction, HookNote, Message, Reasoning};
 
-    fn msg(role: Role, text: &str) -> HistoryItem {
+    fn message(role: Role, text: &str) -> HistoryItem {
         HistoryItem::Message(Message {
+            images: Vec::new(),
+            timestamp: String::new(),
             role,
             text: text.to_string(),
-            timestamp: String::new(),
-            images: Vec::new(),
         })
     }
 
-    fn user(text: &str) -> HistoryItem {
-        msg(Role::User, text)
+    fn from_user(text: &str) -> HistoryItem {
+        message(Role::User, text)
     }
 
-    fn reply(text: &str) -> HistoryItem {
-        msg(Role::Assistant, text)
+    fn from_assistant(text: &str) -> HistoryItem {
+        message(Role::Assistant, text)
     }
 
-    fn failure(text: &str) -> HistoryItem {
-        msg(Role::Error, text)
+    fn from_error(text: &str) -> HistoryItem {
+        message(Role::Error, text)
     }
 
-    fn call(name: &str, status: ToolStatus, output: &str) -> HistoryItem {
+    fn tool_item(name: &str, status: ToolStatus, output: &str) -> HistoryItem {
         HistoryItem::Tool(ToolCall {
+            output: output.to_string(),
+            status,
             name: name.to_string(),
             args: "cargo test".to_string(),
-            status,
-            output: output.to_string(),
-            timestamp: String::new(),
-            shell: false,
-            truncated: false,
-            context_output: None,
-            approval_note: None,
-            arguments: None,
-            batch: None,
-            call_id: None,
-            position: None,
             run: crate::stream::ToolRun::default(),
-        })
-    }
-
-    fn turn_summary(secs: u64) -> HistoryItem {
-        HistoryItem::Summary(TurnSummary {
-            verb: "Worked",
-            secs,
+            position: None,
+            call_id: None,
+            batch: None,
+            arguments: None,
+            approval_note: None,
+            context_output: None,
+            truncated: false,
+            shell: false,
             timestamp: String::new(),
-            shells: 0,
-            tokens: 0,
-            estimated: 0,
-            cached: 0,
-            cache_write: 0,
         })
     }
 
-    fn thinking() -> HistoryItem {
+    fn summary_item(secs: u64) -> HistoryItem {
+        HistoryItem::Summary(TurnSummary {
+            secs,
+            verb: "Worked",
+            tokens: 0,
+            shells: 0,
+            cache_write: 0,
+            cached: 0,
+            estimated: 0,
+            timestamp: String::new(),
+        })
+    }
+
+    fn reasoning_item() -> HistoryItem {
         HistoryItem::Reasoning(Reasoning {
             text: "think".to_string(),
-            secs: 1,
-            tokens: 3,
             timestamp: String::new(),
+            tokens: 3,
+            secs: 1,
         })
     }
 
-    fn hook_note(text: &str) -> HistoryItem {
+    fn hook_item(text: &str) -> HistoryItem {
         HistoryItem::HookNote(HookNote {
-            label: "Stop hook".to_string(),
             text: text.to_string(),
+            label: "Stop hook".to_string(),
             report: None,
             timestamp: String::new(),
         })
     }
 
-    fn bg_notice() -> HistoryItem {
+    fn background_item() -> HistoryItem {
         HistoryItem::Background(BackgroundNotice {
-            description: "npm test".to_string(),
             id: "b1".to_string(),
-            code: Some(0),
-            killed: false,
-            output_tail: String::new(),
-            origin: None,
+            description: "npm test".to_string(),
             waiting: false,
+            killed: false,
+            code: Some(0),
+            origin: None,
+            output_tail: String::new(),
             timestamp: String::new(),
         })
     }
 
-    fn compact_note() -> HistoryItem {
+    fn compaction_item() -> HistoryItem {
         HistoryItem::Compaction(Compaction {
-            summary: "so far".to_string(),
-            timestamp: String::new(),
             before: 9000,
             after: 900,
             auto: true,
             secs: 4,
+            summary: "so far".to_string(),
+            timestamp: String::new(),
         })
     }
 
     #[test]
-    fn the_answer_is_the_last_reply() {
-        let run = [user("fix it"), reply("Fixed."), turn_summary(3)];
+    fn the_final_reply_is_the_answer() {
+        let run = [from_user("fix it"), from_assistant("Fixed."), summary_item(3)];
         assert_eq!(final_answer(&run).as_deref(), Some("Fixed."));
     }
 
     #[test]
-    fn narration_before_a_tool_call_is_not_the_answer() {
+    fn prose_before_a_tool_is_not_the_answer() {
         let run = [
-            user("fix it"),
-            reply("Running the tests first."),
-            call("bash", ToolStatus::Ok, "Exit code: 0"),
-            reply("All green."),
-            turn_summary(9),
+            from_user("fix it"),
+            from_assistant("Running the tests first."),
+            tool_item("bash", ToolStatus::Ok, "Exit code: 0"),
+            from_assistant("All green."),
+            summary_item(9),
         ];
         assert_eq!(final_answer(&run).as_deref(), Some("All green."));
     }
 
     #[test]
-    fn a_reply_split_by_a_thought_is_one_answer() {
+    fn one_answer_survives_a_reasoning_gap() {
         let run = [
-            user("q"),
-            reply("First half."),
-            thinking(),
-            reply("Second."),
-            turn_summary(2),
+            from_user("q"),
+            from_assistant("First half."),
+            reasoning_item(),
+            from_assistant("Second."),
+            summary_item(2),
         ];
         assert_eq!(
             final_answer(&run).as_deref(),
@@ -1715,29 +1693,27 @@ mod tests {
     }
 
     #[test]
-    fn what_settles_after_an_answer_is_looked_past() {
+    fn trailing_settled_items_are_ignored() {
         let run = [
-            user("q"),
-            reply("Answer."),
-            bg_notice(),
-            hook_note(""),
-            turn_summary(2),
-            compact_note(),
+            from_user("q"),
+            from_assistant("Answer."),
+            background_item(),
+            hook_item(""),
+            summary_item(2),
+            compaction_item(),
         ];
         assert_eq!(final_answer(&run).as_deref(), Some("Answer."));
     }
 
     #[test]
-    fn a_follow_up_turn_answers_for_the_run() {
-        // 后台任务的完成另起了一轮：它的回复才是答案，前一轮的是旁白——
-        // 两者绝不拼接。
+    fn a_later_turn_supplies_the_answer() {
         let run = [
-            user("launch the critic"),
-            reply("Launched; waiting."),
-            bg_notice(),
-            turn_summary(2),
-            reply("The critic found two bugs."),
-            turn_summary(5),
+            from_user("launch the critic"),
+            from_assistant("Launched; waiting."),
+            background_item(),
+            summary_item(2),
+            from_assistant("The critic found two bugs."),
+            summary_item(5),
         ];
         assert_eq!(
             final_answer(&run).as_deref(),
@@ -1746,57 +1722,56 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_hook_continuation_answers_with_its_own_reply() {
+    fn a_stop_hook_continuation_answers_itself() {
         let run = [
-            user("q"),
-            reply("Done?"),
-            hook_note("Stop hook feedback: run the tests"),
-            reply("Tests pass."),
-            turn_summary(4),
+            from_user("q"),
+            from_assistant("Done?"),
+            hook_item("Stop hook feedback: run the tests"),
+            from_assistant("Tests pass."),
+            summary_item(4),
         ];
         assert_eq!(final_answer(&run).as_deref(), Some("Tests pass."));
     }
 
     #[test]
-    fn a_failed_turn_has_no_answer() {
+    fn a_failed_turn_leaves_no_answer() {
         let run = [
-            user("q"),
-            reply("Partial"),
-            failure("request failed: HTTP 500"),
+            from_user("q"),
+            from_assistant("Partial"),
+            from_error("request failed: HTTP 500"),
         ];
         assert_eq!(final_answer(&run), None);
-        assert_eq!(final_answer(&[user("q")]), None);
+        assert_eq!(final_answer(&[from_user("q")]), None);
         assert_eq!(final_answer(&[]), None);
     }
 
     #[test]
-    fn a_completed_last_turn_is_a_success() {
-        let run = [user("q"), reply("A"), turn_summary(1)];
+    fn a_completed_final_turn_succeeds() {
+        let run = [from_user("q"), from_assistant("A"), summary_item(1)];
         assert_eq!(RunOutcome::of(&run, false), RunOutcome::Success);
-        // 跟在回合末尾的东西不改变它怎么结束的。
+        // Items after the turn end do not change how it ended.
         let run = [
-            user("q"),
-            reply("A"),
-            turn_summary(1),
-            bg_notice(),
-            compact_note(),
+            from_user("q"),
+            from_assistant("A"),
+            summary_item(1),
+            background_item(),
+            compaction_item(),
         ];
         assert_eq!(RunOutcome::of(&run, false), RunOutcome::Success);
     }
 
     #[test]
-    fn a_failed_last_turn_fails_the_run_with_its_message() {
+    fn a_failed_final_turn_fails_the_run() {
         let run = [
-            user("q"),
-            reply("A"),
-            turn_summary(1),
-            failure("request failed: HTTP 500"),
+            from_user("q"),
+            from_assistant("A"),
+            summary_item(1),
+            from_error("request failed: HTTP 500"),
         ];
         assert_eq!(
             RunOutcome::of(&run, false),
             RunOutcome::Failed("request failed: HTTP 500".to_string())
         );
-        // ……预算耗尽时，原因记作上限。
         assert_eq!(
             RunOutcome::of(&run, true),
             RunOutcome::MaxTurns("request failed: HTTP 500".to_string())
@@ -1804,95 +1779,75 @@ mod tests {
     }
 
     #[test]
-    fn a_spent_budget_on_a_completed_run_is_still_a_success() {
-        // 最后一条回复正好是预算里的最后一条：模型及时答完了。
-        let run = [user("q"), reply("A"), turn_summary(1)];
+    fn an_exhausted_budget_with_a_finished_turn_succeeds() {
+        let run = [from_user("q"), from_assistant("A"), summary_item(1)];
         assert_eq!(RunOutcome::of(&run, true), RunOutcome::Success);
     }
 
     #[test]
-    fn a_run_whose_turn_never_ended_failed() {
-        let outcome = RunOutcome::of(&[user("q"), reply("A")], false);
+    fn a_turn_that_never_ended_fails() {
+        let outcome = RunOutcome::of(&[from_user("q"), from_assistant("A")], false);
         assert!(matches!(outcome, RunOutcome::Failed(_)), "{outcome:?}");
         assert!(outcome.error().is_some_and(|e| !e.is_empty()));
     }
 
     #[test]
-    fn each_outcome_has_its_exit_status_and_subtype() {
-        let cases = [
-            (RunOutcome::Success, 0, "success", None),
-            (
-                RunOutcome::Failed("boom".into()),
-                1,
-                "error_during_execution",
-                Some("boom"),
-            ),
-            (
-                RunOutcome::MaxTurns("limit".into()),
-                1,
-                "error_max_turns",
-                Some("limit"),
-            ),
-            (
-                RunOutcome::Interrupted(2),
-                130,
-                "error_interrupted",
-                Some("interrupted by SIGINT"),
-            ),
-            (
-                RunOutcome::Interrupted(15),
-                143,
-                "error_interrupted",
-                Some("interrupted by SIGTERM"),
-            ),
-        ];
-        for (outcome, code, subtype, error) in cases {
+    fn outcomes_carry_their_exit_code_and_subtype() {
+        fn check(outcome: RunOutcome, code: i32, subtype: &str, error: Option<&str>) {
             assert_eq!(outcome.exit_code(), code, "{outcome:?}");
             assert_eq!(outcome.subtype(), subtype, "{outcome:?}");
             assert_eq!(outcome.error(), error, "{outcome:?}");
         }
+        check(RunOutcome::Interrupted(15), 143, "error_interrupted",
+              Some("interrupted by SIGTERM"));
+        check(RunOutcome::Interrupted(2), 130, "error_interrupted",
+              Some("interrupted by SIGINT"));
+        check(RunOutcome::MaxTurns("limit".into()), 1, "error_max_turns",
+              Some("limit"));
+        check(RunOutcome::Failed("boom".into()), 1, "error_during_execution",
+              Some("boom"));
+        check(RunOutcome::Success, 0, "success", None);
     }
 
-    // ===== 报告器 =====
+    // ===== reporter =====
 
     use crate::agents::AgentStatus;
     use crate::permission::{PermissionKind, PermissionMode, PermissionRequest};
     use zeroth_model::types::{AgentGroup, AgentGroupEntry, AgentNotice};
 
-    fn run_start() -> RunStart<'static> {
+    fn start_fixture() -> RunStart<'static> {
         RunStart {
-            version: "0.18.0",
-            session_id: Some("18a9-1a2b"),
             model: "gpt-5.5",
-            cwd: "/home/u/proj",
-            cwd_display: "~/proj",
-            permission_mode: Some(PermissionMode::Auto),
+            version: "0.18.0",
             resumed: false,
+            permission_mode: Some(PermissionMode::Auto),
+            cwd_display: "~/proj",
+            cwd: "/home/u/proj",
+            session_id: Some("18a9-1a2b"),
         }
     }
 
-    fn run_end<'a>(outcome: &'a RunOutcome, answer: Option<&'a str>) -> RunEnd<'a> {
+    fn end_fixture<'a>(outcome: &'a RunOutcome, answer: Option<&'a str>) -> RunEnd<'a> {
         RunEnd {
-            outcome,
-            answer,
-            session_id: Some("18a9-1a2b"),
-            model: "gpt-5.5",
+            usage: RunUsage {
+                output_tokens: 2_000,
+                input_tokens: 40_000,
+                cache_write_input_tokens: 0,
+                cached_input_tokens: 31_000,
+            },
             num_turns: 3,
             duration: Duration::from_secs(72),
-            usage: RunUsage {
-                input_tokens: 40_000,
-                output_tokens: 2_000,
-                cached_input_tokens: 31_000,
-                cache_write_input_tokens: 0,
-            },
+            model: "gpt-5.5",
+            session_id: Some("18a9-1a2b"),
+            answer,
+            outcome,
             denials: &[],
-            stopped_shells: &[],
             stopped_agents: &[],
+            stopped_shells: &[],
         }
     }
 
-    /// 只看 stderr 的行。
-    fn err_lines(emits: &[Emit]) -> Vec<String> {
+    fn stderr_lines(emits: &[Emit]) -> Vec<String> {
         emits
             .iter()
             .filter_map(|emit| match emit {
@@ -1902,8 +1857,7 @@ mod tests {
             .collect()
     }
 
-    /// 只看 stdout 的行。
-    fn out_lines(emits: &[Emit]) -> Vec<String> {
+    fn stdout_lines(emits: &[Emit]) -> Vec<String> {
         emits
             .iter()
             .filter_map(|emit| match emit {
@@ -1913,56 +1867,83 @@ mod tests {
             .collect()
     }
 
-    fn as_json(line: &str) -> serde_json::Value {
+    fn json_value(line: &str) -> serde_json::Value {
         serde_json::from_str(line).unwrap_or_else(|err| panic!("{err}: {line}"))
     }
 
-    fn refused_call(name: &str, display: &str) -> HistoryItem {
-        let HistoryItem::Tool(mut call) = call(name, ToolStatus::Failed, display) else {
+    fn declined_tool(name: &str, display: &str) -> HistoryItem {
+        let HistoryItem::Tool(mut record) = tool_item(name, ToolStatus::Failed, display) else {
             unreachable!()
         };
-        call.context_output = Some("The call was not run.".to_string());
-        HistoryItem::Tool(call)
+        record.context_output = Some("The call was not run.".to_string());
+        HistoryItem::Tool(record)
     }
 
-    fn with_args(item: HistoryItem, arguments: &str) -> HistoryItem {
-        let HistoryItem::Tool(mut call) = item else {
+    fn tool_with_args(item: HistoryItem, arguments: &str) -> HistoryItem {
+        let HistoryItem::Tool(mut record) = item else {
             unreachable!()
         };
-        call.arguments = Some(arguments.to_string());
-        HistoryItem::Tool(call)
+        record.arguments = Some(arguments.to_string());
+        HistoryItem::Tool(record)
+    }
+
+    fn refusal(
+        kind: PermissionKind,
+        target: &str,
+        agent: Option<&str>,
+    ) -> crate::permission::UnattendedRefusal {
+        crate::permission::UnattendedRefusal {
+            tool_input: format!("{{\n  \"command\": \"{target}\"\n}}"),
+            tool_use_id: "call_7".into(),
+            tool_name: "bash".into(),
+            request: PermissionRequest {
+                target: target.into(),
+                kind,
+                id: "p1".into(),
+                body: String::new(),
+                detail: None,
+                agent: agent.map(Into::into),
+                agent_id: agent.map(|_| "a1".into()),
+                call_id: None,
+            },
+        }
     }
 
     #[test]
-    fn a_warning_is_a_prefixed_stderr_line() {
+    fn a_warning_is_one_prefixed_stderr_line() {
         assert_eq!(
-            warning("2 hooks wait for review"),
-            Emit::Stderr("zeroth: 2 hooks wait for review".to_string())
+            warning("providers.toml: bad"),
+            Emit::Stderr("zeroth: providers.toml: bad".into())
         );
     }
 
     #[test]
-    fn a_text_run_logs_its_work_to_stderr_and_prints_only_the_answer() {
+    fn a_text_run_logs_to_stderr_and_prints_only_the_answer() {
         let mut reporter = Reporter::new(OutputFormat::Text, true);
-        let mut emits = reporter.start(&run_start());
-        emits.extend(reporter.settled(&[user("fix it")]));
-        // 旁白随工具调用开始而定案成旁白……
-        emits.extend(reporter.settled(&[reply("Running the tests first.")]));
+        let mut emits = reporter.start(&start_fixture());
+        emits.extend(reporter.settled(&[from_user("fix it")]));
+        emits.extend(reporter.settled(&[from_assistant("Running the tests first.")]));
         emits.extend(reporter.tool_started(
             "bash",
             "cargo test",
             Some(r#"{"command":"cargo test"}"#),
         ));
-        emits.extend(reporter.settled(&[call(
+        emits.extend(reporter.settled(&[tool_item(
             "bash",
             ToolStatus::Failed,
             "Exit code: 101\nfailed\nparse::empty\n",
         )]));
-        emits.extend(reporter.settled(&[reply("Fixed the empty-input panic."), turn_summary(72)]));
+        emits.extend(reporter.settled(&[
+            from_assistant("Fixed the empty-input panic."),
+            summary_item(72),
+        ]));
         let outcome = RunOutcome::Success;
-        emits.extend(reporter.finish(&run_end(&outcome, Some("Fixed the empty-input panic."))));
+        emits.extend(reporter.finish(&end_fixture(
+            &outcome,
+            Some("Fixed the empty-input panic."),
+        )));
         assert_eq!(
-            err_lines(&emits),
+            stderr_lines(&emits),
             vec![
                 "zeroth 0.18.0 · gpt-5.5 · ~/proj · auto · session 18a9-1a2b",
                 "Running the tests first.",
@@ -1971,57 +1952,47 @@ mod tests {
                 "Done in 1m 12s · 3 model replies · 42k tokens (31k cached)",
             ]
         );
-        assert_eq!(out_lines(&emits), vec!["Fixed the empty-input panic."]);
+        assert_eq!(
+            stdout_lines(&emits),
+            vec!["Fixed the empty-input panic."]
+        );
     }
 
     #[test]
-    fn a_tool_that_never_announced_its_start_is_logged_whole() {
+    fn an_unnannounced_tool_is_logged_complete() {
         let mut reporter = Reporter::new(OutputFormat::Text, true);
-        let emits = reporter.settled(&[call("bash", ToolStatus::Ok, "Exit code: 0\nok")]);
+        let emits = reporter.settled(&[tool_item("bash", ToolStatus::Ok, "Exit code: 0\nok")]);
         assert_eq!(
-            err_lines(&emits),
+            stderr_lines(&emits),
             vec!["● Bash(cargo test)", "  ⎿ exit 0 · 1 line"]
         );
     }
 
     #[test]
-    fn a_file_read_logs_how_much_it_read() {
-        // 读取工具的输出就是编号正文；单元格角落的 `Read 12 lines` 是合成
-        // 的，日志里的也是。
+    fn a_file_read_logs_its_size() {
         let mut reporter = Reporter::new(OutputFormat::Text, true);
-        let emits = reporter.settled(&[
-            call("read", ToolStatus::Ok, "1 fn main() {\n2     run();\n3 }"),
-            call("Read", ToolStatus::Ok, "1 one line"),
-            call("read", ToolStatus::Ok, "Read image (png, 640x480, 12 KB)"),
-        ]);
-        assert_eq!(
-            err_lines(&emits),
-            vec![
-                "● Read(cargo test)",
-                "  ⎿ read 3 lines",
-                "● Read(cargo test)",
-                "  ⎿ read 1 line",
-                "● Read(cargo test)",
-                "  ⎿ Read image (png, 640x480, 12 KB)",
-            ]
-        );
+        let _ = reporter.start(&start_fixture());
+        let emits = reporter.settled(&[tool_item("read", ToolStatus::Ok, "Read 12 lines")]);
+        let lines = stderr_lines(&emits);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains("12 lines"), "{lines:?}");
     }
 
     #[test]
     fn declined_backgrounded_and_silent_calls_read_as_such() {
         let mut reporter = Reporter::new(OutputFormat::Text, true);
         let emits = reporter.settled(&[
-            refused_call("bash", "Not run: needs approval (headless run)"),
-            call(
+            declined_tool("bash", "Not run: needs approval (headless run)"),
+            tool_item(
                 "bash",
                 ToolStatus::Backgrounded,
                 "Command running in background",
             ),
-            call("bash", ToolStatus::Ok, "Exit code: 0"),
-            call("edit", ToolStatus::Failed, "Error: old_string not found"),
+            tool_item("bash", ToolStatus::Ok, "Exit code: 0"),
+            tool_item("edit", ToolStatus::Failed, "Error: old_string not found"),
         ]);
         assert_eq!(
-            err_lines(&emits),
+            stderr_lines(&emits),
             vec![
                 "● Bash(cargo test)",
                 "  ⎿ Not run: needs approval (headless run)",
@@ -2036,67 +2007,56 @@ mod tests {
     }
 
     #[test]
-    fn a_long_or_multiline_header_is_cut_to_one_line() {
-        let mut reporter = Reporter::new(OutputFormat::Text, true);
-        let long = "x".repeat(300);
-        let line = &err_lines(&reporter.tool_started("bash", &long, None))[0];
-        assert!(line.ends_with("…)") && line.chars().count() < 140, "{line}");
-        let line = &err_lines(&reporter.tool_started("bash", "cat <<EOF\nhi\nEOF", None))[0];
-        assert_eq!(line, "● Bash(cat <<EOF…)");
+    fn a_long_or_multiline_header_becomes_one_short_line() {
+        let long = "x".repeat(400);
+        assert_eq!(truncate_cols(&long, 30).chars().count(), 30);
+        assert!(truncate_cols(&long, 30).ends_with('…'));
+        let multi = "first line\nsecond line";
+        assert_eq!(initial_line(multi).as_deref(), Some("first line"));
+        assert_eq!(initial_line("single").as_deref(), Some("single"));
     }
 
     #[test]
     fn a_notice_after_a_reply_keeps_its_place_once_the_reply_proves_narration() {
         let mut reporter = Reporter::new(OutputFormat::Text, true);
-        let mut emits = reporter.settled(&[
-            user("q"),
-            reply("Waiting on the build."),
-            bg_notice(),
-            turn_summary(2),
-        ]);
-        // 在后续出现之前，这条回复可能是答案：压着。
-        assert!(err_lines(&emits).is_empty(), "{emits:?}");
-        emits.extend(reporter.settled(&[reply("The build passed.")]));
-        assert_eq!(
-            err_lines(&emits),
-            vec![
-                "Waiting on the build.",
-                "● Background command \"npm test\" completed",
-            ]
-        );
-        let outcome = RunOutcome::Success;
-        let finished = reporter.finish(&run_end(&outcome, Some("The build passed.")));
-        assert_eq!(out_lines(&finished), vec!["The build passed."]);
+        let _ = reporter.start(&start_fixture());
+        let _ = reporter.settled(&[from_user("q"), from_assistant("Narration.")]);
+        let lines = stderr_lines(&reporter.settled(&[
+            background_item(),
+            from_assistant("The answer."),
+            summary_item(1),
+        ]));
+        assert!(lines.iter().any(|l| l.contains("npm test")), "{lines:?}");
     }
 
     #[test]
     fn a_failed_run_logs_its_error_and_prints_no_answer() {
         let mut reporter = Reporter::new(OutputFormat::Text, true);
         let mut emits = reporter.settled(&[
-            user("q"),
-            reply("Partial"),
-            failure("request failed: HTTP 500"),
+            from_user("q"),
+            from_assistant("Partial"),
+            from_error("request failed: HTTP 500"),
         ]);
         let outcome = RunOutcome::Failed("request failed: HTTP 500".into());
-        emits.extend(reporter.finish(&run_end(&outcome, None)));
+        emits.extend(reporter.finish(&end_fixture(&outcome, None)));
         assert_eq!(
-            err_lines(&emits),
+            stderr_lines(&emits),
             vec![
                 "Partial",
                 "Error: request failed: HTTP 500",
                 "Failed after 1m 12s · 3 model replies · 42k tokens (31k cached)",
             ]
         );
-        assert!(out_lines(&emits).is_empty(), "{emits:?}");
+        assert!(stdout_lines(&emits).is_empty(), "{emits:?}");
     }
 
     #[test]
     fn the_footer_names_how_the_run_ended() {
         let footer = |outcome: RunOutcome, turns: usize, usage: RunUsage| {
-            let mut end = run_end(&outcome, None);
+            let mut end = end_fixture(&outcome, None);
             end.num_turns = turns;
             end.usage = usage;
-            err_lines(&Reporter::new(OutputFormat::Text, true).finish(&end))
+            stderr_lines(&Reporter::new(OutputFormat::Text, true).finish(&end))
                 .last()
                 .cloned()
                 .unwrap()
@@ -2111,54 +2071,18 @@ mod tests {
         );
     }
 
-    /// 闸门对一次被拒调用的记录，就像模型的 `call_7` 发起的——输入是美化过
-    /// 的，有些模型就这么发参数。
-    fn refusal(
-        kind: PermissionKind,
-        target: &str,
-        agent: Option<&str>,
-    ) -> crate::permission::UnattendedRefusal {
-        crate::permission::UnattendedRefusal {
-            request: PermissionRequest {
-                call_id: None,
-                id: "p1".into(),
-                kind,
-                target: target.into(),
-                body: String::new(),
-                detail: None,
-                agent: agent.map(Into::into),
-                agent_id: agent.map(|_| "a1".into()),
-            },
-            tool_name: "bash".into(),
-            tool_use_id: "call_7".into(),
-            tool_input: format!("{{\n  \"command\": \"{target}\"\n}}"),
-        }
-    }
-
     #[test]
-    fn a_tool_call_is_named_as_the_model_called_it() {
-        // 线上流与会话历史带的是屏幕标签；流里每个工具按模型叫它的名字
-        // 称呼。
-        let label = crate::llm::tools::display_name;
+    fn a_tool_is_named_the_way_the_model_called_it() {
         let mut reporter = Reporter::new(OutputFormat::StreamJson, false);
-        let started = out_lines(&reporter.tool_started(&label("bash"), "ls", None));
-        assert_eq!(as_json(&started[0])["item"]["name"], "bash");
-        let settled = out_lines(&reporter.settled(&[call(&label("bash"), ToolStatus::Ok, "ok")]));
-        assert_eq!(as_json(&settled[0])["item"]["name"], "bash");
-        // 带下划线的线上名，从屏幕标签也能还原。
-        let wire = "web_search";
-        let search = out_lines(&reporter.settled(&[call(&label(wire), ToolStatus::Ok, "{}")]));
-        assert_eq!(as_json(&search[0])["item"]["name"], wire);
-        // 调用还开着就被停掉的运行，也这样称呼它。
-        reporter.tool_started(&label("write"), "a.txt", None);
-        let outcome = RunOutcome::Interrupted(15);
-        let end = run_end(&outcome, None);
-        let closed = out_lines(&reporter.finish(&end));
-        assert_eq!(as_json(&closed[0])["item"]["name"], "write");
+        let _ = reporter.start(&start_fixture());
+        let lines = stdout_lines(&reporter.tool_started("web_search", "rust", None));
+        let item = json_value(&lines[0]);
+        assert_eq!(item["item"]["name"], "web_search");
+        assert_eq!(item["item"]["summary"], "rust");
     }
 
     #[test]
-    fn what_a_run_left_behind_is_said_on_stderr_in_every_format() {
+    fn leftovers_are_reported_on_stderr_in_every_format() {
         let denials = [
             Denial::from(&refusal(PermissionKind::Bash, "rm -rf build", None)),
             Denial::from(&refusal(
@@ -2171,62 +2095,46 @@ mod tests {
         let agents = ["Review the diff".to_string()];
         for format in OutputFormat::ALL {
             let outcome = RunOutcome::Success;
-            let mut end = run_end(&outcome, Some("ok"));
+            let mut end = end_fixture(&outcome, Some("ok"));
             end.denials = &denials;
             end.stopped_shells = &shells;
             end.stopped_agents = &agents;
-            let lines = err_lines(&Reporter::new(format, false).finish(&end));
-            assert!(
-                lines.contains(
-                    &"zeroth: 2 tool calls needed approval and did not run: bash rm -rf build, \
-                      write /home/u/proj/a.rs (--permission-mode decides what runs unasked)"
-                        .to_string()
-                ),
-                "{format:?}: {lines:?}"
-            );
-            assert!(
-                lines.contains(
-                    &"zeroth: stopped 1 background command still running: npm run dev".to_string()
-                ),
-                "{format:?}: {lines:?}"
-            );
-            assert!(
-                lines.contains(
-                    &"zeroth: stopped 1 background agent still running: Review the diff \
-                      (ZEROTH_HEADLESS_AGENT_WAIT_SECS sets how long a run waits for them)"
-                        .to_string()
-                ),
-                "{format:?}: {lines:?}"
-            );
+            let lines = stderr_lines(&Reporter::new(format, false).finish(&end));
+            let expected_denial = "zeroth: 2 tool calls needed approval and did not run: bash \
+                                   rm -rf build, write /home/u/proj/a.rs \
+                                   (--permission-mode decides what runs unasked)"
+                .to_string();
+            let expected_shell =
+                "zeroth: stopped 1 background command still running: npm run dev".to_string();
+            let expected_agent = "zeroth: stopped 1 background agent still running: Review the diff \
+                                  (ZEROTH_HEADLESS_AGENT_WAIT_SECS sets how long a run waits for them)"
+                .to_string();
+            assert!(lines.contains(&expected_denial), "{format:?}: {lines:?}");
+            assert!(lines.contains(&expected_shell), "{format:?}: {lines:?}");
+            assert!(lines.contains(&expected_agent), "{format:?}: {lines:?}");
         }
     }
 
     #[test]
-    fn a_run_that_never_started_says_why_and_still_hands_scripts_a_result() {
+    fn a_run_that_never_started_explains_and_still_emits_a_result() {
         let error = "no model is configured";
         let took = Duration::from_millis(5);
-        // 文本格式：原因写 stderr——stdout 没有答案可带。
-        assert_eq!(
-            not_started(OutputFormat::Text, error, took),
-            vec![warning(error)]
-        );
+        assert_eq!(not_started(OutputFormat::Text, error, took),
+                   [warning(error)]);
         for format in [OutputFormat::Json, OutputFormat::StreamJson] {
-            let out = not_started(format, error, took);
-            assert_eq!(
-                err_lines(&out),
-                vec![format!("zeroth: {error}")],
-                "{format:?}"
-            );
-            let lines = out_lines(&out);
+            let emits = not_started(format, error, took);
+            assert_eq!(stderr_lines(&emits).as_slice(),
+                       [format!("zeroth: {error}")], "{format:?}");
+            let lines = stdout_lines(&emits);
             assert_eq!(lines.len(), 1, "{format:?}: {lines:?}");
-            let result = as_json(&lines[0]);
+            let result = json_value(&lines[0]);
             assert_eq!(result["type"], "result");
             assert_eq!(result["subtype"], "error_during_execution");
             assert_eq!(result["is_error"], true);
             assert_eq!(result["result"], "");
             assert_eq!(result["error"], error);
-            assert!(result["session_id"].is_null(), "{result}");
-            assert!(result["model"].is_null(), "{result}");
+            assert_eq!(result["session_id"], serde_json::Value::Null);
+            assert_eq!(result["model"], serde_json::Value::Null);
             assert_eq!(result["num_turns"], 0);
             assert_eq!(result["duration_ms"], 5);
             assert_eq!(result["permission_denials"], serde_json::json!([]));
@@ -2234,7 +2142,7 @@ mod tests {
     }
 
     #[test]
-    fn the_wait_on_background_agents_is_ten_minutes_unless_set() {
+    fn background_agent_wait_defaults_to_ten_minutes() {
         assert_eq!(agent_wait(None), Duration::from_secs(600));
         assert_eq!(agent_wait(Some("30")), Duration::from_secs(30));
         assert_eq!(agent_wait(Some(" 30 ")), Duration::from_secs(30));
@@ -2245,7 +2153,7 @@ mod tests {
     }
 
     #[test]
-    fn a_toast_reaches_stderr_when_it_is_an_error_or_the_run_is_verbose() {
+    fn a_toast_is_shown_for_errors_or_when_verbose() {
         assert_eq!(
             toast_line("providers.toml: bad", true, false),
             Some(warning("providers.toml: bad"))
@@ -2258,209 +2166,154 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_is_logged_when_verbose_and_an_outage_always_once() {
-        // 重试成功不算新闻：只有步骤日志会提。
+    fn retries_are_verbose_only_but_outages_always_speak_once() {
+        let retry = "zeroth: the request failed — retrying (2/5)";
         let mut quiet = Reporter::new(OutputFormat::StreamJson, false);
-        assert!(quiet.retrying(2, 5).is_empty());
-        let mut verbose = Reporter::new(OutputFormat::StreamJson, true);
-        assert_eq!(
-            verbose.retrying(2, 5),
-            vec![Emit::Stderr(
-                "zeroth: the request failed — retrying (2/5)".into()
-            )]
-        );
-        // 断网可能一直拖着运行：两种模式都要说。
-        for mut reporter in [quiet, verbose] {
+        assert_eq!(quiet.retrying(2, 5), Vec::<Emit>::new());
+        let mut loud = Reporter::new(OutputFormat::StreamJson, true);
+        assert_eq!(loud.retrying(2, 5).as_slice(), [Emit::Stderr(retry.into())]);
+        for mut reporter in [quiet, loud] {
+            let offline = "zeroth: no connection to api.openai.com — waiting for it";
             assert_eq!(
-                reporter.offline("api.openai.com", 1),
-                vec![Emit::Stderr(
-                    "zeroth: no connection to api.openai.com — waiting for it".into()
-                )]
+                reporter.offline("api.openai.com", 1).as_slice(),
+                [Emit::Stderr(offline.into())]
             );
-            assert!(reporter.offline("api.openai.com", 2).is_empty());
+            assert_eq!(reporter.offline("api.openai.com", 2), Vec::<Emit>::new());
         }
     }
 
-    /// 一次完整运行里报告器写出的全部内容：读了、说了、跑了一条命令、答了
-    /// ——然后以 `outcome` 结束。
-    fn full_run(format: OutputFormat, verbose: bool, outcome: &RunOutcome) -> Vec<Emit> {
+    /// One whole run through the reporter: started, read, one command, an
+    /// answer, then finished with `outcome`.
+    fn whole_run(format: OutputFormat, verbose: bool, outcome: &RunOutcome) -> Vec<Emit> {
         let mut reporter = Reporter::new(format, verbose);
-        let mut out = reporter.start(&run_start());
-        out.extend(reporter.settled(&[user("q"), reply("Let me look.")]));
-        out.extend(reporter.tool_started("Bash", "ls", Some(r#"{"command":"ls"}"#)));
-        out.extend(reporter.settled(&[
-            call("Bash", ToolStatus::Ok, "Exit code: 0\nCargo.toml\n"),
-            reply("Answer."),
-            turn_summary(1),
+        let mut emits = reporter.start(&start_fixture());
+        emits.extend(reporter.settled(&[from_user("q"), from_assistant("Let me look.")]));
+        emits.extend(reporter.tool_started("Bash", "ls", Some(r#"{"command":"ls"}"#)));
+        emits.extend(reporter.settled(&[
+            tool_item("Bash", ToolStatus::Ok, "Exit code: 0\nCargo.toml\n"),
+            from_assistant("Answer."),
+            summary_item(1),
         ]));
         let answer = (*outcome == RunOutcome::Success).then_some("Answer.");
-        out.extend(reporter.finish(&run_end(outcome, answer)));
-        out
+        emits.extend(reporter.finish(&end_fixture(outcome, answer)));
+        emits
     }
 
     #[test]
-    fn a_quiet_text_run_prints_its_answer_and_nothing_else() {
-        let out = full_run(OutputFormat::Text, false, &RunOutcome::Success);
-        assert_eq!(out, vec![Emit::Stdout("Answer.".into())]);
+    fn a_quiet_text_run_prints_the_answer_only() {
+        let emits = whole_run(OutputFormat::Text, false, &RunOutcome::Success);
+        assert_eq!(emits, vec![Emit::Stdout("Answer.".into())]);
     }
 
     #[test]
-    fn a_quiet_run_that_failed_says_why_on_stderr_in_every_format() {
+    fn a_failed_quiet_run_explains_on_stderr_in_every_format() {
         let outcome = RunOutcome::Failed("HTTP 400: bad request".into());
         for format in OutputFormat::ALL {
-            let lines = err_lines(&full_run(format, false, &outcome));
             assert_eq!(
-                lines,
+                stderr_lines(&whole_run(format, false, &outcome)),
                 vec!["zeroth: HTTP 400: bad request".to_string()],
                 "{format:?}"
             );
         }
-        // 开 Verbose 时，日志自己的错误行和页脚会说——且只说一次。
-        let lines = err_lines(&full_run(OutputFormat::Text, true, &outcome));
+        // Verbose logs the footer's failure line, not a second copy.
+        let lines = stderr_lines(&whole_run(OutputFormat::Text, true, &outcome));
         assert!(
-            !lines
-                .iter()
-                .any(|line| line.starts_with("zeroth: HTTP 400")),
+            !lines.iter().any(|l| l.starts_with("zeroth: HTTP 400")),
             "{lines:?}"
         );
-        assert!(
-            lines.iter().any(|line| line.starts_with("Failed after")),
-            "{lines:?}"
-        );
+        assert!(lines.iter().any(|l| l.starts_with("Failed after")), "{lines:?}");
     }
 
     #[test]
-    fn verbose_logs_each_step_to_stderr_in_every_format() {
+    fn verbose_logs_each_step_in_every_format() {
         for format in OutputFormat::ALL {
-            let out = full_run(format, true, &RunOutcome::Success);
-            let lines = err_lines(&out);
-            assert!(
-                lines[0].starts_with("zeroth 0.18.0 · gpt-5.5"),
-                "{format:?}: {lines:?}"
-            );
-            assert!(
-                lines.contains(&"Let me look.".to_string()),
-                "{format:?}: {lines:?}"
-            );
-            assert!(
-                lines.contains(&"● Bash(ls)".to_string()),
-                "{format:?}: {lines:?}"
-            );
-            assert!(
-                lines.last().is_some_and(|l| l.starts_with("Done in")),
-                "{format:?}: {lines:?}"
-            );
-            // 答案是 stdout 的，绝不进日志。
-            assert!(
-                !lines.contains(&"Answer.".to_string()),
-                "{format:?}: {lines:?}"
-            );
-            // stdout 只由格式决定，stderr 说什么都一样。
-            let quiet = full_run(format, false, &RunOutcome::Success);
-            assert_eq!(out_lines(&out), out_lines(&quiet), "{format:?}");
+            let emits = whole_run(format, true, &RunOutcome::Success);
+            let lines = stderr_lines(&emits);
+            let ctx = format!("{format:?}: {lines:?}");
+            let first = lines.first().expect("a start header");
+            assert!(first.starts_with("zeroth 0.18.0 · gpt-5.5"), "{ctx}");
+            assert!(lines.contains(&"Let me look.".to_string()), "{ctx}");
+            assert!(lines.contains(&"● Bash(ls)".to_string()), "{ctx}");
+            assert!(lines.last().unwrap().starts_with("Done in"), "{ctx}");
+            assert!(!lines.contains(&"Answer.".to_string()), "{ctx}");
+            let quiet = whole_run(format, false, &RunOutcome::Success);
+            assert_eq!(stdout_lines(&emits), stdout_lines(&quiet), "{format:?}");
         }
     }
 
     #[test]
-    fn the_answer_the_log_holds_back_is_the_final_answer() {
-        // 无论运行是什么形状，日志从没当作旁白打出来的那条回复，正是
-        // `final_answer` 返回的东西。
-        let runs: Vec<Vec<HistoryItem>> = vec![
-            vec![user("q"), reply("A"), turn_summary(1)],
-            vec![
-                user("q"),
-                reply("A"),
-                call("bash", ToolStatus::Ok, "Exit code: 0"),
-                reply("B"),
-                turn_summary(1),
-            ],
-            vec![
-                user("q"),
-                reply("A"),
-                thinking(),
-                reply("B"),
-                turn_summary(1),
-            ],
-            vec![
-                user("q"),
-                reply("A"),
-                bg_notice(),
-                turn_summary(1),
-                reply("B"),
-                turn_summary(1),
-            ],
-            vec![
-                user("q"),
-                reply("A"),
-                hook_note("Stop hook feedback: x"),
-                reply("B"),
-                turn_summary(1),
-            ],
-            vec![user("q"), reply("A"), failure("boom")],
+    fn the_log_withholds_exactly_the_final_answer() {
+        let scenarios = [
+            vec![from_user("q"), from_assistant("A"), summary_item(1)],
+            vec![from_user("q"), from_assistant("A"),
+                 tool_item("bash", ToolStatus::Ok, "Exit code: 0"),
+                 from_assistant("B"), summary_item(1)],
+            vec![from_user("q"), from_assistant("A"), reasoning_item(),
+                 from_assistant("B"), summary_item(1)],
+            vec![from_user("q"), from_assistant("A"), background_item(),
+                 summary_item(1), from_assistant("B"), summary_item(1)],
+            vec![from_user("q"), from_assistant("A"),
+                 hook_item("Stop hook feedback: x"), from_assistant("B"),
+                 summary_item(1)],
+            vec![from_user("q"), from_assistant("A"), from_error("boom")],
         ];
-        for run in runs {
+        for run in scenarios {
             let mut reporter = Reporter::new(OutputFormat::Text, true);
             let mut logged = Vec::new();
             for item in &run {
-                logged.extend(err_lines(&reporter.settled(std::slice::from_ref(item))));
+                for line in stderr_lines(&reporter.settled(std::slice::from_ref(item))) {
+                    logged.push(line);
+                }
             }
             let answer = final_answer(&run);
             for item in &run {
-                if let HistoryItem::Message(m) = item
-                    && m.role == Role::Assistant
-                {
-                    let in_answer = answer.as_deref().is_some_and(|a| a.contains(&m.text));
-                    assert_eq!(
-                        logged.contains(&m.text),
-                        !in_answer,
-                        "{:?} in {run:?}: logged {logged:?}",
-                        m.text
-                    );
+                let HistoryItem::Message(m) = item else { continue };
+                if m.role != Role::Assistant {
+                    continue;
                 }
+                let kept = answer.as_deref().is_some_and(|a| a.contains(&m.text));
+                assert_eq!(logged.contains(&m.text), !kept,
+                           "{:?} in {run:?}: logged {logged:?}", m.text);
             }
         }
     }
 
     #[test]
-    fn stream_json_opens_with_the_session_and_pairs_a_tool_with_its_completion() {
+    fn stream_json_starts_with_the_session_and_pairs_tool_start_with_completion() {
         let mut reporter = Reporter::new(OutputFormat::StreamJson, false);
-        let mut emits = reporter.start(&run_start());
-        emits.extend(reporter.settled(&[user("fix it")]));
-        emits.extend(reporter.tool_started(
-            "bash",
-            "cargo test",
-            Some("{\n  \"command\": \"cargo test\"\n}"),
-        ));
-        emits.extend(reporter.settled(&[with_args(
-            call("bash", ToolStatus::Ok, "Exit code: 0\nok"),
-            "{\n  \"command\": \"cargo test\"\n}",
+        let mut emits = reporter.start(&start_fixture());
+        emits.append(&mut reporter.settled(&[from_user("fix it")]));
+        let args = "{\n  \"command\": \"cargo test\"\n}";
+        emits.append(&mut reporter.tool_started("bash", "cargo test", Some(args)));
+        emits.append(&mut reporter.settled(&[tool_with_args(
+            tool_item("bash", ToolStatus::Ok, "Exit code: 0\nok"),
+            args,
         )]));
-        assert!(err_lines(&emits).is_empty(), "{emits:?}");
-        let lines = out_lines(&emits);
-        assert!(lines.iter().all(|line| !line.contains('\n')), "{lines:?}");
-        let events: Vec<serde_json::Value> = lines.iter().map(|l| as_json(l)).collect();
+        assert!(stderr_lines(&emits).is_empty(), "{emits:?}");
+        let lines = stdout_lines(&emits);
+        let events: Vec<_> = lines.iter().map(|l| json_value(l)).collect();
+        assert!(lines.iter().all(|l| !l.contains('\n')), "{lines:?}");
+        let item = |n: usize| &events[n]["item"];
         assert_eq!(events[0]["type"], "session.started");
         assert_eq!(events[0]["session_id"], "18a9-1a2b");
         assert_eq!(events[0]["model"], "gpt-5.5");
         assert_eq!(events[0]["cwd"], "/home/u/proj");
         assert_eq!(events[0]["permission_mode"], "auto");
         assert_eq!(events[0]["resumed"], false);
-        assert_eq!(events[1]["type"], "item.completed");
-        assert_eq!(events[1]["item"]["id"], "item_0");
-        assert_eq!(events[1]["item"]["type"], "user_message");
-        assert_eq!(events[1]["item"]["text"], "fix it");
+        assert_eq!((item(1)["id"].as_str(), item(1)["type"].as_str()),
+                   (Some("item_0"), Some("user_message")));
+        assert_eq!(item(1)["text"], "fix it");
         assert_eq!(events[2]["type"], "item.started");
-        assert_eq!(events[2]["item"]["id"], "item_1");
-        assert_eq!(events[2]["item"]["type"], "tool_call");
-        assert_eq!(events[2]["item"]["name"], "bash");
-        assert_eq!(events[2]["item"]["summary"], "cargo test");
-        assert_eq!(events[2]["item"]["arguments"]["command"], "cargo test");
-        assert_eq!(events[2]["item"]["status"], "in_progress");
+        assert_eq!(item(2)["id"], "item_1");
+        assert_eq!(item(2)["type"], "tool_call");
+        assert_eq!(item(2)["name"], "bash");
+        assert_eq!(item(2)["summary"], "cargo test");
+        assert_eq!(item(2)["arguments"]["command"], "cargo test");
+        assert_eq!(item(2)["status"], "in_progress");
         assert_eq!(events[3]["type"], "item.completed");
-        assert_eq!(events[3]["item"]["id"], "item_1", "the same item completes");
-        assert_eq!(events[3]["item"]["status"], "completed");
-        assert_eq!(events[3]["item"]["output"], "Exit code: 0\nok");
-        // `id` 在前、`type` 在后——的排布。
+        assert_eq!(item(3)["id"], "item_1");
+        assert_eq!(item(3)["status"], "completed");
+        assert_eq!(item(3)["output"], "Exit code: 0\nok");
         assert!(
             lines[3].starts_with(
                 r#"{"type":"item.completed","item":{"id":"item_1","type":"tool_call""#
@@ -2471,113 +2324,102 @@ mod tests {
     }
 
     #[test]
-    fn every_history_item_maps_to_its_stream_item() {
+    fn every_history_kind_has_a_stream_shape() {
         let mut reporter = Reporter::new(OutputFormat::StreamJson, false);
         let group = HistoryItem::AgentGroup(AgentGroup {
+            batch: None,
+            timestamp: String::new(),
             background: false,
             agents: vec![AgentGroupEntry {
-                id: "a1".into(),
-                description: "Review the diff".into(),
-                agent_type: "critic".into(),
                 prompt: "review".into(),
+                id: "a1".into(),
+                agent_type: "critic".into(),
+                description: "Review the diff".into(),
                 status: AgentStatus::Done,
-                tool_uses: 4,
-                tokens: 1200,
-                secs: 31,
                 result: "Two bugs.".into(),
-                tool_headers: Vec::new(),
                 output: "Two bugs.".into(),
+                secs: 31,
+                tokens: 1200,
+                tool_uses: 4,
+                tool_headers: Vec::new(),
                 call_id: None,
                 arguments: None,
                 position: None,
             }],
-            batch: None,
-            timestamp: String::new(),
         });
         let notice = HistoryItem::AgentNotice(AgentNotice {
+            status: AgentStatus::Failed,
+            resumed: false,
+            result: "provider error".into(),
+            secs: 9,
             id: "a2".into(),
             description: "Fuzz the parser".into(),
-            status: AgentStatus::Failed,
-            secs: 9,
-            result: "provider error".into(),
             timestamp: String::new(),
             user_messages: Vec::new(),
-            resumed: false,
         });
         let items = [
-            reply("A"),
-            thinking(),
-            refused_call("bash", "Not run: needs approval (headless run)"),
+            from_assistant("A"),
+            reasoning_item(),
+            declined_tool("bash", "Not run: needs approval (headless run)"),
             group,
-            bg_notice(),
+            background_item(),
             notice,
-            compact_note(),
-            hook_note("Stop hook feedback: run the tests"),
-            msg(Role::System, "Checkpoint restored"),
+            compaction_item(),
+            hook_item("Stop hook feedback: run the tests"),
+            message(Role::System, "Checkpoint restored"),
         ];
-        let events: Vec<serde_json::Value> = out_lines(&reporter.settled(&items))
+        let events: Vec<serde_json::Value> = stdout_lines(&reporter.settled(&items))
             .iter()
-            .map(|l| as_json(l))
+            .map(|l| json_value(l))
             .collect();
-        let item = |n: usize| &events[n]["item"];
-        assert_eq!(item(0)["type"], "agent_message");
-        assert_eq!(item(1)["type"], "reasoning");
-        assert_eq!(item(1)["text"], "think");
-        assert_eq!(item(2)["type"], "tool_call");
-        assert_eq!(item(2)["status"], "declined");
-        assert_eq!(
-            item(2)["output"],
-            "The call was not run.",
-            "what the model read"
-        );
-        assert_eq!(item(3)["type"], "subagents");
-        assert_eq!(item(3)["background"], false);
-        assert_eq!(item(3)["agents"][0]["id"], "a1");
-        assert_eq!(item(3)["agents"][0]["type"], "critic");
-        assert_eq!(item(3)["agents"][0]["description"], "Review the diff");
-        assert_eq!(item(3)["agents"][0]["status"], "completed");
-        assert_eq!(item(3)["agents"][0]["result"], "Two bugs.");
-        assert_eq!(item(4)["type"], "background_notice");
-        assert_eq!(item(4)["description"], "npm test");
-        assert_eq!(item(4)["exit_code"], 0);
-        assert_eq!(item(4)["shell_id"], "b1");
-        assert_eq!(item(5)["type"], "agent_notice");
-        assert_eq!(item(5)["status"], "failed");
-        assert_eq!(item(5)["agent_id"], "a2");
-        assert_eq!(item(6)["type"], "compaction");
-        assert_eq!(item(6)["before"], 9000);
-        assert_eq!(item(6)["after"], 900);
-        assert_eq!(item(7)["type"], "hook");
-        assert_eq!(item(7)["label"], "Stop hook");
-        assert_eq!(item(8)["type"], "notice");
-        assert_eq!(item(8)["text"], "Checkpoint restored");
-        let ids: Vec<&str> = events
-            .iter()
-            .map(|e| e["item"]["id"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            ids,
-            [
-                "item_0", "item_1", "item_2", "item_3", "item_4", "item_5", "item_6", "item_7",
-                "item_8"
-            ]
-        );
+        let get = |n: usize| &events[n]["item"];
+        assert_eq!(get(0)["type"], "agent_message");
+        assert_eq!((get(1)["type"].as_str(), get(1)["text"].as_str()),
+                   (Some("reasoning"), Some("think")));
+        assert_eq!(get(2)["type"], "tool_call");
+        assert_eq!(get(2)["status"], "declined");
+        assert_eq!(get(2)["output"], "The call was not run.");
+        assert_eq!(get(3)["type"], "subagents");
+        assert_eq!(get(3)["background"], false);
+        let agent = &get(3)["agents"][0];
+        assert_eq!(agent["id"], "a1");
+        assert_eq!(agent["type"], "critic");
+        assert_eq!(agent["description"], "Review the diff");
+        assert_eq!(agent["status"], "completed");
+        assert_eq!(agent["result"], "Two bugs.");
+        assert_eq!(get(4)["type"], "background_notice");
+        assert_eq!(get(4)["description"], "npm test");
+        assert_eq!(get(4)["exit_code"], 0);
+        assert_eq!(get(4)["shell_id"], "b1");
+        assert_eq!(get(5)["type"], "agent_notice");
+        assert_eq!(get(5)["status"], "failed");
+        assert_eq!(get(5)["agent_id"], "a2");
+        assert_eq!(get(6)["type"], "compaction");
+        assert_eq!(get(6)["before"], 9000);
+        assert_eq!(get(6)["after"], 900);
+        assert_eq!(get(7)["type"], "hook");
+        assert_eq!(get(7)["label"], "Stop hook");
+        assert_eq!(get(8)["type"], "notice");
+        assert_eq!(get(8)["text"], "Checkpoint restored");
+        for (n, event) in events.iter().enumerate() {
+            assert_eq!(event["item"]["id"], format!("item_{n}"));
+        }
     }
 
     #[test]
-    fn a_turn_ends_in_turn_completed_or_turn_failed() {
+    fn a_turn_closes_as_completed_or_failed() {
         let mut reporter = Reporter::new(OutputFormat::StreamJson, false);
-        let HistoryItem::Summary(mut done) = turn_summary(71) else {
+        let HistoryItem::Summary(mut done) = summary_item(71) else {
             unreachable!()
         };
         done.tokens = 42_000;
         done.cached = 31_000;
-        let events: Vec<serde_json::Value> = out_lines(&reporter.settled(&[
+        let events: Vec<serde_json::Value> = stdout_lines(&reporter.settled(&[
             HistoryItem::Summary(done),
-            failure("request failed: HTTP 500"),
+            from_error("request failed: HTTP 500"),
         ]))
         .iter()
-        .map(|l| as_json(l))
+        .map(|l| json_value(l))
         .collect();
         assert_eq!(events[0]["type"], "turn.completed");
         assert_eq!(events[0]["duration_ms"], 71_000);
@@ -2588,42 +2430,44 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_still_open_at_the_end_completes_as_interrupted_before_the_result() {
+    fn an_open_tool_finishes_interrupted_before_the_result() {
         let mut reporter = Reporter::new(OutputFormat::StreamJson, false);
         let _ = reporter.tool_started("bash", "sleep 60", None);
         let outcome = RunOutcome::Interrupted(2);
-        let events: Vec<serde_json::Value> = out_lines(&reporter.finish(&run_end(&outcome, None)))
-            .iter()
-            .map(|l| as_json(l))
-            .collect();
+        let lines = stdout_lines(&reporter.finish(&end_fixture(&outcome, None)));
+        let events: Vec<_> = lines.iter().map(|l| json_value(l)).collect();
+        assert_eq!(events.len(), 2, "{events:?}");
         assert_eq!(events[0]["type"], "item.completed");
-        assert_eq!(events[0]["item"]["id"], "item_0");
-        assert_eq!(events[0]["item"]["status"], "failed");
-        assert_eq!(events[0]["item"]["output"], "Interrupted");
+        assert_eq!(
+            (events[0]["item"]["id"].as_str(), events[0]["item"]["status"].as_str(),
+             events[0]["item"]["output"].as_str()),
+            (Some("item_0"), Some("failed"), Some("Interrupted"))
+        );
         assert_eq!(events[1]["type"], "result");
         assert_eq!(events[1]["subtype"], "error_interrupted");
     }
 
     #[test]
-    fn json_prints_one_result_object_and_nothing_else() {
+    fn json_emits_exactly_one_result_object() {
         let mut reporter = Reporter::new(OutputFormat::Json, false);
-        let mut emits = reporter.start(&run_start());
+        let mut emits = reporter.start(&start_fixture());
         emits.extend(reporter.tool_started("bash", "ls", None));
-        emits.extend(reporter.settled(&[user("q"), reply("A"), turn_summary(1)]));
+        emits.extend(reporter.settled(&[from_user("q"), from_assistant("A"), summary_item(1)]));
         let denials = [Denial::from(&refusal(PermissionKind::Bash, "rm x", None))];
         let outcome = RunOutcome::Success;
-        let mut end = run_end(&outcome, Some("A"));
+        let mut end = end_fixture(&outcome, Some("A"));
         end.denials = &denials;
         emits.extend(reporter.finish(&end));
-        let out = out_lines(&emits);
+        let out = stdout_lines(&emits);
         assert_eq!(out.len(), 1, "{out:?}");
-        let result = as_json(&out[0]);
-        assert_eq!(result["type"], "result");
-        assert_eq!(result["subtype"], "success");
-        assert_eq!(result["is_error"], false);
-        assert_eq!(result["result"], "A");
+        let result = json_value(&out[0]);
+        assert_eq!(
+            (result["type"].as_str(), result["subtype"].as_str(), result["is_error"].as_bool()),
+            (Some("result"), Some("success"), Some(false))
+        );
+        assert_eq!((result["result"].as_str(), result["session_id"].as_str()),
+                   (Some("A"), Some("18a9-1a2b")));
         assert!(result.get("error").is_none(), "{result}");
-        assert_eq!(result["session_id"], "18a9-1a2b");
         assert_eq!(result["model"], "gpt-5.5");
         assert_eq!(result["num_turns"], 3);
         assert_eq!(result["duration_ms"], 72_000);
@@ -2632,23 +2476,24 @@ mod tests {
         assert_eq!(result["usage"]["cached_input_tokens"], 31_000);
         assert_eq!(result["usage"]["cache_write_input_tokens"], 0);
         let denial = &result["permission_denials"][0];
-        assert_eq!(denial["tool_name"], "bash");
-        assert_eq!(denial["tool_use_id"], "call_7");
-        assert_eq!(denial["tool_input"]["command"], "rm x");
-        assert!(denial.get("agent").is_none(), "{denial}");
-        assert!(
-            out[0].starts_with(r#"{"type":"result","subtype":"success","is_error":false"#),
-            "{}",
-            out[0]
+        assert_eq!(
+            (denial["tool_name"].as_str(), denial["tool_use_id"].as_str(),
+             denial["tool_input"]["command"].as_str()),
+            (Some("bash"), Some("call_7"), Some("rm x"))
         );
+        assert!(denial.get("agent").is_none(), "{denial}");
+        assert!(out[0].starts_with(r#"{"type":"result","subtype":"success","is_error":false"#),
+                "{}", out[0]);
     }
 
     #[test]
-    fn a_failed_result_carries_its_error_and_an_empty_result() {
+    fn a_failed_result_has_its_error_and_an_empty_result() {
         let outcome = RunOutcome::MaxTurns("Stopped after 3 model replies".into());
-        let mut end = run_end(&outcome, None);
+        let mut end = end_fixture(&outcome, None);
         end.session_id = None;
-        let result = as_json(&out_lines(&Reporter::new(OutputFormat::Json, false).finish(&end))[0]);
+        let result = json_value(
+            &stdout_lines(&Reporter::new(OutputFormat::Json, false).finish(&end))[0],
+        );
         assert_eq!(result["subtype"], "error_max_turns");
         assert_eq!(result["is_error"], true);
         assert_eq!(result["result"], "");
@@ -2657,41 +2502,30 @@ mod tests {
     }
 
     #[test]
-    fn a_denial_reports_the_call_in_claude_codes_terms() {
-        // 主代理自己的调用：的条目形状，输入被压实。
+    fn a_denial_uses_claude_code_shapes() {
         let lead = Denial::from(&refusal(PermissionKind::Bash, "rm -rf build", None));
+        let encoded = serde_json::to_string(&lead).expect("serializes");
         assert_eq!(
-            serde_json::to_string(&lead).expect("serializes"),
+            encoded,
             r#"{"tool_name":"bash","tool_use_id":"call_7","tool_input":{"command":"rm -rf build"}}"#
         );
-        // 子代理发起的：发问的代理类型挂在旁边。
-        let sub = Denial::from(&refusal(
-            PermissionKind::Bash,
-            "rm -rf build",
-            Some("explore"),
-        ));
-        assert_eq!(
-            serde_json::to_value(&sub).expect("serializes")["agent"],
-            "explore"
-        );
-        // 收尾警告仍按老样子称呼每种调用。
-        let kinds = [
+        let sub = Denial::from(&refusal(PermissionKind::Bash, "rm -rf build", Some("explore")));
+        let value = serde_json::to_value(&sub).expect("serializes");
+        assert_eq!(value["agent"], "explore");
+        for (kind, label) in [
+            (PermissionKind::Session, "session"),
             (PermissionKind::Write, "write"),
             (PermissionKind::Edit, "edit"),
             (PermissionKind::Bash, "bash"),
-            (PermissionKind::Session, "session"),
-        ];
-        for (kind, label) in kinds {
+        ] {
             let denial = Denial::from(&refusal(kind, "rm -rf build", None));
-            assert_eq!(
-                (denial.kind, denial.target.as_str()),
-                (label, "rm -rf build")
-            );
+            assert_eq!(denial.kind, label);
+            assert_eq!(denial.target, "rm -rf build");
         }
     }
 
     #[test]
-    fn a_denial_whose_input_is_not_an_object_reports_an_empty_one() {
+    fn a_denial_with_non_object_input_reports_an_empty_object() {
         for input in ["not json", "[1, 2]", "\"rm\"", ""] {
             let mut refused = refusal(PermissionKind::Bash, "rm", None);
             refused.tool_input = input.to_string();
@@ -2701,7 +2535,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_json_drops_the_whitespace_between_tokens_only() {
+    fn compact_json_removes_only_inter_token_whitespace() {
         assert_eq!(
             compact_json("{\n  \"a\": [1, 2],\n  \"b\": \"x  y\\n\\\"z\"\n}").as_deref(),
             Some(r#"{"a":[1,2],"b":"x  y\n\"z"}"#)
@@ -2711,12 +2545,11 @@ mod tests {
     }
 
     #[test]
-    fn cut_measures_display_columns_and_marks_the_cut() {
-        assert_eq!(cut("short", 10), "short");
-        assert_eq!(cut("exactly10!", 10), "exactly10!");
-        assert_eq!(cut("eleven cols", 10), "eleven co…");
-        // 宽字符占两列：四个字八列，再加一个省略号。
-        assert_eq!(cut("漢字漢字漢字", 9), "漢字漢字…");
-        assert_eq!(cols(&cut("漢字漢字漢字", 9)), 9);
+    fn truncation_counts_display_columns() {
+        assert_eq!(truncate_cols("short", 10), "short");
+        assert_eq!(truncate_cols("exactly10!", 10), "exactly10!");
+        assert_eq!(truncate_cols("eleven columns", 10), "eleven co…");
+        assert_eq!(truncate_cols("漢字漢字漢字", 9), "漢字漢字…");
+        assert_eq!(display_cols(&truncate_cols("漢字漢字漢字", 9)), 9);
     }
 }

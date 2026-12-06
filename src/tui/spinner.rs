@@ -1,36 +1,34 @@
-//! The `/spinner` picker at the boundary: applying a selection
+//! `/spinner` at the boundary: what happens when a style is chosen
 //! (`docs/ui/spinner.md`).
 //!
-//! The pure side ([`zeroth::app::App::spinner`]) already holds the new
-//! style when the picker's Enter lands here; what has to *happen* — the
-//! `spinner.json` write (keyed by this working directory,
-//! `docs/state/per-directory-state.md`) and the confirming toast — lives at the
-//! boundary, the `tui::mascot::Session::select_mascot` pattern.
+//! By the time Enter reaches here the pure side already holds the new style.
+//! Two things remain, and both are the boundary's: writing `spinner.json` —
+//! keyed by the working directory, so the choice is per project
+//! (`docs/state/per-directory-state.md`) — and confirming it with a toast. The
+//! shape is `tui::mascot::Session::select_mascot`'s.
 
 use zeroth::app::{Spinner, ToastKind};
 
 use super::{Session, config};
 
 impl Session<'_> {
-    /// Enter/Space in the `/spinner` picker: persist the choice — as this
-    /// directory's own and the last made anywhere, a read-modify-write over
-    /// the file (`config::save_look`) — and confirm it with a toast.
+    /// Enter (or Space) in the `/spinner` picker.
     ///
-    /// Unlike a `/mascot` switch this needs **no purge rebuild**: the status
-    /// line is live-region-only — its per-frame spinner and shimmer colours
-    /// never reach scrollback (`docs/ui/status-indicator.md`) — so nothing
-    /// committed has to be redrawn. The next frame's status line, a running
-    /// turn's or the next turn's, already wears the new style; `after_key`
-    /// schedules that frame.
+    /// The choice is persisted in one read-modify-write through
+    /// `config::save_look`: this directory's entry, and the last one made
+    /// anywhere.
+    ///
+    /// There is deliberately **no purge rebuild** here, unlike a `/mascot`
+    /// switch. The status line lives only in the live region — its per-frame
+    /// spinner and shimmer colours are never committed to scrollback
+    /// (`docs/ui/status-indicator.md`) — so no committed row needs repainting.
+    /// The very next frame already wears the new style, whether a turn is
+    /// running or not, and `after_key` schedules that frame.
     pub(crate) fn select_spinner(&mut self, spinner: Spinner) {
-        config::save_look(
-            config::spinner_json_path().as_deref(),
-            &self.conversation.cwd.display().to_string(),
-            spinner,
-        );
-        self.toast(
-            zeroth::i18n::tui::spinner_set(spinner.name()),
-            ToastKind::Info,
-        );
+        let path = config::spinner_json_path();
+        let cwd = self.conversation.cwd.display().to_string();
+        config::save_look(path.as_deref(), &cwd, spinner);
+        let confirmation = zeroth::i18n::tui::spinner_set(spinner.name());
+        self.toast(confirmation, ToastKind::Info);
     }
 }

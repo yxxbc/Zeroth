@@ -4,47 +4,47 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# Quitting out of the Ctrl+O overlay right after a turn finished inside it must
-# leave the RESTORED screen holding the committed summary — not the live strip
-# the overlay was showing on top of.
-#
-# The mechanism (docs/ui/overlays.md, invariant 4): commits made while an
-# alternate-screen overlay is up queue on the viewport, and a Ctrl+O return
-# flushes them. Quitting used to leave through the overlay without that flush,
-# so the terminal came back to a stale live strip.
-#
-# The app runs INSIDE a shell, so the pane outlives it and the restored screen
-# can be read after the process exits.
-S7="${S}_overlayquit"
-launch -n "$S7" 80 24 "/bin/sh"
-# Type the command and submit it, rather than passing it to new-session: the
-# shell then stays as the app's parent and hands the pane back on exit.
-type_text "$S7" "$CFG_ENV ZEROTH_STARTUP_DELAY_MS=$SMOKE_STARTUP_MS $BIN_ABS"
-submit "$S7" ""
+# A turn that completes under the Ctrl+O overlay defers its scrollback commits
+# until the viewport returns (invariant 4). Ctrl+O's own return flushes that
+# queue; quitting straight out of the overlay must flush it too. It used to
+# skip the flush and exit onto the stale live status strip — "esc to
+# interrupt" — instead of the settled transcript. Keep a shell around the app
+# so the pane outlives the process and the restored terminal can be read.
+view_sess="${S}_overlayquit"
+launch -n "$view_sess" 80 24 "${SHELL:-/bin/sh}"
+# Let the shell paint its prompt before anything is typed into it.
+wait_for 6 "$view_sess" -E '[^[:space:]]'
 
-submit "$S7" "$USER_MSG"
-# The overlay opens mid-stream, so the turn is unambiguously active.
-wait_for 4 "$S7" -F "$EXPECT_REPLY"
+submit "$view_sess" "$CFG_ENV ZEROTH_STARTUP_DELAY_MS=$SMOKE_STARTUP_MS $BIN_ABS"
+wait_for 10 "$view_sess" -E '^❯'
 
-keys "$S7" C-o
-inside="$(wait_pane 20.1 "$S7" -E "$SUMMARY_RE")" # the turn ends UNDER the overlay
-dump "turn finished inside the Ctrl+O overlay" "$inside"
+submit "$view_sess" "hello there"
+# The overlay goes up only once the reply is visibly streaming.
+wait_for 5 "$view_sess" -F "Happy"
+keys "$view_sess" C-o
 
-keys "$S7" C-c
-sleep 0.5
-restored="$(pane "$S7" -S -40)"
+# The turn must end while the overlay is still open — that is the state whose
+# deferred commits the quit path can drop. Wait for the committed summary row.
+at_overlay_end="$(wait_pane 21 "$view_sess" -E "$SUMMARY_RE")"
+dump "turn finished inside the Ctrl+O overlay" "$at_overlay_end"
+
+# Ctrl+C from inside the overlay: the app exits, the shell prompt returns.
+keys "$view_sess" C-c
+composer_gone() { lacks "$(pane "$view_sess" -S -40)" -E '^❯[[:space:]]*$'; }
+poll 5 composer_gone
+
+restored="$(pane "$view_sess" -S -40)"
 dump "restored terminal after quitting from the overlay" "$restored"
-tmux kill-session -t "$S7" 2>/dev/null
+tmux kill-session -t "$view_sess" 2>/dev/null
 
-# The precondition is checked first, and as its own failure: a miss here means
-# the timing needs tuning, not the product is broken.
-printf '%s' "$inside" | grep -qE "$SUMMARY_RE" ||
+# The precondition: the turn really did finish under the overlay.
+if ! has "$at_overlay_end" -E "$SUMMARY_RE"; then
 	fail "the turn never finished inside the Ctrl+O overlay (Phase 7 precondition not met — retune the timing)"
-
-expect_has "$restored" -E "$SUMMARY_RE" \
-	"after quitting from the overlay, the committed summary was not restored — the quit path left the stale live strip behind"
-# 'esc to interrupt' is the strip's own marker. ('tokens' is not: a committed
-# 'Thought for … tokens' cell legitimately contains it, and an earlier, looser
-# pattern mistook that for the strip.)
-expect_lacks "$restored" -F "esc to interrupt" \
-	"after quitting from the overlay, the stale live status line was still on screen"
+else
+	# On the restored screen the committed summary must be there, and the live
+	# strip must not. The strip is identified by its 'esc to interrupt' hint:
+	# 'tokens' alone can appear in a legitimate committed 'Thought for … tokens'
+	# cell, so it cannot stand in for the strip.
+	expect_has "$restored" -E "$SUMMARY_RE" "after quitting (Ctrl+C) from the overlay, the committed 'Worked for Ns' summary was not restored to the screen — the quit path left the stale live status strip behind"
+	expect_lacks "$restored" -F "esc to interrupt" "after quitting (Ctrl+C) from the overlay, the stale live status line ('… esc to interrupt') was still on screen instead of the settled conversation"
+fi
