@@ -10,51 +10,73 @@ use crate::ui::theme::{
 };
 use crate::ui::wrap::cols;
 
-#[test]
-fn menu_window_keeps_the_selection_visible() {
-    assert_eq!(menu_window(8, 0, 5), 0);
-    assert_eq!(menu_window(8, 4, 5), 0, "within the first window");
-    assert_eq!(menu_window(8, 5, 5), 1, "scrolls so the selection shows");
-    assert_eq!(menu_window(8, 7, 5), 3, "clamped to the last window");
-    assert_eq!(menu_window(3, 2, 5), 0, "no scroll when everything fits");
+/// Plain text of each row, with trailing blanks removed.
+fn trimmed_rows(lines: &[Line<'_>]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| plain(line).trim_end().to_string())
+        .collect()
+}
+
+/// `true` when the row is painted with the selection colour somewhere.
+fn carries_highlight(line: &Line<'_>) -> bool {
+    line.spans
+        .iter()
+        .any(|span| span.style.fg == Some(menu_selected_color()))
+}
+
+/// The counter row must be dim from its second span onward and hang under the
+/// name column.
+fn assert_dim_counter(counter: &Line<'_>) {
+    assert_eq!(counter.spans[0].content, MENU_INDENT, "counter indent");
+    assert!(
+        counter.spans[1..]
+            .iter()
+            .all(|span| span.style.fg == Some(menu_dim_color())),
+        "the counter should stay dim: {counter:?}"
+    );
 }
 
 #[test]
-fn centered_window_keeps_the_selection_centered() {
-    // 全部装进一个窗口——从不滚动。
-    assert_eq!(
-        centered_window(3, 2, 10),
-        0,
-        "no scroll when everything fits"
-    );
-    assert_eq!(centered_window(10, 9, 10), 0, "an exact fit never scrolls");
-    // 长列表靠近顶部时，窗口锚在顶部（上方行数太少，无法把选中项居中）；
-    // 高亮向下走到中间行（max/2）。
-    assert_eq!(centered_window(445, 0, 10), 0, "top of the list");
-    assert_eq!(
-        centered_window(445, 4, 10),
-        0,
-        "still climbing to the middle"
-    );
-    assert_eq!(
-        centered_window(445, 5, 10),
-        0,
-        "reaches the middle row (max/2)"
-    );
-    // 位于列表内部时，窗口跟随选中项以保持居中——这正是修复点：上下都有
-    // 开阔视野，而不是被钉在底边。
-    assert_eq!(centered_window(445, 20, 10), 15, "stays centered mid-list");
-    assert_eq!(centered_window(445, 60, 10), 55, "stays centered mid-list");
-    // 接近末尾时窗口贴住尾部；高亮从中间一路滑到底行（越过末尾就无法再
-    // 居中了）。
-    assert_eq!(
-        centered_window(445, 440, 10),
-        435,
-        "clamped to the last window"
-    );
-    assert_eq!(centered_window(445, 444, 10), 435, "last row sits flush");
-    // 退化的零高度窗口也绝不 panic。
-    assert_eq!(centered_window(5, 3, 0), 0, "zero window");
+fn window_keeps_the_selection_on_screen() {
+    let cases = [
+        (8, 0, 5, 0, "first window"),
+        (8, 4, 5, 0, "near its start"),
+        (8, 5, 5, 1, "scrolled by one"),
+        (8, 7, 5, 3, "pinned to the tail"),
+        (3, 2, 5, 0, "list shorter than the window"),
+    ];
+    for (len, selected, max, want, what) in cases {
+        assert_eq!(
+            menu_window(len, selected, max),
+            want,
+            "{what}: len {len}, selected {selected}"
+        );
+    }
+}
+
+#[test]
+fn centered_window_rides_the_selection() {
+    // (list length, selection, window size, expected top, why)
+    let cases = [
+        (3, 2, 10, 0, "all rows fit"),
+        (10, 9, 10, 0, "exact fit"),
+        (445, 0, 10, 0, "at the top"),
+        (445, 4, 10, 0, "climbing toward the middle"),
+        (445, 5, 10, 0, "first middle row (max/2)"),
+        (445, 20, 10, 15, "centred inside the list"),
+        (445, 60, 10, 55, "still centred further down"),
+        (445, 440, 10, 435, "tail clamp"),
+        (445, 444, 10, 435, "last row flush with the tail"),
+        (5, 3, 0, 0, "zero-height window"),
+    ];
+    for (len, selected, max, want, why) in cases {
+        assert_eq!(
+            centered_window(len, selected, max),
+            want,
+            "{why}: len {len}, selected {selected}, window {max}"
+        );
+    }
 }
 
 /// 调色板某行去掉标记后的文字——`/name    description`——若该行并不
@@ -87,46 +109,41 @@ fn counter_label(selected: usize, total: usize) -> String {
 }
 
 #[test]
-fn the_palette_shows_five_commands_over_a_counter() {
-    // 约定的上限：单独一个 `/` 只列前五条命令，更长的匹配列表通过滚动
-    // （centered_window_rows）展示而不撑高条带；其下方是暗色 `(n/total)`
-    // 计数，说明高亮在第几条、共多少条——这是各选择器共用的计数，挂在
-    // 名字下方。注册表早已超出窗口，所以 /quit（最后一条）一开始就在窗口
-    // 之外（smoke.sh Phase 1 在真实二进制上验证同一件事）。
-    assert_eq!(MENU_MAX_COMMANDS, 5, "the requested cap");
+fn bare_slash_lists_five_commands_over_a_counter() {
+    // A single `/` caps at five rows; longer match lists scroll instead of
+    // growing the band. The dim `(n/total)` counter hangs below the names and
+    // is shared by every picker. The registry already exceeds the window, so
+    // `/quit` starts off-screen (smoke.sh Phase 1 checks the binary).
+    assert_eq!(MENU_MAX_COMMANDS, 5, "the chosen cap");
     let total = palette("/", 0).commands().len();
     assert!(
         total > MENU_MAX_COMMANDS,
-        "the registry outgrew the window — scrolling is exercised by a bare `/`"
+        "the registry outgrew the window; a bare `/` exercises scrolling"
     );
-    // 标准 80 列下每条（简洁）描述都放得进一行，于是条带就是五条命令各
-    // 占一行，计数挂在下面。
+
+    // At 80 columns each brief description fits one row.
     let lines = command_menu_lines(&palette("/", 0), 80);
+    let expected = [
+        "→ /clear                   Clear the conversation",
+        "  /copy                    Copy the last response to the clipboard",
+        "  /export                  Copy or save the conversation as plain text",
+        "  /bug                     Report a bug — files a redacted GitHub issue",
+        "  /init                    Create an AGENTS.md contributor guide",
+    ];
     assert_eq!(
-        command_entries(&lines),
-        [
-            "→ /clear                   Clear the conversation",
-            "  /copy                    Copy the last response to the clipboard",
-            "  /export                  Copy or save the conversation as plain text",
-            "  /bug                     Report a bug — files a redacted GitHub issue",
-            "  /init                    Create an AGENTS.md contributor guide",
-        ]
+        trimmed_rows(&lines)[..MENU_MAX_COMMANDS],
+        expected,
+        "five command rows"
     );
     assert_eq!(
         lines.len(),
         MENU_MAX_COMMANDS + 1,
-        "five commands, one counter"
+        "the cap plus the counter"
     );
+
     let counter = lines.last().expect("the counter row");
     assert_eq!(plain(counter), counter_label(0, total));
-    // 它描述列表而非供人选择：暗色，位于名字列，从不使用选中色。
-    assert_eq!(counter.spans[0].content, MENU_INDENT);
-    assert!(
-        counter.spans[1..]
-            .iter()
-            .all(|s| s.style.fg == Some(menu_dim_color())),
-        "{counter:?}"
-    );
+    assert_dim_counter(counter);
 }
 
 #[test]
@@ -160,36 +177,42 @@ fn the_counter_follows_the_highlight_and_counts_the_matches() {
 }
 
 #[test]
-fn the_counter_is_left_out_where_the_width_cannot_hold_it() {
-    // 计数被终端边缘截断会造成误读——二十一条里的第一条会显示成 `(1/2`
-    // ——所以窄到放不下完整计数时，条带宁可不显示计数，也不显示半截。
+fn counter_is_dropped_rather_than_clipped() {
+    // Half a counter ("(1/2" out of "(1/21)") lies about the size, so a band
+    // too narrow for the whole label simply omits it.
     let total = palette("/", 0).commands().len();
-    let whole = cols(&counter_label(0, total));
-    let fits = command_menu_lines(&palette("/", 0), whole as u16);
-    assert_eq!(plain(fits.last().expect("rows")), counter_label(0, total));
-    let narrow = command_menu_lines(&palette("/", 0), whole as u16 - 1);
-    assert!(narrow.iter().all(|l| !plain(l).contains('(')), "{narrow:?}");
-    assert_eq!(command_entries(&narrow).len(), MENU_MAX_COMMANDS);
+    let label = counter_label(0, total);
+    let exact = cols(&label) as u16;
+
+    let at_exact = command_menu_lines(&palette("/", 0), exact);
+    assert_eq!(plain(at_exact.last().expect("rows")), label);
+
+    let cramped = command_menu_lines(&palette("/", 0), exact - 1);
+    assert!(
+        cramped.iter().all(|line| !plain(line).contains('(')),
+        "no counter should survive at {exact} columns: {cramped:?}"
+    );
+    assert_eq!(command_entries(&cramped).len(), MENU_MAX_COMMANDS);
 }
 
 #[test]
-fn the_palette_never_lists_more_than_five_commands_or_eight_rows() {
-    // 无论多宽，窗口都只放五条命令；条带连同计数行在内绝不高于
-    // MENU_MAX_ROWS：描述需要换行时，窗口少放几条完整命令，而不是在输入框
-    // 下方长出更高的条带。
-    assert_eq!(MENU_MAX_ROWS, 8, "the band's ceiling");
-    let len = palette("/", 0).commands().len();
+fn palette_respects_its_command_and_row_ceilings() {
+    // Five commands at most, eight rows at most — at every width and for every
+    // selection. Narrow bands show fewer whole descriptions instead of taller
+    // ones.
+    assert_eq!(MENU_MAX_ROWS, 8, "the band's height budget");
+    let commands = palette("/", 0).commands().len();
     for width in 20..=200u16 {
-        for selected in 0..len {
+        for selected in 0..commands {
             let lines = command_menu_lines(&palette("/", selected), width);
-            let commands = command_entries(&lines);
+            let shown = command_entries(&lines);
             assert!(
-                (1..=MENU_MAX_COMMANDS).contains(&commands.len()),
-                "width {width}, selection {selected}: {commands:?}"
+                shown.len() >= 1 && shown.len() <= MENU_MAX_COMMANDS,
+                "{width} cols, selection {selected}: {shown:?}"
             );
             assert!(
                 lines.len() <= usize::from(MENU_MAX_ROWS),
-                "width {width}, selection {selected}: {} rows",
+                "{width} cols, selection {selected}: {} rows",
                 lines.len()
             );
         }
@@ -197,43 +220,59 @@ fn the_palette_never_lists_more_than_five_commands_or_eight_rows() {
 }
 
 #[test]
-fn the_palette_scrolls_down_to_the_last_command() {
-    // 把选中项一路走到最后一条命令，列表随之滚动：条带仍列五条命令，顶部
-    // 已滚出；因为下方列表耗尽，高亮从中间行一路滑到底行，保持青色，计数
-    // 读出最后一条。
+fn last_command_scrolls_into_view() {
+    // Walking to the final command scrolls it into the window: five rows stay,
+    // `/clear` leaves the top, the highlight reaches the bottom, and the
+    // counter reports the last ordinal.
     let total = palette("/", 0).commands().len();
     let lines = command_menu_lines(&palette("/", total - 1), 80);
     let texts = command_entries(&lines);
     assert_eq!(texts.len(), MENU_MAX_COMMANDS);
     assert!(
-        !texts.iter().any(|t| t.contains("/clear")),
-        "the first command scrolled out: {texts:?}"
+        !texts.iter().any(|text| text.contains("/clear")),
+        "the oldest command should scroll away: {texts:?}"
     );
-    let [.., bottom, counter] = lines.as_slice() else {
-        panic!("rows and a counter: {lines:?}");
-    };
+    let bottom = &lines[lines.len() - 2];
+    let counter = lines.last().expect("the counter");
     assert!(plain(bottom).contains("/quit"), "{texts:?}");
     assert!(
-        bottom
-            .spans
-            .iter()
-            .any(|s| s.style.fg == Some(menu_selected_color())),
-        "the selection rode the window down"
+        carries_highlight(bottom),
+        "the highlight should ride the window down"
     );
     assert_eq!(plain(counter), counter_label(total - 1, total));
 }
 
-/// 高亮起始所在的条带行：选中条目把每一行都涂成选中色，其他条目绝不。
+/// Row where the highlighted entry starts: a selected entry paints every one
+/// of its rows in the selection colour, and nothing else does.
 fn selected_row_index(lines: &[Line<'_>]) -> usize {
-    lines
-        .iter()
-        .position(|l| {
-            l.spans
-                .iter()
-                .any(|s| s.style.fg == Some(menu_selected_color()))
-        })
-        .expect("a highlighted row")
+    match lines.iter().position(|line| carries_highlight(line)) {
+        Some(index) => index,
+        None => panic!("no row owns the selection colour: {lines:?}"),
+    }
 }
+
+/// `(column, key)` pairs on a shortcuts row: key spans carry the key colour,
+/// and the text that follows belongs to the key to their left.
+fn keys_at(line: &Line<'_>) -> Vec<(usize, String)> {
+    let mut found = Vec::new();
+    let mut column = 0;
+    for span in &line.spans {
+        match span.style.fg {
+            Some(colour) if colour == shortcuts_key_color() => {
+                found.push((column, span.content.to_string()));
+            }
+            Some(colour) if colour == shortcuts_text_color() => {
+                if let Some((_, text)) = found.last_mut() {
+                    text.push_str(&span.content);
+                }
+            }
+            _ => {}
+        }
+        column += cols(&span.content);
+    }
+    found
+}
+
 
 #[test]
 fn the_palette_keeps_the_highlight_centered_as_it_scrolls() {
@@ -241,28 +280,35 @@ fn the_palette_keeps_the_highlight_centered_as_it_scrolls() {
     // 走到条带中间行，随后列表在它下面滚动，于是上方和下方的命令都留在
     // 视野里，每一步都滚入下一条。只有列表耗尽时，高亮才滑到底边。被替换
     // 的贴边窗口会一路把高亮按在底行，后面的内容一概看不到。
-    let max = MENU_MAX_COMMANDS;
-    let middle = max / 2;
-    let len = palette("/", 0).commands().len();
-    assert!(len > max, "the registry outgrew the window: {len} commands");
-    for selected in 0..len {
+    let window = MENU_MAX_COMMANDS;
+    let middle = window / 2;
+    let total = palette("/", 0).commands().len();
+    assert!(
+        total > window,
+        "the registry should overflow its window: {total} commands"
+    );
+    for selected in 0..total {
         let lines = command_menu_lines(&palette("/", selected), 80);
         assert_eq!(
             command_entries(&lines).len(),
-            max,
-            "a full window at {selected}"
+            window,
+            "a full window at selection {selected}"
         );
-        assert_eq!(lines.len(), max + 1, "and its counter, at {selected}");
-        let expected = if selected < middle {
-            selected // anchored at the top, still walking down to the middle
-        } else if selected + (max - middle - 1) >= len {
-            selected - (len - max) // flush with the tail
+        assert_eq!(
+            lines.len(),
+            window + 1,
+            "plus its counter, at selection {selected}"
+        );
+        let row = if selected < middle {
+            selected
+        } else if selected + (window - middle - 1) >= total {
+            selected - (total - window)
         } else {
             middle
         };
         assert_eq!(
             selected_row_index(&lines),
-            expected,
+            row,
             "selection {selected}: {:?}",
             command_entries(&lines)
         );
@@ -313,7 +359,7 @@ fn the_palette_wraps_a_long_description_instead_of_clipping() {
     // 窄宽度下也不丢内容。
     let state = palette("/copy", 0);
     let painted = command_menu_lines(&state, 40); // room for 13 desc columns
-    // 每一行都不超宽，包括条目下方的计数……
+    // Every row, counter included, stays inside 40 columns.
     for line in &painted {
         assert!(cols(plain(line).trim_end()) <= 40, "{:?}", plain(line));
     }
@@ -325,25 +371,31 @@ fn the_palette_wraps_a_long_description_instead_of_clipping() {
         "{:?}",
         plain(&lines[0])
     );
-    // ……续行从描述列开始……
+    // Continuations begin exactly at the description column.
     for cont in &lines[1..] {
         let text = plain(cont);
-        let lead = cols(&text[..text.find(|c: char| !c.is_whitespace()).unwrap()]);
-        assert_eq!(lead, MENU_DESC_COL, "continuation aligned: {text:?}");
+        let first_word = text
+            .find(|c: char| !c.is_whitespace())
+            .expect("a continuation has text");
+        assert_eq!(
+            cols(&text[..first_word]),
+            MENU_DESC_COL,
+            "continuation indent: {text:?}"
+        );
     }
-    // ……把所有片段拼起来能还原完整描述。
-    let cmd = zeroth_app::app::COMMANDS
+    // Reassembling the pieces gives back the registered description verbatim.
+    let registered = zeroth_app::app::COMMANDS
         .iter()
-        .find(|c| c.name == "copy")
+        .find(|command| command.name == "copy")
         .expect("/copy is registered");
-    let desc_parts: Vec<String> = std::iter::once(
-        plain(&lines[0])[plain(&lines[0]).find("Copy").expect("the description")..]
+    let head = plain(&lines[0]);
+    let mut pieces = vec![
+        head[head.find("Copy").expect("the description starts here")..]
             .trim_end()
             .to_string(),
-    )
-    .chain(lines[1..].iter().map(|l| plain(l).trim().to_string()))
-    .collect();
-    assert_eq!(desc_parts.join(" "), cmd.description, "nothing clipped");
+    ];
+    pieces.extend(lines[1..].iter().map(|line| plain(line).trim().to_string()));
+    assert_eq!(pieces.join(" "), registered.description, "text was clipped");
 }
 
 #[test]
@@ -354,23 +406,22 @@ fn centered_window_rows_is_centered_window_for_uniform_heights() {
     // 与 `/model`、`/resume` 完全相同。（预算低于单个条目高度属于“孤立
     // 高条目”情形，由下一个测试钉住。）
     use crate::ui::menu::centered_window_rows;
-    for height in 1..=3usize {
-        for max_rows in height..=12 {
-            for max_entries in 1..=13 {
-                let max = (max_rows / height).min(max_entries);
-                for len in 0..=24 {
-                    let heights = vec![height; len];
-                    for selected in 0..len.max(1) {
-                        let offset = centered_window(len, selected, max);
-                        assert_eq!(
-                            centered_window_rows(&heights, selected, max_rows, max_entries),
-                            (offset, (offset + max).min(len)),
-                            "height {height}, budget {max_rows}, cap {max_entries}, \
-                             len {len}, selected {selected}"
-                        );
-                    }
-                }
-            }
+    let shapes = (1..=3usize).flat_map(|height| {
+        (height..=12).flat_map(move |budget| {
+            (1..=13).flat_map(move |cap| (0..=24usize).map(move |len| (height, budget, cap, len)))
+        })
+    });
+    for (height, budget, cap, len) in shapes {
+        let allowed = (budget / height).min(cap);
+        let heights = vec![height; len];
+        for selected in 0..len.max(1) {
+            let first = centered_window(len, selected, allowed);
+            let expected = (first, (first + allowed).min(len));
+            assert_eq!(
+                centered_window_rows(&heights, selected, budget, cap),
+                expected,
+                "height {height}, budget {budget}, cap {cap}, len {len}, selected {selected}"
+            );
         }
     }
 }
@@ -383,88 +434,125 @@ fn centered_window_rows_balances_wrapped_entries_by_rows() {
     // 位置——只有列表耗尽时才锚顶或贴尾。
     let any = usize::MAX; // no entry cap: the row budget alone decides
     let heights = vec![2usize; 9];
-    assert_eq!(
-        centered_window_rows(&heights, 0, 8, any),
-        (0, 4),
-        "top anchor"
-    );
-    assert_eq!(
-        centered_window_rows(&heights, 4, 8, any),
-        (2, 6),
-        "centered"
-    );
-    assert_eq!(
-        centered_window_rows(&heights, 8, 8, any),
-        (5, 9),
-        "tail anchor"
-    );
-    // 混合高度平衡的是**行**而非条目：选中项上方一个三行条目，会由下方
-    // 三个单行条目来平衡，于是单行选中项落在条带第五行——正是
-    // `centered_window` 在八行窗口里给它安排的位置。
+    let uniform_cases = [
+        (0usize, (0usize, 4usize), "top anchor"),
+        (4, (2, 6), "balanced in the middle"),
+        (8, (5, 9), "tail anchor"),
+    ];
+    for (selected, want, why) in uniform_cases {
+        assert_eq!(
+            centered_window_rows(&heights, selected, 8, any),
+            want,
+            "{why} at {selected}"
+        );
+    }
+    // Mixed heights balance *rows*, not entries: a three-row entry above the
+    // selection is offset by three single-row entries below, so a one-row
+    // selection lands on the band's fifth row — where `centered_window` would
+    // place it in an eight-row window.
     let mixed = [1, 1, 1, 3, 1, 1, 1, 1, 1];
     let (start, end) = centered_window_rows(&mixed, 4, 8, any);
     assert_eq!((start, end), (2, 8));
     assert_eq!(mixed[start..4].iter().sum::<usize>(), 4, "rows above");
     assert_eq!(mixed[5..end].iter().sum::<usize>(), 3, "rows below");
-    // 某一侧有高到放不下的条目时，预算让给另一侧而不是提前停止：选中项
-    // 下方那个八行条目永远挤不进来，于是它上方的每个条目都能进来。
+    // A tall entry that cannot fit on its own side never blocks the other
+    // side: the eight-row entry below the selection is unreachable, so every
+    // entry above it gets in.
     assert_eq!(
         centered_window_rows(&[1, 1, 1, 1, 1, 1, 8], 5, 8, any),
         (0, 6)
     );
-    // 单个条目若高于整个预算，仍单独成窗（调用方会裁掉多余行）；空列表
-    // 与零预算都退化为空。
-    assert_eq!(centered_window_rows(&[12, 1], 0, 8, any), (0, 1));
-    assert_eq!(centered_window_rows(&[1, 12], 1, 8, any), (1, 2));
-    assert_eq!(centered_window_rows(&[], 0, 8, any), (0, 0));
-    assert_eq!(centered_window_rows(&[1, 1], 0, 0, any), (0, 0));
-    assert_eq!(centered_window_rows(&[1, 1], 0, 8, 0), (0, 0));
+    // Degenerate shapes: a lone entry taller than the budget still forms a
+    // one-entry window (the caller clips it); an empty list or zero budget
+    // yields an empty window.
+    let edges = [
+        (vec![12, 1], 0usize, 8usize, any, (0usize, 1usize)),
+        (vec![1, 12], 1, 8, any, (1, 2)),
+        (vec![], 0, 8, any, (0, 0)),
+        (vec![1, 1], 0, 0, any, (0, 0)),
+        (vec![1, 1], 0, 8, 0, (0, 0)),
+    ];
+    for (heights, selected, budget, cap, want) in edges {
+        assert_eq!(
+            centered_window_rows(&heights, selected, budget, cap),
+            want,
+            "heights {heights:?}, selected {selected}, budget {budget}, cap {cap}"
+        );
+    }
 }
 
 #[test]
 fn centered_window_rows_stops_at_the_entry_cap() {
     use crate::ui::menu::centered_window_rows;
-    // 调色板的两道限制：最多五条命令，且行数不超过预算。单行条目先撞上
-    // 条数上限——五条、居中、还有余行——两行条目则先撞上预算：七行里三个
-    // 完整条目，选中项仍在中间。
-    let ones = vec![1usize; 20];
-    assert_eq!(centered_window_rows(&ones, 10, 7, 5), (8, 13), "the cap");
-    assert_eq!(centered_window_rows(&ones, 0, 7, 5), (0, 5), "top anchor");
+    // The palette has two limits — five commands and a row budget. Single-row
+    // entries hit the count first (five rows, centred, spare space); two-row
+    // entries hit the budget first (three whole entries in seven rows, still
+    // centred on the selection).
+    let singles = vec![1usize; 20];
+    let single_cases = [
+        (10usize, (8usize, 13usize), "entry cap"),
+        (0, (0, 5), "top anchor"),
+        (19, (15, 20), "tail anchor"),
+    ];
+    for (selected, want, why) in single_cases {
+        assert_eq!(
+            centered_window_rows(&singles, selected, 7, 5),
+            want,
+            "{why} at {selected}"
+        );
+    }
+    let pairs = vec![2usize; 20];
     assert_eq!(
-        centered_window_rows(&ones, 19, 7, 5),
-        (15, 20),
-        "tail anchor"
+        centered_window_rows(&pairs, 10, 7, 5),
+        (9, 12),
+        "two-row entries stop on the row budget"
     );
-    let twos = vec![2usize; 20];
-    assert_eq!(centered_window_rows(&twos, 10, 7, 5), (9, 12), "the budget");
-    // 混合高度停在先到的那道限制上：这里是条数上限，且还空着一行。
+    // Mixed heights stop on whichever limit arrives first: here the entry cap,
+    // with one row still spare.
     let mixed = [1, 2, 1, 1, 1, 1, 2, 1];
     let (start, end) = centered_window_rows(&mixed, 3, 7, 5);
     assert_eq!(end - start, 5, "five entries: ({start}, {end})");
-    assert!(mixed[start..end].iter().sum::<usize>() <= 7);
+    assert!(
+        mixed[start..end].iter().sum::<usize>() <= 7,
+        "the window must fit the budget"
+    );
+}
+
+/// `true` when every non-blank span on the row is painted with the selection
+/// colour.
+fn wholly_highlighted(line: &Line<'_>) -> bool {
+    line.spans
+        .iter()
+        .filter(|span| !span.content.trim().is_empty())
+        .all(|span| span.style.fg == Some(menu_selected_color()))
 }
 
 #[test]
-fn the_narrow_palette_windows_fewer_commands_inside_the_row_budget() {
-    // 40 列下描述换成多行条目；条带通过少显示几条**完整**命令（其余靠
-    // ↑/↓ 滚入）来守住 MENU_MAX_ROWS，而不是在输入框下方长高——矮终端上
-    // 输入框的行数（以及光标）因此不受影响。
+fn narrow_palette_windows_whole_commands_inside_the_budget() {
+    // At 40 columns the descriptions wrap, so the band fits fewer *whole*
+    // commands (the rest arrive by scrolling) rather than growing past
+    // MENU_MAX_ROWS — which would shove the input box and caret down on a
+    // short terminal.
     let lines = command_menu_lines(&palette("/", 0), 40);
     assert!(
-        lines.len() <= MENU_MAX_ROWS as usize,
-        "the band held its budget: {} rows",
+        lines.len() <= usize::from(MENU_MAX_ROWS),
+        "band grew to {} rows",
         lines.len()
     );
-    let cmds = command_entries(&lines);
-    assert!(cmds[0].contains("/clear"), "{cmds:?}");
+    let shown = command_entries(&lines);
+    assert!(shown[0].contains("/clear"), "{shown:?}");
     assert!(
-        cmds.len() < MENU_MAX_COMMANDS,
-        "wrapped entries cost window slots: {cmds:?}"
+        shown.len() < MENU_MAX_COMMANDS,
+        "wrapped entries consume window slots: {shown:?}"
     );
-    // 滚到最后一条命令时，它仍是窗口的底部条目。
+    // The selected last command remains the window's bottom entry.
     let last = zeroth_app::app::COMMANDS.len() - 1;
     let scrolled = command_menu_lines(&palette("/", last), 40);
-    assert!(scrolled.len() <= MENU_MAX_ROWS as usize);
+    assert!(
+        scrolled.len() <= usize::from(MENU_MAX_ROWS),
+        "scrolled band grew to {} rows",
+        scrolled.len()
+    );
     assert!(
         command_entries(&scrolled)
             .last()
@@ -496,42 +584,43 @@ fn the_palette_lists_the_active_models_speed_tiers_after_model() {
         None,
     ));
     let lines = command_menu_lines(&state, 100);
-    let texts = command_entries(&lines);
-    let name = |t: &str| palette_command(t).unwrap_or_default().to_string();
-    let model = texts
+    let entries = command_entries(&lines);
+    let label = |text: &str| palette_command(text).unwrap_or_default().to_string();
+    let model = entries
         .iter()
-        .position(|t| name(t).starts_with("/model"))
+        .position(|text| label(text).starts_with("/model"))
         .expect("/model in the window");
+    let fast = &entries[model + 1];
+    let ultra_fast = &entries[model + 2];
     assert!(
-        name(&texts[model + 1]).starts_with("/fast")
-            && texts[model + 1].ends_with("1.5x speed, increased usage"),
-        "{texts:?}"
+        label(fast).starts_with("/fast") && fast.ends_with("1.5x speed, increased usage"),
+        "{entries:?}"
     );
     assert!(
-        name(&texts[model + 2]).starts_with("/ultrafast")
-            && texts[model + 2].ends_with("The fastest available responses."),
-        "{texts:?}"
+        label(ultra_fast).starts_with("/ultrafast")
+            && ultra_fast.ends_with("The fastest available responses."),
+        "{entries:?}"
     );
-    // 描述列与内置命令对齐（每条一行），按显示列计算——标记 `→` 只占
-    // 一列，却有三个字节。
-    let col = |t: &str| {
-        let at = t.find("1.5x").or_else(|| t.find("The fastest")).unwrap();
-        cols(&t[..at])
+    // Descriptions align with built-ins (one row each), measured in display
+    // columns: the `→` marker is one column but three bytes.
+    let desc_column = |text: &str| {
+        let at = text
+            .find("1.5x")
+            .or_else(|| text.find("The fastest"))
+            .expect("a tier description");
+        cols(&text[..at])
     };
-    assert_eq!(col(&texts[model + 1]), col(&texts[model + 2]));
-    assert_eq!(col(&texts[model + 1]), MENU_DESC_COL);
-    // /ultrafast（第二个档位行）被选中——带标记且点亮——窗口已滚动到
-    // 让它可见。
+    assert_eq!(desc_column(fast), desc_column(ultra_fast));
+    assert_eq!(desc_column(fast), MENU_DESC_COL);
+    // /ultrafast (the second tier row) is selected: marked, lit, and inside
+    // the scrolled window.
     let ultra = lines
         .iter()
-        .find(|l| plain(l).starts_with("→ /ultrafast"))
-        .expect("the selected tier row is in the window, marked");
+        .find(|line| plain(line).starts_with("→ /ultrafast"))
+        .expect("the selected tier should be marked and visible");
     assert!(
-        ultra
-            .spans
-            .iter()
-            .all(|s| s.style.fg == Some(menu_selected_color()) || s.content.trim().is_empty()),
-        "the selected tier row lights up whole"
+        wholly_highlighted(ultra),
+        "a selected tier row lights up entirely"
     );
     // 查询能像筛普通命令一样筛到档位行。
     state.editor.input = TextArea::from_text("/ultra");
@@ -545,7 +634,10 @@ fn the_palette_lists_the_active_models_speed_tiers_after_model() {
     assert!(
         !command_entries(&command_menu_lines(&state, 100))
             .iter()
-            .any(|t| name(t).starts_with("/fast") || name(t).starts_with("/ultrafast")),
+            .any(|entry| {
+                let command = palette_command(entry).unwrap_or_default();
+                command.starts_with("/fast") || command.starts_with("/ultrafast")
+            }),
     );
 }
 
@@ -570,76 +662,88 @@ fn wrapped_continuation_rows_share_the_selection_colour() {
     assert!(lines.len() > 1, "the description wrapped: {lines:?}");
     for line in lines {
         assert!(
-            line.spans
-                .iter()
-                .filter(|s| !s.content.trim().is_empty())
-                .all(|s| s.style.fg == Some(menu_selected_color())),
-            "selected rows are cyan throughout: {line:?}"
+            wholly_highlighted(line),
+            "a wrapped entry should light up as one: {line:?}"
         );
     }
 }
 
 #[test]
-fn command_menu_lines_lists_commands_with_descriptions() {
-    let texts: Vec<String> = command_menu_lines(&palette("/", 0), 60)
-        .iter()
-        .map(|l| plain(l).trim_end().to_string())
-        .collect();
-    assert!(texts.iter().any(|t| t.contains("/clear")), "{texts:?}");
-    assert!(
-        texts.iter().any(|t| t.contains("Clear the conversation")),
-        "{texts:?}"
-    );
+fn command_menu_lines_paint_name_and_description() {
+    let texts = trimmed_rows(&command_menu_lines(&palette("/", 0), 60));
+    assert!(any_contains(&texts, "/clear"), "{texts:?}");
+    assert!(any_contains(&texts, "Clear the conversation"), "{texts:?}");
+}
+
+/// `true` when one of `rows` contains `needle`.
+fn any_contains(rows: &[String], needle: &str) -> bool {
+    rows.iter().any(|row| row.contains(needle))
 }
 
 #[test]
-fn command_menu_aligns_descriptions_in_a_column() {
-    // 标记（或其占位）与名字都补齐到固定宽度，让每条描述都从同一列开始，
-    // 不受命令名长度或选中行影响；换行描述的续行也缩进到同一列。描述是
-    // 每行的最后一个 span。（下方的计数则挂在名字列下。）
-    let lines = command_menu_lines(&palette("/", 0), 60);
-    let (_counter, lines) = lines.split_last().expect("rows and a counter");
-    for line in lines {
-        let (_desc, before) = line.spans.split_last().expect("a non-empty row");
-        let before_desc: usize = before.iter().map(|s| cols(s.content.as_ref())).sum();
+fn every_description_starts_in_one_column() {
+    // Marker (or its spacer) and name are padded to a fixed width, so the
+    // description begins at the same column whatever the command length or
+    // selection; continuation rows indent to that column too. The description
+    // is the row's last span (the counter sits below, under the name column).
+    let painted = command_menu_lines(&palette("/", 0), 60);
+    let (_counter, entries) = painted.split_last().expect("entries and a counter");
+    for row in entries {
+        let (_description, leading) = row.spans.split_last().expect("a non-empty row");
+        let width_before: usize = leading
+            .iter()
+            .map(|span| cols(span.content.as_ref()))
+            .sum();
         assert_eq!(
-            before_desc,
+            width_before,
             MENU_DESC_COL,
-            "desc column for {:?}",
-            plain(line)
+            "description column for {:?}",
+            plain(row)
         );
     }
 }
 
 #[test]
 fn command_menu_shows_a_placeholder_when_nothing_matches() {
-    let texts: Vec<String> = command_menu_lines(&palette("/zzz", 0), 60)
-        .iter()
-        .map(|l| plain(l).to_string())
-        .collect();
-    assert_eq!(texts.len(), 1);
-    assert!(texts[0].to_lowercase().contains("no matching"), "{texts:?}");
+    let texts = trimmed_rows(&command_menu_lines(&palette("/zzz", 0), 60));
+    assert_eq!(texts.len(), 1, "one placeholder row");
+    assert!(
+        texts[0].to_lowercase().contains("no matching"),
+        "unexpected placeholder: {texts:?}"
+    );
 }
 
 #[test]
 fn the_palette_marks_the_selection_with_an_arrow() {
-    // `@` 与 `$` 选择器的标记（`docs/input/file-search.md`）：高亮命令
-    // 以 `→ ` 开头，其余行用等宽空格占位，于是名字共用一列；在只有青色
-    // 说明不了什么的地方（单色终端、截图），选中项也仍能辨认。
+    // The marker shared with the `@` and `$` pickers
+    // (`docs/input/file-search.md`): the highlighted command begins with `→ `
+    // and every other row holds the same width in spaces, so names share one
+    // column and the selection survives a monochrome terminal or a screenshot
+    // where cyan alone tells nothing.
     let lines = command_menu_lines(&palette("/", 1), 80);
     let texts: Vec<String> = lines[..MENU_MAX_COMMANDS].iter().map(plain).collect();
     assert!(texts[1].starts_with("→ /copy "), "{texts:?}");
-    for (i, text) in texts.iter().enumerate().filter(|&(i, _)| i != 1) {
-        assert!(text.starts_with("  /"), "row {i} is inset: {text:?}");
+    for (index, text) in texts.iter().enumerate() {
+        if index != 1 {
+            assert!(text.starts_with("  /"), "row {index} is inset: {text:?}");
+        }
     }
-    // 标记穿该行的颜色，旁边的名字仍然加粗。
-    let [marker, name, ..] = lines[1].spans.as_slice() else {
-        panic!("marker, name, …: {:?}", lines[1].spans);
-    };
-    assert_eq!(marker.content, MENU_MARKER);
-    assert_eq!(marker.style.fg, Some(menu_selected_color()));
-    assert_eq!(name.content, "/copy");
-    assert!(name.style.add_modifier.contains(Modifier::BOLD));
+    // The marker borrows the row's colour; the name beside it stays bold.
+    let highlighted = &lines[1];
+    assert_eq!(highlighted.spans[0].content, MENU_MARKER);
+    assert_eq!(
+        highlighted.spans[0].style.fg,
+        Some(menu_selected_color()),
+        "the arrow should wear the selection colour"
+    );
+    assert_eq!(highlighted.spans[1].content, "/copy");
+    assert!(
+        highlighted.spans[1]
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD),
+        "the name should stay bold"
+    );
     assert_eq!(lines[0].spans[0].content, MENU_INDENT);
 }
 
@@ -661,30 +765,37 @@ fn the_palette_moves_the_arrow_with_the_selection() {
 }
 
 #[test]
-fn a_placeholder_row_sits_in_the_bands_text_column() {
-    // 输入框下方每条带区的文字都从标记列开始：没匹配到时的提示出现在名字
-    // 本该在的位置，而不是标记的槽位（沿用 `/model` 选择器
-    // `  No matching models` 的规则）。
+fn placeholder_rows_share_the_band_text_column() {
+    // Everything below the input box starts at the marker column. A placeholder
+    // therefore appears where a name would sit, never in the marker's slot
+    // (the same rule as `/model`'s `  No matching models`).
     let commands = command_menu_lines(&palette("/zzz", 0), 60);
     assert_eq!(
         plain(&commands[0]),
-        format!("{MENU_INDENT}No matching commands")
+        format!("{MENU_INDENT}No matching commands"),
+        "command placeholder"
     );
+
     let mut state = file_picker("zz", vec![], 0);
-    state.overlays.file_search.as_mut().expect("open").waiting = true;
+    let search = state.overlays.file_search.as_mut().expect("open");
+    search.waiting = true;
     assert_eq!(
         plain(&file_menu_lines(&state, 60)[0]),
-        format!("{MENU_INDENT}Searching…")
+        format!("{MENU_INDENT}Searching…"),
+        "searching placeholder"
     );
     state.overlays.file_search.as_mut().expect("open").waiting = false;
     assert_eq!(
         plain(&file_menu_lines(&state, 60)[0]),
-        format!("{MENU_INDENT}No matching files")
+        format!("{MENU_INDENT}No matching files"),
+        "file placeholder"
     );
+
     let skills = skill_menu_lines(&skill_app("$zzz", 0), 60);
     assert_eq!(
         plain(&skills[0]),
-        format!("{MENU_INDENT}No matching skills")
+        format!("{MENU_INDENT}No matching skills"),
+        "skill placeholder"
     );
 }
 
@@ -767,32 +878,31 @@ fn shortcut_band(turn_active: bool, can_backtrack: bool, width: u16) -> Vec<Line
     shortcuts_lines(turn_active, can_backtrack, width, u16::MAX)
 }
 
-/// 条带某一行的条目：每个条目的键起始的显示列，以及它的文字（键 + 标签）
-/// ——从 span 样式读回，因此空档或 `… +N more` 行不会贡献条目。
-fn band_items(line: &Line) -> Vec<(usize, String)> {
-    let mut col = 0;
-    let mut entries: Vec<(usize, String)> = Vec::new();
+/// Key spans only: `(start column, key text)` for each cell on a row.
+fn key_cells(line: &Line<'_>) -> Vec<(usize, String)> {
+    let mut cells = Vec::new();
+    let mut column = 0;
     for span in &line.spans {
         if span.style.fg == Some(shortcuts_key_color()) {
-            entries.push((col, span.content.to_string()));
-        } else if span.style.fg == Some(shortcuts_text_color())
-            && let Some((_, text)) = entries.last_mut()
-        {
-            text.push_str(&span.content);
+            cells.push((column, span.content.to_string()));
         }
-        col += cols(&span.content);
+        column += cols(&span.content);
     }
-    entries
+    cells
 }
 
-/// [`BAND_WIDTHS`] 中让条带通过 `test` 的最窄宽度。
+/// Item `(column, text)` pairs on a band row, read back from span styles, so a
+/// gutter or a `… +N more` row yields none.
+fn band_items(line: &Line) -> Vec<(usize, String)> {
+    keys_at(line)
+}
+
+/// The first width in [`BAND_WIDTHS`] where the band satisfies `test`.
 fn minimum_width(test: impl Fn(u16) -> bool) -> u16 {
-    for width in BAND_WIDTHS {
-        if test(width) {
-            return width;
-        }
-    }
-    panic!("no width in {BAND_WIDTHS:?} passes");
+    BAND_WIDTHS
+        .clone()
+        .find(|&width| test(width))
+        .unwrap_or_else(|| panic!("every width in {BAND_WIDTHS:?} fails"))
 }
 
 /// 只取某一行条目从左到右的文字。
@@ -811,11 +921,12 @@ fn item_text(i: usize) -> String {
 fn gutter_width(width: u16) -> usize {
     BAND_STATES
         .iter()
-        .flat_map(|&(turn_active, can_backtrack)| shortcut_band(turn_active, can_backtrack, width))
+        .flat_map(|&(active, backtrack)| shortcut_band(active, backtrack, width))
         .flat_map(|line| {
-            band_items(&line)
+            let cells = band_items(&line);
+            cells
                 .windows(2)
-                .map(|pair| pair[1].0 - (pair[0].0 + cols(&pair[0].1)))
+                .map(|neighbours| neighbours[1].0 - (neighbours[0].0 + cols(&neighbours[0].1)))
                 .collect::<Vec<_>>()
         })
         .min()
@@ -851,19 +962,26 @@ fn the_band_spends_a_wider_terminal_on_columns_not_rows() {
         let columns = lines.iter().map(|l| band_items(l).len()).max();
         (columns.unwrap_or(0), lines.len())
     };
-    for (width, columns, rows) in [
-        (40, 1, shortcuts().len()),
-        (50, 2, 9),
-        (60, 2, 9),
-        (80, 3, 6),
-        (87, 3, 6),
-        (100, 4, 5),
-        (120, 4, 5),
-        (140, 5, 4),
-        (200, 6, 3),
-        (260, 6, 3),
-    ] {
-        assert_eq!(shape(width), (columns, rows), "at {width} columns");
+    let widths = [40u16, 50, 60, 80, 87, 100, 120, 140, 200, 260];
+    let want_columns = [1usize, 2, 2, 3, 3, 4, 4, 5, 6, 6];
+    let want_rows = [
+        shortcuts().len(),
+        9,
+        9,
+        6,
+        6,
+        5,
+        5,
+        4,
+        3,
+        3,
+    ];
+    for (i, width) in widths.into_iter().enumerate() {
+        assert_eq!(
+            shape(width),
+            (want_columns[i], want_rows[i]),
+            "at {width} columns"
+        );
     }
 }
 
@@ -879,25 +997,29 @@ fn the_band_never_outgrows_its_terminal_and_widening_never_costs_a_row() {
         .map(|line| cols(&plain(&line)))
         .max()
         .expect("a stacked row");
-    let mut rows_before = usize::MAX;
+    let mut previous = usize::MAX;
     for width in BAND_WIDTHS {
         let rows = shortcut_band(false, false, width).len();
         assert!(
-            rows <= rows_before,
-            "{width} columns took {rows} rows, more than {} columns did",
+            rows <= previous,
+            "{width} columns need {rows} rows, more than {} columns",
             width - 1
         );
-        assert!(rows >= SHORTCUTS_MIN_ROWS, "{rows} rows at {width} columns");
-        rows_before = rows;
+        assert!(
+            rows >= SHORTCUTS_MIN_ROWS,
+            "only {rows} rows at {width} columns"
+        );
+        previous = rows;
         if usize::from(width) < stack {
             continue;
         }
-        for (turn_active, can_backtrack) in BAND_STATES {
-            for line in shortcut_band(turn_active, can_backtrack, width) {
+        for state in BAND_STATES {
+            let (active, backtrack) = state;
+            for line in shortcut_band(active, backtrack, width) {
+                let painted = plain(&line);
                 assert!(
-                    cols(&plain(&line)) <= usize::from(width),
-                    "{:?} is wider than {width} columns",
-                    plain(&line)
+                    cols(&painted) <= usize::from(width),
+                    "{painted:?} overflows {width} columns"
                 );
             }
         }
@@ -913,25 +1035,24 @@ fn the_band_reads_down_each_column_in_the_bindings_order() {
     let rows = lines.len();
     assert_eq!(rows, 6);
     for (r, line) in lines.iter().enumerate() {
-        let expected: Vec<String> = (0..3).map(|c| item_text(c * rows + r)).collect();
-        assert_eq!(band_labels(line), expected, "row {r}");
+        let want: Vec<String> = (0..3).map(|c| item_text(c * rows + r)).collect();
+        assert_eq!(band_labels(line), want, "row {r}");
     }
     assert_eq!(
-        band_labels(&lines[0]),
-        [
-            "/ for commands",
-            "shift+enter for newline",
-            "ctrl+o for transcript"
-        ]
+        band_labels(&lines[0]).join("|"),
+        "/ for commands|shift+enter for newline|ctrl+o for transcript"
     );
 }
 
 #[test]
 fn an_uneven_split_shortens_the_last_columns() {
-    // 十八个条目分四列，得到 5、5、4、4：空档聚在条带右下角，而不是留下
-    // 只有两行的残列。
+    // Eighteen bindings over four columns come out 5, 5, 4, 4: the empty cells
+    // collect at the lower right rather than leaving two-row stubs.
     let lines = shortcut_band(false, false, 120);
-    let counts: Vec<usize> = lines.iter().map(|l| band_items(l).len()).collect();
+    let counts = lines
+        .iter()
+        .map(|line| band_items(line).len())
+        .collect::<Vec<_>>();
     assert_eq!(counts, [4, 4, 4, 4, 2]);
     assert_eq!(band_labels(&lines[4]), [item_text(4), item_text(9)]);
 }
@@ -944,16 +1065,13 @@ fn the_band_lists_every_binding_once_down_its_columns_at_every_width() {
     // 宽度下的内容。
     let keys: Vec<&str> = shortcuts().iter().map(|&(key, _)| key).collect();
     for width in BAND_WIDTHS {
-        // （条目键起始的列、所在行、键本身）
         let mut cells: Vec<(usize, usize, String)> = Vec::new();
         for (row, line) in shortcut_band(false, false, width).iter().enumerate() {
-            let mut col = 0;
-            for span in &line.spans {
-                if span.style.fg == Some(shortcuts_key_color()) {
-                    cells.push((col, row, span.content.to_string()));
-                }
-                col += cols(&span.content);
-            }
+            cells.extend(
+                key_cells(line)
+                    .into_iter()
+                    .map(|(col, key)| (col, row, key)),
+            );
         }
         cells.sort();
         let read: Vec<&str> = cells.iter().map(|(_, _, key)| key.as_str()).collect();
@@ -984,17 +1102,27 @@ fn the_columns_hold_still_and_keep_a_gutter_in_every_state() {
             );
             for line in shortcut_band(turn_active, can_backtrack, width) {
                 for pair in band_items(&line).windows(2) {
-                    let end = pair[0].0 + cols(&pair[0].1);
+                    let (left, right) = (&pair[0], &pair[1]);
+                    let spare = right.0 - (left.0 + cols(&left.1));
                     assert!(
-                        pair[1].0 >= end + SHORTCUTS_MIN_GUTTER,
-                        "a {}-column gutter at {width}: {:?}",
-                        pair[1].0 - end,
+                        spare >= SHORTCUTS_MIN_GUTTER,
+                        "only {spare} spare columns at {width}: {:?}",
                         plain(&line)
                     );
                 }
             }
         }
     }
+}
+
+/// Widest row the band paints in any state at `width`.
+fn stacked_width(width: u16) -> usize {
+    BAND_STATES
+        .iter()
+        .flat_map(|&(active, backtrack)| shortcut_band(active, backtrack, width))
+        .map(|line| cols(&plain(&line)))
+        .max()
+        .expect("a stacked row")
 }
 
 #[test]
@@ -1033,13 +1161,14 @@ fn a_narrow_terminal_drops_the_connectives_to_keep_two_columns() {
     // 完整措辞立刻恢复。
     let full = minimum_width(|w| {
         let lines = shortcut_band(false, false, w);
-        lines.len() < shortcuts().len() && plain(&lines[0]).starts_with("  / for commands")
+        lines.len() < shortcuts().len()
+            && plain(&lines[0]).starts_with("  / for commands")
     });
-    assert_eq!(full, 53, "the full wording's two columns");
+    assert_eq!(full, 53, "two columns, full wording");
     let terse = minimum_width(|w| shortcut_band(false, false, w).len() < shortcuts().len());
-    assert_eq!(terse, 46, "the terse wording's two columns");
+    assert_eq!(terse, 46, "two columns, terse wording");
     let lines = shortcut_band(false, false, 50);
-    assert_eq!(lines.len(), 9);
+    assert_eq!(lines.len(), 9, "nine rows at fifty columns");
     assert_eq!(
         band_labels(&lines[0]),
         ["/ commands", "tab queue next turn"]
@@ -1048,31 +1177,40 @@ fn a_narrow_terminal_drops_the_connectives_to_keep_two_columns() {
         band_labels(&lines[8]),
         ["ctrl+w/u/k kill text", "ctrl+c quit"]
     );
-    for line in &lines {
+    for (row, line) in lines.iter().enumerate() {
         for text in band_labels(line) {
             assert!(
-                !text.contains(" for ") && !text.contains(" to "),
-                "{text:?} kept its connective"
+                !text.split(' ').any(|word| word == "for" || word == "to"),
+                "row {row} kept a connective: {text:?}"
             );
         }
     }
-    // 上下文切换的文字也按同样方式缩短。
+    // Context-dependent wording shortens identically.
     let busy: String = shortcut_band(true, false, 50).iter().map(plain).collect();
     assert!(busy.contains("esc interrupt"), "{busy:?}");
-    let target: String = shortcut_band(false, true, 50).iter().map(plain).collect();
-    assert!(target.contains("esc esc edit previous"), "{target:?}");
+    let backtracking: String = shortcut_band(false, true, 50).iter().map(plain).collect();
+    assert!(
+        backtracking.contains("esc esc edit previous"),
+        "{backtracking:?}"
+    );
 }
 
 #[test]
-fn every_label_leads_with_a_connective_the_terse_wording_drops() {
-    // 简写就是每个标签去掉开头的 ` for` / ` to`，因此每个标签——包括 esc
-    // 条目的各次切换——都必须以其中之一开头，且后面还要有内容。
-    let interrupt = shortcuts_interrupt();
-    let backtrack = shortcuts_backtrack();
-    for &(key, label) in shortcuts().iter().chain([&interrupt, &backtrack]) {
+fn every_label_opens_with_a_connective_the_terse_wording_drops() {
+    // The short form is each label minus its leading ` for` / ` to`, so every
+    // label — the esc row's alternate states included — must open with one of
+    // them and still carry text after it.
+    let alternates = [shortcuts_interrupt(), shortcuts_backtrack()];
+    let labels = shortcuts()
+        .iter()
+        .map(|&(key, label)| (key, label))
+        .chain(alternates.iter().map(|&(key, label)| (key, label)));
+    for (key, label) in labels {
+        let opens = label.starts_with(" for ") || label.starts_with(" to ");
+        assert!(opens, "{key}{label:?} opens with no connective");
         assert!(
-            label.starts_with(" for ") || label.starts_with(" to "),
-            "{key}{label:?} leads with neither ` for ` nor ` to `"
+            label.trim_start_matches(" for ").trim_start_matches(" to ").len() > 0,
+            "{key}{label:?} has nothing after its connective"
         );
     }
 }
@@ -1095,54 +1233,75 @@ fn a_narrower_terminal_stacks_the_shortcuts_in_one_column() {
     );
     // 窄到连完整措辞的一列都放不下时，简写还能再往下撑几个列宽，保住每个
     // 条目的完整。
-    let full_stack = BAND_STATES
-        .iter()
-        .flat_map(|&(turn_active, can_backtrack)| shortcut_band(turn_active, can_backtrack, 45))
-        .map(|line| cols(&plain(&line)))
-        .max()
-        .expect("a stacked row");
+    let full_stack = stacked_width(45);
     assert_eq!(full_stack, 27, "the inset and the widest full entry");
     let narrow = shortcut_band(false, false, 26);
     assert_eq!(narrow.len(), shortcuts().len());
     assert_eq!(plain(&narrow[0]), format!("{MENU_INDENT}/ commands"));
-    assert!(narrow.iter().all(|line| cols(&plain(line)) <= 26));
+    for line in &narrow {
+        assert!(
+            cols(&plain(line)) <= 26,
+            "{:?} cannot fit 26 columns",
+            plain(line)
+        );
+    }
 }
 
 #[test]
 fn the_shortcuts_band_is_inset_to_the_bands_text_column() {
-    // 条带占用页脚的位置，因此网格从页脚行开始的地方起——距边缘两列，
-    // 也就是调色板和选择器名字在标记之后起始的列。内缩为空白，既不用键的
-    // 颜色，也不用标签的颜色。
-    assert_eq!(cols(MENU_INDENT), cols(FOOTER_INDENT));
+    // The band occupies the footer's slot, so its grid starts where the footer
+    // row does — two columns in, the same column palette and picker names
+    // reach after the marker. The inset is plain white space, wearing neither
+    // the key nor the label colour.
+    let indent = cols(MENU_INDENT);
+    assert_eq!(indent, cols(FOOTER_INDENT), "the bands share an inset");
     for width in [40, 50, 80, 120, 200] {
-        for (turn_active, can_backtrack) in BAND_STATES {
-            for line in shortcut_band(turn_active, can_backtrack, width) {
-                let [inset, key, ..] = line.spans.as_slice() else {
-                    panic!("an inset and an entry: {line:?}");
-                };
-                assert_eq!(inset.content, MENU_INDENT, "{:?}", plain(&line));
-                assert_eq!(inset.style, Style::default(), "{:?}", plain(&line));
-                assert!(!key.content.starts_with(' '), "{:?}", plain(&line));
+        for state in BAND_STATES {
+            let (active, backtrack) = state;
+            for line in shortcut_band(active, backtrack, width) {
+                let inset = &line.spans[0];
+                assert_eq!(inset.content, MENU_INDENT, "{width}: {:?}", plain(&line));
+                assert_eq!(inset.style, Style::default(), "{width}: {inset:?}");
+                assert!(
+                    !line.spans[1].content.starts_with(' '),
+                    "{width}: a key begins its own cell: {:?}",
+                    line.spans[1].content
+                );
             }
         }
     }
     let texts: Vec<String> = shortcut_band(false, false, 80).iter().map(plain).collect();
-    assert!(texts[0].starts_with("  / for commands "), "{texts:?}");
+    assert!(
+        texts[0].starts_with("  / for commands "),
+        "the first cell after the inset: {texts:?}"
+    );
 }
 
 #[test]
-fn shortcuts_lines_style_keys_cyan_and_labels_dim() {
-    // spans = [内缩, 键, 标签, (空档, 键, 标签)……]——键为青色，标签为暗色，
-    // 空档留白且无样式；任何宽度、任何列都如此。
+fn shortcut_keys_are_cyan_and_labels_dim() {
+    // Span layout repeats [inset, key, label, (gap, key, label)…]. Keys take
+    // the cyan key colour, labels the dim text colour, and gaps stay blank
+    // with no style — at every width and in every column.
     for width in [26, 40, 50, 80, 120, 200] {
         for line in shortcut_band(false, false, width) {
-            for (i, span) in line.spans.iter().enumerate().skip(1) {
-                match (i - 1) % 3 {
-                    0 => assert_eq!(span.style.fg, Some(shortcuts_key_color()), "{span:?}"),
-                    1 => assert_eq!(span.style.fg, Some(shortcuts_text_color()), "{span:?}"),
+            for (index, span) in line.spans.iter().enumerate().skip(1) {
+                match (index - 1) % 3 {
+                    0 => assert_eq!(
+                        span.style.fg,
+                        Some(shortcuts_key_color()),
+                        "width {width}: {span:?}"
+                    ),
+                    1 => assert_eq!(
+                        span.style.fg,
+                        Some(shortcuts_text_color()),
+                        "width {width}: {span:?}"
+                    ),
                     _ => {
-                        assert!(span.content.trim().is_empty(), "{span:?}");
-                        assert_eq!(span.style, Style::default(), "{span:?}");
+                        assert!(
+                            span.content.trim().is_empty(),
+                            "width {width}: a gap should be blank: {span:?}"
+                        );
+                        assert_eq!(span.style, Style::default(), "width {width}: {span:?}");
                     }
                 }
             }
@@ -1165,29 +1324,36 @@ fn the_band_lists_every_binding_the_composer_answers() {
         .map(plain)
         .collect::<Vec<_>>()
         .join("\n");
-    for entry in [
-        "/ for commands",
-        "! for shell command",
-        "@ for file paths",
-        "$ for skills",
-        "↑ for input history",
-        "ctrl+r to search history",
-        "shift+enter for newline",
-        "ctrl+v for image paste",
-        "ctrl+w/u/k to kill text",
-        "tab to queue next turn",
-        "alt+↑ to edit queue",
-        "ctrl+b to background",
-        "ctrl+o for transcript",
-        "ctrl+d for llm context",
-        "ctrl+t to cycle thinking",
-        "shift+tab for permissions",
-        "esc to quit",
-        "ctrl+c to quit",
-    ] {
-        assert_eq!(all.matches(entry).count(), 1, "{entry:?} once in: {all}");
+    // (key, connective, rest) — the band says "{key} {connective} {rest}".
+    let bindings = [
+        ("/", "for", "commands"),
+        ("!", "for", "shell command"),
+        ("@", "for", "file paths"),
+        ("$", "for", "skills"),
+        ("↑", "for", "input history"),
+        ("ctrl+r", "to", "search history"),
+        ("shift+enter", "for", "newline"),
+        ("ctrl+v", "for", "image paste"),
+        ("ctrl+w/u/k", "to", "kill text"),
+        ("tab", "to", "queue next turn"),
+        ("alt+↑", "to", "edit queue"),
+        ("ctrl+b", "to", "background"),
+        ("ctrl+o", "for", "transcript"),
+        ("ctrl+d", "for", "llm context"),
+        ("ctrl+t", "to", "cycle thinking"),
+        ("shift+tab", "for", "permissions"),
+        ("esc", "to", "quit"),
+        ("ctrl+c", "to", "quit"),
+    ];
+    for (key, connector, rest) in bindings {
+        let entry = format!("{key} {connector} {rest}");
+        assert_eq!(
+            all.matches(&entry).count(),
+            1,
+            "{entry:?} should appear once in: {all}"
+        );
     }
-    assert_eq!(shortcuts().len(), 18, "and nothing else");
+    assert_eq!(shortcuts().len(), bindings.len(), "and nothing else");
 }
 
 #[test]
@@ -1330,6 +1496,26 @@ fn live_height_adds_the_shortcuts_band() {
     assert_eq!(open, closed + shortcuts_rows(&state, 40));
 }
 
+/// Index of the first row containing `needle`.
+fn row_index(rows: &[String], needle: &str) -> usize {
+    rows.iter()
+        .position(|row| row.contains(needle))
+        .unwrap_or_else(|| panic!("no row mentions {needle:?}: {rows:?}"))
+}
+
+/// The painted screen as one string.
+fn screen_text(buf: &Buffer, height: u16, width: u16) -> String {
+    (0..height)
+        .map(|y| row(buf, y, width))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// First column of `needle` in `text`, measured in display cells.
+fn column_of(text: &str, needle: &str) -> usize {
+    cols(&text[..text.find(needle).expect("needle in row")])
+}
+
 #[test]
 fn render_live_draws_the_shortcuts_band_above_the_box() {
     let mut state = App::new();
@@ -1352,16 +1538,10 @@ fn render_live_draws_the_shortcuts_band_above_the_box() {
     let rows: Vec<String> = (0..h).map(|y| row(&buf, y, 80)).collect();
     let all = rows.join("\n");
     assert!(all.contains("  / for commands"), "band rendered: {all:?}");
-    let band_row = rows
-        .iter()
-        .position(|r| r.contains("for commands"))
-        .expect("the band row");
-    let prompt_row = rows
-        .iter()
-        .position(|r| r.contains('❯'))
-        .expect("the prompt row");
+    let band_at = row_index(&rows, "for commands");
+    let prompt_at = row_index(&rows, "❯");
     assert!(
-        band_row < prompt_row,
+        band_at < prompt_at,
         "the shortcuts band sits above the box: {rows:#?}"
     );
 }
@@ -1429,20 +1609,11 @@ fn the_queue_and_the_shortcuts_band_show_in_their_own_slots() {
     let mut buf = buffer(80, h);
     render_live(buf.area, &mut buf, &state);
     let rows: Vec<String> = (0..h).map(|y| row(&buf, y, 80)).collect();
-    let rule = rows
-        .iter()
-        .position(|r| r.contains('─'))
-        .expect("a box rule");
-    let world = rows
-        .iter()
-        .position(|r| r.contains("❯ world"))
-        .expect("the queued message");
-    let cmds = rows
-        .iter()
-        .position(|r| r.contains("for commands"))
-        .expect("the shortcuts band");
-    assert!(world < rule, "queue above the box: {rows:?}");
-    assert!(cmds < rule, "shortcuts above the box too: {rows:?}");
+    let rule_at = row_index(&rows, "─");
+    let queue_at = row_index(&rows, "❯ world");
+    let band_at = row_index(&rows, "for commands");
+    assert!(queue_at < rule_at, "queue above the box: {rows:?}");
+    assert!(band_at < rule_at, "shortcuts above the box too: {rows:?}");
 }
 
 #[test]
@@ -1465,10 +1636,7 @@ fn the_palette_keeps_the_footer() {
     );
     let mut buf = buffer(60, h);
     render_live(buf.area, &mut buf, &state);
-    let all: String = (0..h)
-        .map(|y| row(&buf, y, 60))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let all = screen_text(&buf, h, 60);
     assert!(all.contains("/clear"), "palette shown: {all:?}");
     assert!(
         all.contains("dummy_model_name"),
@@ -1478,18 +1646,19 @@ fn the_palette_keeps_the_footer() {
 
 #[test]
 fn file_menu_rows_counts_closed_placeholder_and_capped_matches() {
-    assert_eq!(file_menu_rows(&App::new(), 80), 0, "closed");
-    assert_eq!(
-        file_menu_rows(&file_picker("a", vec![], 0), 80),
-        1,
-        "one placeholder row while empty"
-    );
     let many: Vec<_> = (0..12).map(|i| file_match(&format!("d/f{i}.rs"))).collect();
-    assert_eq!(
-        file_menu_rows(&file_picker("f", many, 0), 80),
-        FILE_MENU_MAX_ROWS + 1,
-        "capped: five files and the counter"
-    );
+    let cases = [
+        (App::new(), 0usize, "closed"),
+        (file_picker("a", vec![], 0), 1, "one placeholder row"),
+        (
+            file_picker("f", many, 0),
+            usize::from(FILE_MENU_MAX_ROWS) + 1,
+            "five files plus the counter",
+        ),
+    ];
+    for (state, want, what) in cases {
+        assert_eq!(file_menu_rows(&state, 80), want as u16, "{what}");
+    }
 }
 
 #[test]
@@ -1533,34 +1702,23 @@ fn file_menu_lines_lists_names_with_the_selection_highlighted() {
         1,
     );
     let lines = file_menu_lines(&state, 40);
-    assert_eq!(lines.len(), 3, "two rows and the counter: {lines:?}");
+    assert_eq!(lines.len(), 3, "two entries and a counter: {lines:?}");
     assert_eq!(plain(&lines[2]), band_counter_label(1, 2));
-    // 每行在名字列显示 basename，旁边是父目录（根级条目显示 `./`）——而
-    // 不是一整个原始路径字符串。
+    // Each row shows the basename with its parent beside it (`./` at the
+    // root), never the raw path as one blob.
+    let main = plain(&lines[0]);
+    let readme = plain(&lines[1]);
+    assert!(main.contains("main.rs") && main.contains("src/"), "{main:?}");
+    assert!(readme.contains("READ.md") && readme.contains("./"), "{readme:?}");
+    // The selected entry (index 1) gets the arrow and the selection ink; quiet
+    // rows are inset by the marker's width.
+    assert!(readme.starts_with("→ "), "{readme:?}");
+    assert!(main.starts_with("  "), "{main:?}");
+    assert!(carries_highlight(&lines[1]), "the selection is lit");
     assert!(
-        plain(&lines[0]).contains("main.rs") && plain(&lines[0]).contains("src/"),
-        "{:?}",
-        plain(&lines[0])
-    );
-    assert!(
-        plain(&lines[1]).contains("READ.md") && plain(&lines[1]).contains("./"),
-        "{:?}",
-        plain(&lines[1])
-    );
-    // 选中行（下标 1）带箭头标记和青色选中色；未选中行按标记宽度缩进。
-    assert!(plain(&lines[1]).starts_with("→ "), "{:?}", plain(&lines[1]));
-    assert!(plain(&lines[0]).starts_with("  "), "{:?}", plain(&lines[0]));
-    assert!(
-        lines[1]
-            .spans
-            .iter()
-            .any(|s| s.style.fg == Some(menu_selected_color()))
-    );
-    assert!(
+        !carries_highlight(&lines[0]),
+        "the other row stays unlit: {:?}",
         lines[0]
-            .spans
-            .iter()
-            .all(|s| s.style.fg != Some(menu_selected_color()))
     );
 }
 
@@ -1580,23 +1738,24 @@ fn file_menu_rows_split_name_parent_and_kind_into_columns() {
         0,
     );
     let texts: Vec<String> = file_menu_lines(&state, 80).iter().map(plain).collect();
-    assert_eq!(texts.len(), 4, "three rows and the counter: {texts:?}");
+    assert_eq!(texts.len(), 4, "three entries and a counter: {texts:?}");
     assert_eq!(texts[3], band_counter_label(0, 3));
-    assert!(texts[0].starts_with("→ public"), "{texts:?}");
-    assert!(texts[1].starts_with("  assets"), "{texts:?}");
-    assert!(texts[2].starts_with("  cv.pdf"), "{texts:?}");
-    // 列按**显示**宽度对齐（`→` 标记只占一列却有三个字节，所以要按列而
-    // 不是按 `find` 偏移测量）。
-    let col_of = |t: &str, needle: &str| cols(&t[..t.find(needle).unwrap()]);
-    // 父目录列紧接名字列之后（最宽可见名字 + 两个空格）：这里每个名字宽 6
-    // → 从第 10 列开始。
-    assert_eq!(col_of(&texts[0], "./"), 10, "{texts:?}");
-    assert_eq!(col_of(&texts[1], "public/"), 10, "{texts:?}");
-    assert_eq!(col_of(&texts[2], "public/assets/"), 10, "{texts:?}");
-    // 类型列钉在右边缘（宽度 − 6）：File / Dir。
-    assert_eq!(col_of(&texts[0], "Dir"), 74, "{texts:?}");
-    assert_eq!(col_of(&texts[1], "Dir"), 74, "{texts:?}");
-    assert_eq!(col_of(&texts[2], "File"), 74, "{texts:?}");
+    let firsts = ["→ public", "  assets", "  cv.pdf"];
+    for (row, opening) in texts.iter().zip(firsts) {
+        assert!(row.starts_with(opening), "{row:?} should open {opening:?}");
+    }
+    // Columns align by display width: the `→` marker occupies one column but
+    // three bytes, so measure in cells.
+    let parent_column = |row: &str| column_of(row, if row.contains("cv.pdf") { "public/assets/" } else if row.contains("assets") { "public/" } else { "./" });
+    // The parent column follows the widest visible name plus two spaces —
+    // six-cell names here, so it opens at column ten.
+    for row in &texts[..3] {
+        assert_eq!(parent_column(row), 10, "{texts:?}");
+    }
+    // The kind column is pinned to the right edge (width − 6).
+    for (row, kind) in texts[..3].iter().zip(["Dir", "Dir", "File"]) {
+        assert_eq!(column_of(row, kind), 74, "{texts:?}");
+    }
 }
 
 #[test]
@@ -1642,13 +1801,7 @@ fn the_file_picker_shows_five_files_over_a_counter() {
     assert_eq!(texts[5], band_counter_label(0, 30));
     // 它描述列表而非供人选择：暗色，位于名字列，从不使用选中色。
     let counter = lines.last().expect("the counter row");
-    assert_eq!(counter.spans[0].content, MENU_INDENT);
-    assert!(
-        counter.spans[1..]
-            .iter()
-            .all(|s| s.style.fg == Some(menu_dim_color())),
-        "{counter:?}"
-    );
+    assert_dim_counter(counter);
 }
 
 #[test]
@@ -1674,19 +1827,17 @@ fn the_file_counter_follows_the_highlight_and_counts_every_match() {
 fn the_file_picker_keeps_the_highlight_centered() {
     // `/` 调色板的窗口（`centered_window`），与 `$` 选择器一致：`→` 逐步
     // 走到五行中间，列表在其下滚动，只有列表耗尽时才滑到边缘。
-    for (selected, first, marked) in [
-        (0, 0, 0),
-        (2, 0, 2),
-        (3, 1, 2),
-        (14, 12, 2),
-        (27, 25, 2),
-        (28, 25, 3),
-        (29, 25, 4),
-    ] {
+    let selections = [0usize, 2, 3, 14, 27, 28, 29];
+    let firsts = [0usize, 0, 1, 12, 25, 25, 25];
+    let marked_rows = [0usize, 2, 2, 2, 2, 3, 4];
+    for i in 0..selections.len() {
+        let selected = selections[i];
         let (names, row) = band_slice(&file_menu_lines(&file_app(30, selected), 80));
-        let want: Vec<String> = (first..first + 5).map(|i| format!("f{i}.rs")).collect();
+        let want: Vec<String> = (firsts[i]..firsts[i] + 5)
+            .map(|n| format!("f{n}.rs"))
+            .collect();
         assert_eq!(names, want, "the window at selection {selected}");
-        assert_eq!(row, marked, "the marked row at selection {selected}");
+        assert_eq!(row, marked_rows[i], "the marked row at selection {selected}");
     }
 }
 
@@ -1776,17 +1927,14 @@ fn band_counter_label(selected: usize, total: usize) -> String {
 
 #[test]
 fn skill_menu_rows_counts_closed_placeholder_and_capped_matches() {
-    assert_eq!(skill_menu_rows(&App::new(), 80), 0, "closed");
-    assert_eq!(
-        skill_menu_rows(&skill_app("$zzz", 0), 80),
-        1,
-        "one placeholder row when nothing matches"
-    );
-    assert_eq!(
-        skill_menu_rows(&skill_app_many("$", 12, 0), 80),
-        SKILL_MENU_MAX_ROWS + 1,
-        "capped: five skills and the counter"
-    );
+    let cases = [
+        (App::new(), 0u16, "closed"),
+        (skill_app("$zzz", 0), 1, "placeholder"),
+        (skill_app_many("$", 12, 0), SKILL_MENU_MAX_ROWS + 1, "capped five + counter"),
+    ];
+    for (state, want, what) in cases {
+        assert_eq!(skill_menu_rows(&state, 80), want, "{what}");
+    }
 }
 
 #[test]
@@ -1795,23 +1943,12 @@ fn the_skill_picker_shows_five_skills_over_a_counter() {
     // 里的暗色 `(n/total)` 计数，说明高亮的是哪个技能、共匹配多少。
     assert_eq!(SKILL_MENU_MAX_ROWS, 5, "the requested cap");
     let lines = skill_menu_lines(&skill_app_many("$", 12, 0), 80);
-    let texts: Vec<String> = lines
-        .iter()
-        .map(|l| plain(l).trim_end().to_string())
-        .collect();
-    assert_eq!(texts.len(), 6, "five skills and the counter: {texts:?}");
+    let texts = trimmed_rows(&lines);
+    assert_eq!(texts.len(), 6, "five rows and the counter: {texts:?}");
     assert!(texts[0].starts_with("→ skill-0 "), "{texts:?}");
     assert!(texts[4].starts_with("  skill-4 "), "{texts:?}");
     assert_eq!(texts[5], band_counter_label(0, 12));
-    // 它描述列表而非供人选择：暗色，位于名字列，从不使用选中色。
-    let counter = lines.last().expect("the counter row");
-    assert_eq!(counter.spans[0].content, MENU_INDENT);
-    assert!(
-        counter.spans[1..]
-            .iter()
-            .all(|s| s.style.fg == Some(menu_dim_color())),
-        "{counter:?}"
-    );
+    assert_dim_counter(lines.last().expect("the counter row"));
 }
 
 #[test]
@@ -1820,16 +1957,15 @@ fn the_skill_counter_follows_the_highlight_and_counts_the_matches() {
     // 是查询的匹配数，而不是会话的技能数。
     for selected in [0, 4, 5, 11] {
         let lines = skill_menu_lines(&skill_app_many("$", 12, selected), 80);
+        let counter = plain(lines.last().expect("the counter"));
         assert_eq!(
-            plain(lines.last().expect("the counter row")),
+            counter,
             band_counter_label(selected, 12),
-            "selection {selected}"
+            "counter at selection {selected}"
         );
         let marked = format!("{MENU_MARKER}skill-{selected} ");
-        assert!(
-            lines.iter().any(|l| plain(l).starts_with(&marked)),
-            "selection {selected} is in the window: {lines:?}"
-        );
+        let seen = lines.iter().any(|line| plain(line).starts_with(&marked));
+        assert!(seen, "selection {selected} left the window: {lines:?}");
     }
     // 收窄后的查询只数它匹配的内容，数字取自排序结果而非写死，因此将来
     // 排序器更模糊化也不会弄坏计数测试。
@@ -1860,15 +1996,18 @@ fn band_slice(lines: &[Line<'static>]) -> (Vec<String>, usize) {
     );
     let names = rows
         .iter()
-        .map(|l| {
-            let text = plain(l);
-            let name = text.strip_prefix(MENU_MARKER).unwrap_or(&text);
+        .map(|line| {
+            let painted = plain(line);
+            let name = match painted.strip_prefix(MENU_MARKER) {
+                Some(rest) => rest,
+                None => painted.as_str(),
+            };
             name.split_whitespace().next().unwrap_or("").to_string()
         })
         .collect();
     let marked = rows
         .iter()
-        .position(|l| plain(l).starts_with(MENU_MARKER))
+        .position(|line| carries_highlight(line))
         .expect("a marked row");
     (names, marked)
 }
@@ -1879,19 +2018,17 @@ fn the_skill_picker_keeps_the_highlight_centered() {
     // 列表在其下滚动，于是高亮上方和下方的技能都留在视野里。只有列表
     // 耗尽时才滑到边缘：开头几行锚顶，最后几行贴尾。（被替换的贴边窗口
     // 只有高亮到达底行才滚动，然后就把它按在那里，后面的内容全被藏起。）
-    for (selected, first, marked) in [
-        (0, 0, 0),
-        (2, 0, 2),
-        (3, 1, 2),
-        (6, 4, 2),
-        (9, 7, 2),
-        (10, 7, 3),
-        (11, 7, 4),
-    ] {
+    let selections = [0usize, 2, 3, 6, 9, 10, 11];
+    let firsts = [0usize, 0, 1, 4, 7, 7, 7];
+    let marked_rows = [0usize, 2, 2, 2, 2, 3, 4];
+    for i in 0..selections.len() {
+        let selected = selections[i];
         let (names, row) = band_slice(&skill_menu_lines(&skill_app_many("$", 12, selected), 80));
-        let want: Vec<String> = (first..first + 5).map(|i| format!("skill-{i}")).collect();
+        let want: Vec<String> = (firsts[i]..firsts[i] + 5)
+            .map(|n| format!("skill-{n}"))
+            .collect();
         assert_eq!(names, want, "the window at selection {selected}");
-        assert_eq!(row, marked, "the marked row at selection {selected}");
+        assert_eq!(row, marked_rows[i], "the marked row at selection {selected}");
     }
 }
 
@@ -1900,11 +2037,14 @@ fn the_skill_counter_is_left_out_where_the_width_cannot_hold_it() {
     // 计数被终端边缘截断会造成误读——十二个里的第一个会显示成 `(1/1`
     // ——所以窄到放不下完整计数时，宁可不显示，也不显示半截。
     let state = skill_app_many("$", 12, 0);
-    let whole = u16::try_from(cols(&band_counter_label(0, 12))).expect("narrow");
-    let fits = skill_menu_lines(&state, whole);
+    let whole = cols(&band_counter_label(0, 12));
+    let fits = skill_menu_lines(&state, whole as u16);
     assert_eq!(plain(fits.last().expect("rows")), band_counter_label(0, 12));
-    let narrow = skill_menu_lines(&state, whole - 1);
-    assert!(narrow.iter().all(|l| !plain(l).contains('(')), "{narrow:?}");
+    let narrow = skill_menu_lines(&state, whole as u16 - 1);
+    assert!(
+        !narrow.iter().any(|line| plain(line).contains('(')),
+        "a partial counter must not survive: {narrow:?}"
+    );
     assert_eq!(narrow.len(), usize::from(SKILL_MENU_MAX_ROWS));
 }
 
@@ -1912,16 +2052,18 @@ fn the_skill_counter_is_left_out_where_the_width_cannot_hold_it() {
 fn skill_menu_rows_equals_the_painted_lines_at_every_width() {
     // 预留条带高度**就是**构建出的行数——沿用调色板的规则——因此随宽度
     // 出现或消失的计数，绝不会被画进未预留的行。
+    let states = [
+        skill_app_many("$", 12, 3),
+        skill_app("$", 1),
+        skill_app("$zzz", 0),
+    ];
     for width in 1..=120u16 {
-        for state in [
-            skill_app_many("$", 12, 3),
-            skill_app("$", 1),
-            skill_app("$zzz", 0),
-        ] {
+        for state in &states {
+            let painted = skill_menu_lines(state, width).len();
             assert_eq!(
-                usize::from(skill_menu_rows(&state, width)),
-                skill_menu_lines(&state, width).len(),
-                "width {width}"
+                usize::from(skill_menu_rows(state, width)),
+                painted,
+                "width {width}: reserved height should equal painted rows"
             );
         }
     }
@@ -1944,28 +2086,22 @@ fn skill_menu_lines_column_name_and_description() {
     //   → linting        Run the linter in house style
     let state = skill_app("$", 1);
     let lines = skill_menu_lines(&state, 80);
-    let texts: Vec<String> = lines.iter().map(plain).collect();
-    assert_eq!(texts.len(), 3, "two skills and the counter: {texts:?}");
+    let texts = trimmed_rows(&lines);
+    assert_eq!(texts.len(), 3, "two skills and a counter: {texts:?}");
     assert!(texts[0].starts_with("  dataviz"), "{texts:?}");
     assert!(texts[1].starts_with("→ linting"), "{texts:?}");
     assert_eq!(texts[2], band_counter_label(1, 2));
-    // 描述列紧接最宽可见名字（`dataviz`，宽 7）之后，加上空档并计入
-    // 标记：2 + 7 + 2。
-    let col_of = |t: &str, needle: &str| cols(&t[..t.find(needle).unwrap()]);
-    assert_eq!(col_of(&texts[0], "Generate"), 11, "{texts:?}");
-    assert_eq!(col_of(&texts[1], "Run"), 11, "{texts:?}");
-    // 选中状态用颜色表示：高亮行为青色，其余不是。
+    // The description column opens after the widest visible name (`dataviz`,
+    // seven cells): marker inset (2) + name (7) + gap (2).
+    assert_eq!(column_of(&texts[0], "Generate"), 11, "{texts:?}");
+    assert_eq!(column_of(&texts[1], "Run"), 11, "{texts:?}");
     assert!(
-        lines[1]
-            .spans
-            .iter()
-            .any(|s| s.style.fg == Some(menu_selected_color()))
+        carries_highlight(&lines[1]),
+        "the selected row should be cyan"
     );
     assert!(
-        lines[0]
-            .spans
-            .iter()
-            .all(|s| s.style.fg != Some(menu_selected_color()))
+        !carries_highlight(&lines[0]),
+        "the other row should not be: {texts:?}"
     );
 }
 
@@ -1987,40 +2123,29 @@ fn skill_menu_truncates_the_description_with_an_ellipsis() {
     // → 标记 2 + 名字列 13，给描述留下 27：宽 54 的第一条被截，宽 28 的
     // 第二条完整放下。）
     let state = skill_app("$", 0);
-    let texts: Vec<String> = skill_menu_lines(&state, 42).iter().map(plain).collect();
+    let texts = trimmed_rows(&skill_menu_lines(&state, 42));
     assert!(cols(&texts[0]) <= 42, "{texts:?}");
-    assert!(texts[0].trim_end().ends_with('…'), "{texts:?}");
+    assert!(texts[0].ends_with('…'), "the long description is cut: {texts:?}");
     assert!(
-        texts[1]
-            .trim_end()
-            .ends_with("Run the linter in house style"),
-        "an uncut description keeps its tail: {texts:?}"
+        texts[1].ends_with("Run the linter in house style"),
+        "the short description keeps its tail: {texts:?}"
     );
 }
 
 #[test]
 fn skill_menu_bolds_the_matched_characters() {
-    // "$dv" 模糊匹配 `dataviz` 中的 d…v（字节 0 和 4）——这些字形加粗，
-    // 名字其余部分保持常规。
+    // "$dv" fuzzy-matches d…v in `dataviz` (bytes 0 and 4): those glyphs are
+    // bold, the rest of the name is not.
     let state = skill_app("$dv", 0);
     let line = &skill_menu_lines(&state, 60)[0];
-    let bolded: String = line
-        .spans
-        .iter()
-        .filter(|s| s.style.add_modifier.contains(Modifier::BOLD))
-        .map(|s| s.content.as_ref())
-        .collect();
+    let bolded: String = bold_segments(line).concat();
     assert_eq!(bolded, "dv", "{line:?}");
 }
 
 #[test]
 fn band_rows_counts_the_skill_menu() {
     let state = skill_app("$", 0);
-    assert_eq!(
-        band_rows(&state, 80),
-        3,
-        "one row per matched skill, and the counter"
-    );
+    assert_eq!(band_rows(&state, 80), 3, "two matches and the counter");
 }
 
 /// 选择器某行中加粗的文字，按连续段返回。
@@ -2050,11 +2175,11 @@ fn file_menu_bolds_matched_characters_in_both_columns() {
     let state = file_picker("sma", vec![file_match("src/main.rs")], 0);
     let bold = bold_segments(&file_menu_lines(&state, 60)[0]);
     assert!(
-        bold.contains(&"ma".to_string()),
+        bold.iter().any(|segment| segment == "ma"),
         "name-column hit bolded: {bold:?}"
     );
     assert!(
-        bold.contains(&"s".to_string()),
+        bold.iter().any(|segment| segment == "s"),
         "parent-column hit bolded: {bold:?}"
     );
 }
@@ -2076,10 +2201,7 @@ fn render_live_draws_the_file_picker_below_the_box() {
     let h = live_height(&state.editor.input, 40, 24, false, 0, 0, 0, 0, band, 0, 0);
     let mut buf = buffer(40, h);
     render_live(buf.area, &mut buf, &state);
-    let all: String = (0..h)
-        .map(|y| row(&buf, y, 40))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let all = screen_text(&buf, h, 40);
     assert!(
         all.contains("main.rs") && all.contains("src/") && all.contains("File"),
         "the file picker rendered below the box: {all:?}"
@@ -2153,18 +2275,11 @@ fn the_skill_entry_is_an_ordinary_grid_slot() {
     // 末尾——第一列开头自上而下是 `/ ! @ $`——作为普通 [`shortcuts()`]
     // 条目，在任何宽度都只列一次，没有特例。
     let lines = shortcut_band(false, false, 80);
-    let sigils: Vec<String> = lines[..4]
-        .iter()
-        .map(|line| band_labels(line)[0].clone())
-        .collect();
+    let first_cell = |line: &Line<'_>| band_labels(line)[0].clone();
+    let first_four: Vec<String> = lines.iter().take(4).map(first_cell).collect();
     assert_eq!(
-        sigils,
-        [
-            "/ for commands",
-            "! for shell command",
-            "@ for file paths",
-            "$ for skills"
-        ]
+        first_four.join("\n"),
+        "/ for commands\n! for shell command\n@ for file paths\n$ for skills"
     );
     for width in BAND_WIDTHS {
         let listed = shortcut_band(false, false, width)

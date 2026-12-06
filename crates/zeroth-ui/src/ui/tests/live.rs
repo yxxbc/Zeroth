@@ -1,4 +1,5 @@
-//! Painting the live region and its streaming strip.
+//! 实时区域的绘制：输入框、流式条带，以及与之共用的队列、吐司、页脚、
+//! 选择器和画布。
 
 use super::*;
 use crate::ui::live::{preview_lines, preview_tool_lines};
@@ -9,44 +10,128 @@ use crate::ui::theme::{
 };
 use crate::ui::wrap::cols;
 
+/// 与输入框一起占用实时区域的各行槽位。未点名的槽位是 0，正像边界在
+/// 那个状态下会传给 [`live_height`] 的值。
+#[derive(Clone, Copy, Default)]
+struct Slots {
+    preview: u16,
+    hang: u16,
+    queue: u16,
+    toast: u16,
+    band: u16,
+    footer: u16,
+    agents: u16,
+}
+
+impl Slots {
+    fn preview(rows: u16) -> Self {
+        Self {
+            preview: rows,
+            ..Self::default()
+        }
+    }
+
+    fn toast(rows: u16) -> Self {
+        Self {
+            toast: rows,
+            ..Self::default()
+        }
+    }
+
+    fn footer(rows: u16) -> Self {
+        Self {
+            footer: rows,
+            ..Self::default()
+        }
+    }
+}
+
+/// 边界会为这个状态算出的实时区域高度。
+fn region_height(app: &App, width: u16, term_h: u16, status: bool, slots: Slots) -> u16 {
+    live_height(
+        &app.editor.input,
+        width,
+        term_h,
+        status,
+        slots.preview,
+        slots.hang,
+        slots.queue,
+        slots.toast,
+        slots.band,
+        slots.footer,
+        slots.agents,
+    )
+}
+
+/// 以边界选定的高度建一张画布，并把实时区域画进去。
+fn painted(app: &App, width: u16, term_h: u16, status: bool, slots: Slots) -> Buffer {
+    let height = region_height(app, width, term_h, status, slots);
+    let mut canvas = buffer(width, height);
+    render_live(canvas.area, &mut canvas, app);
+    canvas
+}
+
+/// 画布上每一行的文本，行尾空白保留。
+fn text_rows(canvas: &Buffer, width: u16) -> Vec<String> {
+    (0..canvas.area.height)
+        .map(|y| row(canvas, y, width))
+        .collect()
+}
+
+/// 所有行拼起来，行间换行，方便整块查找。
+fn flattened(canvas: &Buffer, width: u16) -> String {
+    text_rows(canvas, width).join("\n")
+}
+
+/// 条带里工具预览的纯文本。
+fn preview_text(app: &App, width: u16) -> Vec<String> {
+    preview_tool_lines(app, width).iter().map(plain).collect()
+}
+
+/// 预览里是否出现了（去空白的）Ctrl+B 提示。
+fn shows_background_hint(app: &App) -> bool {
+    preview_text(app, 60)
+        .iter()
+        .any(|line| line.trim() == TOOL_BACKGROUND_HINT)
+}
+
+/// 批量公告里的一格。
+fn summary_call(name: &str, args: &str) -> zeroth_model::events::ToolCallSummary {
+    zeroth_model::events::ToolCallSummary {
+        call_id: None,
+        name: name.to_string(),
+        args: args.to_string(),
+    }
+}
+
 #[test]
 fn render_live_tails_a_running_bash_tool_with_its_streamed_output() {
-    // End-to-end: streamed output accumulates on the running call and the
-    // live strip tails it — the newest line and the `+N lines (Ns)` footer
-    // both show (docs/ui/tool-streaming.md).
+    // 端到端：命令的输出落在运行中的调用上，条带只跟住最新的那一行，
+    // 外加 `+N lines (Ns)` 页脚。页脚里的秒数是命令自己的钟，与状态行的
+    // 回合钟无关，因此这里把两个钟故意设成不同的值。
     let mut app = App::new();
     app.begin_stream();
     app.start_tool("Bash", "ping -c 10 x", None);
-    for i in 1..=9 {
-        app.push_tool_output(&format!("line {i}\n"));
+    for n in 1..=9 {
+        app.push_tool_output(&format!("line {n}\n"));
     }
-    // The `(Ns)` is the command's own clock, not the status line's
-    // (`set_command_elapsed`, docs/ui/tool-streaming.md) — inject both, apart.
     app.set_status_times(Duration::from_secs(60), None);
     app.set_command_elapsed(Some(Duration::from_secs(9)));
-    let pv = preview_rows(&app, 60);
-    let h = live_height(&app.editor.input, 60, 24, true, pv, 0, 0, 0, 0, 0, 0);
-    let mut buf = buffer(60, h);
-    render_live(buf.area, &mut buf, &app);
-    let all: String = (0..h)
-        .map(|y| row(&buf, y, 60))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(all.contains("line 9"), "the newest line tails: {all:?}");
-    assert!(!all.contains("line 4"), "older lines are hidden: {all:?}");
+
+    let canvas = painted(&app, 60, 24, true, Slots::preview(preview_rows(&app, 60)));
+    let screen = flattened(&canvas, 60);
+    assert!(screen.contains("line 9"), "the newest line:\n{screen}");
+    assert!(!screen.contains("line 4"), "a line above the window:\n{screen}");
     assert!(
-        all.contains("+5 lines (9s · wait 2m)"),
-        "the footer shows: {all:?}"
+        screen.contains("+5 lines (9s · wait 2m)"),
+        "the tail's own footer:\n{screen}"
     );
 }
 
 #[test]
 fn a_silent_running_command_shows_its_clock_and_timeout_live() {
-    // The reported ask, third shape: a command that has printed nothing
-    // shows how long it has run and how long it may on its Running row —
-    // `⎿ Running… (10s · wait 2m)` — with the delayed Ctrl+B hint under
-    // it, instead of a bare `⎿ Running…` that said nothing for as long as
-    // the command took (docs/ui/tool-streaming.md).
+    // 一声不吭的命令不再只报 `⎿ Running…`：运行行带上它已经跑了多久、
+    // 还能跑多久，下一行是延迟出现的 Ctrl+B 提示。
     let mut app = App::new();
     app.begin_stream();
     let command = r#"python3 -c "import time; time.sleep(100)""#;
@@ -56,7 +141,8 @@ fn a_silent_running_command_shows_its_clock_and_timeout_live() {
         Some(&format!(r#"{{"command":{command:?},"timeout":120000}}"#)),
     );
     app.set_command_elapsed(Some(Duration::from_secs(10)));
-    let preview: Vec<String> = preview_tool_lines(&app, 80).iter().map(plain).collect();
+
+    let preview = preview_text(&app, 80);
     assert_eq!(
         preview,
         [
@@ -65,15 +151,14 @@ fn a_silent_running_command_shows_its_clock_and_timeout_live() {
             "     (ctrl+b to run in background)".to_string(),
         ]
     );
-    // The strip is sized off the same walk, so the row it gained is reserved.
+    // 条带按同一次遍历定尺寸，多出来的那一行因此真的被预留了。
     assert_eq!(usize::from(preview_rows(&app, 80)), preview.len());
 }
 
 #[test]
 fn a_running_command_whose_output_fits_shows_the_clock_row_under_it() {
-    // Second shape: output, but nothing hidden above the window — the clock
-    // row stands alone under the output, counting against the model's own
-    // `timeout` (600 000 ms here, read off the verbatim arguments).
+    // 有输出、但窗口里什么都没藏起来：时钟行独自站在输出下面，按模型
+    // 给的 `timeout`（这里 600 000 ms）计数。
     let mut app = App::new();
     app.begin_stream();
     app.start_tool(
@@ -83,7 +168,8 @@ fn a_running_command_whose_output_fits_shows_the_clock_row_under_it() {
     );
     app.push_tool_output("hello world\n");
     app.set_command_elapsed(Some(Duration::from_secs(10)));
-    let preview: Vec<String> = preview_tool_lines(&app, 80).iter().map(plain).collect();
+
+    let preview = preview_text(&app, 80);
     assert_eq!(
         preview[1..],
         [
@@ -91,20 +177,16 @@ fn a_running_command_whose_output_fits_shows_the_clock_row_under_it() {
             "     (10s · wait 10m)",
             "     (ctrl+b to run in background)",
         ],
-        "{preview:?}"
+        "the clock row belongs under the output: {preview:?}"
     );
     assert_eq!(usize::from(preview_rows(&app, 80)), preview.len());
 }
 
 #[test]
 fn the_running_tails_footer_counts_from_the_commands_own_start() {
-    // The reported bug: a `bash` call that started a minute into a turn
-    // opened on `+N lines (60s)` — the footer copied the status indicator's
-    // number (the turn's elapsed) under a cell that had just begun. The
-    // footer counts from the command's own `ToolStart` instead: the clock
-    // the boundary already keeps for the delayed Ctrl+B hint
-    // (`set_command_elapsed`, docs/tools/background.md), read unmasked
-    // (docs/ui/tool-streaming.md).
+    // 曾经的症状：回合已经跑了一分钟，刚起步的命令却显示 `+N lines (60s)`。
+    // 页脚现在只用命令自己的 `ToolStart` 起算的钟（也是延迟提示用的那个），
+    // 不经过遮蔽。
     let mut app = App::new();
     app.begin_stream();
     app.set_status_times(Duration::from_secs(60), None);
@@ -113,15 +195,15 @@ fn the_running_tails_footer_counts_from_the_commands_own_start() {
         "for i in $(seq 1 100); do echo $i; sleep 1; done",
         None,
     );
-    for i in 1..=9 {
-        app.push_tool_output(&format!("{i}\n"));
+    for n in 1..=9 {
+        app.push_tool_output(&format!("{n}\n"));
     }
     app.set_command_elapsed(Some(Duration::from_secs(9)));
-    let footer = |app: &App| {
-        preview_tool_lines(app, 60)
-            .iter()
-            .map(plain)
-            .find(|l| l.contains("lines ("))
+
+    let footer = |target: &App| {
+        preview_text(target, 60)
+            .into_iter()
+            .find(|line| line.contains("lines ("))
             .expect("the tail carries its footer")
             .trim()
             .to_string()
@@ -129,22 +211,20 @@ fn the_running_tails_footer_counts_from_the_commands_own_start() {
     assert_eq!(
         footer(&app),
         "+5 lines (9s · wait 2m)",
-        "the command's own runtime, never the turn's 60s"
+        "the command's runtime, not the turn's 60s"
     );
-    // A clock to *display*, not the Ctrl+B hint's gate: a composer-replacing
-    // picker blanks `background_hint_elapsed` (it swallows the key) while
-    // keeping the strip — this running cell — on screen above itself, so the
-    // footer must keep counting there (docs/providers/llm.md, docs/tools/background.md).
+    // 打开设置会遮住 Ctrl+B（提示时钟被清空），但运行中的格子仍留在屏幕
+    // 上，页脚因此必须继续走。
     app.open_settings();
     assert_eq!(
         app.background_hint_elapsed(),
         None,
-        "the picker swallows Ctrl+B"
+        "the settings picker swallows Ctrl+B"
     );
     assert_eq!(
         footer(&app),
         "+5 lines (9s · wait 2m)",
-        "the footer still counts under a picker"
+        "counting continues above the picker"
     );
 }
 
@@ -154,53 +234,45 @@ fn render_live_draws_the_status_row_while_streaming() {
     app.begin_stream();
     app.push_chunk("hi");
     app.set_status_times(Duration::from_secs(3), None);
-    let h = live_height(&app.editor.input, 40, 24, true, 1, 0, 0, 0, 0, 0, 0);
-    let mut buf = buffer(40, h);
-    render_live(buf.area, &mut buf, &app);
-    let all: String = (0..h)
-        .map(|y| row(&buf, y, 40))
-        .collect::<Vec<_>>()
-        .join("\n");
+
+    let canvas = painted(&app, 40, 24, true, Slots::preview(1));
+    let screen = flattened(&canvas, 40);
     assert!(
-        all.contains("Working…") && all.contains("3s"),
-        "the live status line is drawn in the strip: {all:?}"
+        screen.contains("Working…") && screen.contains("3s"),
+        "the strip carries the live status line:\n{screen}"
     );
 }
 
 #[test]
 fn the_pre_stream_pause_shows_up_tokens_and_no_preview_bullet() {
-    // After submit, before the first chunk arrives: the user's input is
-    // counted into the tally (arrow ↑), the status spins, and the empty
-    // reply buffer shows NO preview bullet (just the status line).
+    // 提交之后、首块到达之前：输入已经被计入 tally（↑），状态在转，空的
+    // 回复区不占任何预览行。
     let mut app = App::new();
     app.begin_stream();
-    app.count_user_input("hello there"); // ↑ N tokens
-    // No preview content yet → the strip is status + gap only (no preview
-    // row, no preview gap): exactly the box + status + the two gaps.
+    app.count_user_input("hello there");
     assert_eq!(preview_rows(&app, 60), 0);
-    let h = live_height(&app.editor.input, 60, 24, true, 0, 0, 0, 0, 0, 0, 0);
+
+    let height = region_height(&app, 60, 24, true, Slots::default());
     assert_eq!(
-        h,
+        height,
         STATUS_ROWS + STATUS_GAP_ROWS + INPUT_CHROME_ROWS + 1,
-        "no preview row is reserved during the pause"
+        "the pause reserves no preview row"
     );
-    let mut buf = buffer(60, h);
-    render_live(buf.area, &mut buf, &app);
-    // The status sits on the strip's top row (row 0) — no blank preview
-    // line above it.
+    let mut canvas = buffer(60, height);
+    render_live(canvas.area, &mut canvas, &app);
+
+    let top = row(&canvas, 0, 60);
     assert!(
-        row(&buf, 0, 60).contains('↑') && row(&buf, 0, 60).contains("tokens"),
-        "the status with ↑ tokens is the strip's first row: {:?}",
-        row(&buf, 0, 60)
+        top.contains('↑') && top.contains("tokens"),
+        "the ↑ tally sits on the strip's first row: {top:?}"
     );
-    // No row is an assistant preview line (`● ` at the start). The spinner
-    // cannot be mistaken for one: the default gravity track is braille, and
-    // even the comet's `●` head sits inside `(●•·   )`, never at column 0.
-    for y in 0..h {
+    // 没有哪个预览行会以 `● ` 开头。默认的重力轨道是盲文；彗星的 `●`
+    // 头也只出现在 `(●•·   )` 里，不在第 0 列。
+    for y in 0..height {
         assert!(
-            !row(&buf, y, 60).starts_with("● "),
-            "no reserved preview bullet row: {:?}",
-            row(&buf, y, 60)
+            !row(&canvas, y, 60).starts_with("● "),
+            "row {y} looks like a preview bullet: {:?}",
+            row(&canvas, y, 60)
         );
     }
 }
@@ -209,99 +281,92 @@ fn the_pre_stream_pause_shows_up_tokens_and_no_preview_bullet() {
 fn render_live_grows_the_box_and_wraps_input_across_rows() {
     let mut app = App::new();
     app.editor.input = TextArea::from_text("first\nsecond");
-    let h = live_height(&app.editor.input, 20, 24, false, 0, 0, 0, 0, 0, 0, 0);
-    assert_eq!(h, 4, "two rules + two input rows (no strip when idle)");
-    let mut buf = buffer(20, h);
-    render_live(buf.area, &mut buf, &app);
+    assert_eq!(
+        region_height(&app, 20, 24, false, Slots::default()),
+        4,
+        "rules on both ends plus one row per draft line"
+    );
+    let mut canvas = buffer(20, 4);
+    render_live(canvas.area, &mut canvas, &app);
 
-    assert_eq!(buf[(0, 0)].symbol(), "─", "top rule");
-    assert!(row(&buf, 1, 20).contains("❯ first"), "prompt on first line");
+    assert_eq!(canvas[(0, 0)].symbol(), "─", "top rule");
+    assert!(row(&canvas, 1, 20).contains("❯ first"), "prompted line");
+    let continuation = row(&canvas, 2, 20);
     assert!(
-        row(&buf, 2, 20).contains("second") && !row(&buf, 2, 20).contains("❯"),
-        "continuation line is indented, no prompt"
+        continuation.contains("second") && !continuation.contains('❯'),
+        "wrapped line is indented without a prompt: {continuation:?}"
     );
     assert_eq!(
-        buf[(0, 3)].symbol(),
+        canvas[(0, 3)].symbol(),
         "─",
-        "bottom rule moved down as box grew"
+        "the bottom rule follows the taller box"
     );
 }
 
 #[test]
 fn render_live_scrolls_input_to_keep_the_end_visible() {
-    // Six input lines but a terminal that only fits four text rows: the box
-    // shows the tail (so the cursor's line stays visible), not the head.
+    // 六行草稿，终端只放得下四行文本：显示的是尾部，而不是开头。
+    let draft = (0..6)
+        .map(|n| format!("line{n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
     let mut app = App::new();
-    app.editor.input = TextArea::from_text(
-        &(0..6)
-            .map(|i| format!("line{i}"))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    );
-    let term_h = 6; // live clamps to 6 → text rows = 6 - 2 = 4
-    assert_eq!(
-        live_height(&app.editor.input, 20, term_h, false, 0, 0, 0, 0, 0, 0, 0),
-        6
-    );
-    let mut buf = buffer(20, 6);
-    render_live(buf.area, &mut buf, &app);
+    app.editor.input = TextArea::from_text(&draft);
 
-    let text: String = (1..5).map(|y| row(&buf, y, 20)).collect();
-    assert!(text.contains("line5"), "last line is visible: {text:?}");
-    assert!(!text.contains("line0"), "first line scrolled off: {text:?}");
+    let term_h = 6;
+    assert_eq!(
+        region_height(&app, 20, term_h, false, Slots::default()),
+        6,
+        "the region clamps to the terminal"
+    );
+    let mut canvas = buffer(20, 6);
+    render_live(canvas.area, &mut canvas, &app);
+
+    let visible: String = (1..5).map(|y| row(&canvas, y, 20)).collect();
+    assert!(visible.contains("line5"), "the tail is shown: {visible:?}");
+    assert!(!visible.contains("line0"), "the head scrolled away: {visible:?}");
 }
 
 #[test]
 fn render_live_strip_stacks_preview_gap_status_then_gap_above_the_box() {
-    // While streaming the strip is four rows: the reply preview, a blank gap,
-    // the live status line, then another blank gap — and only below them the
-    // box's top rule, so the status never butts up against the box.
+    // 流式中的条带是四行：预览、空行、状态、空行，之后才是输入框的上
+    // 框线——状态线永远不会贴着框。
     let mut app = App::new();
     app.begin_stream();
     app.push_chunk("streaming reply");
-    let mut buf = buffer(40, 7); // preview + gap + status + gap + (two rules + one input)
-    render_live(buf.area, &mut buf, &app);
+    let mut canvas = buffer(40, 7);
+    render_live(canvas.area, &mut canvas, &app);
 
     assert!(
-        row(&buf, 0, 40).contains("streaming reply"),
-        "preview on row 0"
+        row(&canvas, 0, 40).contains("streaming reply"),
+        "the preview leads"
     );
-    assert!(
-        row(&buf, 1, 40).trim().is_empty(),
-        "blank gap row below the preview"
-    );
-    assert!(
-        row(&buf, 2, 40).contains("Working"),
-        "status line on row 2: {:?}",
-        row(&buf, 2, 40)
-    );
-    assert!(
-        row(&buf, 3, 40).trim().is_empty(),
-        "blank gap row below the status line"
-    );
+    assert!(row(&canvas, 1, 40).trim().is_empty(), "gap after preview");
+    let status = row(&canvas, 2, 40);
+    assert!(status.contains("Working"), "status row: {status:?}");
+    assert!(row(&canvas, 3, 40).trim().is_empty(), "gap after status");
     assert_eq!(
-        buf[(0, 4)].symbol(),
+        canvas[(0, 4)].symbol(),
         "─",
-        "top rule below the status gap, not touching the status"
+        "the top rule sits below the second gap"
     );
 }
 
 #[test]
 fn render_live_has_no_strip_when_idle() {
-    // Idle, the box sits directly under the chat — no preview/gap strip — so
-    // the only separation is the committed blank after the last message.
+    // 闲置时输入框直接接在对话下面；唯一的间隔是上一条消息后的空行。
     let mut app = App::new();
     app.editor.input = TextArea::from_text("hello");
-    let mut buf = buffer(40, 3); // just the box: two rules + one input row
-    render_live(buf.area, &mut buf, &app);
+    let mut canvas = buffer(40, 3);
+    render_live(canvas.area, &mut canvas, &app);
 
     assert_eq!(
-        buf[(0, 0)].symbol(),
+        canvas[(0, 0)].symbol(),
         "─",
-        "top rule on row 0 — no preview strip above it"
+        "row 0 starts the box — nothing above"
     );
-    assert!(row(&buf, 1, 40).contains("❯ hello"), "input on row 1");
-    assert_eq!(buf[(0, 2)].symbol(), "─", "bottom rule on row 2");
+    assert!(row(&canvas, 1, 40).contains("❯ hello"), "the input row");
+    assert_eq!(canvas[(0, 2)].symbol(), "─", "the bottom rule");
 }
 
 #[test]
@@ -309,140 +374,105 @@ fn render_live_shows_streaming_text_in_preview_row() {
     let mut app = App::new();
     app.begin_stream();
     app.push_chunk("Hi there");
-    // Sized like the boundary sizes it — a 4-row region cannot hold the
-    // preview, the status and the box at once, and it is the preview that
-    // yields (`ui::preview_budget`).
-    let pv = preview_rows(&app, 40);
-    let h = live_height(&app.editor.input, 40, 24, true, pv, 0, 0, 0, 0, 0, 0);
-    let mut buf = buffer(40, h);
-    render_live(buf.area, &mut buf, &app);
+    // 按边界的方式定尺寸：四行的区域放不下预览、状态和输入框，让路的是
+    // 预览。
+    let canvas = painted(&app, 40, 24, true, Slots::preview(preview_rows(&app, 40)));
 
-    let preview = row(&buf, 0, 40);
-    assert!(preview.contains("●"), "preview shows assistant bullet");
-    assert!(preview.contains("Hi there"), "preview shows streamed text");
+    let preview = row(&canvas, 0, 40);
+    assert!(preview.contains('●'), "the assistant bullet: {preview:?}");
+    assert!(preview.contains("Hi there"), "the streamed text: {preview:?}");
 }
 
 #[test]
 fn render_live_previews_a_running_tool_with_a_blinking_bullet() {
-    // While a tool runs, the strip's preview row shows its coloured header
-    // instead of the assistant text, so the user sees what's executing — and
-    // the bullet **blinks** at the injected frame phase, running
-    // dot: shown in the one resting grey, then hidden, the header text never
-    // moving (`docs/ui/tool-pulse.md`). This is the only place the blink reaches
-    // the screen, so it is the wiring this test pins — on the per-call cell
-    // **Verbose output** shows, since a read collapses into the read/search
-    // group's cell otherwise (whose own blink `ui/tests/tool_group.rs` pins).
+    // 工具运行时，预览行让给它的表头；项目符号按注入的相位在唯一的静止
+    // 灰色与空白之间闪烁，表头文字不动。读工具在默认视图里会收进读/搜
+    // 组，因此这里打开 verbose 才能看到独立单元格。
     let mut app = App::new();
     app.settings_mut().verbose = true;
     app.begin_stream();
     app.start_tool("Read", "src/main.rs", None);
-    let pv = preview_rows(&app, 40);
-    let h = live_height(&app.editor.input, 40, 24, true, pv, 0, 0, 0, 0, 0, 0);
-    let mut buf = buffer(40, h);
-    render_live(buf.area, &mut buf, &app);
+    let mut canvas = painted(&app, 40, 24, true, Slots::preview(preview_rows(&app, 40)));
 
-    let shown = row(&buf, 0, 40);
+    let shown = row(&canvas, 0, 40);
     assert!(
         shown.starts_with("● Read(src/main.rs)"),
-        "an un-injected clock shows the bullet: {shown:?}"
+        "no pulse injected yet: {shown:?}"
     );
     assert_eq!(
-        buf[(0, 0)].fg,
+        canvas[(0, 0)].fg,
         tool_running_color(),
-        "the shown bullet wears the one resting grey"
+        "the visible bullet wears the resting grey"
     );
-    // Half a period on, the bullet blanks (of its own width) — the header has
-    // not shifted, and the blank keeps the one grey.
+
     app.set_pulse(TOOL_PULSE_PERIOD / 2);
-    render_live(buf.area, &mut buf, &app);
-    let hidden = row(&buf, 0, 40);
+    render_live(canvas.area, &mut canvas, &app);
+    let hidden = row(&canvas, 0, 40);
     assert_eq!(
-        buf[(0, 0)].symbol(),
+        canvas[(0, 0)].symbol(),
         " ",
-        "the hidden half blanks the bullet: {hidden:?}"
+        "the other half blanks the bullet: {hidden:?}"
     );
-    assert_eq!(buf[(0, 0)].fg, tool_running_color());
+    assert_eq!(canvas[(0, 0)].fg, tool_running_color());
     assert!(
         hidden.starts_with("  Read(src/main.rs)"),
-        "the header text keeps its column behind the blanks: {hidden:?}"
+        "the header keeps its column: {hidden:?}"
     );
 }
 
 #[test]
 fn preview_shows_the_whole_parallel_batch_running_plus_waiting() {
-    // A parallel batch previews every call: the running one + each `Waiting`
-    // sibling, blank-separated. `preview_rows` counts them all, and
-    // `render_live` paints the running cell alongside the `⎿ Waiting…`
-    // siblings — so the batch is visible and clear. See
-    // `docs/tools/parallel-tools.md`.
+    // 并行批次把每个调用都画出来：排在前面正在跑的那个，加上每个还没
+    // 轮到的 `⎿ Waiting…` 兄弟，中间隔空行。
     let mut app = App::new();
     app.begin_stream();
-    let batch: Vec<zeroth_model::events::ToolCallSummary> =
-        ["ping google.com", "ping facebook.com", "ping x.com"]
-            .iter()
-            .map(|cmd| zeroth_model::events::ToolCallSummary {
-                call_id: None,
-                name: "Bash".to_string(),
-                args: (*cmd).to_string(),
-            })
-            .collect();
+    let batch: Vec<_> = ["ping google.com", "ping facebook.com", "ping x.com"]
+        .iter()
+        .map(|cmd| summary_call("Bash", cmd))
+        .collect();
     app.start_tool_batch(&batch);
-    app.start_tool("Bash", "ping google.com", None); // the front call → Running
-    // Past the hint delay so the running cell's Ctrl+B hint row shows.
+    app.start_tool("Bash", "ping google.com", None);
+    // 越过提示延迟，让运行格多出 Ctrl+B 那一行。
     app.set_command_elapsed(Some(Duration::from_secs(3)));
-    // Three 2-row cells (header + peek) with two blank separators, plus
-    // the running cell's Ctrl+B hint row = 9 rows.
+
+    // 三个两行的格子、两个空行分隔，再加运行格的提示行，共九行。
+    let rows = preview_rows(&app, 40);
     assert_eq!(
-        preview_rows(&app, 40),
-        9,
-        "the whole batch (3 cells + 2 gaps + the running cell's hint) is previewed"
+        rows, 9,
+        "three cells, two separators and the running cell's hint"
     );
-    let pv = preview_rows(&app, 40);
-    let h = live_height(&app.editor.input, 40, 30, true, pv, 0, 0, 0, 0, 0, 0);
-    let mut buf = buffer(40, h);
-    render_live(buf.area, &mut buf, &app);
-    let all: String = (0..h)
-        .map(|y| row(&buf, y, 40))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let canvas = painted(&app, 40, 30, true, Slots::preview(rows));
+    let screen = flattened(&canvas, 40);
+
     assert!(
-        all.contains("ping google.com") && all.contains("Running…"),
-        "the running call shows its header + Running…: {all:?}"
+        screen.contains("ping google.com") && screen.contains("Running…"),
+        "the front call shows its header and Running…:\n{screen}"
     );
     assert!(
-        all.contains("ping facebook.com") && all.contains("ping x.com"),
-        "the waiting siblings are shown: {all:?}"
+        screen.contains("ping facebook.com") && screen.contains("ping x.com"),
+        "both waiting siblings are visible:\n{screen}"
     );
     assert_eq!(
-        all.matches("Waiting…").count(),
+        screen.matches("Waiting…").count(),
         2,
-        "exactly the two not-yet-run siblings show Waiting…: {all:?}"
+        "exactly the two unstarted siblings wait:\n{screen}"
     );
 }
 
 #[test]
 fn render_live_previews_a_running_tool_with_its_running_row() {
-    // While a backend tool runs the strip shows the whole cell — the header
-    // *and* a `⎿ Running…` row beneath it — not just the header (req 2).
+    // 后端工具运行时，条带展示整个格子：表头与下面的 `⎿ Running…`。
     let mut app = App::new();
     app.begin_stream();
     app.start_tool("Bash", "sleep 1", None);
-    let pv = preview_rows(&app, 40);
-    let h = live_height(&app.editor.input, 40, 24, true, pv, 0, 0, 0, 0, 0, 0);
-    let mut buf = buffer(40, h);
-    render_live(buf.area, &mut buf, &app);
+    let canvas = painted(&app, 40, 24, true, Slots::preview(preview_rows(&app, 40)));
+
+    let header = row(&canvas, 0, 40);
+    assert!(header.contains("Bash(sleep 1)"), "the header leads: {header:?}");
+    let screen = flattened(&canvas, 40);
     assert!(
-        row(&buf, 0, 40).contains("Bash(sleep 1)"),
-        "row 0 shows the header: {:?}",
-        row(&buf, 0, 40)
-    );
-    let all: String = (0..h)
-        .map(|y| row(&buf, y, 40))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        all.contains('⎿') && all.contains("Running…"),
-        "the strip shows the ⎿ Running… row: {all:?}"
+        screen.contains('⎿') && screen.contains("Running…"),
+        "and the Running… row follows:\n{screen}"
     );
 }
 
@@ -451,75 +481,66 @@ fn render_live_draws_the_queue_above_the_box_as_a_user_message() {
     let mut app = App::new();
     app.begin_stream();
     app.composer.queued.push_back(batch(&["world"]));
-    let q = queued_rows(&app, 40);
-    let h = live_height(&app.editor.input, 40, 24, true, 1, 0, q, 0, 0, 0, 0);
-    let mut buf = buffer(40, h);
-    render_live(buf.area, &mut buf, &app);
-    let rows: Vec<String> = (0..h).map(|y| row(&buf, y, 40)).collect();
-    // The queued "❯ world" sits *above* the box's (first) top rule, not below.
-    let rule = rows
+    let queued = queued_rows(&app, 40);
+    let slots = Slots {
+        preview: 1,
+        queue: queued,
+        ..Slots::default()
+    };
+    let canvas = painted(&app, 40, 24, true, slots);
+    let lines = text_rows(&canvas, 40);
+
+    let rule = lines
         .iter()
-        .position(|r| r.contains('─'))
+        .position(|line| line.contains('─'))
         .expect("a box rule");
-    let world = rows
+    let world = lines
         .iter()
-        .position(|r| r.contains("❯ world"))
-        .expect("the queued message");
+        .position(|line| line.contains("❯ world"))
+        .expect("the queued prompt");
+    assert!(world < rule, "the queue renders above the box: {lines:?}");
     assert!(
-        world < rule,
-        "the queued message is above the box: {rows:?}"
-    );
-    assert!(
-        rows[world].starts_with("  ❯"),
-        "the queued row is inset two columns: {:?}",
-        rows[world]
+        lines[world].starts_with("  ❯"),
+        "inset by two columns: {:?}",
+        lines[world]
     );
 }
 
 #[test]
 fn render_live_paints_the_footer_on_the_last_row() {
     let app = with_session();
-    let h = live_height(&app.editor.input, 60, 24, false, 0, 0, 0, 0, 0, 1, 0);
-    let mut buf = buffer(60, h);
-    render_live(buf.area, &mut buf, &app);
-    let last = row(&buf, h - 1, 60);
+    let canvas = painted(&app, 60, 24, false, Slots::footer(1));
+    let height = canvas.area.height;
+    let last = row(&canvas, height - 1, 60);
+
     assert!(
         last.contains("✻ dummy_model_name · ~/zeroth"),
-        "footer under the box: {last:?}"
+        "the session footer closes the region: {last:?}"
     );
     assert!(last.starts_with("  ✻ dummy"), "two-column inset: {last:?}");
-    assert_eq!(buf[(0, h - 2)].symbol(), "─", "bottom rule right above it");
+    assert_eq!(
+        canvas[(0, height - 2)].symbol(),
+        "─",
+        "the bottom rule sits right above the footer"
+    );
 }
 
 #[test]
 fn render_live_paints_the_toast_directly_above_the_box_when_idle() {
     let mut app = App::new();
     app.show_toast("Copied last message to clipboard", ToastKind::Info);
-    let h = live_height(
-        &app.editor.input,
-        60,
-        24,
-        false,
-        0,
-        0,
-        0,
-        toast_rows(&app),
-        0,
-        0,
-        0,
-    );
-    let mut buf = buffer(60, h);
-    render_live(buf.area, &mut buf, &app);
+    let canvas = painted(&app, 60, 24, false, Slots::toast(toast_rows(&app)));
+
+    let first = row(&canvas, 0, 60);
     assert!(
-        row(&buf, 0, 60).contains("Copied last message to clipboard"),
-        "the toast is the region's first row: {:?}",
-        row(&buf, 0, 60)
+        first.contains("Copied last message to clipboard"),
+        "the toast opens the region: {first:?}"
     );
-    assert!(row(&buf, 0, 60).starts_with("  "), "two-column inset");
+    assert!(first.starts_with("  "), "two-column inset");
     assert_eq!(
-        buf[(0, 1)].symbol(),
+        canvas[(0, 1)].symbol(),
         "─",
-        "the box's top rule sits directly below the toast"
+        "the box's top rule follows immediately"
     );
 }
 
@@ -533,85 +554,70 @@ fn render_live_paints_the_toast_below_the_status_while_streaming() {
         "/resume is disabled while a task is in progress",
         ToastKind::Info,
     );
-    let h = live_height(
-        &app.editor.input,
-        60,
-        24,
-        true,
-        1,
-        0,
-        0,
-        toast_rows(&app),
-        0,
-        0,
-        0,
-    );
-    let mut buf = buffer(60, h);
-    render_live(buf.area, &mut buf, &app);
-    // The toast sits on the strip's last row — directly above the box's top
-    // rule, below the status line.
-    let top_rule = (0..h)
-        .find(|&y| row(&buf, y, 60).chars().all(|c| c == '─'))
+    let canvas = painted(&app, 60, 24, true, Slots::toast(toast_rows(&app)));
+
+    // 吐司占条带的最后一行，紧贴输入框上框线，位于状态行下面。
+    let height = canvas.area.height;
+    let rule = (0..height)
+        .find(|&y| row(&canvas, y, 60).chars().all(|c| c == '─'))
         .expect("the box has a top rule");
-    assert!(top_rule >= 1);
+    assert!(rule >= 1);
+    let above = row(&canvas, rule - 1, 60);
     assert!(
-        row(&buf, top_rule - 1, 60).contains("/resume is disabled"),
-        "the toast is the row just above the box: {:?}",
-        row(&buf, top_rule - 1, 60)
+        above.contains("/resume is disabled"),
+        "the toast hugs the box: {above:?}"
     );
-    let all: String = (0..h).map(|y| row(&buf, y, 60)).collect();
-    assert!(all.contains("Working…"), "the status still shows above it");
+    let screen: String = (0..height).map(|y| row(&canvas, y, 60)).collect();
+    assert!(screen.contains("Working…"), "the status stays above it");
 }
 
 #[test]
 fn the_previewed_match_highlights_the_query_reversed() {
     let app = searching(&["git status"], "stat");
     assert_eq!(app.editor.input.text(), "git status", "the match previews");
-    let h = live_height(&app.editor.input, 60, 24, false, 0, 0, 0, 0, 0, 1, 0);
-    let mut buf = buffer(60, h);
-    render_live(buf.area, &mut buf, &app);
-    // The input row is "❯ git status" on the row inside the box frame:
-    // "stat" starts at column 2 (prompt) + 4 ("git ").
+    let canvas = painted(&app, 60, 24, false, Slots::footer(1));
+
+    // `❯ git status`：`stat` 起于提示符两列加 `git ` 四列。
     let y = 1;
-    assert_eq!(row(&buf, y, 60).trim_end(), "❯ git status");
+    assert_eq!(row(&canvas, y, 60).trim_end(), "❯ git status");
     for x in 6..10 {
         assert!(
-            buf[(x, y)].modifier.contains(Modifier::REVERSED),
-            "match cols reversed at x={x}"
+            canvas[(x, y)].modifier.contains(Modifier::REVERSED),
+            "selected column {x} should be reversed"
         );
     }
     assert!(
-        !buf[(2, y)].modifier.contains(Modifier::REVERSED),
-        "outside the match stays plain"
+        !canvas[(2, y)].modifier.contains(Modifier::REVERSED),
+        "the prompt column stays plain"
     );
     assert!(
-        !buf[(10, y)].modifier.contains(Modifier::REVERSED),
-        "the highlight ends with the match"
+        !canvas[(10, y)].modifier.contains(Modifier::REVERSED),
+        "the highlight stops at the last match character"
     );
 }
 
 #[test]
 fn a_long_shell_output_shows_every_row_inline() {
-    // Past what a `bash` cell would fold, the `!` shell cell keeps going:
-    // every row inline, continuation rows aligned under the corner, and no
-    // `… +N lines (ctrl+o to expand)` row (docs/input/shell-command.md).
+    // `!` 运行是外壳格子：不折起，每一行都内联，续行对齐在角标下，
+    // 没有 `… +N lines (ctrl+o to expand)`。
     let output = (1..=6)
         .map(|n| n.to_string())
         .collect::<Vec<_>>()
         .join("\n");
-    let mut t = tool("seq 6", "", ToolStatus::Ok, &output);
-    t.shell = true;
-    let lines: Vec<String> = tool_lines(&t, 60, &PathDisplay::VERBATIM)
+    let mut call = tool("seq 6", "", ToolStatus::Ok, &output);
+    call.shell = true;
+
+    let lines: Vec<String> = tool_lines(&call, 60, &PathDisplay::VERBATIM)
         .iter()
-        .map(|l| plain(l).trim_end().to_string())
+        .map(|line| plain(line).trim_end().to_string())
         .collect();
-    assert_eq!(lines.len(), 6, "every row, no hint: {lines:?}");
+    assert_eq!(lines.len(), 6, "every row and no hint: {lines:?}");
     assert_eq!(lines[0], "  ⎿  1");
-    assert_eq!(lines[1], "     2", "continuation aligned, no corner");
+    assert_eq!(lines[1], "     2", "continuation is aligned, cornerless");
     assert_eq!(lines[5], "     6");
     assert!(
-        !lines.iter().any(|l| l.contains("ctrl+o")),
-        "nothing folded: {lines:?}"
+        lines.iter().all(|line| !line.contains("ctrl+o")),
+        "nothing was folded: {lines:?}"
     );
 }
 
@@ -620,32 +626,23 @@ fn the_running_shell_preview_is_the_flush_running_peek() {
     let mut app = App::new();
     app.begin_shell("sleep 5");
     app.set_status_times(Duration::from_secs(5), None);
-    // The `!` run IS the command: `run_shell` starts both clocks together,
-    // and the row shows the command's (docs/input/shell-command.md).
+    // `!` 运行的回合钟就是命令钟，两者由 `run_shell` 同时启动。
     app.set_command_elapsed(Some(Duration::from_secs(5)));
-    let q = queued_rows(&app, 60);
-    // A shell turn hides the status line (has_status false), so the strip is
-    // preview + gap only — sized exactly as main.rs::draw does.
-    let h = live_height(
-        &app.editor.input,
-        60,
-        24,
-        strip_has_status(&app),
-        preview_rows(&app, 60),
-        0,
-        q,
-        0,
-        0,
-        footer_rows(&app, 0),
-        0,
-    );
-    let mut buf = buffer(60, h);
-    render_live(buf.area, &mut buf, &app);
+
+    let slots = Slots {
+        preview: preview_rows(&app, 60),
+        queue: queued_rows(&app, 60),
+        footer: footer_rows(&app, 0),
+        ..Slots::default()
+    };
+    let height = region_height(&app, 60, 24, strip_has_status(&app), slots);
+    let mut canvas = buffer(60, height);
+    render_live(canvas.area, &mut canvas, &app);
+
     assert_eq!(
-        row(&buf, 0, 60).trim_end(),
+        row(&canvas, 0, 60).trim_end(),
         "  ⎿  Running… (5s)",
-        "the strip preview is the cell's running peek with its elapsed, flush \
-         under the committed `! sleep 5` header just above the live region"
+        "the running peek, flush under the committed `! sleep 5` header"
     );
 }
 
@@ -654,16 +651,14 @@ fn render_live_paints_the_hint_in_the_footer_slot() {
     let mut app = backtrack_app();
     app.set_session_info("model", "~/repo");
     app.composer.backtrack.primed = true;
-    let footer = footer_rows(&app, 0);
-    let h = live_height(&app.editor.input, 60, 24, false, 0, 0, 0, 0, 0, footer, 0);
-    let mut buf = buffer(60, h);
-    render_live(buf.area, &mut buf, &app);
-    let last = row(&buf, h - 1, 60);
+    let canvas = painted(&app, 60, 24, false, Slots::footer(1));
+
+    let last = row(&canvas, canvas.area.height - 1, 60);
     assert!(
         last.contains("esc again to edit previous message"),
-        "the hint takes the footer slot: {last:?}"
+        "the hint borrows the footer row: {last:?}"
     );
-    assert!(!last.contains("model"), "the session footer made way");
+    assert!(!last.contains("model"), "the session footer stepped aside");
 }
 
 #[test]
@@ -671,229 +666,218 @@ fn render_live_shows_the_model_picker_when_open() {
     let mut app = App::new();
     app.open_model_picker("anthropic/claude-3-haiku");
     app.set_models(three_models());
-    // At its natural height, like the boundary paints it — the picker is
-    // pinned at the region's bottom (the strip above it owns any slack).
-    let mut buf = buffer(60, model_picker_height(&app, 60, 40).unwrap());
-    render_live(buf.area, &mut buf, &app);
-    // The picker stands in for the composer: top rule, the title over its
-    // subtitle, the `❯` search line under them, then the model rows.
-    assert!(row(&buf, 0, 60).starts_with('─'), "top rule");
-    assert!(row(&buf, 1, 60).contains("Select model"), "the title");
-    assert!(row(&buf, 4, 60).contains('❯'), "search line");
+    // 按自然高度绘制：选择器钉在区域底部，上面的条带拿剩余空间。
+    let height = model_picker_height(&app, 60, 40).unwrap();
+    let mut canvas = buffer(60, height);
+    render_live(canvas.area, &mut canvas, &app);
+
+    // 选择器顶替输入框：上框线、标题在副标题之上、`❯` 搜索行，然后是
+    // 模型列表。
+    assert!(row(&canvas, 0, 60).starts_with('─'), "top rule");
+    assert!(row(&canvas, 1, 60).contains("Select model"), "the title");
+    assert!(row(&canvas, 4, 60).contains('❯'), "the search row");
     assert!(
-        row(&buf, 6, 60).contains("anthropic/claude-3-haiku"),
+        row(&canvas, 6, 60).contains("anthropic/claude-3-haiku"),
         "a model row"
     );
 }
 
 #[test]
 fn the_model_picker_keeps_the_running_turn_strip_above_it() {
-    // The user report: `/model` opened mid-turn swallowed the status
-    // indicator and the running tool's live cell. Like the ↓ manager band, the
-    // picker replaces the composer only — the strip stays above it
-    // (docs/providers/llm.md, docs/tools/background.md).
+    // 回合中途打开 `/model` 曾把状态指示和运行格一起吞掉。它只顶替输入
+    // 框，条带留在上方。
     let mut app = App::new();
     app.begin_stream();
     app.start_tool("Bash", "seq 1 100", None);
     app.push_tool_output("35\n36\n");
     app.open_model_picker("anthropic/claude-3-haiku");
     app.set_models(three_models());
-    let h = model_picker_height(&app, 60, 40).unwrap();
-    let mut buf = buffer(60, h);
-    render_live(buf.area, &mut buf, &app);
-    let rows: Vec<String> = (0..h).map(|y| row(&buf, y, 60)).collect();
-    let all = rows.join("\n");
+
+    let height = model_picker_height(&app, 60, 40).unwrap();
+    let mut canvas = buffer(60, height);
+    render_live(canvas.area, &mut canvas, &app);
+    let lines = text_rows(&canvas, 60);
+    let screen = lines.join("\n");
+
     assert!(
-        all.contains("● Bash(seq 1 100)"),
-        "the running cell stays visible: {all}"
+        screen.contains("● Bash(seq 1 100)"),
+        "the running cell survives:\n{screen}"
     );
-    assert!(all.contains("36"), "…tailing its streamed output: {all}");
+    assert!(screen.contains("36"), "and tails its output:\n{screen}");
     assert!(
-        all.contains("esc to interrupt"),
-        "the status indicator stays: {all}"
+        screen.contains("esc to interrupt"),
+        "the status line survives:\n{screen}"
     );
     assert!(
-        all.contains("anthropic/claude-3-haiku"),
-        "the picker renders too: {all}"
+        screen.contains("anthropic/claude-3-haiku"),
+        "the picker is there too:\n{screen}"
     );
-    let cell = rows.iter().position(|r| r.contains("● Bash")).unwrap();
-    let picker = rows.iter().position(|r| r.contains('❯')).unwrap();
-    assert!(cell < picker, "the strip sits above the picker: {all}");
-    // The cursor lands on the picker's painted search row, wherever the strip
-    // has pushed it (the seat and the paint share one split).
-    let (_, y) = cursor_position(buf.area, &app);
-    assert_eq!(y as usize, picker, "the cursor sits on the search row");
+    let cell = lines.iter().position(|l| l.contains("● Bash")).unwrap();
+    let picker = lines.iter().position(|l| l.contains('❯')).unwrap();
+    assert!(cell < picker, "the strip precedes the picker:\n{screen}");
+
+    let (_, cursor_y) = cursor_position(canvas.area, &app);
+    assert_eq!(
+        cursor_y as usize, picker,
+        "the caret lands on the painted search row"
+    );
 }
 
 #[test]
 fn the_login_flow_keeps_the_running_turn_strip_above_it() {
-    // `/login` opens mid-turn for the same reason and keeps the same strip.
+    // `/login` 同理：它顶替输入框，条带不跟着消失。
     let mut app = login_app_provider();
     app.begin_stream();
     app.push_chunk("checking that for you");
-    let h = key_onboarding_height(&app, 60, 40).unwrap();
-    let mut buf = buffer(60, h);
-    render_live(buf.area, &mut buf, &app);
-    let rows: Vec<String> = (0..h).map(|y| row(&buf, y, 60)).collect();
-    let all = rows.join("\n");
+
+    let height = key_onboarding_height(&app, 60, 40).unwrap();
+    let mut canvas = buffer(60, height);
+    render_live(canvas.area, &mut canvas, &app);
+    let lines = text_rows(&canvas, 60);
+    let screen = lines.join("\n");
+
     assert!(
-        all.contains("esc to interrupt"),
-        "the status indicator stays: {all}"
+        screen.contains("esc to interrupt"),
+        "the status survives:\n{screen}"
     );
     assert!(
-        all.contains("checking that for you"),
-        "…over the streaming reply's preview: {all}"
+        screen.contains("checking that for you"),
+        "the reply preview survives:\n{screen}"
     );
-    assert!(all.contains("OpenRouter"), "the flow renders too: {all}");
-    let status = rows
+    assert!(screen.contains("OpenRouter"), "the flow draws:\n{screen}");
+    let status = lines
         .iter()
-        .position(|r| r.contains("esc to interrupt"))
+        .position(|l| l.contains("esc to interrupt"))
         .unwrap();
-    let flow = rows.iter().position(|r| r.contains("OpenRouter")).unwrap();
-    assert!(status < flow, "the strip sits above the flow: {all}");
-    let (_, y) = cursor_position(buf.area, &app);
+    let flow = lines.iter().position(|l| l.contains("OpenRouter")).unwrap();
+    assert!(status < flow, "the strip is above the flow:\n{screen}");
+
+    let (_, cursor_y) = cursor_position(canvas.area, &app);
+    let caret_row = &lines[cursor_y as usize];
     assert!(
-        rows[y as usize].contains('❯'),
-        "the cursor sits on the painted filter row: {:?}",
-        rows[y as usize]
+        caret_row.contains('❯'),
+        "the caret rests on the filter row: {caret_row:?}"
     );
 }
 
 #[test]
 fn cursor_position_stays_in_the_live_region_when_the_box_collapses() {
-    // A tall queue on a short terminal leaves the input frame no rows at
-    // all: Rect::inner returns Rect::ZERO (origin discarded) and the
-    // hardware cursor used to teleport to the screen's top-left, sitting
-    // over the scrollback.
+    // 矮终端上一长串队列会把输入框挤得一行不剩；`Rect::inner` 返回零矩形，
+    // 硬件光标曾因此跳到屏幕左上角的滚动区上。
     let mut app = App::new();
-    for i in 0..20 {
-        let text = format!("q{i}");
+    for n in 0..20 {
+        let text = format!("q{n}");
         app.composer.queued.push_back(batch(&[text.as_str()]));
     }
     let area = Rect::new(0, 5, 30, 15);
     let (_, y) = cursor_position(area, &app);
     assert!(
         y >= area.y,
-        "the cursor stays inside the live region (y={y}, region starts at {})",
+        "cursor escaped the region at y={y}; region began at {}",
         area.y
     );
 }
 
 #[test]
 fn the_running_preview_hints_ctrl_b_but_the_committed_cell_does_not() {
-    // The hint is live-only: the preview renderer appends it under the
-    // running cell; the committed `tool_lines` never carry it. The hint
-    // waits a few seconds (see below), so inject an elapsed past the delay.
+    // 提示只属于实时预览；提交后的 `tool_lines` 从不带它。提示要等几秒
+    // 才出现，所以注入一个超过延迟的读数。
     let mut app = App::new();
     app.begin_stream();
     app.start_tool("Bash", "ping google.com -c 50", None);
     app.set_command_elapsed(Some(Duration::from_secs(5)));
-    let preview: Vec<String> = preview_tool_lines(&app, 60).iter().map(plain).collect();
+
+    let preview = preview_text(&app, 60);
     assert!(
-        preview
-            .iter()
-            .any(|l| l.trim() == "(ctrl+b to run in background)"),
-        "the running preview hints Ctrl+B: {preview:?}"
+        preview.iter().any(|l| l.trim() == "(ctrl+b to run in background)"),
+        "the live preview offers Ctrl+B: {preview:?}"
     );
-    let committed: Vec<String> =
-        tool_lines(app.current_tool().unwrap(), 60, &PathDisplay::VERBATIM)
-            .iter()
-            .map(plain)
-            .collect();
+    let committed: Vec<String> = tool_lines(
+        app.current_tool().unwrap(),
+        60,
+        &PathDisplay::VERBATIM,
+    )
+    .iter()
+    .map(plain)
+    .collect();
     assert!(
-        !committed.iter().any(|l| l.contains("ctrl+b")),
-        "the commit-path cell never carries the hint: {committed:?}"
+        committed.iter().all(|l| !l.contains("ctrl+b")),
+        "the committed cell never carries it: {committed:?}"
     );
 }
 
 #[test]
 fn the_ctrl_b_hint_waits_a_few_seconds_before_showing() {
-    //: a command that finishes right away never shows the
-    // Ctrl+B hint (it isn't needed) — the hint appears only once the
-    // command has been running a few seconds. The boundary injects the
-    // running command's own elapsed each frame (`set_command_elapsed`);
-    // the preview gates the hint on it (docs/tools/background.md).
+    // 几秒内就结束的命令不需要提示。边界每帧注入命令自己的耗时，预览
+    // 用它来把提示挡在延迟之后。
     let mut app = App::new();
     app.begin_stream();
     app.start_tool("Bash", "ping google.com -c 50", None);
-    let shows_hint = |app: &App| {
-        preview_tool_lines(app, 60)
-            .iter()
-            .map(plain)
-            .any(|l| l.trim() == TOOL_BACKGROUND_HINT)
-    };
 
-    // Freshly started — no elapsed injected yet: no hint.
-    assert!(!shows_hint(&app), "no hint the instant the command starts");
-    // Under the delay: still no hint (a fast command stays clean).
+    assert!(
+        !shows_background_hint(&app),
+        "no hint on the very first frame"
+    );
     app.set_command_elapsed(Some(TOOL_BACKGROUND_HINT_DELAY - Duration::from_millis(1)));
     assert!(
-        !shows_hint(&app),
-        "no hint before the command has run a few seconds"
+        !shows_background_hint(&app),
+        "a command younger than the delay stays clean"
     );
-    // At/past the delay: the hint appears.
     app.set_command_elapsed(Some(TOOL_BACKGROUND_HINT_DELAY));
     assert!(
-        shows_hint(&app),
-        "the hint shows once the command has run a few seconds"
+        shows_background_hint(&app),
+        "the hint appears at the delay"
     );
 }
 
 #[test]
 fn a_running_shell_only_hints_ctrl_b_after_the_delay() {
-    // The `!` shell run is the same: its own elapsed rides the status
-    // (turn == command for a shell), so a quick `!` command never flashes
-    // the hint, and a long one shows it after the delay.
+    // `!` 运行里的回合钟就是命令钟：快命令不闪提示，慢命令延迟后给出。
     let mut app = App::new();
     app.begin_shell("sleep 30");
-    let shows_hint = |app: &App| {
-        preview_tool_lines(app, 60)
-            .iter()
-            .map(plain)
-            .any(|l| l.trim() == TOOL_BACKGROUND_HINT)
-    };
+
     app.set_command_elapsed(Some(Duration::from_secs(1)));
-    assert!(!shows_hint(&app), "a fast `!` command shows no hint");
+    assert!(!shows_background_hint(&app), "a quick `!` stays quiet");
     app.set_command_elapsed(Some(Duration::from_secs(4)));
     assert!(
-        shows_hint(&app),
-        "a long `!` command hints Ctrl+B after the delay"
+        shows_background_hint(&app),
+        "a long `!` offers the handoff"
     );
 }
 
 #[test]
 fn a_wait_on_a_session_hints_that_ctrl_b_stops_waiting() {
-    // Ctrl+B on `bashwait` or `bashsend` ends the wait, not the command:
-    // the session already runs in the background, so the hint says what the
-    // key does there. `bashkill` does not answer the key at all, so it hints
-    // nothing (docs/tools/background.md).
-    let hints = |name: &str| {
+    // 对 `bashwait`/`bashsend`，Ctrl+B 结束的是等待而非命令；`bashkill`
+    // 根本不吃这个键，因此什么都不提示。
+    let hints_for = |name: &str| {
         let mut app = App::new();
         app.begin_stream();
         app.start_tool(name, "gh run watch 36209800650", None);
         app.set_command_elapsed(Some(TOOL_BACKGROUND_HINT_DELAY));
-        preview_tool_lines(&app, 60)
-            .iter()
-            .map(plain)
-            .filter(|l| l.contains("ctrl+b"))
-            .map(|l| l.trim().to_string())
+        preview_text(&app, 60)
+            .into_iter()
+            .filter(|line| line.contains("ctrl+b"))
+            .map(|line| line.trim().to_string())
             .collect::<Vec<_>>()
     };
-    assert_eq!(hints("Bash"), ["(ctrl+b to run in background)"]);
-    assert_eq!(hints("BashWait"), ["(ctrl+b to stop waiting)"]);
-    assert_eq!(hints("BashSend"), ["(ctrl+b to stop waiting)"]);
-    assert_eq!(hints("BashKill"), Vec::<String>::new());
-    // A waiting `agentoutput` too — the agent runs on (docs/agents/agent-tools.md).
-    assert_eq!(hints("AgentOutput"), ["(ctrl+b to stop waiting)"]);
-    assert_eq!(hints("AgentSend"), Vec::<String>::new());
+
+    for (name, expected) in [
+        ("Bash", &["(ctrl+b to run in background)"][..]),
+        ("BashWait", &["(ctrl+b to stop waiting)"][..]),
+        ("BashSend", &["(ctrl+b to stop waiting)"][..]),
+        ("BashKill", &[][..]),
+        // 等待中的代理也一样：它还在后台跑。
+        ("AgentOutput", &["(ctrl+b to stop waiting)"][..]),
+        ("AgentSend", &[][..]),
+    ] {
+        assert_eq!(hints_for(name), expected, "{name}");
+    }
 }
 
 #[test]
 fn a_waiting_agentoutput_tails_the_agents_calls_under_its_wait_clock() {
-    // The lead watches the agent work from its own transcript: each call the
-    // agent starts streams into the waiting cell, which tails them like a
-    // running command, under the wait the call asked for
-    // (docs/agents/agent-tools.md).
+    // 主代理从自己的转录里看代理干活：每次调用都流进等待格，像命令一样
+    // 被跟住，下面是这次调用要求的等待上限。
     let mut app = App::new();
     app.begin_stream();
     app.start_tool(
@@ -906,16 +890,17 @@ fn a_waiting_agentoutput_tails_the_agents_calls_under_its_wait_clock() {
         "",
     );
     app.set_command_elapsed(Some(Duration::from_secs(12)));
-    let texts: Vec<String> = preview_tool_lines(&app, 100).iter().map(plain).collect();
+
+    let texts = preview_text(&app, 100);
     assert!(
         texts
             .iter()
             .any(|t| t.contains("Bash(curl -s https://api.github.com/users/devuser/repos)")),
-        "the newest call is on screen: {texts:?}"
+        "the newest call is visible: {texts:?}"
     );
     assert!(
         texts.iter().any(|t| t.contains("(12s · wait 5m)")),
-        "under the wait it runs: {texts:?}"
+        "the wait clock rides below it: {texts:?}"
     );
 }
 
@@ -924,113 +909,97 @@ fn a_waiting_batch_sibling_gets_no_ctrl_b_hint() {
     let mut app = App::new();
     app.begin_stream();
     app.start_tool_batch(&[
-        zeroth_model::events::ToolCallSummary {
-            call_id: None,
-            name: "Bash".to_string(),
-            args: "a".to_string(),
-        },
-        zeroth_model::events::ToolCallSummary {
-            call_id: None,
-            name: "Bash".to_string(),
-            args: "b".to_string(),
-        },
+        summary_call("Bash", "a"),
+        summary_call("Bash", "b"),
     ]);
     app.start_tool("Bash", "a", None);
-    // Past the hint delay so the running call shows its hint — the point
-    // here is that the `⎿ Waiting…` sibling still gets none.
+    // 越过延迟，让正在跑的那个给出提示；关键是 `⎿ Waiting…` 兄弟没有。
     app.set_command_elapsed(Some(Duration::from_secs(5)));
-    let preview: Vec<String> = preview_tool_lines(&app, 60).iter().map(plain).collect();
+
+    let preview = preview_text(&app, 60);
     let hints = preview.iter().filter(|l| l.contains("ctrl+b")).count();
     assert_eq!(hints, 1, "only the running call hints: {preview:?}");
 }
 
 #[test]
 fn render_live_keeps_the_footer_free_of_the_shell_count() {
-    // 全屏时计数归 F7 agent 条（`docs/ui/redesign.md` §1.11）：footer 那一行既
-    // 没有文字，也不该有任何高亮。
+    // 全屏时计数归 F7 的代理条：页脚那一行既不该有文字，也不该被点亮。
     use zeroth_model::input::{KeyCode, KeyEvent, KeyModifiers};
     let mut app = App::new();
     app.set_fullscreen(true);
     app.set_session_info("kimi-k2", "~/repo");
     app.bg_started("bash_1", "ping x.com", None, true, None);
     app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-    let h = live_height(&app.editor.input, 60, 24, false, 0, 0, 0, 0, 0, 1, 0);
-    let mut buf = buffer(60, h);
-    render_live(buf.area, &mut buf, &app);
-    let last = row(&buf, h - 1, 60);
+
+    let canvas = painted(&app, 60, 24, false, Slots::footer(1));
+    let bottom = canvas.area.height - 1;
+    let last = row(&canvas, bottom, 60);
     assert!(!last.contains("shell"), "{last:?}");
     for x in 0..60 {
         assert_ne!(
-            buf[(x, h - 1)].bg,
+            canvas[(x, bottom)].bg,
             footer_focus_bg(),
-            "column {x} lit up on the footer"
+            "column {x} is highlighted on the footer"
         );
     }
 }
+
 #[test]
 fn the_manager_band_replaces_the_composer_in_render_live() {
     let mut app = App::new();
     app.bg_started("bash_1", "ping x.com", None, true, None);
     app.open_background_view();
-    let h = background_view_height(&app, 60, 30).unwrap();
-    let mut buf = buffer(60, h);
-    render_live(buf.area, &mut buf, &app);
-    let all: String = (0..h)
-        .map(|y| row(&buf, y, 60))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(all.contains("Background"), "the band renders: {all}");
-    assert!(all.contains("1 active shell"));
+
+    let height = background_view_height(&app, 60, 30).unwrap();
+    let mut canvas = buffer(60, height);
+    render_live(canvas.area, &mut canvas, &app);
+    let screen = flattened(&canvas, 60);
+
+    assert!(screen.contains("Background"), "the band draws:\n{screen}");
+    assert!(screen.contains("1 active shell"));
     assert!(
-        !all.contains('❯') || all.contains("❯ ping"),
-        "no composer prompt — the band replaced it: {all}"
+        !screen.contains('❯') || screen.contains("❯ ping"),
+        "no composer prompt remains:\n{screen}"
     );
 }
 
 #[test]
 fn the_manager_band_keeps_the_running_tool_strip_above_it() {
-    // The user report (docs/tools/background.md): mid-turn, opening the ↓ manager
-    // hid the running tool's live cell and the status line — the band
-    // replaced the whole region. It replaces the composer only: the
-    // streaming strip stays above it, the running cell tailing its output
-    // and the spinner status still ticking.
+    // 回合中途打开 ↓ 管理器曾把运行格和状态行一起盖掉。它只顶替输入框。
     let mut app = App::new();
     app.bg_started("bash_1", "sleep 100", None, true, None);
     app.begin_stream();
     app.start_tool("Bash", "seq 1 100", None);
     app.push_tool_output("35\n36\n");
     app.open_background_view();
-    let h = background_view_height(&app, 60, 40).unwrap();
-    let mut buf = buffer(60, h);
-    render_live(buf.area, &mut buf, &app);
-    let rows: Vec<String> = (0..h).map(|y| row(&buf, y, 60)).collect();
-    let all = rows.join("\n");
+
+    let height = background_view_height(&app, 60, 40).unwrap();
+    let mut canvas = buffer(60, height);
+    render_live(canvas.area, &mut canvas, &app);
+    let lines = text_rows(&canvas, 60);
+    let screen = lines.join("\n");
+
     assert!(
-        all.contains("● Bash(seq 1 100)"),
-        "the running cell stays visible: {all}"
+        screen.contains("● Bash(seq 1 100)"),
+        "the running cell survives:\n{screen}"
     );
-    assert!(all.contains("36"), "…tailing its streamed output: {all}");
+    assert!(screen.contains("36"), "it tails the stream:\n{screen}");
     assert!(
-        all.contains("esc to interrupt"),
-        "the status line stays: {all}"
+        screen.contains("esc to interrupt"),
+        "the status line survives:\n{screen}"
     );
-    assert!(
-        all.contains("1 active shell"),
-        "the band renders too: {all}"
-    );
-    let cell = rows.iter().position(|r| r.contains("● Bash")).unwrap();
-    let band = rows
+    assert!(screen.contains("1 active shell"), "the band draws:\n{screen}");
+    let cell = lines.iter().position(|l| l.contains("● Bash")).unwrap();
+    let band = lines
         .iter()
-        .position(|r| r.contains("1 active shell"))
+        .position(|l| l.contains("1 active shell"))
         .unwrap();
-    assert!(cell < band, "the strip sits above the band: {all}");
+    assert!(cell < band, "the strip precedes the band:\n{screen}");
 }
 
-// --- the composer survives a tall preview under an open band
-// (docs/ui/table-streaming.md *The preview slot is budgeted*) ---
+// --- 输入框在高预览下存活（`docs/ui/table-streaming.md` 的预览预算） ---
 
-/// The reported bug's own shape: a wide GFM table streaming into a narrow
-/// terminal, its grid taller than the region has rows.
+/// 报告里的原始形状：一张宽的 GFM 表流进窄终端，网格比区域还高。
 const STREAMING_TABLE: &str = "\
 ## Stats\n\n\
 | Metric | Value |\n\
@@ -1042,25 +1011,21 @@ const STREAMING_TABLE: &str = "\
 | Account created | 2024-05-29 |\n\
 | Last profile update | 2026-07-30 |";
 
-/// Paint the conversation view the way the boundary does: the frontier
-/// rendered once through a `StreamRender` under the budget's cap, its height
-/// injected, the region sized from the fit — then the whole live region drawn.
-fn paint_live_region(app: &mut App, text: &str, width: u16, term_height: u16) -> Buffer {
+/// 按边界的方式画：前沿先在预算上限内渲染并提交一次，注入高度，再按
+/// 拟合结果定区域大小，最后整块绘制。
+fn paint_with_budget(app: &mut App, text: &str, width: u16, term_h: u16) -> Buffer {
     let mut render = StreamRender::new();
-    let _committed = render.commit(text, width);
-    let preview = render.preview(
-        text,
-        width,
-        stream_preview_max_rows(app, width, term_height),
-    );
+    let _ = render.commit(text, width);
+    let preview = render.preview(text, width, stream_preview_max_rows(app, width, term_h));
     app.set_stream_preview_rows(u16::try_from(preview.len()).unwrap());
+
     let band = band_rows(app, width);
     let height = live_height(
         &app.editor.input,
         width,
-        term_height,
+        term_h,
         strip_has_status(app),
-        fitted_preview_rows(app, width, term_height),
+        fitted_preview_rows(app, width, term_h),
         crate::ui::tasks::task_rows(app, width),
         queued_rows(app, width),
         toast_rows(app),
@@ -1068,59 +1033,79 @@ fn paint_live_region(app: &mut App, text: &str, width: u16, term_height: u16) ->
         footer_rows(app, band),
         agent_list_rows(app),
     );
-    let mut buf = buffer(width, height);
-    render_live_with_preview(buf.area, &mut buf, app, Some(&preview));
-    buf
+    let mut canvas = buffer(width, height);
+    render_live_with_preview(canvas.area, &mut canvas, app, Some(&preview));
+    canvas
+}
+
+/// 给 `band` 对应的选择器装上最小可用的内容。
+fn open_band(app: &mut App, band: &str) {
+    match band {
+        "/" => app.command_menu = Some(zeroth_app::app::CommandMenu::new(0)),
+        "?" => app.shortcuts_open = true,
+        "@src" => {
+            app.overlays.file_search = Some(FileSearch {
+                query: "src".to_string(),
+                matches: (0..8)
+                    .map(|i| zeroth_text::file_search::FileMatch {
+                        path: format!("src/module_{i}/main.rs"),
+                        score: 10,
+                    })
+                    .collect(),
+                selected: 0,
+                waiting: false,
+                truncated: false,
+            });
+        }
+        _ => {}
+    }
 }
 
 #[test]
 fn the_palette_over_a_streaming_table_keeps_the_composer_on_screen() {
-    // The reported bug: mid-table, on a small terminal, pressing `/` made the
-    // textarea vanish until the turn ended — the forming grid's preview had
-    // been sized against a fixed chrome allowance that knew nothing about the
-    // band, so the strip took every row the region had.
+    // 报告：小终端上表正在形成，按 `/` 后输入框直到回合结束才回来。原因
+    // 是预览按固定的框架余量定尺寸，余量不知道菜单也要占行。
     let (width, term_height) = (51u16, 24u16);
     let mut app = App::new();
     app.begin_stream();
     app.push_chunk(STREAMING_TABLE);
     app.set_status_times(Duration::from_secs(9), None);
     app.editor.input = TextArea::from_text("/");
-    app.command_menu = Some(zeroth_app::app::CommandMenu::new(0));
+    open_band(&mut app, "/");
 
-    let buf = paint_live_region(&mut app, STREAMING_TABLE, width, term_height);
-    let rows: Vec<String> = (0..buf.area.height).map(|y| row(&buf, y, width)).collect();
-    let all = rows.join("\n");
+    let canvas = paint_with_budget(&mut app, STREAMING_TABLE, width, term_height);
+    let lines = text_rows(&canvas, width);
+    let screen = lines.join("\n");
+
     assert!(
-        rows.iter().any(|r| r.starts_with("❯ /")),
-        "the composer's prompt row is painted: {all}"
+        lines.iter().any(|line| line.starts_with("❯ /")),
+        "the composer prompt is on screen:\n{screen}"
     );
     assert_eq!(
-        rows.iter()
-            .filter(|r| r.trim_end() == "─".repeat(width as usize))
+        lines
+            .iter()
+            .filter(|line| line.trim_end() == "─".repeat(width as usize))
             .count(),
         2,
-        "both of the box's rules are painted: {all}"
+        "both rules of the box are painted:\n{screen}"
     );
-    assert!(all.contains("/clear"), "the palette shows below it: {all}");
+    assert!(screen.contains("/clear"), "the palette is below:\n{screen}");
     assert!(
-        all.contains("Working…"),
-        "and the turn's status line is still there: {all}"
+        screen.contains("Working…"),
+        "and the turn's status line remains:\n{screen}"
     );
     assert!(
-        all.contains('│'),
-        "the forming grid still previews in what is left: {all}"
+        screen.contains('│'),
+        "the forming grid still previews in the leftover rows:\n{screen}"
     );
 }
 
 #[test]
 fn every_band_and_terminal_size_keeps_the_composer() {
-    // The stress sweep behind that one case: a forming table, a thinking
-    // block and a parallel tool batch — the three previews that can outgrow a
-    // screen — under every band that can open below the box, at every
-    // terminal height from the region's floor up. The composer's rules and
-    // its text row survive all of them, and the strip never draws a row it
-    // did not reserve (`render_live_with_preview`'s debug_assert, live here
-    // because tests run with debug assertions on).
+    // 上面那个案例的全面版：三种会长过屏幕的预览（表、思考块、并行批次）
+    // 乘以每个能开在框下的 band，再乘以从区域下限到 29 的每个终端高度。
+    // 输入框的提示行必须在，区域也不能高过终端——调试断言顺带检查条带
+    // 没有画未预留的行。
     let width = 51u16;
     for band in ["", "/", "?", "@src", "$sk"] {
         for kind in 0..3 {
@@ -1134,12 +1119,8 @@ fn every_band_and_terminal_size_keeps_the_composer() {
                         app.push_thinking(&"a long reasoning line to wrap. ".repeat(20));
                     }
                     _ => {
-                        let batch: Vec<zeroth_model::events::ToolCallSummary> = (1..=9)
-                            .map(|i| zeroth_model::events::ToolCallSummary {
-                                call_id: None,
-                                name: "Bash".to_string(),
-                                args: format!("sleep {i}"),
-                            })
+                        let batch: Vec<_> = (1..=9)
+                            .map(|i| summary_call("Bash", &format!("sleep {i}")))
                             .collect();
                         app.start_tool_batch(&batch);
                         app.start_tool("Bash", "sleep 1", None);
@@ -1147,86 +1128,68 @@ fn every_band_and_terminal_size_keeps_the_composer() {
                 }
                 app.set_status_times(Duration::from_secs(9), None);
                 app.editor.input = TextArea::from_text(band);
-                match band {
-                    "/" => app.command_menu = Some(zeroth_app::app::CommandMenu::new(0)),
-                    "?" => app.shortcuts_open = true,
-                    "@src" => {
-                        app.overlays.file_search = Some(FileSearch {
-                            query: "src".to_string(),
-                            matches: (0..8)
-                                .map(|i| zeroth_text::file_search::FileMatch {
-                                    path: format!("src/module_{i}/main.rs"),
-                                    score: 10,
-                                })
-                                .collect(),
-                            selected: 0,
-                            waiting: false,
-                            truncated: false,
-                        });
-                    }
-                    _ => {}
-                }
-                let buf = paint_live_region(&mut app, STREAMING_TABLE, width, term_height);
-                let rows: Vec<String> = (0..buf.area.height).map(|y| row(&buf, y, width)).collect();
+                open_band(&mut app, band);
+
+                let canvas = paint_with_budget(&mut app, STREAMING_TABLE, width, term_height);
+                let lines = text_rows(&canvas, width);
                 let ctx = format!("band={band:?} kind={kind} h={term_height}");
                 assert!(
-                    rows.iter().any(|r| r.starts_with('❯')),
-                    "{ctx}: the composer keeps its prompt row:\n{}",
-                    rows.join("\n")
+                    lines.iter().any(|line| line.starts_with('❯')),
+                    "{ctx}: the composer's prompt row vanished:\n{}",
+                    lines.join("\n")
                 );
                 assert!(
-                    buf.area.height <= term_height,
-                    "{ctx}: and the region never outgrows the terminal"
+                    canvas.area.height <= term_height,
+                    "{ctx}: the region outgrew the terminal"
                 );
             }
         }
     }
 }
 
-// --- the caret's own column (docs/input/textarea.md) ---
+// --- 光标自己的一列（`docs/input/textarea.md`） ---
 
 #[test]
 fn a_word_that_would_touch_the_box_edge_wraps_instead() {
-    // rule: one column of the field is the caret's, so a draft
-    // never fills a row to the terminal's edge — `who` moves to the next row
-    // and the caret sits after it. Filling the row used to leave the caret
-    // no cell, and the wrap added an empty row for it, which read as a
-    // newline the user never typed.
+    // 字段总给光标留一列：草稿永远填不满一整行。`who` 因此换到下一行，
+    // 光标跟在它后面；以前填满行会让光标无处安放，包裹时多出空行，看起来
+    // 像用户敲了换行。
     let mut app = App::new();
     app.editor
         .input
         .insert_str(&format!("{} who", ".".repeat(66)));
     assert_eq!(
-        live_height(&app.editor.input, 72, 24, false, 0, 0, 0, 0, 0, 0, 0),
+        region_height(&app, 72, 24, false, Slots::default()),
         4,
-        "two rules + two text rows, no empty third"
+        "two rules and two text rows — no phantom third"
     );
+
     let area = Rect::new(0, 0, 72, 4);
-    let mut buf = Buffer::empty(area);
-    render_live(area, &mut buf, &app);
-    assert_eq!(row(&buf, 1, 72).trim_end(), format!("❯ {}", ".".repeat(66)));
-    assert_eq!(row(&buf, 2, 72).trim_end(), "  who");
-    assert_eq!(cursor_position(area, &app), (5, 2), "right after `who`");
+    let mut canvas = Buffer::empty(area);
+    render_live(area, &mut canvas, &app);
+    assert_eq!(row(&canvas, 1, 72).trim_end(), format!("❯ {}", ".".repeat(66)));
+    assert_eq!(row(&canvas, 2, 72).trim_end(), "  who");
+    assert_eq!(cursor_position(area, &app), (5, 2), "immediately after `who`");
 }
 
 #[test]
 fn the_caret_never_leaves_the_box_while_typing() {
-    // Every draft length — the exact fits included — seats the caret inside
-    // the 72 columns: a full row keeps its last column for the caret.
+    // 从一字到两百字，光标始终留在 72 列之内；刚好填满的行也要把最后一
+    // 列留给光标。
     let mut app = App::new();
     for n in 1..=200 {
         app.editor.input.insert_char('x');
-        let height = live_height(&app.editor.input, 72, 40, false, 0, 0, 0, 0, 0, 0, 0);
+        let height = region_height(&app, 72, 40, false, Slots::default());
         let area = Rect::new(0, 0, 72, height);
         let (x, _) = cursor_position(area, &app);
-        assert!(x < 72, "{n} chars: the caret sits at column {x}");
+        assert!(x < 72, "with {n} chars the caret sits at column {x}");
     }
 }
 
-// --- a `write` streaming into its cell (docs/ui/write-streaming.md) ---
+// --- 流进格子的 `write`（`docs/ui/write-streaming.md`） ---
 
-/// One streamed piece of a `write` under slot 0.
-fn write_piece(name: &str, arguments: &str) -> zeroth_model::events::ToolCallFragment {
+/// 槽位 0 上的一段 streamed `write`。
+fn write_fragment(name: &str, arguments: &str) -> zeroth_model::events::ToolCallFragment {
     zeroth_model::events::ToolCallFragment {
         index: 0,
         name: name.to_string(),
@@ -1238,13 +1201,14 @@ fn write_piece(name: &str, arguments: &str) -> zeroth_model::events::ToolCallFra
 fn a_streaming_write_takes_the_preview_slot_and_is_counted_exactly() {
     let mut app = App::new();
     app.begin_stream();
-    app.push_tool_call_fragment(&write_piece(
+    app.push_tool_call_fragment(&write_fragment(
         "write",
         r#"{"path":"a.py","content":"one\ntwo\nthr"#,
     ));
+
     let rows = preview_rows(&app, 60);
     let lines = preview_lines(&app, 60, None, rows);
-    assert_eq!(usize::from(rows), lines.len(), "the count is the paint");
+    assert_eq!(usize::from(rows), lines.len(), "height matches paint");
     let texts: Vec<String> = lines.iter().map(plain).collect();
     assert_eq!(
         texts,
@@ -1262,31 +1226,25 @@ fn a_streaming_write_takes_the_preview_slot_and_is_counted_exactly() {
 fn a_streaming_write_shows_in_the_painted_region() {
     let mut app = App::new();
     app.begin_stream();
-    app.push_tool_call_fragment(&write_piece(
+    app.push_tool_call_fragment(&write_fragment(
         "write",
         r#"{"path":"a.py","content":"print(1)\npri"#,
     ));
-    let pv = preview_rows(&app, 60);
-    let h = live_height(&app.editor.input, 60, 30, true, pv, 0, 0, 0, 0, 0, 0);
-    let mut buf = buffer(60, h);
-    render_live(buf.area, &mut buf, &app);
-    let all: String = (0..h)
-        .map(|y| row(&buf, y, 60))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(all.contains("Write(a.py)"), "{all}");
-    assert!(all.contains("Writing 2 lines…"), "{all}");
-    assert!(all.contains("1 print(1)"), "{all}");
+    let canvas = painted(&app, 60, 30, true, Slots::preview(preview_rows(&app, 60)));
+    let screen = flattened(&canvas, 60);
+
+    assert!(screen.contains("Write(a.py)"), "{screen}");
+    assert!(screen.contains("Writing 2 lines…"), "{screen}");
+    assert!(screen.contains("1 print(1)"), "{screen}");
 }
 
 #[test]
 fn a_queued_write_previews_its_head_under_waiting() {
-    // After the batch announcement the call is a queued cell — and it keeps
-    // the file it streamed, not a bare `⎿ Waiting…` row, so the cell does
-    // not collapse and then grow back when it resolves.
+    // 批次公告之后，调用变成排队格；它保留已经流出来的文件名，而不是塌
+    // 成一行 `⎿ Waiting…`，解析时也就不必再长回来。
     let mut app = App::new();
     app.begin_stream();
-    app.push_tool_call_fragment(&write_piece(
+    app.push_tool_call_fragment(&write_fragment(
         "write",
         r#"{"path":"a.py","content":"one\ntwo\n"}"#,
     ));
@@ -1296,23 +1254,16 @@ fn a_queued_write_previews_its_head_under_waiting() {
         arguments: r#"{"command":"ls"}"#.to_string(),
     });
     app.start_tool_batch(&[
-        zeroth_model::events::ToolCallSummary {
-            call_id: None,
-            name: "Bash".to_string(),
-            args: "ls".to_string(),
-        },
-        zeroth_model::events::ToolCallSummary {
-            call_id: None,
-            name: "Write".to_string(),
-            args: "a.py".to_string(),
-        },
+        summary_call("Bash", "ls"),
+        summary_call("Write", "a.py"),
     ]);
     app.start_tool("Bash", "ls", None);
-    let texts: Vec<String> = preview_tool_lines(&app, 60).iter().map(plain).collect();
+
+    let texts = preview_text(&app, 60);
     let at = texts
         .iter()
-        .position(|row| row == "● Write(a.py)")
-        .expect("the queued write's header");
+        .position(|line| line == "● Write(a.py)")
+        .expect("the queued write keeps its header");
     assert_eq!(
         texts[at + 1..],
         ["  ⎿  Waiting…", "      1 one", "      2 two"],
@@ -1320,11 +1271,10 @@ fn a_queued_write_previews_its_head_under_waiting() {
     );
 }
 
-// --- pasted pictures in the composer (docs/input/image-paste.md) ---
+// --- 输入框里的粘贴图片（`docs/input/image-paste.md`） ---
 
-/// An app whose composer holds `text` and whose paste list carries one
-/// picture for `[Image #1]`.
-fn pasting(text: &str, path: &str) -> App {
+/// 草稿里写着 `text`、粘贴列表里有 `[Image #1]` 对应的一张图。
+fn composer_with_picture(text: &str, path: &str) -> App {
     let mut app = with_session();
     app.editor.input = zeroth_text::textarea::TextArea::from_text(text);
     app.images
@@ -1332,64 +1282,58 @@ fn pasting(text: &str, path: &str) -> App {
     app
 }
 
-/// The live region's height for `app` at `width` inside a `term_h` screen.
+/// `app` 在 `width` 列、`term_h` 行的终端里的实时区高度。
 fn composer_height(app: &App, width: u16, term_h: u16) -> u16 {
-    let pv = preview_rows(app, width);
-    let hang = crate::ui::layout::hang_rows(app, width);
-    live_height(
-        &app.editor.input,
+    region_height(
+        app,
         width,
         term_h,
         false,
-        pv,
-        hang,
-        0,
-        0,
-        0,
-        0,
-        0,
+        Slots {
+            preview: preview_rows(app, width),
+            hang: crate::ui::layout::hang_rows(app, width),
+            ..Slots::default()
+        },
     )
 }
 
 #[test]
 fn the_composer_lights_a_paste_placeholder_and_carries_its_target() {
-    // The placeholder is the one token in the draft a click acts on, so it
-    // wears the link dress and the link carrier: an OSC 8 target the
-    // terminal can open, and the same target the screen-owning mode's click
-    // reads (docs/ui/links.md).
-    let app = pasting("look [Image #1] now", "/tmp/paste-1.png");
+    // 占位符是草稿里唯一可点的标记，因此穿链接的装扮、带链接的载体：
+    // 终端能打开的 OSC 8 目标，也正是点击时读到的那个目标。
+    let app = composer_with_picture("look [Image #1] now", "/tmp/paste-1.png");
     let width = 60u16;
     let height = composer_height(&app, width, 24);
-    let mut buf = buffer(width, height);
-    render_live(buf.area, &mut buf, &app);
+    let mut canvas = buffer(width, height);
+    render_live(canvas.area, &mut canvas, &app);
+
     let y = (0..height)
-        .find(|&y| row(&buf, y, width).contains("[Image #1]"))
+        .find(|&y| row(&canvas, y, width).contains("[Image #1]"))
         .expect("the placeholder is painted");
-    let x0 = row(&buf, y, width).find("[Image #1]").expect("its column");
-    let cell = &buf[(u16::try_from(x0).unwrap(), y)];
-    assert_eq!(cell.fg, link_url_color(), "the link ink");
+    let x0 = row(&canvas, y, width).find("[Image #1]").expect("its column");
+    let cell = &canvas[(u16::try_from(x0).unwrap(), y)];
+    assert_eq!(cell.fg, link_url_color(), "link ink");
     assert!(
         cell.modifier.contains(Modifier::UNDERLINED),
-        "underlined, like every link: {cell:?}"
+        "underlined like every link: {cell:?}"
     );
     assert_eq!(
         zeroth_text::links::style_link(&cell.style()).as_deref(),
         Some("file:///tmp/paste-1.png"),
-        "the picture's own target rides the cell"
+        "the picture's target rides the cell"
     );
-    // The prose around it stays plain.
-    let plain_cell = &buf[(0, y)];
-    assert_eq!(plain_cell.fg, prompt_color(), "the prompt is untouched");
+    let first = &canvas[(0, y)];
+    assert_eq!(first.fg, prompt_color(), "the prompt is not part of the link");
 }
 
 #[test]
 fn a_click_on_the_placeholder_names_the_picture_and_a_click_beside_it_does_not() {
-    let app = pasting("look [Image #1] now", "/tmp/paste-2.png");
+    let app = composer_with_picture("look [Image #1] now", "/tmp/paste-2.png");
     let width = 60u16;
     let height = composer_height(&app, width, 24);
     let area = Rect::new(0, 0, width, height);
-    // The composer's first text row: the one whose prompt column seats the
-    // cursor at byte 0.
+
+    // 第一行文本：提示符列上的光标位于字节 0。
     let text_row = (0..height)
         .find(|&y| composer_cursor_at(area, &app, 2, y) == Some(0))
         .expect("the text row");
@@ -1397,50 +1341,48 @@ fn a_click_on_the_placeholder_names_the_picture_and_a_click_beside_it_does_not()
     assert_eq!(
         composer_image_at(area, &app, col, text_row),
         Some(std::path::PathBuf::from("/tmp/paste-2.png")),
-        "a click on the placeholder opens its picture"
+        "clicking the placeholder names its picture"
     );
     assert_eq!(
         composer_image_at(area, &app, col - 1, text_row),
         None,
-        "a click on the prose beside it leaves the caret alone"
+        "clicking the prose beside it leaves the caret alone"
     );
-    // A placeholder with no recorded path (a resumed draft's stale text, or
-    // one the user typed by hand) opens nothing.
-    let mut bare = pasting("look [Image #1] now", "/tmp/unused.png");
+
+    // 没有记录路径的占位符（恢复的草稿或手打的文字）什么都不打开。
+    let mut bare = composer_with_picture("look [Image #1] now", "/tmp/unused.png");
     bare.images.clear();
     assert_eq!(composer_image_at(area, &bare, col, text_row), None);
 }
 
-// --- live cells inside the conversation (full-screen mode) ---
+// --- 全屏模式下对话里的实时格子 ---
 
 #[test]
 fn the_screen_owning_conversation_shows_the_thinking_header_and_expands_to_the_whole_thought() {
-    // The reported complaint: thinking's detail stayed in one fixed slot above
-    // the composer and showed only its last three rows. In the screen-owning
-    // mode the block now grows where the turn is, in order, and scrolls with
-    // the conversation.
+    // 曾有的抱怨：思考内容被钉在输入框上方的一个固定槽里，只能看到最后
+    // 三行。独占屏幕模式下它在回合发生的位置按顺序生长，并跟随对话滚动。
     let mut app = App::new();
     app.begin_stream();
     app.begin_reasoning();
-    for i in 1..=12 {
-        app.push_thinking(&format!("thought line {i}\n"));
+    for n in 1..=12 {
+        app.push_thinking(&format!("thought line {n}\n"));
     }
-    // Inline stays as it was: the strip's tail is all that can be shown, and
-    // the conversation gets nothing.
     assert!(
         conversation_live_lines(&app, 80).is_empty(),
-        "inline keeps the block in the strip"
+        "inline mode keeps the block in the strip"
     );
+
     app.set_fullscreen(true);
-    let lines: Vec<String> = conversation_live_lines(&app, 80)
+    let collapsed: Vec<String> = conversation_live_lines(&app, 80)
         .iter()
         .map(plain)
         .collect();
     assert!(
-        lines.first().is_some_and(|row| row.contains("Thinking…")),
-        "{lines:#?}"
+        collapsed.first().is_some_and(|line| line.contains("Thinking…")),
+        "{collapsed:#?}"
     );
-    assert_eq!(lines.len(), 1, "折叠态只有标题一行：{lines:#?}");
+    assert_eq!(collapsed.len(), 1, "折叠时只剩标题：{collapsed:#?}");
+
     let expanded: Vec<String> = conversation_live_lines_with_reasoning_expanded(&app, 80, true)
         .iter()
         .map(plain)
@@ -1448,12 +1390,13 @@ fn the_screen_owning_conversation_shows_the_thinking_header_and_expands_to_the_w
     let body = expanded[1..].join("\n");
     assert!(
         body.contains("thought line 1") && body.contains("thought line 12"),
-        "展开才是整段推理，不是窗口：{body}"
+        "展开后是整段思考，而不是窗口：{body}"
     );
-    // The strip's preview slot is gone, so nothing can overflow it.
+    // 条带的预览槽消失了，自然没有什么能溢出。
     assert_eq!(preview_rows(&app, 80), 0);
     assert!(preview_lines(&app, 80, Some(&[]), 5).is_empty());
-    // Settled, the block gives way to the committed `Thought for …` line.
+
+    // 结束后让位给已提交的 `Thought for …` 行。
     app.finish_reasoning(3);
     assert!(conversation_live_lines(&app, 80).is_empty());
 }
@@ -1464,46 +1407,45 @@ fn the_screen_owning_conversation_carries_a_running_tool_cell() {
     app.set_fullscreen(true);
     app.begin_stream();
     app.start_tool("Bash", "sleep 100", None);
-    for i in 1..=9 {
-        app.push_tool_output(&format!("line {i}\n"));
+    for n in 1..=9 {
+        app.push_tool_output(&format!("line {n}\n"));
     }
+
     let texts: Vec<String> = conversation_live_lines(&app, 60)
         .iter()
         .map(plain)
         .collect();
     assert!(
         texts.iter().any(|t| t.contains("Bash(sleep 100)")),
-        "the running cell is in the conversation: {texts:#?}"
+        "the running cell lives in the conversation: {texts:#?}"
     );
     assert!(
         texts.iter().any(|t| t.contains("line 9")),
-        "its tail rides it: {texts:#?}"
+        "the cell tails its output: {texts:#?}"
     );
     assert_eq!(preview_rows(&app, 60), 0, "the strip reserves nothing");
 }
 
 #[test]
 fn the_composer_surface_reuses_its_rows_and_invalidates_on_an_edit() {
-    // 2b's first per-surface cache (`ui::Scene`): a frame between keystrokes
-    // must paint byte-for-byte the same composer from the cache, and the first
-    // edit must invalidate it. The cache is caller-owned, so the test holds it
-    // across the three frames exactly like `ConversationView` does.
+    // 按界面缓存的第一个例子：两次按键之间的一帧必须从缓存里画出逐字节
+    // 相同的输入框，第一次编辑必须让它失效。缓存由调用方持有，测试也像
+    // `ConversationView` 那样跨三帧拿着它。
     use crate::ui::scene::SurfaceCache;
     let mut app = App::new();
     app.editor.input.set_text("hello");
     let area = Rect::new(0, 0, 40, 6);
     let paint = |app: &App, cache: &mut SurfaceCache| {
-        let mut buf = Buffer::empty(area);
-        render_workspace_live_cached(area, &mut buf, app, None, cache);
-        (0..area.height)
-            .map(|y| row(&buf, y, area.width))
-            .collect::<Vec<_>>()
-            .join("\n")
+        let mut canvas = Buffer::empty(area);
+        render_workspace_live_cached(area, &mut canvas, app, None, cache);
+        text_rows(&canvas, area.width).join("\n")
     };
+
     let mut cache = SurfaceCache::default();
     let first = paint(&app, &mut cache);
     let cached = paint(&app, &mut cache);
     assert_eq!(first, cached, "an unchanged draft reuses the cached rows");
+
     app.editor.input.insert_char('!');
     let edited = paint(&app, &mut cache);
     assert_ne!(first, edited, "the revision counter invalidates the cache");
@@ -1512,27 +1454,25 @@ fn the_composer_surface_reuses_its_rows_and_invalidates_on_an_edit() {
 
 #[test]
 fn the_footer_surface_reuses_its_row_and_invalidates_on_state_change() {
-    // The footer is static while a turn animates, so it is a surface of its
-    // own: the same state paints the same row from the cache, and a permission
-    // mode change must invalidate it (`ui::Scene`, `docs/ui/footer.md`).
+    // 回合动画期间页脚是静态的，所以它自成一面：相同状态从缓存画出相同
+    // 的一行，权限模式一变就必须失效。
     use zeroth_model::permission::PermissionMode;
     let mut app = App::new();
     app.set_session_info("kimi-k3", "~/x");
     app.set_permission_mode(Some(PermissionMode::Manual));
     let area = Rect::new(0, 0, 60, 6);
     let paint = |app: &App, cache: &mut crate::ui::scene::SurfaceCache| {
-        let mut buf = Buffer::empty(area);
-        render_workspace_live_cached(area, &mut buf, app, None, cache);
-        (0..area.height)
-            .map(|y| row(&buf, y, area.width))
-            .collect::<Vec<_>>()
-            .join("\n")
+        let mut canvas = Buffer::empty(area);
+        render_workspace_live_cached(area, &mut canvas, app, None, cache);
+        text_rows(&canvas, area.width).join("\n")
     };
+
     let mut cache = crate::ui::scene::SurfaceCache::default();
     let manual = paint(&app, &mut cache);
     assert!(manual.contains("manual"), "the mode paints: {manual:?}");
     let cached = paint(&app, &mut cache);
     assert_eq!(manual, cached, "an unchanged footer reuses its row");
+
     app.set_permission_mode(Some(PermissionMode::Auto));
     let automatic = paint(&app, &mut cache);
     assert!(
@@ -1543,13 +1483,13 @@ fn the_footer_surface_reuses_its_row_and_invalidates_on_state_change() {
 
 #[test]
 fn the_jump_hint_is_a_right_aligned_localized_chip() {
-    // pi's scroll-to-end indicator (`docs/ui/full-screen.md`): right-aligned
-    // on the conversation's last row while the reader is scrolled up.
+    // 滚到底部的提示：读者向上翻时，它右对齐在对话的最后一行。
     let line = crate::ui::jump_hint_line(0);
     assert_eq!(line.alignment, Some(ratatui::layout::Alignment::Right));
     let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
     assert!(text.contains("Jump to latest message"), "{text}");
     assert!(text.contains("Ctrl+End"), "{text}");
+
     let zh = zeroth_state::i18n::with_lang(zeroth_state::i18n::Lang::Zh, || {
         crate::ui::jump_hint_line(0)
             .spans
@@ -1562,32 +1502,31 @@ fn the_jump_hint_is_a_right_aligned_localized_chip() {
 
 #[test]
 fn a_selected_draft_paints_reversed_and_the_rest_does_not() {
-    // 输入框里的选区（Cmd+A / 拖动）与正文用同一种反色：它是「即将被替换掉的
-    // 一段」。这里选中间三个字，两端必须保持原样。
+    // 输入框里的选区（Cmd+A / 拖动）与正文用同一种反色：它是「即将被替换
+    // 掉的一段」。这里选中间三个字，两端必须保持原样。
     let mut app = App::new();
     app.editor.input = TextArea::from_text("one two three");
     app.editor.input.set_cursor(4);
     app.editor.input.begin_selection();
     app.editor.input.extend_selection_to(7);
-    let h = live_height(&app.editor.input, 60, 24, false, 0, 0, 0, 0, 0, 1, 0);
-    let mut buf = buffer(60, h);
-    render_live(buf.area, &mut buf, &app);
+    let canvas = painted(&app, 60, 24, false, Slots::footer(1));
+
     // "one two three" 从提示符后的第 2 列起：第 4..7 字节是 "two"。
     let y = 1;
-    assert_eq!(row(&buf, y, 60).trim_end(), "❯ one two three");
+    assert_eq!(row(&canvas, y, 60).trim_end(), "❯ one two three");
     for x in 6..9 {
         assert!(
-            buf[(x, y)].modifier.contains(Modifier::REVERSED),
-            "selected cols reversed at x={x}"
+            canvas[(x, y)].modifier.contains(Modifier::REVERSED),
+            "selected column {x} is not reversed"
         );
     }
     assert!(
-        !buf[(2, y)].modifier.contains(Modifier::REVERSED),
+        !canvas[(2, y)].modifier.contains(Modifier::REVERSED),
         "the prompt stays plain"
     );
     assert!(
-        !buf[(9, y)].modifier.contains(Modifier::REVERSED),
-        "the selection ends with its last character"
+        !canvas[(9, y)].modifier.contains(Modifier::REVERSED),
+        "the selection stops at its last character"
     );
 }
 
@@ -1596,14 +1535,13 @@ fn select_all_reverses_the_whole_draft() {
     let mut app = App::new();
     app.editor.input = TextArea::from_text("abc");
     app.editor.input.select_all();
-    let h = live_height(&app.editor.input, 60, 24, false, 0, 0, 0, 0, 0, 1, 0);
-    let mut buf = buffer(60, h);
-    render_live(buf.area, &mut buf, &app);
+    let canvas = painted(&app, 60, 24, false, Slots::footer(1));
+
     let y = 1;
     for x in 2..5 {
         assert!(
-            buf[(x, y)].modifier.contains(Modifier::REVERSED),
-            "every character is selected at x={x}"
+            canvas[(x, y)].modifier.contains(Modifier::REVERSED),
+            "column {x} should be part of the selection"
         );
     }
 }

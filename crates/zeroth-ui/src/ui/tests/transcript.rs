@@ -1,4 +1,4 @@
-//! The Ctrl+O transcript overlay and its cache
+//! Coverage for the Ctrl+O pager overlay, its cache, and the transcript walks
 //! (`docs/ui/tool-view-performance.md`, `docs/input/backtrack.md`).
 
 use super::*;
@@ -9,60 +9,100 @@ use crate::ui::transcript::scroll_into_view;
 use crate::ui::wrap::cols;
 use zeroth_app::app::Theme;
 
-#[test]
-fn transcript_lines_interleaves_messages_and_full_tool_output_in_order() {
-    let app = transcript_fixture();
-    let texts: Vec<String> = transcript_lines(&app, 80)
+/// Trimmed plain text of every line, for row-level comparisons.
+fn plain_rows(lines: &[Line]) -> Vec<String> {
+    lines
         .iter()
-        .map(|l| plain(l).trim_end().to_string())
-        .collect();
-    // User + both assistant segments are present (the new behaviour).
-    assert!(texts.iter().any(|t| t == "❯ hello"), "{texts:?}");
-    assert!(texts.iter().any(|t| t == "● let me check"), "{texts:?}");
-    assert!(texts.iter().any(|t| t == "● all done"), "{texts:?}");
-    // The tool's FULL output is present — every line, not collapsed.
-    assert!(texts.iter().any(|t| t == "● Read(f)"));
-    for needle in ["L1", "L2", "L3"] {
-        assert!(texts.iter().any(|t| t.contains(needle)), "missing {needle}");
-    }
-    // …in the exact order they happened: user, text, tool+output, text.
-    let pos = |needle: &str| texts.iter().position(|t| t.contains(needle)).unwrap();
-    assert!(pos("hello") < pos("let me check"));
-    assert!(pos("let me check") < pos("Read(f)"));
-    assert!(pos("L3") < pos("all done"));
+        .map(|line| plain(line).trim_end().to_string())
+        .collect()
+}
+
+/// The overlay's rows at `width`, trimmed.
+fn overlay_rows(app: &App, width: u16) -> Vec<String> {
+    plain_rows(&transcript_lines(app, width))
+}
+
+/// Rows `app` draws below the banner and its spacer.
+fn rows_below_banner(app: &App, width: u16) -> Vec<String> {
+    let skip = header_lines(app, width).len() + 1;
+    plain_rows(&transcript_lines(app, width))
+        .into_iter()
+        .skip(skip)
+        .collect()
+}
+
+/// A `Role::Shell` history message with no clock stamp.
+fn shell_header(text: &str) -> HistoryItem {
+    HistoryItem::Message(Message {
+        role: Role::Shell,
+        text: text.to_owned(),
+        timestamp: String::new(),
+        images: Vec::new(),
+    })
+}
+
+/// Every row the buffer holds, joined with newlines.
+fn buffer_dump(buf: &Buffer, width: u16) -> String {
+    (0..buf.area.height)
+        .map(|y| row(buf, y, width))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `true` when some row contains `needle`.
+fn any_row_has(rows: &[String], needle: &str) -> bool {
+    rows.iter().any(|r| r.contains(needle))
+}
+
+fn position_of(rows: &[String], needle: &str) -> usize {
+    rows.iter()
+        .position(|r| r.contains(needle))
+        .unwrap_or_else(|| panic!("no row mentions {needle}: {rows:?}"))
 }
 
 #[test]
-fn transcript_lines_shows_the_in_progress_reply_and_running_tool() {
-    // The live tail (not yet in history) is included so the view updates live.
+fn overlay_walk_keeps_message_and_tool_order() {
+    let app = transcript_fixture();
+    let rows = overlay_rows(&app, 80);
+
+    // All three conversation segments survive the move to the overlay.
+    for header in ["❯ hello", "● let me check", "● all done"] {
+        assert!(rows.iter().any(|r| r == header), "lost {header}: {rows:?}");
+    }
+    // Tool output is never collapsed here.
+    assert!(rows.iter().any(|r| r == "● Read(f)"), "{rows:?}");
+    for line in ["L1", "L2", "L3"] {
+        assert!(any_row_has(&rows, line), "output line {line} missing: {rows:?}");
+    }
+    // Chronology: user, text, tool with output, text.
+    assert!(position_of(&rows, "hello") < position_of(&rows, "let me check"));
+    assert!(position_of(&rows, "let me check") < position_of(&rows, "Read(f)"));
+    assert!(position_of(&rows, "L3") < position_of(&rows, "all done"));
+}
+
+#[test]
+fn overlay_includes_the_live_reply_and_running_tool() {
     let mut app = App::new();
     app.record_user_message("q");
     app.begin_stream();
     app.push_chunk("partial answer");
-    let texts: Vec<String> = transcript_lines(&app, 80)
-        .iter()
-        .map(|l| plain(l).trim_end().to_string())
-        .collect();
-    assert!(texts.iter().any(|t| t.contains("partial answer")));
+    assert!(
+        any_row_has(&overlay_rows(&app, 80), "partial answer"),
+        "the in-progress reply should be visible"
+    );
 
-    // Now a tool starts running (text flushed); it shows as running.
     app.flush_streaming_segment();
     app.start_tool("Bash", "ls", None);
-    let texts: Vec<String> = transcript_lines(&app, 80)
-        .iter()
-        .map(|l| plain(l).trim_end().to_string())
-        .collect();
-    assert!(texts.iter().any(|t| t == "● Bash(ls)"));
-    assert!(texts.iter().any(|t| t.to_lowercase().contains("running")));
+    let rows = overlay_rows(&app, 80);
+    assert!(rows.iter().any(|r| r == "● Bash(ls)"), "{rows:?}");
+    assert!(
+        rows.iter().any(|r| r.to_lowercase().contains("running")),
+        "a running tool needs its state row: {rows:?}"
+    );
 }
 
 #[test]
-fn transcript_lines_list_the_queued_backlog_after_the_live_tail() {
-    // The overlay shows the full live picture: entries still waiting in
-    // the queue render after the live tail, styled exactly like the inline
-    // strip's queued rows (two-space inset, ❯ user / red ! shell, a blank
-    // dividing entries), so Ctrl+O never hides a queued message
-    // (docs/input/queue.md).
+fn queued_backlog_renders_after_the_live_tail() {
     let mut app = App::new();
     app.record_user_message("q");
     app.begin_stream();
@@ -71,223 +111,187 @@ fn transcript_lines_list_the_queued_backlog_after_the_live_tail() {
     app.composer
         .queued
         .push_back(QueuedTurn::Shell("ls".into()));
-    let texts: Vec<String> = transcript_lines(&app, 80)
-        .iter()
-        .map(|l| plain(l).trim_end().to_string())
-        .collect();
-    let pos = |needle: &str| {
-        texts
-            .iter()
-            .position(|t| t.contains(needle))
-            .unwrap_or_else(|| panic!("missing {needle}: {texts:?}"))
-    };
+
+    let rows = overlay_rows(&app, 80);
     assert!(
-        pos("partial") < pos("❯ world"),
-        "queued after the live tail"
+        position_of(&rows, "partial") < position_of(&rows, "❯ world"),
+        "queued entries belong below the live tail: {rows:?}"
     );
-    assert!(pos("❯ world") < pos("! ls"), "entries in queue order");
+    assert!(
+        position_of(&rows, "❯ world") < position_of(&rows, "! ls"),
+        "queue order should be preserved: {rows:?}"
+    );
+    let user_at = position_of(&rows, "❯ world");
     assert_eq!(
-        texts[pos("❯ world")],
+        rows[user_at],
         format!("{QUEUED_INDENT}❯ world"),
-        "the inline strip's two-space inset user style"
+        "queued users copy the inline strip's inset"
     );
     assert_eq!(
-        texts[pos("❯ world") + 1].trim(),
+        rows[user_at + 1].trim(),
         "",
-        "a blank divides the entries"
+        "one blank row separates queued entries"
     );
 }
 
 #[test]
-fn transcript_lines_when_empty_is_a_placeholder() {
-    // Even an empty transcript opens with the header banner (the overlay
-    // mirrors the inline conversation — docs/ui/header.md); the placeholder
-    // sits under it, not lost.
+fn empty_overlay_opens_with_placeholder_under_the_banner() {
     let app = App::new();
     let lines = transcript_lines(&app, 80);
-    let chrome = header_lines(&app, 80).len() + 1; // banner + spacer
-    assert!(
-        plain(&lines[chrome]).to_lowercase().contains("nothing"),
-        "{:?}",
-        plain(&lines[chrome])
-    );
+    let first_body = header_lines(&app, 80).len() + 1;
+    let text = plain(&lines[first_body]).to_lowercase();
+    assert!(text.contains("nothing"), "placeholder missing: {text:?}");
 }
 
 #[test]
-fn transcript_cache_reuses_the_build_while_scrolling_but_refreshes_on_change() {
-    // The Ctrl+O scroll-perf fix: repeated draws with the same content (a
-    // scroll only moves the viewport) must reuse the cached build, while any
-    // real change — new history, a width change — rebuilds. Correctness is
-    // that the cache always equals a fresh `transcript_lines`.
+fn cached_build_is_reused_for_scrolling_and_rebuilt_on_change() {
     let mut app = transcript_fixture();
     let mut cache = TranscriptCache::new();
 
     assert_eq!(cache.lines(&app, 80), transcript_lines(&app, 80).as_slice());
-    assert_eq!(cache.builds, 1, "first access builds");
+    assert_eq!(cache.builds, 1, "the first read must build");
 
-    // Repeated accesses with unchanged state (scrolling) are cache hits.
+    // Viewport-only work (scrolling) never rebuilds.
     cache.line_count(&app, 80);
     cache.lines(&app, 80);
     cache.selection(&app, 80);
-    assert_eq!(cache.builds, 1, "scrolling is a cache hit, not a rebuild");
+    assert_eq!(cache.builds, 1, "scrolling should hit the cache");
 
-    // A new message changes the content → one rebuild, still correct.
     app.record_user_message("a brand new question");
     assert_eq!(cache.lines(&app, 80), transcript_lines(&app, 80).as_slice());
-    assert_eq!(cache.builds, 2, "a history change rebuilds");
+    assert_eq!(cache.builds, 2, "new history must invalidate");
 
-    // A width change (resize) also refreshes.
     assert_eq!(cache.lines(&app, 40), transcript_lines(&app, 40).as_slice());
-    assert_eq!(cache.builds, 3, "a width change rebuilds");
+    assert_eq!(cache.builds, 3, "resizing must invalidate");
 
-    // clear() drops the cache so the next access rebuilds.
     cache.clear();
     cache.lines(&app, 40);
-    assert_eq!(cache.builds, 1, "clear resets the build state");
+    assert_eq!(cache.builds, 1, "clear() drops the counter too");
 }
 
 #[test]
-fn transcript_cache_rebuilds_as_a_running_bash_streams_output() {
-    // The Ctrl+O overlay must show a running `bash` tool's output LIVE, not a
-    // frozen snapshot: as the tool streams (`App::push_tool_output`), the
-    // cache signature has to notice the front call's output growing so the
-    // overlay rebuilds — and, since it tail-follows, scrolls the new output
-    // into view (docs/ui/tool-streaming.md). Without the output length in the
-    // signature the overlay would stay static: a single running call's queue
-    // length and status don't change while it streams.
+fn running_bash_output_invalidates_the_cache() {
     let mut app = App::new();
     app.begin_stream();
     app.start_tool("Bash", "make", None);
     let mut cache = TranscriptCache::new();
-    let _ = cache.lines(&app, 80); // first build — the running cell, no output yet
-    let builds = cache.builds;
+    let _ = cache.lines(&app, 80);
+    let builds_before = cache.builds;
+
     app.push_tool_output("compiling module_a\n");
     let lines = cache.lines(&app, 80).to_vec();
     assert!(
-        cache.builds > builds,
-        "the cache rebuilds when the running tool streams output"
+        cache.builds > builds_before,
+        "streamed output must rebuild the overlay"
     );
+    let shown: Vec<String> = lines.iter().map(plain).collect();
     assert!(
-        lines
-            .iter()
-            .any(|l| plain(l).contains("compiling module_a")),
-        "the overlay shows the newly streamed output: {:?}",
-        lines.iter().map(plain).collect::<Vec<_>>()
+        shown.iter().any(|l| l.contains("compiling module_a")),
+        "new streamed rows are missing: {shown:?}"
     );
-    // Each further chunk keeps it live and matches a fresh build.
-    let builds = cache.builds;
+
+    // Another chunk behaves the same and stays equal to a fresh build.
+    let builds_before = cache.builds;
     app.push_tool_output("compiling module_b\n");
     assert_eq!(cache.lines(&app, 80), transcript_lines(&app, 80).as_slice());
     assert!(
-        cache.builds > builds,
-        "each streamed chunk refreshes the overlay"
+        cache.builds > builds_before,
+        "every chunk should refresh the cache"
     );
 }
 
 #[test]
-fn transcript_cache_rebuilds_on_a_same_length_screen_redraw() {
-    // A terminal session's progress bar redraws in place (45% → 46%): the
-    // output's length does not move, so the call's revision must — or Ctrl+O
-    // freezes on the first frame (docs/tools/interactive-shell.md).
+fn in_place_screen_redraw_invalidates_the_cache() {
     let mut app = App::new();
     app.begin_stream();
     app.start_tool("Bash", "sudo pacman -Syy", None);
     app.push_tool_screen("", " extra  45%");
     let mut cache = TranscriptCache::new();
     let _ = cache.lines(&app, 80);
+
     app.push_tool_screen("", " extra  46%");
-    let lines = cache.lines(&app, 80).to_vec();
-    let texts: Vec<String> = lines.iter().map(plain).collect();
+    let texts: Vec<String> = cache.lines(&app, 80).iter().map(plain).collect();
     assert!(
         texts.iter().any(|l| l.contains("46%")) && !texts.iter().any(|l| l.contains("45%")),
-        "the overlay shows the redrawn row, once: {texts:?}"
+        "the redrawn screen should replace the old frame: {texts:?}"
     );
 }
 
 #[test]
-fn transcript_cache_appends_new_items_without_rerendering_frozen_ones() {
-    // The slow-Ctrl+O fix: the transcript build is O(history) with real
-    // grammar highlighting (~hundreds of ms on a resumed session), so the
-    // cache must render each committed item ONCE and only append — a new
-    // item, a streamed chunk, or a reopen must never re-render the frozen
-    // prefix. Correctness stays "equals a fresh full build".
+fn commits_append_but_never_re_render_the_frozen_prefix() {
     let mut app = transcript_fixture();
     let mut cache = TranscriptCache::new();
     let _ = cache.lines(&app, 80);
-    let rendered = cache.item_renders;
+    let first_render = cache.item_renders;
     assert_eq!(
-        rendered,
+        first_render,
         app.conversation.history.len(),
-        "the first build renders every item exactly once"
+        "each history item should render exactly once on the initial build"
     );
 
     app.record_user_message("appended later");
     assert_eq!(cache.lines(&app, 80), transcript_lines(&app, 80).as_slice());
     assert_eq!(
         cache.item_renders,
-        rendered + 1,
-        "a committed item renders once; the frozen prefix is reused"
+        first_render + 1,
+        "only the appended item may render"
     );
 
     let _ = cache.lines(&app, 80);
-    assert_eq!(cache.item_renders, rendered + 1, "a scroll renders nothing");
+    assert_eq!(
+        cache.item_renders,
+        first_render + 1,
+        "a scroll must not render anything"
+    );
 }
 
 #[test]
-fn transcript_cache_streams_a_reply_without_rerendering_history() {
-    // While a reply streams under the open overlay the signature changes
-    // every chunk — the live tail must rebuild (the overlay follows the
-    // stream) without paying the frozen prefix again.
+fn streaming_reply_leaves_history_rows_alone() {
     let mut app = transcript_fixture();
     let mut cache = TranscriptCache::new();
     let _ = cache.lines(&app, 80);
-    let rendered = cache.item_renders;
+    let renders_before = cache.item_renders;
+
     app.begin_stream();
     for chunk in ["stream", "ing 1", " and 2"] {
         app.push_chunk(chunk);
         assert_eq!(cache.lines(&app, 80), transcript_lines(&app, 80).as_slice());
     }
     assert_eq!(
-        cache.item_renders, rendered,
-        "streamed chunks re-render only the live tail, never the history"
+        cache.item_renders, renders_before,
+        "chunks may only touch the live tail"
     );
 }
 
 #[test]
-fn transcript_cache_backtrack_selection_restyles_without_rerendering() {
-    // The Esc-Esc preview reverses the highlighted user message's rows —
-    // rows in the *frozen* prefix. Stepping the selection must restyle in
-    // place (and un-restyle exactly, byte-for-byte) without re-rendering.
+fn stepping_the_backtrack_selection_restyles_without_rendering() {
     let mut app = transcript_fixture();
     app.record_user_message("second question");
     let mut cache = TranscriptCache::new();
     let _ = cache.lines(&app, 80);
-    let rendered = cache.item_renders;
+    let renders_before = cache.item_renders;
 
-    for selected in [Some(1), Some(0), None, Some(1)] {
-        app.composer.backtrack.selected = selected;
+    for ordinal in [Some(1), Some(0), None, Some(1)] {
+        app.composer.backtrack.selected = ordinal;
         assert_eq!(
             cache.lines(&app, 80),
             transcript_lines(&app, 80).as_slice(),
-            "selection {selected:?} matches a fresh build"
+            "ordinal {ordinal:?} should match a fresh walk"
         );
         assert_eq!(
             cache.selection(&app, 80),
             transcript_selection(&app, 80),
-            "selection range {selected:?} matches a fresh build"
+            "ordinal {ordinal:?} should produce the same range"
         );
     }
     assert_eq!(
-        cache.item_renders, rendered,
-        "restyling the selection never re-renders items"
+        cache.item_renders, renders_before,
+        "highlighting is a restyle, never a render"
     );
 }
 
 #[test]
-fn transcript_cache_rebuilds_when_history_is_replaced_at_the_same_length() {
-    // A pop + re-push (the interrupt-undo, then a new submission) can land
-    // history back on the SAME length with different content — the length
-    // signature alone would serve the stale build; the generation catches it.
+fn same_length_history_replacement_invalidates_the_cache() {
     let mut app = App::new();
     app.record_user_message("first try");
     let mut cache = TranscriptCache::new();
@@ -297,50 +301,53 @@ fn transcript_cache_rebuilds_when_history_is_replaced_at_the_same_length() {
     assert_eq!(
         app.interrupt_turn(0),
         Some(zeroth_app::app::InterruptedTurn::Undone),
-        "the no-output interrupt undoes the submission"
+        "an interrupt with no output should undo the submission"
     );
     app.record_user_message("second try");
     let lines = cache.lines(&app, 80).to_vec();
-    assert_eq!(lines, transcript_lines(&app, 80), "no stale frozen rows");
-    let all: String = lines.iter().map(plain).collect::<Vec<_>>().join("\n");
-    assert!(all.contains("second try"), "{all:?}");
-    assert!(!all.contains("first try"), "{all:?}");
+    assert_eq!(lines, transcript_lines(&app, 80), "stale rows were served");
+
+    let flat: String = lines.iter().map(plain).collect::<Vec<_>>().join("\n");
+    assert!(flat.contains("second try"), "{flat:?}");
+    assert!(!flat.contains("first try"), "{flat:?}");
 }
 
 #[test]
-fn transcript_cache_warm_prebuilds_so_the_open_renders_nothing() {
-    // The loop warms the cache at the boundary (after a /resume load, after
-    // each commit) so pressing Ctrl+O finds every item already rendered —
-    // the open then only assembles the live tail.
+fn warm_prebuilds_every_item_for_a_free_open() {
     let mut app = transcript_fixture();
     let mut cache = TranscriptCache::new();
     cache.warm(&app, 80);
-    let rendered = cache.item_renders;
+    let renders_after_warm = cache.item_renders;
     assert_eq!(
-        rendered,
+        renders_after_warm,
         app.conversation.history.len(),
-        "warm renders every item"
+        "warm should render every item"
     );
     assert_eq!(cache.lines(&app, 80), transcript_lines(&app, 80).as_slice());
-    assert_eq!(cache.item_renders, rendered, "the open renders no items");
+    assert_eq!(
+        cache.item_renders, renders_after_warm,
+        "opening after warm should render nothing"
+    );
 
-    // A /resume swaps the whole history: the next warm rebuilds it.
-    let loaded: Vec<HistoryItem> = transcript_fixture().conversation.history.clone();
+    // Replacing the session history makes the next warm rebuild.
+    let loaded = transcript_fixture().conversation.history.clone();
     app.load_session(loaded);
     cache.warm(&app, 80);
     assert_eq!(cache.lines(&app, 80), transcript_lines(&app, 80).as_slice());
 
-    // A width-only mismatch (a resize while the overlay is closed) defers:
-    // warm must NOT burn a full rebuild per resize event…
-    let rendered = cache.item_renders;
+    // A closed-overlay resize defers the width rebuild…
+    let renders_after_load = cache.item_renders;
     cache.warm(&app, 40);
-    assert_eq!(cache.item_renders, rendered, "warm skips a width change");
-    // …the next real access (the overlay opening at the new width) pays it.
+    assert_eq!(
+        cache.item_renders, renders_after_load,
+        "warm should not pay for a width change"
+    );
+    // …until the first real access at the new width.
     assert_eq!(cache.lines(&app, 40), transcript_lines(&app, 40).as_slice());
 }
 
 #[test]
-fn compact_transcript_paints_every_viewport_without_expanding_history() {
+fn compact_pager_matches_the_renderer_at_every_viewport() {
     let mut app = transcript_fixture();
     app.begin_stream();
     app.start_tool("Write", "tasks.tsx", None);
@@ -348,6 +355,7 @@ fn compact_transcript_paints_every_viewport_without_expanding_history() {
     app.end_tool(&zeroth_tools::write_report("tasks.tsx", &code), true);
     app.push_chunk("A [link](https://example.com) and **a live reply**.");
     let mut cache = TranscriptCache::new();
+
     for theme in [Theme::default(), Theme::Ansi, Theme::Dracula] {
         with_theme(theme, || {
             for width in [1, 17, 80, 120] {
@@ -360,32 +368,36 @@ fn compact_transcript_paints_every_viewport_without_expanding_history() {
                         render_tool_view(expected.area, &mut expected, &app, &lines);
                         let mut actual = buffer(width, height);
                         cache.render(actual.area, &mut actual, &app);
-                        assert_eq!(actual, expected, "{width}x{height}, scroll {scroll}");
-                        assert!(cache.expanded.is_none(), "paging keeps only compact rows");
+                        assert_eq!(actual, expected, "{width}x{height} at scroll {scroll}");
+                        assert!(
+                            cache.expanded.is_none(),
+                            "the pager should own only compact rows"
+                        );
                     }
                 }
             }
         });
     }
+
     cache.warm(&app, 120);
-    let rendered = cache.item_renders;
+    let renders_before = cache.item_renders;
     let mut actual = buffer(120, 40);
     cache.render(actual.area, &mut actual, &app);
     assert_eq!(
-        cache.item_renders, rendered,
-        "scrolling keeps the warm prefix"
+        cache.item_renders, renders_before,
+        "scrolling must reuse the warm prefix"
     );
 }
 
 #[test]
-fn compact_transcript_backtrack_and_owned_access_keep_the_same_rows() {
+fn owned_rows_and_backtracking_agree_with_the_renderer() {
     let mut app = transcript_fixture();
     let mut cache = TranscriptCache::new();
-    // A compatibility caller can still request every independently owned row.
     cache.lines(&app, 80);
-    assert!(cache.expanded.is_some());
-    for selected in [Some(0), None] {
-        app.composer.backtrack.selected = selected;
+    assert!(cache.expanded.is_some(), "owned access exposes every row");
+
+    for ordinal in [Some(0), None] {
+        app.composer.backtrack.selected = ordinal;
         let mut expected = buffer(80, 24);
         render_tool_view(
             expected.area,
@@ -396,103 +408,96 @@ fn compact_transcript_backtrack_and_owned_access_keep_the_same_rows() {
         let mut actual = buffer(80, 24);
         cache.render(actual.area, &mut actual, &app);
         assert_eq!(actual, expected);
-        assert!(cache.expanded.is_none(), "the pager releases owned rows");
+        assert!(cache.expanded.is_none(), "the pager should drop owned rows");
     }
     assert_eq!(cache.lines(&app, 80), transcript_lines(&app, 80));
+
     app.record_user_message("appended after owned access");
     cache.warm(&app, 80);
-    assert!(cache.expanded.is_none(), "a commit invalidates owned rows");
+    assert!(cache.expanded.is_none(), "a commit should invalidate owned rows");
     assert_eq!(cache.lines(&app, 80), transcript_lines(&app, 80));
 }
 
 #[test]
-fn render_tool_view_shows_the_title_messages_and_full_output() {
+fn pager_paints_title_body_and_full_output() {
     let app = transcript_fixture();
     let mut buf = buffer(40, 24);
-    let tv_lines = transcript_lines(&app, buf.area.width);
-    render_tool_view(buf.area, &mut buf, &app, &tv_lines);
-    let all: String = (0..24)
-        .map(|y| row(&buf, y, 40))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(all.contains(TOOL_VIEW_TITLE), "title present: {all:?}");
+    let lines = transcript_lines(&app, buf.area.width);
+    render_tool_view(buf.area, &mut buf, &app, &lines);
+    let all = buffer_dump(&buf, 40);
+
+    assert!(all.contains(TOOL_VIEW_TITLE), "no title: {all:?}");
     assert!(
         all.contains(zeroth_model::APP_VERSION),
-        "the header banner opens the transcript: {all:?}"
+        "banner missing: {all:?}"
     );
-    assert!(all.contains("hello"), "user message shown: {all:?}");
+    assert!(all.contains("hello"), "user row missing: {all:?}");
     assert!(
         all.contains("let me check") && all.contains("all done"),
-        "{all:?}"
+        "assistant rows missing: {all:?}"
     );
-    assert!(all.contains("Read(f)"), "{all:?}");
+    assert!(all.contains("Read(f)"), "tool header missing: {all:?}");
     assert!(
         all.contains("L1") && all.contains("L2"),
-        "full output: {all:?}"
+        "tool output missing: {all:?}"
     );
 }
 
 #[test]
-fn render_tool_view_paints_the_pager_chrome() {
-    // The overlay is Ctrl+T transcript pager: a slash-tiled dim
-    // title row, the scrolling body, a `─` separator carrying the scroll
-    // percentage right-aligned one dash in from the edge, two dim key-hint
-    // rows, and a final blank row.
+fn pager_chrome_has_tiled_title_separator_and_hints() {
     let app = transcript_fixture();
     let mut buf = buffer(40, 24);
-    let tv_lines = transcript_lines(&app, buf.area.width);
-    render_tool_view(buf.area, &mut buf, &app, &tv_lines);
-    let header = row(&buf, 0, 40);
+    let lines = transcript_lines(&app, buf.area.width);
+    render_tool_view(buf.area, &mut buf, &app, &lines);
+
+    let title = row(&buf, 0, 40);
     assert!(
-        header.starts_with("/ Transcript / / "),
-        "the title overlays the slash tiling: {header:?}"
+        title.starts_with("/ Transcript / / "),
+        "slash tiling lost: {title:?}"
     );
-    // body rows 1..=19, then the separator at 24 - 4.
-    let sep = row(&buf, 20, 40);
-    assert!(sep.starts_with('─'), "{sep:?}");
+
+    // Rows 1..=19 are body; the separator lands at 24 - 4.
+    let separator = row(&buf, 20, 40);
+    assert!(separator.starts_with('─'), "{separator:?}");
     assert!(
-        sep.contains(" 100% "),
-        "everything fits → pinned at 100%: {sep:?}"
-    );
-    assert!(sep.ends_with('─'), "one dash right of the percent: {sep:?}");
-    let hints = row(&buf, 21, 40);
-    assert!(
-        hints.contains("to scroll") && hints.contains("pgup/pgdn"),
-        "{hints:?}"
+        separator.contains(" 100% "),
+        "a fitting transcript pins at 100%: {separator:?}"
     );
     assert!(
-        row(&buf, 22, 40).contains("q/esc/ctrl+o to quit"),
-        "{:?}",
-        row(&buf, 22, 40)
+        separator.ends_with('─'),
+        "one dash should follow the percentage: {separator:?}"
     );
-    assert_eq!(row(&buf, 23, 40).trim(), "", "a blank final row");
+
+    let keys = row(&buf, 21, 40);
+    assert!(
+        keys.contains("to scroll") && keys.contains("pgup/pgdn"),
+        "{keys:?}"
+    );
+    let closing = row(&buf, 22, 40);
+    assert!(closing.contains("q/esc/ctrl+o to quit"), "{closing:?}");
+    assert_eq!(row(&buf, 23, 40).trim(), "", "last row should be blank");
 }
 
 #[test]
-fn render_tool_view_fills_rows_below_the_content_with_tildes() {
-    // Body rows past the transcript's end read `~` .
+fn body_below_content_is_tilde_filled() {
     let mut app = App::new();
     app.record_user_message("hi");
     let mut buf = buffer(40, 24);
-    let tv_lines = transcript_lines(&app, buf.area.width);
-    render_tool_view(buf.area, &mut buf, &app, &tv_lines);
-    // Content is the banner chrome + two lines (message + spacer) in a
-    // 19-row body: the rows after it are filler.
+    let lines = transcript_lines(&app, buf.area.width);
+    render_tool_view(buf.area, &mut buf, &app, &lines);
+
+    // Banner chrome + message + spacer occupy the top of the 19-row body.
     let chrome = header_lines(&app, 40).len() + 1;
-    let msg_row = 1 + chrome as u16;
-    assert!(
-        row(&buf, msg_row, 40).contains("❯ hi"),
-        "{:?}",
-        row(&buf, msg_row, 40)
-    );
-    for y in (msg_row + 2)..=19 {
-        assert_eq!(row(&buf, y, 40).trim_end(), "~", "row {y} is filler");
+    let message_row = 1 + chrome as u16;
+    let shown = row(&buf, message_row, 40);
+    assert!(shown.contains("❯ hi"), "{shown:?}");
+    for y in (message_row + 2)..=19 {
+        assert_eq!(row(&buf, y, 40).trim_end(), "~", "row {y} should be filler");
     }
 }
 
 #[test]
-fn render_tool_view_separator_tracks_the_scroll_position() {
-    // 0% at the top, 100% at the bottom — pager percentage.
+fn separator_percentage_follows_scroll() {
     let mut app = App::new();
     app.start_tool("Read", "f", None);
     let output = (0..20)
@@ -500,24 +505,23 @@ fn render_tool_view_separator_tracks_the_scroll_position() {
         .collect::<Vec<_>>()
         .join("\n");
     app.end_tool(&output, true);
-    let mut buf = buffer(40, 12);
-    let tv_lines = transcript_lines(&app, buf.area.width);
-    render_tool_view(buf.area, &mut buf, &app, &tv_lines);
-    assert!(row(&buf, 8, 40).contains(" 0% "), "{:?}", row(&buf, 8, 40));
 
-    app.pager.tool_scroll = usize::MAX; // pinned to the bottom (clamped)
     let mut buf = buffer(40, 12);
-    let tv_lines = transcript_lines(&app, buf.area.width);
-    render_tool_view(buf.area, &mut buf, &app, &tv_lines);
-    assert!(
-        row(&buf, 8, 40).contains(" 100% "),
-        "{:?}",
-        row(&buf, 8, 40)
-    );
+    let lines = transcript_lines(&app, buf.area.width);
+    render_tool_view(buf.area, &mut buf, &app, &lines);
+    let at_top = row(&buf, 8, 40);
+    assert!(at_top.contains(" 0% "), "{at_top:?}");
+
+    app.pager.tool_scroll = usize::MAX;
+    let mut buf = buffer(40, 12);
+    let lines = transcript_lines(&app, buf.area.width);
+    render_tool_view(buf.area, &mut buf, &app, &lines);
+    let at_bottom = row(&buf, 8, 40);
+    assert!(at_bottom.contains(" 100% "), "{at_bottom:?}");
 }
 
 #[test]
-fn render_tool_view_scrolls_past_the_top() {
+fn scrolling_reveals_later_output_and_hides_the_first_line() {
     let mut app = App::new();
     app.start_tool("Read", "f", None);
     let output = (0..20)
@@ -527,34 +531,29 @@ fn render_tool_view_scrolls_past_the_top() {
     app.end_tool(&output, true);
     app.nav.view = zeroth_model::types::View::ToolOutput;
     app.pager.tool_scroll = 9;
+
     let mut buf = buffer(40, 8);
-    let tv_lines = transcript_lines(&app, buf.area.width);
-    render_tool_view(buf.area, &mut buf, &app, &tv_lines);
-    let all: String = (0..8)
-        .map(|y| row(&buf, y, 40))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        !all.contains("line0"),
-        "scrolled past the first line: {all:?}"
-    );
-    assert!(all.contains("line"), "still shows some output: {all:?}");
+    let lines = transcript_lines(&app, buf.area.width);
+    render_tool_view(buf.area, &mut buf, &app, &lines);
+    let all = buffer_dump(&buf, 40);
+    assert!(!all.contains("line0"), "line0 should be scrolled away: {all:?}");
+    assert!(all.contains("line"), "later output should remain: {all:?}");
 }
 
 #[test]
-fn tool_view_max_scroll_is_total_lines_minus_the_body() {
+fn max_scroll_discounts_the_pager_chrome() {
     let app = transcript_fixture();
     let total = transcript_lines(&app, 40).len();
-    let screen_h = 10u16;
-    let body = (screen_h - TOOL_VIEW_TITLE_ROWS - TOOL_VIEW_FOOTER_ROWS) as usize;
+    let screen_height = 10u16;
+    let body = (screen_height - TOOL_VIEW_TITLE_ROWS - TOOL_VIEW_FOOTER_ROWS) as usize;
     assert_eq!(
-        tool_view_max_scroll(&app, 40, screen_h),
+        tool_view_max_scroll(&app, 40, screen_height),
         total.saturating_sub(body)
     );
 }
 
 #[test]
-fn transcript_puts_the_user_stamp_on_its_own_line_bottom_right() {
+fn user_stamp_gets_its_own_right_aligned_row() {
     let mut app = App::new();
     app.conversation.history = stamped_history();
     let width = 60u16;
@@ -563,176 +562,146 @@ fn transcript_puts_the_user_stamp_on_its_own_line_bottom_right() {
     let header = texts
         .iter()
         .position(|t| t.trim_end() == "❯ hi")
-        .expect("the user header carries no stamp");
+        .expect("the user header should not carry the stamp");
     assert_eq!(
         texts[header + 1].trim_end(),
         "",
-        "a blank row separates the message from its stamp"
+        "a blank row should sit between message and stamp"
     );
     let stamp = &texts[header + 2];
-    assert_eq!(stamp.trim(), STAMP, "the stamp sits alone on its own line");
+    assert_eq!(stamp.trim(), STAMP, "the stamp should stand alone");
     assert_eq!(
         cols(stamp),
         width as usize,
-        "the stamp is flush to the right edge: {stamp:?}"
+        "the stamp should touch the right edge: {stamp:?}"
     );
 }
 
 #[test]
-fn transcript_styles_the_user_stamp_dim() {
+fn user_stamp_uses_the_dim_timestamp_colour() {
     let mut app = App::new();
     app.conversation.history = stamped_history();
     let stamp_line = transcript_lines(&app, 60)
         .into_iter()
         .find(|l| plain(l).trim() == STAMP)
-        .expect("the user stamp line");
-    let stamp_span = stamp_line
+        .expect("no user stamp row");
+    let span = stamp_line
         .spans
         .iter()
         .find(|s| s.content.contains(STAMP))
-        .expect("the stamp span");
-    assert_eq!(stamp_span.style.fg, Some(timestamp_color()));
+        .expect("no stamp span");
+    assert_eq!(span.style.fg, Some(timestamp_color()));
 }
 
 #[test]
-fn transcript_omits_the_stamp_line_for_an_empty_user_stamp() {
-    // No clock injected (the unit-test default) → no stamp line, no extra
-    // blank under the user message.
+fn no_stamp_row_when_the_clock_was_never_injected() {
     let mut app = App::new();
     app.conversation.history = vec![msg(Role::User, "hi"), msg(Role::Assistant, "hello")];
-    assert_eq!(transcript_body(&app, 60), vec!["❯ hi", "", "● hello", ""]);
+    assert_eq!(
+        rows_below_banner(&app, 60),
+        vec!["❯ hi", "", "● hello", ""]
+    );
 }
 
 #[test]
-fn the_tool_view_renders_a_shell_cell_headerless_with_full_output() {
-    // In the Ctrl+O transcript the shell cell shows its `! ls` dark header
-    // (the Role::Shell message) and the FULL output under `⎿` — no `● ls`
-    // bullet, and uncapped (this is the expand view).
+fn shell_cell_in_overlay_has_dark_header_and_full_output() {
     let mut app = App::new();
     let output = ('a'..='f')
         .map(|c| c.to_string())
         .collect::<Vec<_>>()
         .join("\n");
-    let mut t = tool("ls", "", ToolStatus::Ok, &output);
-    t.shell = true;
-    app.conversation.history = vec![
-        HistoryItem::Message(Message {
-            role: Role::Shell,
-            text: "ls".to_string(),
-            timestamp: String::new(),
-            images: Vec::new(),
-        }),
-        HistoryItem::Tool(t),
-    ];
-    let texts: Vec<String> = transcript_lines(&app, 60)
-        .iter()
-        .map(|l| plain(l).trim_end().to_string())
-        .collect();
-    assert!(
-        texts.contains(&"! ls".to_string()),
-        "dark header: {texts:?}"
-    );
+    let mut call = tool("ls", "", ToolStatus::Ok, &output);
+    call.shell = true;
+    app.conversation.history = vec![shell_header("ls"), HistoryItem::Tool(call)];
+
+    let texts = overlay_rows(&app, 60);
+    assert!(texts.contains(&"! ls".to_string()), "dark header: {texts:?}");
     assert!(
         !texts.iter().any(|t| t.starts_with("● ls")),
-        "no bullet header in the overlay: {texts:?}"
+        "the overlay should not add a bullet header: {texts:?}"
     );
     assert!(texts.contains(&"  ⎿  a".to_string()), "{texts:?}");
     assert!(
         texts.contains(&"     f".to_string()),
-        "every output line, uncapped: {texts:?}"
+        "the last output row was capped: {texts:?}"
     );
     assert!(
-        !texts.iter().any(|t| t.contains("ctrl+o to expand")),
-        "no truncation hint in the expand view: {texts:?}"
+        !any_row_has(&texts, "ctrl+o to expand"),
+        "an expand view needs no expand hint: {texts:?}"
     );
 }
 
 #[test]
-fn transcript_lines_keep_the_shell_cell_flush() {
-    // The Ctrl+O transcript renders the same shell cell as the inline view
-    // (docs/input/shell-command.md): no blank spacer between the `! pwd` header
-    // and its `⎿` output either.
-    let mut t = tool("pwd", "", ToolStatus::Ok, "/home");
-    t.shell = true;
+fn shell_cell_keeps_output_flush_in_the_overlay() {
+    let mut call = tool("pwd", "", ToolStatus::Ok, "/home");
+    call.shell = true;
     let mut app = App::new();
-    app.conversation.history = vec![
-        HistoryItem::Message(Message {
-            role: Role::Shell,
-            text: "pwd".to_string(),
-            timestamp: String::new(),
-            images: Vec::new(),
-        }),
-        HistoryItem::Tool(t),
-    ];
-    assert_eq!(transcript_body(&app, 40), vec!["! pwd", "  ⎿  /home", ""]);
+    app.conversation.history = vec![shell_header("pwd"), HistoryItem::Tool(call)];
+    assert_eq!(rows_below_banner(&app, 40), vec!["! pwd", "  ⎿  /home", ""]);
 }
 
 #[test]
-fn the_running_shell_transcript_sits_flush_under_its_header() {
-    // The live tail too: while a `!` command runs, its committed header is
-    // the last history item and the running tool renders flush below it.
+fn running_shell_output_starts_directly_under_its_header() {
     let mut app = App::new();
     app.begin_shell("sleep 5");
-    let texts: Vec<String> = transcript_lines(&app, 40)
-        .iter()
-        .map(|l| plain(l).trim_end().to_string())
-        .collect();
+    let texts = overlay_rows(&app, 40);
     let header = texts
         .iter()
         .position(|t| t == "! sleep 5")
-        .expect("the shell header is in the transcript");
+        .expect("the shell header should be present");
     assert_eq!(
         texts[header + 1],
         "  ⎿  Running…",
-        "no blank between the header and the running peek: {texts:?}"
+        "running output should be flush: {texts:?}"
     );
 }
 
 #[test]
-fn a_backend_tool_keeps_its_transcript_spacing() {
-    // Only the shell cell is flush — a backend tool still gets the blank
-    // spacer after the preceding message, as today.
+fn backend_tools_keep_a_blank_spacer() {
     let app = transcript_fixture();
-    let texts: Vec<String> = transcript_lines(&app, 80)
+    let texts = overlay_rows(&app, 80);
+    let message = texts
         .iter()
-        .map(|l| plain(l).trim_end().to_string())
-        .collect();
-    let msg = texts.iter().position(|t| t == "● let me check").unwrap();
-    assert_eq!(texts[msg + 1], "", "blank spacer after the message");
-    assert_eq!(texts[msg + 2], "● Read(f)", "then the tool header");
+        .position(|t| t == "● let me check")
+        .expect("the assistant message should be present");
+    assert_eq!(texts[message + 1], "", "backend tools get a spacer");
+    assert_eq!(texts[message + 2], "● Read(f)", "then the tool header");
 }
 
 #[test]
-fn transcript_reverses_the_selected_user_message() {
+fn selected_message_is_reversed_row_by_row() {
     let mut app = backtrack_app();
     app.composer.backtrack.selected = Some(0);
     let lines = transcript_lines(&app, 40);
-    let range = transcript_selection(&app, 40).expect("a selection range");
+    let range = transcript_selection(&app, 40).expect("no selection range");
     assert!(
         plain(&lines[range.start]).contains("first"),
-        "the range points at the selected message"
+        "the range should start at the selected message"
     );
-    for (i, line) in lines.iter().enumerate() {
+    for (index, line) in lines.iter().enumerate() {
         let reversed = line.style.add_modifier.contains(Modifier::REVERSED);
         assert_eq!(
             reversed,
-            range.contains(&i),
-            "only the highlighted rows are reversed (row {i})"
+            range.contains(&index),
+            "row {index} reversal should match the range"
         );
     }
 }
 
 #[test]
-fn transcript_selection_follows_the_stepped_ordinal() {
+fn selection_tracks_the_stepped_ordinal() {
     let mut app = backtrack_app();
     app.composer.backtrack.selected = Some(1);
     let lines = transcript_lines(&app, 40);
-    let range = transcript_selection(&app, 40).expect("a selection range");
-    assert!(plain(&lines[range.start]).contains("second"));
+    let range = transcript_selection(&app, 40).expect("no selection range");
+    assert!(
+        plain(&lines[range.start]).contains("second"),
+        "the range should follow the second entry"
+    );
 }
 
 #[test]
-fn transcript_without_a_selection_reverses_nothing() {
+fn no_selection_means_no_reversed_rows() {
     let app = backtrack_app();
     assert!(transcript_selection(&app, 40).is_none());
     for line in transcript_lines(&app, 40) {
@@ -741,88 +710,79 @@ fn transcript_without_a_selection_reverses_nothing() {
 }
 
 #[test]
-fn scroll_into_view_moves_only_when_the_target_is_off_screen() {
-    // Above the window: scroll up to its top. Below: down just enough.
-    // Visible: stay put. Taller than the window: show its top.
-    assert_eq!(scroll_into_view(10, &(2..4), 5), 2, "above → its top");
-    assert_eq!(scroll_into_view(0, &(8..10), 5), 5, "below → just enough");
-    assert_eq!(scroll_into_view(2, &(3..6), 5), 2, "visible → unchanged");
-    assert_eq!(scroll_into_view(0, &(4..20), 5), 4, "tall → its top");
+fn scroll_into_view_only_moves_an_offscreen_target() {
+    assert_eq!(scroll_into_view(10, &(2..4), 5), 2, "above: align at top");
+    assert_eq!(scroll_into_view(0, &(8..10), 5), 5, "below: minimal move");
+    assert_eq!(scroll_into_view(2, &(3..6), 5), 2, "visible: stay");
+    assert_eq!(scroll_into_view(0, &(4..20), 5), 4, "taller: align at top");
 }
 
 #[test]
-fn backtrack_scroll_targets_the_highlight() {
+fn backtrack_scroll_targets_the_selected_range() {
     let mut app = backtrack_app();
     app.composer.backtrack.selected = Some(0);
-    app.pager.tool_scroll = 50; // scrolled far past the first message
-    let scroll = backtrack_scroll(&app, 40, 24).expect("a scroll decision");
+    app.pager.tool_scroll = 50;
+    let scroll = backtrack_scroll(&app, 40, 24).expect("expected a scroll decision");
     let range = transcript_selection(&app, 40).unwrap();
-    assert_eq!(scroll, range.start, "scrolls back up to the highlight");
+    assert_eq!(scroll, range.start, "should scroll to the highlight");
     assert!(
         backtrack_scroll(&App::new(), 40, 24).is_none(),
-        "no selection, no decision"
+        "no selection means no scroll"
     );
 }
 
 #[test]
-fn tool_view_hints_swap_while_previewing() {
+fn previewing_swaps_the_hint_row() {
     let mut app = backtrack_app();
     let mut buf = buffer(80, 16);
-    let tv_lines = transcript_lines(&app, buf.area.width);
-    render_tool_view(buf.area, &mut buf, &app, &tv_lines);
-    let idle: String = (0..16).map(|y| row(&buf, y, 80)).collect();
-    // backtrack_app is idle with targets, so Esc would begin the preview —
-    // the closing hint says so instead of promising a quit
-    // (the_quit_hint_tells_the_truth_about_esc covers every state).
+    let lines = transcript_lines(&app, buf.area.width);
+    render_tool_view(buf.area, &mut buf, &app, &lines);
+    let idle = buffer_dump(&buf, 80);
     assert!(
         idle.contains("q/ctrl+o to quit") && idle.contains("esc to edit prev"),
-        "normal pager hints: {idle:?}"
+        "idle hints should mention both quits: {idle:?}"
     );
 
     app.composer.backtrack.selected = Some(1);
     let mut buf = buffer(80, 16);
-    let tv_lines = transcript_lines(&app, buf.area.width);
-    render_tool_view(buf.area, &mut buf, &app, &tv_lines);
-    let preview: String = (0..16)
-        .map(|y| row(&buf, y, 80))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let lines = transcript_lines(&app, buf.area.width);
+    render_tool_view(buf.area, &mut buf, &app, &lines);
+    let preview = buffer_dump(&buf, 80);
     assert!(
         preview.contains("enter to edit message"),
-        "backtrack hints while previewing: {preview:?}"
+        "preview hints should mention editing: {preview:?}"
     );
     assert!(
         !preview.contains("q/esc/ctrl+o to quit"),
-        "the quit hint made way: {preview:?}"
+        "the quit hint should step aside: {preview:?}"
     );
 }
 
 #[test]
-fn conversation_and_transcript_walks_render_background_notices() {
+fn both_walks_paint_background_notices() {
     let mut app = App::new();
     app.conversation
         .history
         .push(HistoryItem::Background(bg_notice(Some(0), false)));
+
     let inline: Vec<String> =
         conversation_lines(&app.conversation.history, 80, &PathDisplay::VERBATIM, true)
             .iter()
             .map(plain)
             .collect();
     assert!(
-        inline.iter().any(|l| l.contains("completed (exit code 0)")),
-        "the inline repaint shows the notice: {inline:?}"
+        any_row_has(&inline, "completed (exit code 0)"),
+        "inline walk lost the notice: {inline:?}"
     );
-    let transcript: Vec<String> = transcript_lines(&app, 80).iter().map(plain).collect();
+    let overlay: Vec<String> = transcript_lines(&app, 80).iter().map(plain).collect();
     assert!(
-        transcript
-            .iter()
-            .any(|l| l.contains("completed (exit code 0)")),
-        "the Ctrl+O transcript shows the notice: {transcript:?}"
+        any_row_has(&overlay, "completed (exit code 0)"),
+        "overlay walk lost the notice: {overlay:?}"
     );
 }
 
 #[test]
-fn the_agent_view_overlays_show_the_agents_transcript_and_context() {
+fn agent_overlays_use_the_agents_transcript_and_context() {
     let mut app = App::new();
     app.begin_stream();
     app.start_agent_group(false, &[spec("a1", "Fetch Warsaw", false)]);
@@ -846,24 +806,20 @@ fn the_agent_view_overlays_show_the_agents_transcript_and_context() {
     }
     assert!(
         agent_transcript_lines(&app, 80).is_none(),
-        "no agent view — the main cache path renders"
+        "without an agent view the main cache path should render"
     );
+
     app.open_agent_view("a1");
     let texts: Vec<String> = agent_transcript_lines(&app, 80)
-        .expect("the agent view has its own transcript")
+        .expect("the agent view should own a transcript")
         .iter()
         .map(plain)
         .collect();
-    assert!(
-        texts.iter().any(|t| t.contains("task?")),
-        "the prompt shows"
-    );
+    assert!(any_row_has(&texts, "task?"), "prompt missing: {texts:?}");
     assert!(texts.iter().any(|t| t.starts_with("● Bash(curl wttr.in)")));
-    assert!(texts.iter().any(|t| t.contains("+19°C")));
-    // A settled turn shows the agent's own `{verb} for Ns · tokens` receipt —
-    // the summary the settle records renders here and in the session view's
-    // rebuild alike (docs/agents/agent-tool.md), its verb the past tense of the one
-    // the view's line wore: 59 s in, the second (docs/ui/status-indicator.md).
+    assert!(any_row_has(&texts, "+19°C"));
+
+    // A settled turn records a receipt; 59 s in, the second for 6.1k tokens.
     app.set_agent_runtime("a1", Duration::from_secs(59));
     for event in [
         zeroth_model::events::StreamEvent::Usage(zeroth_model::events::TokenUsage {
@@ -876,89 +832,69 @@ fn the_agent_view_overlays_show_the_agents_transcript_and_context() {
     ] {
         app.apply_agent_event("a1", &event);
     }
-    let texts: Vec<String> = agent_transcript_lines(&app, 80)
-        .expect("the settled agent still renders")
+    let settled: Vec<String> = agent_transcript_lines(&app, 80)
+        .expect("a settled agent should still render")
         .iter()
         .map(plain)
         .collect();
     assert!(
-        texts
+        settled
             .iter()
             .any(|t| t == "Generated for 59s · 6.1k tokens (2.8k cached)"),
-        "the turn summary lands on the agent transcript: {texts:?}"
+        "the turn receipt should land on the agent transcript: {settled:?}"
     );
-    // Ctrl+D derives the *agent's* context: its prompt is the user entry.
-    let ctx: Vec<String> = context_lines(&app, 80).iter().map(plain).collect();
-    assert!(ctx.iter().any(|t| t.contains("task?")), "{ctx:?}");
-    assert!(
-        ctx.iter().any(|t| t.contains("→ bash(")),
-        "the agent's tool call replays: {ctx:?}"
-    );
-}
 
-/// The transcript rows *after* the banner chrome (banner + spacer),
-/// trimmed — for tests asserting on the conversation walk itself (the
-/// banner atop it has its own tests).
-fn transcript_body(app: &App, width: u16) -> Vec<String> {
-    let chrome = header_lines(app, width).len() + 1;
-    transcript_lines(app, width)
-        .iter()
-        .skip(chrome)
-        .map(|l| plain(l).trim_end().to_string())
-        .collect()
+    // Ctrl+D derives context from the agent: its prompt is the user entry.
+    let ctx: Vec<String> = context_lines(&app, 80).iter().map(plain).collect();
+    assert!(any_row_has(&ctx, "task?"), "{ctx:?}");
+    assert!(
+        any_row_has(&ctx, "→ bash("),
+        "the agent's tool call should replay: {ctx:?}"
+    );
 }
 
 #[test]
-fn the_quit_hint_tells_the_truth_about_esc() {
-    // Esc closes the overlay ONLY when there is nothing to backtrack to, a
-    // turn is running, or an agent view is up; idle with a previous user
-    // message it *begins* the edit-previous preview instead
-    // (docs/input/backtrack.md). The closing hint used to promise
-    // `q/esc/ctrl+o to quit` in that state too — the reported surprise:
-    // "I tried to exit with Esc and got edit-previous-message". The row now
-    // tells the truth per state, driven by the same predicate the key
-    // handler uses (`App::overlay_esc_backtracks`).
+fn quit_hint_reports_what_esc_actually_does() {
+    // Esc only quits when there is no backtrack target, a turn is active, or a
+    // modal/agent view is up. The hint row reads the same predicate.
     let hint_row = |app: &App| {
         let mut buf = buffer(60, 12);
         let lines = transcript_lines(app, 60);
         render_tool_view(buf.area, &mut buf, app, &lines);
-        row(&buf, 10, 60) // sep at 8, keys at 9, the closing hint at 10
+        // Separator at 8, keys at 9, the closing hint at 10.
+        row(&buf, 10, 60)
     };
-    // Idle with a previous user message: Esc edits, and the hint says so.
-    let app = backtrack_app();
-    assert!(app.overlay_esc_backtracks());
-    let hint = hint_row(&app);
+
+    let idle = backtrack_app();
+    assert!(idle.overlay_esc_backtracks());
+    let hint = hint_row(&idle);
     assert!(
         hint.contains("q/ctrl+o to quit") && hint.contains("esc to edit prev"),
-        "{hint:?}"
+        "idle with a target should offer edit-prev: {hint:?}"
     );
     assert!(
         !hint.contains("q/esc/ctrl+o"),
-        "esc is no longer promised as a quit key: {hint:?}"
+        "esc must not be advertised as quitting here: {hint:?}"
     );
-    // No previous user message: Esc quits, the classic hint stands.
+
     let empty = App::new();
     assert!(!empty.overlay_esc_backtracks());
+    let empty_hint = hint_row(&empty);
     assert!(
-        hint_row(&empty).contains("q/esc/ctrl+o to quit"),
-        "{:?}",
-        hint_row(&empty)
+        empty_hint.contains("q/esc/ctrl+o to quit"),
+        "no target means the classic hint: {empty_hint:?}"
     );
-    // Mid-turn Esc quits the overlay too (no preview over a running turn) —
-    // transcript_fixture never ends its turn, so it is exactly that state.
+
+    // transcript_fixture is mid-turn, so no preview is possible.
     let streaming = transcript_fixture();
     assert!(streaming.turn_active() && !streaming.overlay_esc_backtracks());
+    let streaming_hint = hint_row(&streaming);
     assert!(
-        hint_row(&streaming).contains("q/esc/ctrl+o to quit"),
-        "{:?}",
-        hint_row(&streaming)
+        streaming_hint.contains("q/esc/ctrl+o to quit"),
+        "a running turn means esc quits: {streaming_hint:?}"
     );
-    // An open inline modal quits too, even though the session is idle with a
-    // target. Ctrl+O reaches *through* a permission prompt (docs/state/permissions.md),
-    // and a BACKGROUND agent's request arrives with no turn in flight — so the
-    // `turn_active` clause above never covered it, and an Esc that armed the
-    // preview would offer to truncate the history a parked tool thread is
-    // still waiting on. The hint and the key read the same `modal_open`.
+
+    // A parked tool thread's permission prompt also blocks the preview.
     let mut asking = backtrack_app();
     asking.open_permission(zeroth_model::permission::PermissionRequest {
         call_id: None,
@@ -970,144 +906,117 @@ fn the_quit_hint_tells_the_truth_about_esc() {
         agent: Some("explorer".to_string()),
         agent_id: None,
     });
-    assert!(!asking.turn_active(), "a background agent's request: idle");
+    assert!(!asking.turn_active(), "a background request leaves the turn idle");
     assert!(!asking.overlay_esc_backtracks());
+    let asking_hint = hint_row(&asking);
     assert!(
-        hint_row(&asking).contains("q/esc/ctrl+o to quit"),
-        "{:?}",
-        hint_row(&asking)
+        asking_hint.contains("q/esc/ctrl+o to quit"),
+        "a permission prompt means esc quits: {asking_hint:?}"
     );
-    // An active preview swaps in the backtrack keys (unchanged).
+
     let mut preview = backtrack_app();
     preview.composer.backtrack.selected = Some(0);
+    let preview_hint = hint_row(&preview);
     assert!(
-        hint_row(&preview).contains("enter to edit message"),
-        "{:?}",
-        hint_row(&preview)
+        preview_hint.contains("enter to edit message"),
+        "an active preview swaps in backtrack keys: {preview_hint:?}"
     );
 }
 
-// --- the mid-turn queue in the transcript view (docs/input/queue.md) ---
-
 #[test]
-fn the_transcript_shows_a_message_waiting_for_the_running_turn() {
-    // The Ctrl+O view never hides a pending message — and a message handed to
-    // the running turn is pending exactly like a queued follow-up.
+fn overlay_shows_a_message_handed_to_the_running_turn() {
     let mut app = App::new();
     app.record_user_message("go");
     app.begin_stream();
     app.push_chunk("working");
     app.steered.push_back("also check the tests".to_string());
-    let mut cache = TranscriptCache::default();
-    let text = cache
-        .lines(&app, 40)
-        .iter()
-        .map(plain)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let text = plain_rows(&TranscriptCache::default().lines(&app, 40)).join("\n");
     assert!(
         text.contains("❯ also check the tests"),
-        "the pending message is missing from the transcript:\n{text}"
+        "the steered message should be visible:\n{text}"
     );
 }
 
 #[test]
-fn queueing_a_message_invalidates_the_transcript_cache() {
-    // The signature has to see it: pushing onto `steered` changes no history
-    // length and no tool queue, so a cache keyed only on those would show a
-    // frozen page until something else moved.
+fn queueing_into_steered_invalidates_the_cache() {
     let mut app = App::new();
     app.record_user_message("go");
     app.begin_stream();
     app.push_chunk("working");
     let mut cache = TranscriptCache::default();
-    let before = cache
-        .lines(&app, 40)
-        .iter()
-        .map(plain)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let before = plain_rows(&cache.lines(&app, 40)).join("\n");
     assert!(!before.contains("❯ later"));
+
     app.steered.push_back("later".to_string());
-    let after = cache
-        .lines(&app, 40)
-        .iter()
-        .map(plain)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let after = plain_rows(&cache.lines(&app, 40)).join("\n");
     assert!(
         after.contains("❯ later"),
-        "the cache did not refresh when a message was queued:\n{after}"
+        "the cached page should refresh after queueing:\n{after}"
     );
 }
 
 #[test]
-fn an_agent_transcript_shows_that_agents_pending_message() {
+fn agent_overlay_shows_a_queued_chat_message() {
     let mut app = App::new();
     app.begin_stream();
     app.start_agent_group(false, &[spec("a1", "Fetch Manila weather", false)]);
     app.queue_agent_chat("a1", "also add Elixir");
     app.open_agent_view("a1");
-    let lines = agent_transcript_lines(&app, 40).expect("the agent view is open");
-    let text = lines.iter().map(plain).collect::<Vec<_>>().join("\n");
+    let text = plain_rows(&agent_transcript_lines(&app, 40).expect("agent view should be open"))
+        .join("\n");
     assert!(
         text.contains("❯ also add Elixir"),
-        "the agent's pending message is missing from its transcript:\n{text}"
+        "the agent's pending chat is missing:\n{text}"
     );
 }
 
 #[test]
-fn an_agent_transcript_shows_its_tab_follow_ups_too() {
-    // A Tab follow-up is a pending message like any other, so the Ctrl+O view
-    // must not hide it either (`docs/input/queue.md`) — and it is the only pending
-    // set here, so a gate that asked about the steered rows alone would.
+fn agent_overlay_shows_a_tab_follow_up() {
     let mut app = App::new();
     app.begin_stream();
     app.start_agent_group(false, &[spec("a1", "Fetch Manila weather", false)]);
     app.open_agent_view("a1");
     app.queue_agent_followup("and then Elixir");
-    let lines = agent_transcript_lines(&app, 40).expect("the agent view is open");
-    let text = lines.iter().map(plain).collect::<Vec<_>>().join("\n");
+    let text = plain_rows(&agent_transcript_lines(&app, 40).expect("agent view should be open"))
+        .join("\n");
     assert!(
         text.contains("❯ and then Elixir"),
-        "the agent's queued follow-up turn is missing from its transcript:\n{text}"
+        "the queued follow-up turn is missing:\n{text}"
     );
 }
 
 #[test]
-fn the_cache_re_renders_its_frozen_prefix_when_the_theme_changes() {
-    // A committed item's rows carry their colours, so the frozen prefix is
-    // pinned on the active theme too: a `/theme` switch re-renders every
-    // item in the new palette rather than serving the old rows
-    // (`docs/ui/theme.md`).
+fn theme_switch_re_renders_the_frozen_prefix() {
     use crate::ui::palette::{palette_of, with_theme};
-    use zeroth_app::app::Theme;
     let app = transcript_fixture();
     let mut cache = TranscriptCache::new();
-    let bullet = |lines: &[Line<'static>]| {
+    let header_colour = |lines: &[Line<'static>]| {
         lines
             .iter()
             .find(|l| plain(l).contains("Read("))
-            .expect("the tool header")
+            .expect("no tool header")
             .spans[0]
             .style
             .fg
     };
-    let mocha = bullet(cache.lines(&app, 80));
-    assert_eq!(mocha, Some(palette_of(Theme::Zeroth).success));
-    let dracula = with_theme(Theme::Dracula, || bullet(cache.lines(&app, 80)));
+
+    let zeroth = header_colour(cache.lines(&app, 80));
+    assert_eq!(zeroth, Some(palette_of(Theme::Zeroth).success));
+    let dracula = with_theme(Theme::Dracula, || header_colour(cache.lines(&app, 80)));
     assert_eq!(
         dracula,
         Some(palette_of(Theme::Dracula).success),
-        "the frozen prefix re-rendered in the new theme"
+        "items should be repainted in the new palette"
     );
-    assert_eq!(bullet(cache.lines(&app, 80)), mocha, "…and back");
+    assert_eq!(
+        header_colour(cache.lines(&app, 80)),
+        zeroth,
+        "and switch back again"
+    );
 }
 
 #[test]
-fn ctrl_o_shows_a_streaming_write_whole_and_follows_it() {
-    // The transcript shows everything live — a file being written included,
-    // every line of it, refreshed as each piece lands (docs/ui/write-streaming.md).
+fn streaming_write_is_shown_whole_and_follows_new_pieces() {
     let mut app = App::new();
     app.begin_stream();
     app.push_tool_call_fragment(&zeroth_model::events::ToolCallFragment {
@@ -1122,6 +1031,7 @@ fn ctrl_o_shows_a_streaming_write_whole_and_follows_it() {
         texts.iter().any(|row| row.ends_with("1 first")),
         "{texts:#?}"
     );
+
     app.push_tool_call_fragment(&zeroth_model::events::ToolCallFragment {
         index: 0,
         name: String::new(),
@@ -1130,13 +1040,13 @@ fn ctrl_o_shows_a_streaming_write_whole_and_follows_it() {
     let texts: Vec<String> = cache.lines(&app, 80).iter().map(plain).collect();
     assert!(
         texts.iter().any(|row| row.ends_with("3 third")),
-        "a new piece refreshes the overlay: {texts:#?}"
+        "the new piece should refresh the overlay: {texts:#?}"
     );
     assert_eq!(cache.lines(&app, 80), transcript_lines(&app, 80).as_slice());
 }
 
 #[test]
-fn ctrl_o_shows_a_queued_writes_whole_file() {
+fn queued_write_renders_every_line_of_its_file() {
     let mut app = App::new();
     app.begin_stream();
     let content: String = (1..=14).map(|i| format!("row {i}\n")).collect();
@@ -1151,18 +1061,17 @@ fn ctrl_o_shows_a_queued_writes_whole_file() {
         name: "Write".to_string(),
         args: "a.py".to_string(),
     }]);
+
     let texts: Vec<String> = transcript_lines(&app, 80).iter().map(plain).collect();
     assert!(texts.iter().any(|row| row == "  ⎿  Waiting…"), "{texts:#?}");
     assert!(
         texts.iter().any(|row| row.ends_with("14 row 14")),
-        "every line, past the inline peek: {texts:#?}"
+        "the inline peek should not cap the overlay: {texts:#?}"
     );
 }
 
 #[test]
-fn an_expanded_item_uses_its_transcript_form() {
-    // docs/ui/full-screen.md: clicking a collapsed tool cell renders the item
-    // through `expanded_item_lines`, the Ctrl+O form — the whole output.
+fn expanded_item_uses_the_transcript_form() {
     let history = vec![HistoryItem::Tool(tool(
         "Bash",
         "printf",
@@ -1172,44 +1081,33 @@ fn an_expanded_item_uses_its_transcript_form() {
     let paths = zeroth_model::tools::PathDisplay::VERBATIM;
     let collapsed = conversation_lines(&history, 60, &paths, false);
     let expanded = conversation_lines_expanded(&history, 60, &paths, false, |_| true, |_, _, _| {});
-    let shows_tail =
+    let has_tail =
         |lines: &[ratatui::text::Line<'static>]| lines.iter().any(|row| plain(row).contains("six"));
-    assert!(!shows_tail(&collapsed), "the collapsed peek hides the tail");
-    assert!(
-        shows_tail(&expanded),
-        "the expanded cell shows the whole output"
-    );
+
+    assert!(!has_tail(&collapsed), "the collapsed peek should hide the tail");
+    assert!(has_tail(&expanded), "the expanded item should show all lines");
     assert!(is_expandable(&history[0]));
 }
 
 #[test]
-fn reclaiming_a_steer_refreshes_the_cached_pending_turn_label() {
+fn reclaiming_a_steer_repaints_its_pending_label() {
     let mut app = App::new();
     app.steered.push_back("same message".into());
     let mut cache = TranscriptCache::default();
-    let before = cache
-        .lines(&app, 80)
-        .iter()
-        .map(plain)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let before = plain_rows(&cache.lines(&app, 80)).join("\n");
     assert!(before.contains("Pending current turn"), "{before}");
+
     app.reclaim_steered();
-    let after = cache
-        .lines(&app, 80)
-        .iter()
-        .map(plain)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let after = plain_rows(&cache.lines(&app, 80)).join("\n");
     assert!(after.contains("Queued next turn"), "{after}");
     assert!(!after.contains("Pending current turn"), "{after}");
     assert_eq!(cache.lines(&app, 80), transcript_lines(&app, 80).as_slice());
 }
 
-// --- C11 折叠摘要行（docs/ui/redesign.md §1.3.4）---
+// --- collapsed turn summaries (docs/ui/redesign.md §1.3.4) ---
 
-/// 一件零值 `Summary`：只用来结束一个回合。
-fn turn_end() -> HistoryItem {
+/// A zero-value `Summary` that only serves to close a turn.
+fn closed_turn() -> HistoryItem {
     HistoryItem::Summary(zeroth_model::status::TurnSummary {
         verb: "Worked",
         secs: 7,
@@ -1223,34 +1121,33 @@ fn turn_end() -> HistoryItem {
 }
 
 #[test]
-fn a_finished_turn_collapses_to_one_row_even_with_a_single_tool() {
-    // 一条工具也折叠：一条构不成树，画 rail 只是噪音。
+fn single_tool_turn_still_collapses_to_one_row() {
+    // One tool is no tree; drawing rails would only be noise.
     let history = [
         super::msg(Role::User, "do it"),
         super::msg(Role::Assistant, "on it"),
         HistoryItem::Tool(super::tool("Bash", "cargo test", ToolStatus::Ok, "ok")),
-        turn_end(),
+        closed_turn(),
     ];
     let rows: Vec<String> = conversation_lines(&history, 80, &PathDisplay::VERBATIM, false)
         .iter()
         .map(plain)
         .collect();
     assert!(
-        rows.iter()
-            .any(|r| r.contains("Ran 1 tool · 0s · ctrl+o to expand")),
+        any_row_has(&rows, "Ran 1 tool · 0s · ctrl+o to expand"),
         "{rows:?}"
     );
     for gone in ["cargo test", "Worked for", "├─", "╰─"] {
         assert!(
-            !rows.iter().any(|r| r.contains(gone)),
-            "{gone} survived the collapse: {rows:?}"
+            !any_row_has(&rows, gone),
+            "{gone} should be collapsed away: {rows:?}"
         );
     }
 }
 
 #[test]
-fn a_running_turn_keeps_its_tree() {
-    // 没有 `Summary` 就是还在跑：树必须还在，实时尾部靠它。
+fn live_turn_keeps_its_tree() {
+    // No `Summary` means still running, and the live tail needs the tree.
     let history = [
         super::msg(Role::User, "do it"),
         HistoryItem::Tool(super::tool("Bash", "cargo test", ToolStatus::Running, "")),
@@ -1259,12 +1156,12 @@ fn a_running_turn_keeps_its_tree() {
         .iter()
         .map(plain)
         .collect();
-    assert!(rows.iter().any(|r| r.contains("cargo test")), "{rows:?}");
-    assert!(!rows.iter().any(|r| r.contains("Ran 1 tool")), "{rows:?}");
+    assert!(any_row_has(&rows, "cargo test"), "{rows:?}");
+    assert!(!any_row_has(&rows, "Ran 1 tool"), "{rows:?}");
 }
 
 #[test]
-fn a_failed_turn_collapses_into_one_red_row() {
+fn failed_turn_collapses_into_a_red_summary() {
     let history = [
         super::msg(Role::User, "do it"),
         HistoryItem::Tool(super::tool(
@@ -1274,36 +1171,37 @@ fn a_failed_turn_collapses_into_one_red_row() {
             "boom",
         )),
         HistoryItem::Tool(super::tool("Read", "src/main.rs", ToolStatus::Ok, "x")),
-        turn_end(),
+        closed_turn(),
     ];
     let styled = conversation_lines(&history, 80, &PathDisplay::VERBATIM, false);
-    let row = styled
+    let summary = styled
         .iter()
         .map(plain)
         .find(|r| r.contains("failed"))
-        .expect("the red summary row");
-    assert!(row.contains("✗ 1 failed"), "{row}");
-    assert!(row.contains("Ran 2 tools"), "{row}");
+        .expect("no red summary row");
+    assert!(summary.contains("✗ 1 failed"), "{summary}");
+    assert!(summary.contains("Ran 2 tools"), "{summary}");
+
     let failed_span = styled
         .iter()
         .flat_map(|line| line.spans.iter())
         .find(|span| span.content.contains("1 failed"))
-        .expect("the failed count span");
+        .expect("no failed-count span");
     assert_eq!(
         failed_span.style.fg,
         Some(crate::ui::theme::error_color()),
-        "the whole row is red"
+        "the summary row should be red"
     );
 }
 
 #[test]
-fn an_expanded_turn_restores_the_full_tree() {
-    // 展开身份是这一回合的第一个工具：`expanded(2)` 打开它。
+fn expanding_a_turn_restores_the_whole_tree() {
+    // The turn's expand identity is its first tool index, here 2.
     let history = [
         super::msg(Role::User, "do it"),
         super::msg(Role::Assistant, "on it"),
         HistoryItem::Tool(super::tool("Bash", "cargo test", ToolStatus::Ok, "ok")),
-        turn_end(),
+        closed_turn(),
     ];
     let rows: Vec<String> = conversation_lines_carded(
         &history,
@@ -1317,21 +1215,21 @@ fn an_expanded_turn_restores_the_full_tree() {
     .iter()
     .map(plain)
     .collect();
-    assert!(rows.iter().any(|r| r.contains("cargo test")), "{rows:?}");
+    assert!(any_row_has(&rows, "cargo test"), "{rows:?}");
     assert!(
-        !rows.iter().any(|r| r.contains("Worked for")),
-        "the receipt is C11's, not a second line: {rows:?}"
+        !any_row_has(&rows, "Worked for"),
+        "the receipt belongs to C11, not a second line: {rows:?}"
     );
     assert!(
-        rows.iter().any(|r| r.contains("Ran 1 tool")),
-        "the header stays as the collapse target: {rows:?}"
+        any_row_has(&rows, "Ran 1 tool"),
+        "the header remains the collapse target: {rows:?}"
     );
 }
 
 #[test]
-fn one_ctrl_o_hint_per_turn_because_it_says_one_thing() {
-    // 同一回合的两张折叠单元格共用一个提示：它说的是「这一回合能展开」，
-    // 印两遍只是噪音（`docs/ui/redesign.md` §1.12）。
+fn a_turn_prints_only_one_ctrl_o_hint() {
+    // Two folded cells in one turn describe the same affordance; a second
+    // hint is pure noise (docs/ui/redesign.md §1.12).
     let history = [
         super::msg(Role::User, "go"),
         HistoryItem::Tool(super::tool("Read", "a.py", ToolStatus::Ok, "x")),
@@ -1342,7 +1240,7 @@ fn one_ctrl_o_hint_per_turn_because_it_says_one_thing() {
         .map(plain)
         .collect();
     let hints: Vec<&String> = rows.iter().filter(|r| r.contains("ctrl+o")).collect();
-    assert_eq!(hints.len(), 1, "{rows:?}");
+    assert_eq!(hints.len(), 1, "one hint per turn: {rows:?}");
     assert!(
         hints[0].contains("Read 2 files") || hints[0].contains("Read 1 file"),
         "{rows:?}"
@@ -1350,7 +1248,7 @@ fn one_ctrl_o_hint_per_turn_because_it_says_one_thing() {
 }
 
 #[test]
-fn a_new_turn_starts_its_own_hint() {
+fn each_new_turn_gets_its_own_hint() {
     let history = [
         super::msg(Role::User, "one"),
         HistoryItem::Tool(super::tool("Read", "a.py", ToolStatus::Ok, "x")),
@@ -1364,6 +1262,6 @@ fn a_new_turn_starts_its_own_hint() {
     assert_eq!(
         rows.iter().filter(|r| r.contains("ctrl+o")).count(),
         2,
-        "each turn keeps its own hint: {rows:?}"
+        "each turn keeps a hint of its own: {rows:?}"
     );
 }
