@@ -454,11 +454,7 @@ fn list_hint(step: KeyStep) -> &'static str {
 /// and spending two rows of a region shared with a running turn. Only the root
 /// asks its question in words ([`method_page_lines`]).
 fn list_page_lines(onboarding: &KeyOnboarding, width: u16, height: u16) -> Vec<Line<'static>> {
-    let hint = model_placeholder_row(
-        list_hint(onboarding.step),
-        model_meta_color(),
-        width,
-    );
+    let hint = model_placeholder_row(list_hint(onboarding.step), model_meta_color(), width);
     let filter = login_prompt_line(Line::from(onboarding.query.clone()));
     // Placed rather than wrapped: `wrap_text` is the *message* wrapper and
     // collapses whitespace runs — exactly the double space between `{key}

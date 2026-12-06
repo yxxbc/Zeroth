@@ -1344,7 +1344,11 @@ mod tests {
 
         let mut term = small();
         term.feed(b"x\x1b[3fy");
-        assert_eq!(term.snapshot().rows, vec!["x", "", "y"], "the column defaults");
+        assert_eq!(
+            term.snapshot().rows,
+            vec!["x", "", "y"],
+            "the column defaults"
+        );
     }
 
     #[test]
@@ -1472,7 +1476,11 @@ mod tests {
             20,
             b"before\x1bkranger\x1b\\after\x1bkx\x07!",
             |term, size| {
-                assert_eq!(term.snapshot().rows, vec!["beforeafter!"], "chunks of {size}");
+                assert_eq!(
+                    term.snapshot().rows,
+                    vec!["beforeafter!"],
+                    "chunks of {size}"
+                );
             },
         );
     }
@@ -1636,7 +1644,10 @@ mod tests {
     #[test]
     fn a_prompt_leaves_the_cursor_past_the_first_column() {
         let mut term = small();
-        assert!(!term.cursor_mid_line(), "a blank screen with the cursor home");
+        assert!(
+            !term.cursor_mid_line(),
+            "a blank screen with the cursor home"
+        );
         term.feed(b">>> ");
         assert!(term.cursor_mid_line(), "a prompt");
         term.feed(b"\r\n");
@@ -1645,7 +1656,10 @@ mod tests {
         // （`pty::session`），不归屏幕管——`gh run watch` 画一个界面，
         // 却一个键也不读。
         term.feed(b"\x1b[?1049h\x1b[HRefreshing run status\r\n");
-        assert!(!term.cursor_mid_line(), "a display, the cursor under its text");
+        assert!(
+            !term.cursor_mid_line(),
+            "a display, the cursor under its text"
+        );
         term.feed(b"Name: ");
         assert!(term.cursor_mid_line(), "a prompt on the alternate screen");
     }
@@ -1658,7 +1672,10 @@ mod tests {
         assert!(term.cursor_hidden());
         // 进度检测归会话管，不靠光标几何。
         term.feed(b"\r\x1b[KProceed? [Y/n] \x1b[?25h");
-        assert!(term.cursor_mid_line(), "a visible cursor at the next question");
+        assert!(
+            term.cursor_mid_line(),
+            "a visible cursor at the next question"
+        );
         assert!(!term.cursor_hidden());
     }
 }

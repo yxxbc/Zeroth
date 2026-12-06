@@ -1435,12 +1435,7 @@ mod tests {
     fn tags_alternate_with_text() {
         assert_eq!(
             parse_input("y<Enter><Down><Enter>"),
-            [
-                txt("y"),
-                tap(Key::Enter),
-                tap(Key::Down),
-                tap(Key::Enter)
-            ]
+            [txt("y"), tap(Key::Enter), tap(Key::Down), tap(Key::Enter)]
         );
     }
 
@@ -1482,11 +1477,7 @@ mod tests {
     #[test]
     fn control_spellings_all_land_on_the_same_byte() {
         for spelling in ["<C-c>", "<c-C>", "<Ctrl-c>", "<Ctrl+C>", "<CTRL-c>", "<^C>"] {
-            assert_eq!(
-                parse_input(spelling),
-                [tap(Key::Ctrl(0x03))],
-                "{spelling}"
-            );
+            assert_eq!(parse_input(spelling), [tap(Key::Ctrl(0x03))], "{spelling}");
         }
         for (spelling, byte) in [
             ("<C-d>", 0x04),
@@ -1498,22 +1489,14 @@ mod tests {
             ("<C-]>", 0x1d),
             ("<C-?>", 0x7f),
         ] {
-            assert_eq!(
-                parse_input(spelling),
-                [tap(Key::Ctrl(byte))],
-                "{spelling}"
-            );
+            assert_eq!(parse_input(spelling), [tap(Key::Ctrl(byte))], "{spelling}");
         }
     }
 
     #[test]
     fn alt_spellings_preserve_letter_case() {
         for spelling in ["<M-x>", "<Alt-x>", "<alt+x>", "<A-x>", "<Meta-x>"] {
-            assert_eq!(
-                parse_input(spelling),
-                [tap(Key::Alt('x'))],
-                "{spelling}"
-            );
+            assert_eq!(parse_input(spelling), [tap(Key::Alt('x'))], "{spelling}");
         }
         // Case here belongs to the character: Alt+X is not Alt+x.
         assert_eq!(parse_input("<M-X>"), [tap(Key::Alt('X'))]);
@@ -1618,10 +1601,7 @@ mod tests {
                 tap(Key::Enter)
             ]
         );
-        assert_eq!(
-            parse_input("y<Enter>\r\n"),
-            [txt("y"), tap(Key::Enter)]
-        );
+        assert_eq!(parse_input("y<Enter>\r\n"), [txt("y"), tap(Key::Enter)]);
     }
 
     #[test]
@@ -1674,18 +1654,12 @@ mod tests {
     #[test]
     fn lone_backslash_is_not_an_escape() {
         // No escaped control character at the end: the backslash is wanted.
-        assert_eq!(
-            parse_input(r#"print("a\nb")"#),
-            [txt(r#"print("a\nb")"#)]
-        );
+        assert_eq!(parse_input(r#"print("a\nb")"#), [txt(r#"print("a\nb")"#)]);
         assert_eq!(parse_input(r"C:\\"), [txt(r"C:\\")]);
         assert_eq!(parse_input(r"trailing\"), [txt(r"trailing\")]);
         // A real newline or a named key shows the model used the notation.
         assert_eq!(parse_input("a\\nb\n"), [txt("a\\nb\n")]);
-        assert_eq!(
-            parse_input(r"x\n<Enter>"),
-            [txt(r"x\n"), tap(Key::Enter)]
-        );
+        assert_eq!(parse_input(r"x\n<Enter>"), [txt(r"x\n"), tap(Key::Enter)]);
     }
 
     // ----- encoding -----
@@ -1732,11 +1706,7 @@ mod tests {
             (Key::Alt('x'), b"\x1bx"),
         ];
         for (k, expected) in cases {
-            assert_eq!(
-                bytes_of(&[tap(*k)], Modes::default()),
-                *expected,
-                "{k:?}"
-            );
+            assert_eq!(bytes_of(&[tap(*k)], Modes::default()), *expected, "{k:?}");
         }
     }
 
@@ -1816,7 +1786,10 @@ mod tests {
             full_screen: true,
             ..REPL
         };
-        assert_eq!(encode(&parse_input("def f():\n    return 1\n"), pastes).len(), 1);
+        assert_eq!(
+            encode(&parse_input("def f():\n    return 1\n"), pastes).len(),
+            1
+        );
     }
 
     #[test]
@@ -1875,17 +1848,11 @@ mod tests {
             assert!(leaves_line_open(&parse_input(open)), "{open}");
         }
         for submitted in ["Ada Lovelace\n", "y\r", "y<Enter>", r"y\n"] {
-            assert!(
-                !leaves_line_open(&parse_input(submitted)),
-                "{submitted:?}"
-            );
+            assert!(!leaves_line_open(&parse_input(submitted)), "{submitted:?}");
         }
         // A key is an action in itself: menu arrows, an interrupt.
         for action in ["<Down>", "abc<C-d>", ""] {
-            assert!(
-                !leaves_line_open(&parse_input(action)),
-                "{action:?}"
-            );
+            assert!(!leaves_line_open(&parse_input(action)), "{action:?}");
         }
     }
 
@@ -1964,18 +1931,14 @@ mod tests {
         ];
         for (input, expected) in cases {
             let parts = parse_input(input);
-            assert!(matches!(parts.as_slice(), [InputPart::Key(_)]), "{input}: {parts:?}");
-            assert_eq!(
-                bytes_of(&parts, Modes::default()),
-                *expected,
-                "{input}"
+            assert!(
+                matches!(parts.as_slice(), [InputPart::Key(_)]),
+                "{input}: {parts:?}"
             );
+            assert_eq!(bytes_of(&parts, Modes::default()), *expected, "{input}");
         }
         // Cursor mode changes only bare arrows.
-        assert_eq!(
-            bytes_of(&parse_input("<C-Left>"), APP_CURSOR),
-            b"\x1b[1;5D"
-        );
+        assert_eq!(bytes_of(&parse_input("<C-Left>"), APP_CURSOR), b"\x1b[1;5D");
         // Things the modifier cannot carry, or no modifier at all: text.
         for input in ["<S-foo>", "<C-Left-x>", "<X-Up>", "<S-a>"] {
             assert_eq!(parse_input(input), [txt(input)], "{input}");

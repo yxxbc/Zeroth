@@ -57,7 +57,10 @@ fn a_resolved_call_remembers_how_it_was_run() {
         .expect("a call had started");
     assert_eq!(done.run, failed_tool_run());
     let Some(HistoryItem::Tool(stored)) = app.conversation.history.last() else {
-        panic!("finished call missing from history: {:?}", app.conversation.history);
+        panic!(
+            "finished call missing from history: {:?}",
+            app.conversation.history
+        );
     };
     assert_eq!(stored.run, failed_tool_run());
 }
@@ -68,7 +71,10 @@ fn one_run_event_only_touches_the_live_call() {
     // receives the facts.
     let mut app = fresh();
     app.set_tool_run(failed_tool_run());
-    assert!(app.current_tool().is_none(), "nothing to stamp, nothing created");
+    assert!(
+        app.current_tool().is_none(),
+        "nothing to stamp, nothing created"
+    );
 
     app.start_tool_batch(&ping_batch());
     app.set_tool_run(failed_tool_run());
@@ -130,7 +136,9 @@ fn a_batch_queues_every_call_as_waiting() {
     app.start_tool_batch(&ping_batch());
     assert_eq!(app.tool_queue().len(), 3, "three live calls");
     assert!(
-        app.tool_queue().iter().all(|t| t.status == ToolStatus::Waiting),
+        app.tool_queue()
+            .iter()
+            .all(|t| t.status == ToolStatus::Waiting),
         "every batch member enters as Waiting"
     );
     assert_eq!(
@@ -166,7 +174,10 @@ fn finishing_pops_the_front_and_promotes_the_next_batch_member() {
     assert_eq!(done.status, ToolStatus::Ok);
     assert_eq!(app.tool_queue().len(), 2, "it left the live queue");
     let promoted = app.current_tool().unwrap();
-    assert_eq!(promoted.args, "ping facebook.com", "next sibling at the front");
+    assert_eq!(
+        promoted.args, "ping facebook.com",
+        "next sibling at the front"
+    );
     assert_eq!(promoted.status, ToolStatus::Waiting);
     assert!(
         matches!(app.conversation.history.last(), Some(HistoryItem::Tool(t)) if t.args == "ping google.com"),
@@ -188,9 +199,7 @@ fn a_start_outside_any_batch_appends_a_running_call() {
 fn a_successful_call_is_recorded_and_its_slot_cleared() {
     let mut app = fresh();
     app.start_tool("Read", "src/main.rs", None);
-    let done = app
-        .end_tool("line1\nline2", true)
-        .expect("a tool was live");
+    let done = app.end_tool("line1\nline2", true).expect("a tool was live");
     assert_eq!(done.status, ToolStatus::Ok);
     assert!(app.current_tool().is_none(), "the slot is empty again");
     let Some(HistoryItem::Tool(recorded)) = app.conversation.history.last() else {
@@ -471,8 +480,7 @@ fn apply_tool_screen_replaces_only_the_live_rows() {
     let mut transcript = String::from("settled\n");
     let first_live = crate::app::apply_tool_screen(&mut transcript, 0, "", "é live");
     assert_eq!(transcript, "settled\né live");
-    let second_live =
-        crate::app::apply_tool_screen(&mut transcript, first_live, "more\n", "next");
+    let second_live = crate::app::apply_tool_screen(&mut transcript, first_live, "more\n", "next");
     assert_eq!(transcript, "settled\nmore\nnext");
     assert_eq!(second_live, "next".len());
 }
@@ -765,7 +773,11 @@ fn an_announced_round_stamps_every_record_with_provider_id_and_one_batch() {
     app.begin_stream();
     announce_round(
         &mut app,
-        &[("call_x", "bash"), ("call_t", "taskupdate"), ("call_y", "read")],
+        &[
+            ("call_x", "bash"),
+            ("call_t", "taskupdate"),
+            ("call_y", "read"),
+        ],
     );
     let batch = app.open_round_batch().expect("a round is open");
     app.start_tool_batch(&[summary_of("Bash", "ls"), summary_of("Read", "a.rs")]);
@@ -778,7 +790,12 @@ fn an_announced_round_stamps_every_record_with_provider_id_and_one_batch() {
         .into_iter()
         .map(|id| (Some(id.to_string()), Some(batch)))
         .collect();
-    assert_eq!(identity_rows(&app), expected, "{:?}", app.conversation.history);
+    assert_eq!(
+        identity_rows(&app),
+        expected,
+        "{:?}",
+        app.conversation.history
+    );
 }
 
 /// Collects `(call_id, position)` across tools, task records and agents.
@@ -843,7 +860,12 @@ fn an_announced_round_stamps_each_record_with_its_model_order_index() {
         .into_iter()
         .map(|(id, slot)| (Some(id.to_string()), Some(slot)))
         .collect();
-    assert_eq!(position_rows(&app), wanted, "{:?}", app.conversation.history);
+    assert_eq!(
+        position_rows(&app),
+        wanted,
+        "{:?}",
+        app.conversation.history
+    );
 }
 
 #[test]
@@ -961,7 +983,10 @@ fn each_round_gets_its_own_batch_and_a_new_turn_forgets_the_old_one() {
         })
         .collect();
     assert_eq!(batches.len(), 2);
-    assert_ne!(batches[0], batches[1], "two rounds, two batches: {batches:?}");
+    assert_ne!(
+        batches[0], batches[1],
+        "two rounds, two batches: {batches:?}"
+    );
     app.begin_stream();
     assert_eq!(app.open_round_batch(), None, "a new turn opens on no round");
 }
@@ -974,8 +999,18 @@ fn the_live_tail_stamps_the_redrawn_row_and_keeps_the_others() {
     // stamp while the upper one is being redrawn.
     let mut tail = LiveTail::default();
     let mut out = String::new();
-    tail.apply(&mut out, "", " core 10%\n extra 100%", Duration::from_secs(1));
-    tail.apply(&mut out, "", " core 50%\n extra 100%", Duration::from_secs(4));
+    tail.apply(
+        &mut out,
+        "",
+        " core 10%\n extra 100%",
+        Duration::from_secs(1),
+    );
+    tail.apply(
+        &mut out,
+        "",
+        " core 50%\n extra 100%",
+        Duration::from_secs(4),
+    );
     assert_eq!(out, " core 50%\n extra 100%");
     assert_eq!(
         tail.changed(),
@@ -1017,11 +1052,26 @@ fn the_live_tail_follows_activity_not_the_wall_clock() {
     // end and bouncing back when data resumes.
     let mut tail = LiveTail::default();
     let mut out = String::new();
-    tail.apply(&mut out, "", " core 10%\n extra 100%", Duration::from_secs(1));
-    tail.apply(&mut out, "", " core 50%\n extra 100%", Duration::from_secs(4));
+    tail.apply(
+        &mut out,
+        "",
+        " core 10%\n extra 100%",
+        Duration::from_secs(1),
+    );
+    tail.apply(
+        &mut out,
+        "",
+        " core 50%\n extra 100%",
+        Duration::from_secs(4),
+    );
     assert_eq!(tail.anchor(2), 0);
     // Ten quiet seconds change nothing: same rows, same stamps.
-    tail.apply(&mut out, "", " core 50%\n extra 100%", Duration::from_secs(14));
+    tail.apply(
+        &mut out,
+        "",
+        " core 50%\n extra 100%",
+        Duration::from_secs(14),
+    );
     assert_eq!(tail.anchor(2), 0);
 }
 

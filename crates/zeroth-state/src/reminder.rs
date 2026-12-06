@@ -89,7 +89,8 @@ mod tests {
     #[test]
     fn the_reminder_wraps_the_sections_under_the_preamble() {
         let instructions = "Contents of /repo/AGENTS.md (project instructions, checked into the codebase):\n\nUse TDD.";
-        let skills = "The following skills are available for use with the Skill tool:\n\n- dataviz: Charts.";
+        let skills =
+            "The following skills are available for use with the Skill tool:\n\n- dataviz: Charts.";
         // Assembled from the parts, so the test says what the layout is rather
         // than repeating it as one opaque escaped literal.
         let expected = [

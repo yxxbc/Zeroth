@@ -121,7 +121,10 @@ fn render_live_tails_a_running_bash_tool_with_its_streamed_output() {
     let canvas = painted(&app, 60, 24, true, Slots::preview(preview_rows(&app, 60)));
     let screen = flattened(&canvas, 60);
     assert!(screen.contains("line 9"), "the newest line:\n{screen}");
-    assert!(!screen.contains("line 4"), "a line above the window:\n{screen}");
+    assert!(
+        !screen.contains("line 4"),
+        "a line above the window:\n{screen}"
+    );
     assert!(
         screen.contains("+5 lines (9s · wait 2m)"),
         "the tail's own footer:\n{screen}"
@@ -324,7 +327,10 @@ fn render_live_scrolls_input_to_keep_the_end_visible() {
 
     let visible: String = (1..5).map(|y| row(&canvas, y, 20)).collect();
     assert!(visible.contains("line5"), "the tail is shown: {visible:?}");
-    assert!(!visible.contains("line0"), "the head scrolled away: {visible:?}");
+    assert!(
+        !visible.contains("line0"),
+        "the head scrolled away: {visible:?}"
+    );
 }
 
 #[test]
@@ -380,7 +386,10 @@ fn render_live_shows_streaming_text_in_preview_row() {
 
     let preview = row(&canvas, 0, 40);
     assert!(preview.contains('●'), "the assistant bullet: {preview:?}");
-    assert!(preview.contains("Hi there"), "the streamed text: {preview:?}");
+    assert!(
+        preview.contains("Hi there"),
+        "the streamed text: {preview:?}"
+    );
 }
 
 #[test]
@@ -468,7 +477,10 @@ fn render_live_previews_a_running_tool_with_its_running_row() {
     let canvas = painted(&app, 40, 24, true, Slots::preview(preview_rows(&app, 40)));
 
     let header = row(&canvas, 0, 40);
-    assert!(header.contains("Bash(sleep 1)"), "the header leads: {header:?}");
+    assert!(
+        header.contains("Bash(sleep 1)"),
+        "the header leads: {header:?}"
+    );
     let screen = flattened(&canvas, 40);
     assert!(
         screen.contains('⎿') && screen.contains("Running…"),
@@ -789,17 +801,16 @@ fn the_running_preview_hints_ctrl_b_but_the_committed_cell_does_not() {
 
     let preview = preview_text(&app, 60);
     assert!(
-        preview.iter().any(|l| l.trim() == "(ctrl+b to run in background)"),
+        preview
+            .iter()
+            .any(|l| l.trim() == "(ctrl+b to run in background)"),
         "the live preview offers Ctrl+B: {preview:?}"
     );
-    let committed: Vec<String> = tool_lines(
-        app.current_tool().unwrap(),
-        60,
-        &PathDisplay::VERBATIM,
-    )
-    .iter()
-    .map(plain)
-    .collect();
+    let committed: Vec<String> =
+        tool_lines(app.current_tool().unwrap(), 60, &PathDisplay::VERBATIM)
+            .iter()
+            .map(plain)
+            .collect();
     assert!(
         committed.iter().all(|l| !l.contains("ctrl+b")),
         "the committed cell never carries it: {committed:?}"
@@ -824,10 +835,7 @@ fn the_ctrl_b_hint_waits_a_few_seconds_before_showing() {
         "a command younger than the delay stays clean"
     );
     app.set_command_elapsed(Some(TOOL_BACKGROUND_HINT_DELAY));
-    assert!(
-        shows_background_hint(&app),
-        "the hint appears at the delay"
-    );
+    assert!(shows_background_hint(&app), "the hint appears at the delay");
 }
 
 #[test]
@@ -839,10 +847,7 @@ fn a_running_shell_only_hints_ctrl_b_after_the_delay() {
     app.set_command_elapsed(Some(Duration::from_secs(1)));
     assert!(!shows_background_hint(&app), "a quick `!` stays quiet");
     app.set_command_elapsed(Some(Duration::from_secs(4)));
-    assert!(
-        shows_background_hint(&app),
-        "a long `!` offers the handoff"
-    );
+    assert!(shows_background_hint(&app), "a long `!` offers the handoff");
 }
 
 #[test]
@@ -908,10 +913,7 @@ fn a_waiting_agentoutput_tails_the_agents_calls_under_its_wait_clock() {
 fn a_waiting_batch_sibling_gets_no_ctrl_b_hint() {
     let mut app = App::new();
     app.begin_stream();
-    app.start_tool_batch(&[
-        summary_call("Bash", "a"),
-        summary_call("Bash", "b"),
-    ]);
+    app.start_tool_batch(&[summary_call("Bash", "a"), summary_call("Bash", "b")]);
     app.start_tool("Bash", "a", None);
     // 越过延迟，让正在跑的那个给出提示；关键是 `⎿ Waiting…` 兄弟没有。
     app.set_command_elapsed(Some(Duration::from_secs(5)));
@@ -988,7 +990,10 @@ fn the_manager_band_keeps_the_running_tool_strip_above_it() {
         screen.contains("esc to interrupt"),
         "the status line survives:\n{screen}"
     );
-    assert!(screen.contains("1 active shell"), "the band draws:\n{screen}");
+    assert!(
+        screen.contains("1 active shell"),
+        "the band draws:\n{screen}"
+    );
     let cell = lines.iter().position(|l| l.contains("● Bash")).unwrap();
     let band = lines
         .iter()
@@ -1167,9 +1172,16 @@ fn a_word_that_would_touch_the_box_edge_wraps_instead() {
     let area = Rect::new(0, 0, 72, 4);
     let mut canvas = Buffer::empty(area);
     render_live(area, &mut canvas, &app);
-    assert_eq!(row(&canvas, 1, 72).trim_end(), format!("❯ {}", ".".repeat(66)));
+    assert_eq!(
+        row(&canvas, 1, 72).trim_end(),
+        format!("❯ {}", ".".repeat(66))
+    );
     assert_eq!(row(&canvas, 2, 72).trim_end(), "  who");
-    assert_eq!(cursor_position(area, &app), (5, 2), "immediately after `who`");
+    assert_eq!(
+        cursor_position(area, &app),
+        (5, 2),
+        "immediately after `who`"
+    );
 }
 
 #[test]
@@ -1253,10 +1265,7 @@ fn a_queued_write_previews_its_head_under_waiting() {
         name: "bash".to_string(),
         arguments: r#"{"command":"ls"}"#.to_string(),
     });
-    app.start_tool_batch(&[
-        summary_call("Bash", "ls"),
-        summary_call("Write", "a.py"),
-    ]);
+    app.start_tool_batch(&[summary_call("Bash", "ls"), summary_call("Write", "a.py")]);
     app.start_tool("Bash", "ls", None);
 
     let texts = preview_text(&app, 60);
@@ -1310,7 +1319,9 @@ fn the_composer_lights_a_paste_placeholder_and_carries_its_target() {
     let y = (0..height)
         .find(|&y| row(&canvas, y, width).contains("[Image #1]"))
         .expect("the placeholder is painted");
-    let x0 = row(&canvas, y, width).find("[Image #1]").expect("its column");
+    let x0 = row(&canvas, y, width)
+        .find("[Image #1]")
+        .expect("its column");
     let cell = &canvas[(u16::try_from(x0).unwrap(), y)];
     assert_eq!(cell.fg, link_url_color(), "link ink");
     assert!(
@@ -1323,7 +1334,11 @@ fn the_composer_lights_a_paste_placeholder_and_carries_its_target() {
         "the picture's target rides the cell"
     );
     let first = &canvas[(0, y)];
-    assert_eq!(first.fg, prompt_color(), "the prompt is not part of the link");
+    assert_eq!(
+        first.fg,
+        prompt_color(),
+        "the prompt is not part of the link"
+    );
 }
 
 #[test]
@@ -1378,7 +1393,9 @@ fn the_screen_owning_conversation_shows_the_thinking_header_and_expands_to_the_w
         .map(plain)
         .collect();
     assert!(
-        collapsed.first().is_some_and(|line| line.contains("Thinking…")),
+        collapsed
+            .first()
+            .is_some_and(|line| line.contains("Thinking…")),
         "{collapsed:#?}"
     );
     assert_eq!(collapsed.len(), 1, "折叠时只剩标题：{collapsed:#?}");

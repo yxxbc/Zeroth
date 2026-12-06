@@ -100,10 +100,7 @@ pub fn parse_blocks(text: &str) -> Vec<Block> {
             fence = Some((marker, size));
             lang = fence_lang(info);
             after_blank = false;
-        } else if !blank
-            && after_blank
-            && is_indented_code_line(line)
-            && list_item(line).is_none()
+        } else if !blank && after_blank && is_indented_code_line(line) && list_item(line).is_none()
         {
             // An indented code block may start only after a blank line or at
             // the text start (it must not break a paragraph) — and never on a
@@ -758,7 +755,10 @@ impl EmphasisRun {
         let left = !after_space && (!after_punct || before_space || before_punct || before_cjk);
         let right = !before_space && (!before_punct || after_space || after_punct || after_cjk);
         let (opens, closes) = if marker == '_' {
-            (left && (!right || before_punct), right && (!left || after_punct))
+            (
+                left && (!right || before_punct),
+                right && (!left || after_punct),
+            )
         } else {
             (left, right)
         };
@@ -948,11 +948,9 @@ impl InlineParser {
         parser.resolve_emphasis();
         // Runs that could still open but found no match wait for a closer that
         // may stream in later.
-        parser.unresolved |= parser
-            .delims
-            .iter()
-            .flatten()
-            .any(|&id| matches!(parser.chunks[id], Chunk::Delim(run) if run.opens && run.width > 0));
+        parser.unresolved |= parser.delims.iter().flatten().any(
+            |&id| matches!(parser.chunks[id], Chunk::Delim(run) if run.opens && run.width > 0),
+        );
         parser
     }
 
@@ -1014,8 +1012,8 @@ impl InlineParser {
                 let run = self.run(id);
                 let compatible = run.marker == closer.marker && run.opens && run.width > 0;
                 let rule_of_three = (run.closes || closer.opens)
-                    && (run.original + closer.original) % 3 == 0
-                    && !(run.original % 3 == 0 && closer.original % 3 == 0);
+                    && (run.original + closer.original).is_multiple_of(3)
+                    && !(run.original.is_multiple_of(3) && closer.original.is_multiple_of(3));
                 (compatible && !rule_of_three).then_some((slot, id))
             });
             let Some((slot, opener_id)) = opener else {
@@ -1403,20 +1401,60 @@ fn autolink_forming(rest: &str) -> bool {
 /// The named HTML entities that decode in prose — the ones models actually
 /// emit. Anything else stays literal, like an unknown `&name;` in CommonMark.
 const ENTITIES: &[(&str, &str)] = &[
-    ("amp", "&"),    ("lt", "<"),       ("gt", ">"),      ("quot", "\""),
-    ("apos", "'"),   ("nbsp", "\u{a0}"), ("copy", "©"),   ("reg", "®"),
-    ("trade", "™"),  ("hellip", "…"),   ("mdash", "—"),   ("ndash", "–"),
-    ("lsquo", "‘"),  ("rsquo", "’"),    ("ldquo", "“"),   ("rdquo", "”"),
-    ("laquo", "«"),  ("raquo", "»"),    ("bull", "•"),    ("middot", "·"),
-    ("times", "×"),  ("divide", "÷"),   ("plusmn", "±"),  ("minus", "−"),
-    ("deg", "°"),    ("micro", "µ"),    ("para", "¶"),    ("sect", "§"),
-    ("cent", "¢"),   ("pound", "£"),    ("euro", "€"),    ("yen", "¥"),
-    ("larr", "←"),   ("rarr", "→"),     ("uarr", "↑"),    ("darr", "↓"),
-    ("harr", "↔"),   ("lArr", "⇐"),     ("rArr", "⇒"),    ("hArr", "⇔"),
-    ("le", "≤"),     ("ge", "≥"),       ("ne", "≠"),      ("asymp", "≈"),
-    ("infin", "∞"),  ("check", "✓"),    ("cross", "✗"),   ("star", "☆"),
-    ("hearts", "♥"), ("zwj", "\u{200d}"), ("zwnj", "\u{200c}"), ("ensp", "\u{2002}"),
-    ("emsp", "\u{2003}"), ("thinsp", "\u{2009}"),
+    ("amp", "&"),
+    ("lt", "<"),
+    ("gt", ">"),
+    ("quot", "\""),
+    ("apos", "'"),
+    ("nbsp", "\u{a0}"),
+    ("copy", "©"),
+    ("reg", "®"),
+    ("trade", "™"),
+    ("hellip", "…"),
+    ("mdash", "—"),
+    ("ndash", "–"),
+    ("lsquo", "‘"),
+    ("rsquo", "’"),
+    ("ldquo", "“"),
+    ("rdquo", "”"),
+    ("laquo", "«"),
+    ("raquo", "»"),
+    ("bull", "•"),
+    ("middot", "·"),
+    ("times", "×"),
+    ("divide", "÷"),
+    ("plusmn", "±"),
+    ("minus", "−"),
+    ("deg", "°"),
+    ("micro", "µ"),
+    ("para", "¶"),
+    ("sect", "§"),
+    ("cent", "¢"),
+    ("pound", "£"),
+    ("euro", "€"),
+    ("yen", "¥"),
+    ("larr", "←"),
+    ("rarr", "→"),
+    ("uarr", "↑"),
+    ("darr", "↓"),
+    ("harr", "↔"),
+    ("lArr", "⇐"),
+    ("rArr", "⇒"),
+    ("hArr", "⇔"),
+    ("le", "≤"),
+    ("ge", "≥"),
+    ("ne", "≠"),
+    ("asymp", "≈"),
+    ("infin", "∞"),
+    ("check", "✓"),
+    ("cross", "✗"),
+    ("star", "☆"),
+    ("hearts", "♥"),
+    ("zwj", "\u{200d}"),
+    ("zwnj", "\u{200c}"),
+    ("ensp", "\u{2002}"),
+    ("emsp", "\u{2003}"),
+    ("thinsp", "\u{2009}"),
 ];
 
 /// Parse an entity at the start of `rest` (`rest` starts with `&`): a named
@@ -1641,7 +1679,10 @@ fn block_prefix_len(line: &str) -> usize {
 /// Byte length of an ordered list marker (`N.`/`N)`, 1–9 digits) at `at`,
 /// including its delimiter.
 fn ordered_marker_at(bytes: &[u8], at: usize) -> Option<usize> {
-    let digits = bytes[at..].iter().take_while(|b| b.is_ascii_digit()).count();
+    let digits = bytes[at..]
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
     if !(1..=9).contains(&digits) {
         return None;
     }

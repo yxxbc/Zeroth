@@ -21,7 +21,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::reasoning::ThinkingMode;
 use super::{CacheControl, ChatMessage, ContentPart, MessageContent};
@@ -174,7 +174,6 @@ pub fn build_payload(cfg: &ModelConfig, tools: &[Value], messages: &[ChatMessage
     serde_json::to_value(compose_request(cfg, tools, messages)).unwrap_or(Value::Null)
 }
 
-
 /// The `thinking` object for a mode. Effort-capable models get the adaptive
 /// form; a model that only understands a token budget gets the sized form;
 /// `Off` still has to be stated because the API has no "unset".
@@ -299,11 +298,11 @@ impl<'a> Draft<'a> {
     }
 
     fn append(&mut self, role: &'static str, segment: Segment<'a>) {
-        if let Some(last) = self.messages.last_mut() {
-            if last.role == role {
-                last.content.push(segment);
-                return;
-            }
+        if let Some(last) = self.messages.last_mut()
+            && last.role == role
+        {
+            last.content.push(segment);
+            return;
         }
         self.messages.push(Turn {
             role,
@@ -370,9 +369,7 @@ fn user_segments(content: &MessageContent) -> Vec<Segment<'_>> {
         MessageContent::Parts(parts) => parts
             .iter()
             .filter_map(|part| match part {
-                ContentPart::Text { text, .. } => {
-                    meaningful(Cow::Borrowed(text)).map(text_segment)
-                }
+                ContentPart::Text { text, .. } => meaningful(Cow::Borrowed(text)).map(text_segment),
                 ContentPart::ImageUrl { image_url } => {
                     attachment_source(&image_url.url).map(|source| Segment::Image {
                         source,
@@ -398,9 +395,7 @@ pub fn image_block(url: &str) -> Option<Value> {
 /// Resolve an attachment's URL: a `data:` payload is split into media type
 /// and bytes (both borrowed from the attachment), and an http(s) URL is
 /// passed through. Anything else yields `None`.
-fn attachment_source(
-    url: &zeroth_model::types::AttachmentUrl,
-) -> Option<ImageSource<'_>> {
+fn attachment_source(url: &zeroth_model::types::AttachmentUrl) -> Option<ImageSource<'_>> {
     if let Some((mime, _, _)) = url.file_parts() {
         return Some(ImageSource::Base64 {
             media_type: mime,
@@ -589,7 +584,11 @@ impl MessageAccumulator {
         let Ok(frame) = serde_json::from_str::<Value>(data) else {
             return Step::Continue;
         };
-        match frame.get("type").and_then(Value::as_str).unwrap_or_default() {
+        match frame
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+        {
             "message_start" => {
                 self.merge_counts(frame.get("message").and_then(|m| m.get("usage")));
                 Step::Continue
@@ -669,7 +668,11 @@ impl MessageAccumulator {
             return Step::Continue;
         };
         let index = frame_index(frame);
-        match delta.get("type").and_then(Value::as_str).unwrap_or_default() {
+        match delta
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+        {
             "text_delta" => {
                 let chunk = field_text(delta, "text");
                 if chunk.is_empty() {
@@ -732,9 +735,7 @@ impl MessageAccumulator {
     fn block_ended(&mut self, index: u64) {
         if let Some(thought) = self.live_thinking.remove(&index) {
             let kept = match thought.redacted {
-                Some(data) if !data.is_empty() => {
-                    Some(AnthropicThinkingBlock::Redacted { data })
-                }
+                Some(data) if !data.is_empty() => Some(AnthropicThinkingBlock::Redacted { data }),
                 Some(_) => None,
                 None if !thought.text.is_empty() => Some(AnthropicThinkingBlock::Thinking {
                     thinking: thought.text,
@@ -1191,7 +1192,9 @@ mod tests {
             .map(|turn| turn["role"].as_str().unwrap())
             .collect();
         assert!(
-            roles.iter().all(|role| matches!(*role, "user" | "assistant")),
+            roles
+                .iter()
+                .all(|role| matches!(*role, "user" | "assistant")),
             "{roles:?}"
         );
     }
@@ -1210,16 +1213,9 @@ mod tests {
     fn an_http_image_url_becomes_a_url_source_and_anything_else_is_dropped() {
         let block = image_block("https://example.com/cat.png").expect("a url source");
         assert_eq!(block["source"]["type"], json!("url"));
-        assert_eq!(
-            block["source"]["url"],
-            json!("https://example.com/cat.png")
-        );
+        assert_eq!(block["source"]["url"], json!("https://example.com/cat.png"));
         // Dropping an unusable part is better than failing the turn.
-        for unusable in [
-            "cat.png",
-            "data:image/png,notbase64",
-            "data:;base64,AAAA",
-        ] {
+        for unusable in ["cat.png", "data:image/png,notbase64", "data:;base64,AAAA"] {
             assert!(image_block(unusable).is_none(), "{unusable}");
         }
     }
@@ -1380,10 +1376,7 @@ mod tests {
         let system = body["system"].as_array().unwrap();
         assert_eq!(system.len(), 1);
         assert_eq!(system[0]["text"], json!("persona"));
-        assert_eq!(
-            system[0]["cache_control"],
-            json!({"type": "ephemeral"})
-        );
+        assert_eq!(system[0]["cache_control"], json!({"type": "ephemeral"}));
 
         let blank = build_payload(&model(), &[], &[say("system", " \n "), say("user", "hi")]);
         assert!(blank.get("system").is_none());
@@ -1408,7 +1401,11 @@ mod tests {
             let body = build_payload(&model(), &[], &history);
             let turns = body["messages"].as_array().unwrap();
             let frontier = turns.last().unwrap()["content"].as_array().unwrap();
-            assert_eq!(frontier.len(), 32, "a batch is merged into one user message");
+            assert_eq!(
+                frontier.len(),
+                32,
+                "a batch is merged into one user message"
+            );
             let previous = turns[turns.len() - 3]["content"].as_array().unwrap();
             assert!(previous.last().unwrap().get("cache_control").is_some());
             assert!(frontier.last().unwrap().get("cache_control").is_some());

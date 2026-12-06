@@ -167,20 +167,17 @@ fn edit_then_summary(path: &str, output: &str, state: ToolStatus) -> App {
 
 /// 会话视图在该应用上的所有行文本。
 fn conversation_text(app: &App, width: u16) -> Vec<String> {
-    conversation_lines(
-        &app.conversation.history,
-        width,
-        app.path_display(),
-        false,
-    )
-    .iter()
-    .map(plain)
-    .collect()
+    conversation_lines(&app.conversation.history, width, app.path_display(), false)
+        .iter()
+        .map(plain)
+        .collect()
 }
 
 /// 把路径显示切到带 scratchpad 的项目。
 fn with_scratchpad(mut app: App) -> App {
-    app.set_path_display(PathDisplay::new("/project", None).with_scratchpad(Some("/project/scratch".into())));
+    app.set_path_display(
+        PathDisplay::new("/project", None).with_scratchpad(Some("/project/scratch".into())),
+    );
     app
 }
 
@@ -227,7 +224,10 @@ fn review_hint_is_shared_by_inline_and_transcript() {
     );
     let expanded: Vec<String> = transcript_lines(&app, 80).iter().map(plain).collect();
     assert_eq!(
-        expanded.iter().filter(|row| row.contains(DIFF_HINT)).count(),
+        expanded
+            .iter()
+            .filter(|row| row.contains(DIFF_HINT))
+            .count(),
         1,
         "the transcript carries the same one hint: {expanded:?}"
     );
@@ -252,7 +252,9 @@ fn review_hint_excludes_failed_noop_external_and_scratchpad_edits() {
     for (path, output, state) in cases {
         let app = with_scratchpad(edit_then_summary(path, output, state));
         assert!(
-            !conversation_text(&app, 80).iter().any(|row| row.contains("/diff")),
+            !conversation_text(&app, 80)
+                .iter()
+                .any(|row| row.contains("/diff")),
             "{path} must not earn the hint"
         );
     }
@@ -271,7 +273,9 @@ fn review_hint_is_suppressed_by_an_error_and_does_not_leak_into_the_next_turn() 
         }),
     );
     assert!(
-        !conversation_text(&app, 80).iter().any(|row| row.contains("/diff")),
+        !conversation_text(&app, 80)
+            .iter()
+            .any(|row| row.contains("/diff")),
         "an error in the turn removes the hint"
     );
 
@@ -299,7 +303,10 @@ fn review_hint_keeps_edits_before_a_steering_message_and_wraps() {
     );
 
     let painted = conversation_text(&app, 20);
-    assert!(painted.iter().all(|row| cols(row) <= 20), "no row overflows: {painted:?}");
+    assert!(
+        painted.iter().all(|row| cols(row) <= 20),
+        "no row overflows: {painted:?}"
+    );
     let words = painted
         .join(" ")
         .split_whitespace()
@@ -337,7 +344,9 @@ fn review_hint_resolves_relative_scratchpad_and_traversal_paths() {
             ToolStatus::Ok,
         ));
         assert!(
-            !conversation_text(&app, 80).iter().any(|row| row.contains("/diff")),
+            !conversation_text(&app, 80)
+                .iter()
+                .any(|row| row.contains("/diff")),
             "{path} must not suggest project review"
         );
     }
@@ -345,7 +354,9 @@ fn review_hint_resolves_relative_scratchpad_and_traversal_paths() {
     let mut unknown = edit_then_summary("/project/a.rs", "Updated a.rs (+1 -1)", ToolStatus::Ok);
     unknown.set_path_display(PathDisplay::VERBATIM);
     assert!(
-        !conversation_text(&unknown, 80).iter().any(|row| row.contains("/diff")),
+        !conversation_text(&unknown, 80)
+            .iter()
+            .any(|row| row.contains("/diff")),
         "a verbatim display cannot tell project from outside"
     );
 }
@@ -369,12 +380,7 @@ fn review_hint_includes_actual_empty_file_creation_reports() {
 #[test]
 fn edit_cell_colours_the_summary_counts() {
     let painted = tool_lines(
-        &tool(
-            "Edit",
-            "a.rs",
-            ToolStatus::Ok,
-            "Updated a.rs (+6 -2)\n1 +x",
-        ),
+        &tool("Edit", "a.rs", ToolStatus::Ok, "Updated a.rs (+6 -2)\n1 +x"),
         80,
         &PathDisplay::VERBATIM,
     );
@@ -432,7 +438,12 @@ fn the_interrupt_hint_follows_the_active_language() {
 #[test]
 fn status_line_just_submitted_shows_only_the_verb_and_seconds() {
     // 哪些子句出现与样式无关；彗星首帧最容易读，所以这里点名它。
-    let comet = styled_status_line(&status(0, TokenArrow::Down, 0, None), None, Spinner::Comet, 200);
+    let comet = styled_status_line(
+        &status(0, TokenArrow::Down, 0, None),
+        None,
+        Spinner::Comet,
+        200,
+    );
     let text = plain(&comet);
     assert_eq!(
         text, "(●•·   ) Working… (0s · esc to interrupt)",
@@ -452,7 +463,12 @@ fn format_elapsed_is_bare_seconds_under_a_minute() {
 #[test]
 fn format_elapsed_combines_minutes_and_seconds() {
     // 秒数在一分钟内持续跳动，计时器看起来就不会像卡住。
-    for (secs, want) in [(60, "1m 0s"), (90, "1m 30s"), (600, "10m 0s"), (3_599, "59m 59s")] {
+    for (secs, want) in [
+        (60, "1m 0s"),
+        (90, "1m 30s"),
+        (600, "10m 0s"),
+        (3_599, "59m 59s"),
+    ] {
         assert_eq!(format_elapsed(secs), want, "{secs} seconds");
     }
 }
@@ -527,7 +543,10 @@ fn status_line_humanizes_the_thinking_clause_too() {
 
 #[test]
 fn summary_humanizes_a_long_turn() {
-    assert_eq!(summary_head(&turn_summary("Done", 3_661), 80), "Done for 1h 1m");
+    assert_eq!(
+        summary_head(&turn_summary("Done", 3_661), 80),
+        "Done for 1h 1m"
+    );
 }
 
 #[test]
@@ -689,7 +708,11 @@ fn the_retry_clause_stands_out_in_its_own_colour() {
         Some(status_retry_color()),
         "the warning colour, not the dim metric grey"
     );
-    assert_ne!(status_retry_color(), status_detail_color(), "warnings differ from metrics");
+    assert_ne!(
+        status_retry_color(),
+        status_detail_color(),
+        "warnings differ from metrics"
+    );
 }
 
 #[test]
@@ -722,11 +745,23 @@ fn status_spinner_comet_sweeps_between_the_walls_and_its_tail_whips() {
     };
 
     let cases = [
-        (0, "(●•·   )", "head flush at the left wall, tail trailing right"),
-        (80, "(•●    )", "moving right, the faint tail under the head"),
+        (
+            0,
+            "(●•·   )",
+            "head flush at the left wall, tail trailing right",
+        ),
+        (
+            80,
+            "(•●    )",
+            "moving right, the faint tail under the head",
+        ),
         (160, "(·•●   )", "the full tail streams out behind the head"),
         (400, "(   ·•●)", "head out at the right wall"),
-        (480, "(    ●•)", "bounced — the tail whips around to trail rightward"),
+        (
+            480,
+            "(    ●•)",
+            "bounced — the tail whips around to trail rightward",
+        ),
         (720, "( ●•·  )", "sweeping back toward the left wall"),
     ];
     for (ms, want, why) in cases {
@@ -754,7 +789,11 @@ fn status_line_has_a_white_comet_fading_tail_shimmering_verb_and_dim_metrics() {
         head.style.add_modifier.contains(Modifier::BOLD),
         "the head is bold"
     );
-    assert_eq!(status_color(), ai_color(), "the status white is the text white");
+    assert_eq!(
+        status_color(),
+        ai_color(),
+        "the status white is the text white"
+    );
 
     let mid = span_in(&line, "•");
     assert_eq!(
@@ -940,7 +979,11 @@ fn the_thinking_clause_wears_the_thinking_colour() {
     // 其余指标保持暗色。
     let line = status_line(&status(150, TokenArrow::Down, 1, Some(4)), 200);
     let clause = span_holding(&line, "Thinking for");
-    assert_eq!(clause.style.fg, Some(status_thinking_color()), "purple clause");
+    assert_eq!(
+        clause.style.fg,
+        Some(status_thinking_color()),
+        "purple clause"
+    );
     let metrics = line
         .spans
         .iter()
@@ -1091,7 +1134,11 @@ fn summary_lines_append_the_still_running_shell_count() {
     let line = |count: &TurnSummary| summary_head(count, 80);
     assert_eq!(line(&summary), "Done for 22s · 3 shells still running");
     summary.shells = 1;
-    assert_eq!(line(&summary), "Done for 22s · 1 shell still running", "one shell is singular");
+    assert_eq!(
+        line(&summary),
+        "Done for 22s · 1 shell still running",
+        "one shell is singular"
+    );
     summary.shells = 0;
     assert_eq!(line(&summary), "Done for 22s", "none left to mention");
 }
@@ -1142,7 +1189,11 @@ fn the_offline_verb_outranks_a_task_verb_and_shimmers_in_amber() {
         "the offline verb is set apart from an ordinary one by colour"
     );
     let clause = span_holding(&line, "offline for");
-    assert_eq!(clause.style.fg, Some(status_offline_color()), "the clause is amber");
+    assert_eq!(
+        clause.style.fg,
+        Some(status_offline_color()),
+        "the clause is amber"
+    );
 }
 
 #[test]
@@ -1270,7 +1321,8 @@ fn every_style_animates_in_single_width_fixed_width_frames() {
                 spinner.name()
             );
             assert_eq!(
-                measured, base,
+                measured,
+                base,
                 "{} at {ms} ms: {frame:?} drifted from the width of {first:?}",
                 spinner.name()
             );
@@ -1320,14 +1372,20 @@ fn a_one_cell_style_puts_the_glyph_and_its_separator_in_one_span() {
     let mut value = status(0, TokenArrow::Down, 0, None);
     value.elapsed = Duration::ZERO;
     let line = styled_status_line(&value, None, Spinner::Dots, 200);
-    assert_eq!(line.spans[1].content.as_ref(), "W", "the verb follows at once");
+    assert_eq!(
+        line.spans[1].content.as_ref(),
+        "W",
+        "the verb follows at once"
+    );
 }
 
 #[test]
 fn the_sparkle_blooms_into_a_star_and_back_in_the_banner_gradient() {
     // 120 ms 一帧：· ✢ ✳ ✶ ✻ ✽ ✻ ✶ ✳ ✢——火花张开成重星再收拢，颜色
     // 跟着页头的青 → 蓝渐变走。
-    let frames: Vec<String> = (0..10).map(|i| frame_text(Spinner::Sparkle, i * 120)).collect();
+    let frames: Vec<String> = (0..10)
+        .map(|i| frame_text(Spinner::Sparkle, i * 120))
+        .collect();
     assert_eq!(
         frames,
         ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"],
@@ -1340,7 +1398,10 @@ fn the_sparkle_blooms_into_a_star_and_back_in_the_banner_gradient() {
     let (cyan, blue) = gradient_ends();
     assert_eq!(spark.style.fg, Some(cyan), "the spark is cyan");
     assert_eq!(star.style.fg, Some(blue), "the full star is blue");
-    assert!(spark.style.add_modifier.contains(Modifier::BOLD), "and bold");
+    assert!(
+        spark.style.add_modifier.contains(Modifier::BOLD),
+        "and bold"
+    );
 }
 
 #[test]
@@ -1385,12 +1446,22 @@ fn the_bars_rise_and_fall_brightening_with_height() {
 fn the_blocks_turn_through_the_banner_gradient() {
     // 吉祥物自己的象限字形顺时针旋转，缺失的象限绕圈移动，颜色取自横幅
     // 渐变。
-    let frames: Vec<String> = (0..4).map(|i| frame_text(Spinner::Blocks, i * 150)).collect();
+    let frames: Vec<String> = (0..4)
+        .map(|i| frame_text(Spinner::Blocks, i * 150))
+        .collect();
     assert_eq!(frames, ["▙", "▛", "▜", "▟"]);
 
     let (cyan, blue) = gradient_ends();
-    assert_eq!(leading_span(Spinner::Blocks, 0).style.fg, Some(cyan), "start of the wash");
-    assert_eq!(leading_span(Spinner::Blocks, 450).style.fg, Some(blue), "end of the wash");
+    assert_eq!(
+        leading_span(Spinner::Blocks, 0).style.fg,
+        Some(cyan),
+        "start of the wash"
+    );
+    assert_eq!(
+        leading_span(Spinner::Blocks, 450).style.fg,
+        Some(blue),
+        "end of the wash"
+    );
 }
 
 #[test]
@@ -1411,13 +1482,29 @@ fn the_gravity_ball_hops_along_the_floor_and_touches_down_at_each_wall() {
     // 落地。
     let cases = [
         (0, "⣤⣀⣀⣀⣀⣀⣀⣀", "t=0: on the floor against the left wall"),
-        (1_200, "⣀⣀⣀⣀⣀⣀⣀⣤", "half a sweep: on the floor at the right wall"),
+        (
+            1_200,
+            "⣀⣀⣀⣀⣀⣀⣀⣤",
+            "half a sweep: on the floor at the right wall",
+        ),
         (2_400, "⣤⣀⣀⣀⣀⣀⣀⣀", "a full sweep later it is back"),
-        (150, "⣘⣃⣀⣀⣀⣀⣀⣀", "a quarter hop in: the ball is up, one dot column in"),
-        (300, "⣀⣘⣃⣀⣀⣀⣀⣀", "the apex: the ball straddles two cells, floor intact"),
+        (
+            150,
+            "⣘⣃⣀⣀⣀⣀⣀⣀",
+            "a quarter hop in: the ball is up, one dot column in",
+        ),
+        (
+            300,
+            "⣀⣘⣃⣀⣀⣀⣀⣀",
+            "the apex: the ball straddles two cells, floor intact",
+        ),
     ];
     for (ms, expected, why) in cases {
-        assert_eq!(frame_text(Spinner::Gravity, ms), expected, "at {ms} ms: {why}");
+        assert_eq!(
+            frame_text(Spinner::Gravity, ms),
+            expected,
+            "at {ms} ms: {why}"
+        );
     }
     // 每一帧都在每格下方保留地板。
     for ms in (0..2_400).step_by(30) {
@@ -1433,7 +1520,11 @@ fn the_gravity_ball_hops_along_the_floor_and_touches_down_at_each_wall() {
 fn the_gravity_ball_wears_the_gradient_over_a_dim_floor() {
     let (cyan, blue) = gradient_ends();
     let at_left = track_cells(Spinner::Gravity, 0);
-    assert_eq!(at_left[0].style.fg, Some(cyan), "the ball at the left wall is cyan");
+    assert_eq!(
+        at_left[0].style.fg,
+        Some(cyan),
+        "the ball at the left wall is cyan"
+    );
     for span in &at_left[1..] {
         assert_eq!(
             span.style.fg,
@@ -1444,7 +1535,11 @@ fn the_gravity_ball_wears_the_gradient_over_a_dim_floor() {
     }
 
     let at_right = track_cells(Spinner::Gravity, 1_200);
-    assert_eq!(at_right[7].style.fg, Some(blue), "the ball at the right wall is blue");
+    assert_eq!(
+        at_right[7].style.fg,
+        Some(blue),
+        "the ball at the right wall is blue"
+    );
     assert_eq!(
         at_right[7].content.as_ref(),
         "⣤ ",

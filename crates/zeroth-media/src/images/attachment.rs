@@ -176,9 +176,7 @@ fn with_cache<T>(body: impl FnOnce(&mut AttachmentCache) -> T) -> Option<T> {
 /// 无妨），然后在文件当前 stamp 下存入。
 #[must_use]
 pub fn attachment_data_url(path: &Path) -> Option<AttachmentUrl> {
-    let Some(stamp) = AttachmentStamp::of(path) else {
-        return None;
-    };
+    let stamp = AttachmentStamp::of(path)?;
     let hit = with_cache(|cache| cache.get(path, stamp)).flatten();
     if hit.is_some() {
         return hit;
@@ -199,13 +197,10 @@ pub fn attachment_data_url(path: &Path) -> Option<AttachmentUrl> {
 #[must_use]
 pub fn remember_attachment(path: &Path, payload: &[u8], mime: &str) -> AttachmentUrl {
     let url = encode_bytes(payload, mime);
-    match AttachmentStamp::of(path) {
-        Some(stamp) => {
-            let key = path.to_path_buf();
-            with_cache(|cache| cache.insert(key, stamp, url.clone()));
-        }
-        // 文件读不出状态就只交回 URL：这个请求照常能发，只是下回合重建。
-        None => {}
+    // 文件读不出状态就只交回 URL：这个请求照常能发，只是下回合重建。
+    if let Some(stamp) = AttachmentStamp::of(path) {
+        let key = path.to_path_buf();
+        with_cache(|cache| cache.insert(key, stamp, url.clone()));
     }
     url
 }

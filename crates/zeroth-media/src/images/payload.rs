@@ -152,11 +152,10 @@ fn shrink(
     target: (u32, u32),
 ) -> Option<DynamicImage> {
     if format == ImageFormat::Png {
-        match decode_png_fitted(Cursor::new(bytes), |_| target) {
-            Ok(streamed) => return Some(streamed),
-            // 隔行、16 位截断以外的怪图，以及流式解码器接不了的形状，
-            // 都落到下面整张解码的那条路。
-            Err(_) => {}
+        // 隔行、16 位截断以外的怪图，以及流式解码器接不了的形状，
+        // 都落到下面整张解码的那条路。
+        if let Ok(streamed) = decode_png_fitted(Cursor::new(bytes), |_| target) {
+            return Some(streamed);
         }
     }
     if whole_decode_fits(px) {

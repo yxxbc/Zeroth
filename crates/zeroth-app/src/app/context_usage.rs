@@ -260,8 +260,7 @@ impl App {
         };
 
         let breakdown = if let Some(run) = self.viewed_agent() {
-            let (messages, origins) =
-                zeroth_context::context_messages_with_origins(&run.history);
+            let (messages, origins) = zeroth_context::context_messages_with_origins(&run.history);
             let sources = Sources {
                 system_prompt: self.agent_system_prompt.as_deref(),
                 tools: &self.context.agent_tool_definitions,

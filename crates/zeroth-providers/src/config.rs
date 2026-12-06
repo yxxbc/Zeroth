@@ -159,7 +159,13 @@ pub struct ProviderModel {
 pub fn default_key_env(id: &str) -> String {
     let mut name: String = id
         .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch.to_ascii_uppercase() } else { '_' })
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
         .collect();
     name.push_str("_API_KEY");
     name
@@ -178,7 +184,11 @@ impl Provider {
     /// chat base with any trailing slash removed.
     #[must_use]
     pub fn models_base(&self) -> String {
-        match self.api_model_base.as_deref().filter(|base| !base.is_empty()) {
+        match self
+            .api_model_base
+            .as_deref()
+            .filter(|base| !base.is_empty())
+        {
             Some(path) if is_relative_base(path) => {
                 resolve_relative_base(&self.kwargs.api_base, path)
             }
@@ -434,9 +444,9 @@ impl ProvidersFile {
             thinking: selection.thinking,
             vision: selection.vision,
             context: selection.context,
-            max_output: selection.max_output.or_else(|| {
-                static_max_output(provider, &self.models, &selection.model)
-            }),
+            max_output: selection
+                .max_output
+                .or_else(|| static_max_output(provider, &self.models, &selection.model)),
             cache_key: selection.cache_key.clone(),
             service_tier: selection.service_tier.clone(),
             extra_headers,
@@ -479,11 +489,7 @@ fn listing_base(provider: &Provider, api_base: &str, override_base: Option<&str>
 /// The output ceiling from static rows: runtime discovery already won in the
 /// selection, so this only fills providers whose listing is silent. Provider
 /// rows beat shared rows, mirroring the catalog's last-wins rule.
-fn static_max_output(
-    provider: &Provider,
-    shared: &[ProviderModel],
-    model: &str,
-) -> Option<u64> {
+fn static_max_output(provider: &Provider, shared: &[ProviderModel], model: &str) -> Option<u64> {
     provider
         .models
         .iter()
@@ -543,7 +549,13 @@ fn split_document(text: &str) -> Result<(SplitDocument, Option<toml::Value>), St
         Some(_) => return Err("providers is not a table".to_string()),
     };
     let models = document.remove("models");
-    Ok((SplitDocument { entries, stray: document }, models))
+    Ok((
+        SplitDocument {
+            entries,
+            stray: document,
+        },
+        models,
+    ))
 }
 
 /// The shared catalog after the user's `[[models]]` rows are applied: they
@@ -778,7 +790,11 @@ fn syntax_issue(text: &str, err: &toml::de::Error) -> String {
     }
     let before = &text[..start];
     let line = before.matches('\n').count() + 1;
-    let column = before.rsplit('\n').next().map_or(0, |row| row.chars().count()) + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .map_or(0, |row| row.chars().count())
+        + 1;
     format!("line {line}, column {column}: {message}")
 }
 

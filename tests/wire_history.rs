@@ -160,7 +160,13 @@ fn capture_http_body(conn: &mut TcpStream) -> serde_json::Value {
 /// we collect events through the terminal marker.
 fn run_turn(backend: &LlmBackend, text: &str, context: Vec<ContextMessage>) -> Vec<StreamEvent> {
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-    let worker = backend.spawn(text.to_string(), vec![], context, sender, CancelToken::new());
+    let worker = backend.spawn(
+        text.to_string(),
+        vec![],
+        context,
+        sender,
+        CancelToken::new(),
+    );
     let mut collected = Vec::new();
     while let Some(event) = receiver.blocking_recv() {
         let done = matches!(
@@ -314,7 +320,11 @@ fn two_round_trip(wire: WireApi, bodies: Vec<String>) -> (serde_json::Value, ser
     apply_events(&mut app, events);
 
     let log = log.lock().expect("the request log");
-    assert_eq!(log.len(), 3, "two rounds in the first turn, one in the second");
+    assert_eq!(
+        log.len(),
+        3,
+        "two rounds in the first turn, one in the second"
+    );
     (log[1].clone(), log[2].clone())
 }
 
@@ -327,12 +337,16 @@ fn chat_completions_resends_the_prefix_the_provider_emitted() {
     // The second round of turn one is what the provider remembers: its own
     // call id with empty content, because this wire trims the opening
     // whitespace before the app or the echo can observe it.
-    let echo = first_close["messages"].as_array().expect("a messages array");
+    let echo = first_close["messages"]
+        .as_array()
+        .expect("a messages array");
     assert_eq!(echo[2]["tool_calls"][0]["id"], "call_from_the_provider");
     assert_eq!(echo[2]["content"], "");
     assert_eq!(echo[3]["role"], "tool");
 
-    let replay = second_open["messages"].as_array().expect("a messages array");
+    let replay = second_open["messages"]
+        .as_array()
+        .expect("a messages array");
     assert_eq!(
         replay.len(),
         6,

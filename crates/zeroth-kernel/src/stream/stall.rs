@@ -41,12 +41,7 @@ impl StallAi {
 
 /// What the spawned thread does: sleep the stall out, then honour whichever
 /// state the token is in by the time it wakes.
-fn wedge(
-    stall: Duration,
-    prompt: String,
-    tx: UnboundedSender<StreamEvent>,
-    cancel: CancelToken,
-) {
+fn wedge(stall: Duration, prompt: String, tx: UnboundedSender<StreamEvent>, cancel: CancelToken) {
     // One uninterrupted sleep, on purpose: the point of this double is to be a
     // thread trapped in a blocking call. A well-behaved loop cancels and
     // detaches us and the UI keeps moving; a loop that joins us waits out the

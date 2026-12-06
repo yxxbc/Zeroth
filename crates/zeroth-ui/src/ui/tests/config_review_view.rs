@@ -99,7 +99,8 @@ fn squashed(lines: &[Line<'_>]) -> String {
 fn many_hooks(n: usize) -> ReviewPage {
     let items = (0..n)
         .map(|index| {
-            let command = format!("./scripts/guard-{index}.sh --strict --report /tmp/guard-{index}.log");
+            let command =
+                format!("./scripts/guard-{index}.sh --strict --report /tmp/guard-{index}.log");
             hook_item("PreToolUse", "bash", &command, None)
         })
         .collect();
@@ -125,7 +126,10 @@ fn the_hooks_page_shows_each_hook_verbatim_under_its_file() {
         locate(&rows, "Hooks run shell commands on their own"),
         locate(&rows, "User · ~/.zeroth/hooks.json"),
         locate(&rows, "[✔] Stop"),
-        locate(&rows, "cargo fmt && cargo clippy --all-targets -- -D warnings"),
+        locate(
+            &rows,
+            "cargo fmt && cargo clippy --all-targets -- -D warnings",
+        ),
         locate(&rows, "was: cargo fmt"),
         locate(&rows, "Project · ~/repo/.zeroth/hooks.json"),
         locate(&rows, "[✔] PreToolUse · bash"),
@@ -167,9 +171,16 @@ fn the_title_wears_the_title_dress() {
 fn the_titles_count_what_is_new_and_what_changed() {
     let fresh = ReviewPage::new(
         ReviewKind::Hooks,
-        vec![section(None, "~/x", vec![hook_item("Stop", "", "./a.sh", None)])],
+        vec![section(
+            None,
+            "~/x",
+            vec![hook_item("Stop", "", "./a.sh", None)],
+        )],
     );
-    locate(&page_rows(&app_with(vec![fresh]), 80, ROOMY), "1 new hook found");
+    locate(
+        &page_rows(&app_with(vec![fresh]), 80, ROOMY),
+        "1 new hook found",
+    );
 
     let edited = ReviewPage::new(
         ReviewKind::Hooks,
@@ -182,7 +193,10 @@ fn the_titles_count_what_is_new_and_what_changed() {
             ],
         )],
     );
-    locate(&page_rows(&app_with(vec![edited]), 80, ROOMY), "2 hooks changed");
+    locate(
+        &page_rows(&app_with(vec![edited]), 80, ROOMY),
+        "2 hooks changed",
+    );
 }
 
 #[test]

@@ -1149,7 +1149,11 @@ mod tests {
             "\"GET / HTTP/1.1\" 200 -\nServing HTTP ...\n\nexiting."
         );
         log.feed(b"a\x0bb\x0cc\r\n");
-        assert_eq!(log.take_update().text, "a\nb\nc", "VT and FF feed lines too");
+        assert_eq!(
+            log.take_update().text,
+            "a\nb\nc",
+            "VT and FF feed lines too"
+        );
         // 终端的换行照旧保留列。
         assert_eq!(look(b"ab\ncd\r\n"), "ab\n  cd");
     }
@@ -1516,7 +1520,10 @@ mod tests {
         log.feed(b"Na");
         log.feed(b"me? ");
         log.feed(b"\rName? ");
-        assert!(!log.cursor_line_animated(), "one burst, however many writes");
+        assert!(
+            !log.cursor_line_animated(),
+            "one burst, however many writes"
+        );
         for _ in 0..3 {
             log.new_burst();
             log.feed(b"\r\x1b[KName? ");
@@ -1576,7 +1583,10 @@ mod tests {
             "writing, returns and line feeds are plain"
         );
         log.feed(b"abc\x08x");
-        assert!(log.edited_in_place(), "a backspace moves back over the text");
+        assert!(
+            log.edited_in_place(),
+            "a backspace moves back over the text"
+        );
         let _ = log.take_update();
         assert!(!log.edited_in_place(), "a look resets it");
         for edit in [
@@ -1615,7 +1625,11 @@ mod tests {
     fn the_two_readers_do_not_disturb_each_other() {
         let mut log = read(b"a\r\nb\r\n");
         assert_eq!(log.take_committed(), "a\nb\n");
-        assert_eq!(log.take_update().text, "a\nb", "the model still sees it all");
+        assert_eq!(
+            log.take_update().text,
+            "a\nb",
+            "the model still sees it all"
+        );
     }
 
     #[test]

@@ -94,7 +94,10 @@ mod tests {
 
     #[test]
     fn a_line_survives_a_round_trip() {
-        assert_eq!(parse_history(&history_line("sess-1", 1_700_000_000, "cargo test")), ["cargo test"]);
+        assert_eq!(
+            parse_history(&history_line("sess-1", 1_700_000_000, "cargo test")),
+            ["cargo test"]
+        );
     }
 
     #[test]
@@ -161,7 +164,10 @@ mod tests {
     fn a_torn_last_line_leaves_the_earlier_entries_intact() {
         // A half-written append: the complete line before it still loads and
         // the truncated tail contributes nothing.
-        let file = format!("{}\n{{\"session_id\":\"s\",\"ts\":2,\"te", history_line("s", 1, "good"));
+        let file = format!(
+            "{}\n{{\"session_id\":\"s\",\"ts\":2,\"te",
+            history_line("s", 1, "good")
+        );
         assert_eq!(parse_history(&file), ["good"]);
     }
 }

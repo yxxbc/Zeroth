@@ -108,7 +108,11 @@ fn agent_tree_rows(
         .saturating_sub(cols(AGENT_TREE_INDENT) + cols(AGENT_TREE_MID))
         .max(1);
     let dim = Style::new().fg(tool_dim_color());
-    let piece = if is_last { AGENT_TREE_LAST } else { AGENT_TREE_MID };
+    let piece = if is_last {
+        AGENT_TREE_LAST
+    } else {
+        AGENT_TREE_MID
+    };
     let label = fitted_description(description.to_owned(), counters, budget);
     let mut rows = vec![Line::from(vec![
         Span::styled(AGENT_TREE_INDENT.to_string(), dim),
@@ -134,12 +138,7 @@ fn agent_tree_rows(
 
 /// The `● {text}{hint}` heading shared by the group cell and the lone cell:
 /// a coloured bullet with the running tool's blink, a name, and a dim hint.
-fn group_heading(
-    color: Color,
-    blink: Option<Duration>,
-    text: String,
-    hint: &str,
-) -> Line<'static> {
+fn group_heading(color: Color, blink: Option<Duration>, text: String, hint: &str) -> Line<'static> {
     Line::from(vec![
         bullet_span(color, blink, TOOL_BULLET),
         Span::styled(text, Style::new().fg(tool_name_color())),
@@ -280,13 +279,7 @@ pub fn agent_group_lines(
     for (offset, entry) in group.agents.iter().enumerate() {
         let last = offset + 1 == count;
         if group.background {
-            rows.extend(agent_tree_rows(
-                last,
-                &entry.description,
-                "",
-                None,
-                width,
-            ));
+            rows.extend(agent_tree_rows(last, &entry.description, "", None, width));
             continue;
         }
         rows.extend(agent_tree_rows(
@@ -323,8 +316,7 @@ pub fn live_agent_group_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     )];
     let count = runs.len();
     for (offset, run) in runs.iter().enumerate() {
-        let activity =
-            run.activity_shown(|name, args| shown_args(name, args, app.path_display()));
+        let activity = run.activity_shown(|name, args| shown_args(name, args, app.path_display()));
         rows.extend(agent_tree_rows(
             offset + 1 == count,
             &run.description,
@@ -359,10 +351,7 @@ pub fn agent_notice_lines(
     let mut rows = Vec::new();
     for (i, line) in wrap_text(&notice.headline(), room).into_iter().enumerate() {
         let spans = if i == 0 {
-            vec![
-                Span::styled(AI_BULLET.to_string(), bullet),
-                Span::raw(line),
-            ]
+            vec![Span::styled(AI_BULLET.to_string(), bullet), Span::raw(line)]
         } else {
             vec![Span::raw(INDENT.to_string()), Span::raw(line)]
         };
@@ -394,9 +383,7 @@ pub(super) struct AgentCellView {
 /// A history item's recorded tool header, if it is a tool item.
 fn recorded_header(item: &HistoryItem) -> Option<String> {
     match item {
-        HistoryItem::Tool(tool) => {
-            Some(zeroth_app::app::tool_header_text(&tool.name, &tool.args))
-        }
+        HistoryItem::Tool(tool) => Some(zeroth_app::app::tool_header_text(&tool.name, &tool.args)),
         _ => None,
     }
 }
@@ -419,11 +406,8 @@ impl AgentCellView {
     }
 
     pub(super) fn of_run(run: &zeroth_context::agents::AgentRun) -> Self {
-        let mut tool_headers: Vec<String> = run
-            .history
-            .iter()
-            .filter_map(recorded_header)
-            .collect();
+        let mut tool_headers: Vec<String> =
+            run.history.iter().filter_map(recorded_header).collect();
         // Add the **running** call: it is part of what the agent has done,
         // unlike its queued `⎿ Waiting…` siblings, which this header-only cell
         // would misrepresent as already run (`docs/tools/parallel-tools.md`).
@@ -703,8 +687,7 @@ pub fn agent_list_lines(app: &App, width: u16) -> Vec<Line<'static>> {
         // Keep ` {elapsed} · ↓ {n} tokens` intact; truncate the name instead.
         let mut suffix = format!(" {}", format_elapsed(run.runtime.as_secs()));
         if run.tokens > 0 {
-            let count =
-                format_token_count(usize::try_from(run.tokens).unwrap_or(usize::MAX));
+            let count = format_token_count(usize::try_from(run.tokens).unwrap_or(usize::MAX));
             suffix.push_str(&format!(" · {STATUS_ARROW_DOWN}{}", status_tokens(&count)));
         }
         let lead = format!("{marker}{bullet}");
@@ -717,10 +700,7 @@ pub fn agent_list_lines(app: &App, width: u16) -> Vec<Line<'static>> {
             name.push('…');
         }
         rows.push(Line::from(vec![
-            Span::styled(
-                marker.to_string(),
-                Style::new().fg(menu_selected_color()),
-            ),
+            Span::styled(marker.to_string(), Style::new().fg(menu_selected_color())),
             Span::styled(bullet.to_string(), bullet_style),
             Span::styled(name, text_style),
             Span::styled(suffix, dim),
@@ -858,7 +838,10 @@ pub(super) fn agent_preview_rows(
     let streaming_only = run.tool_queue.is_empty()
         && run.drafts().previews().next().is_none()
         && run.reasoning().is_none()
-        && run.streaming.as_deref().is_some_and(|text| !text.is_empty());
+        && run
+            .streaming
+            .as_deref()
+            .is_some_and(|text| !text.is_empty());
     if streaming_only {
         return app.stream_preview_rows();
     }

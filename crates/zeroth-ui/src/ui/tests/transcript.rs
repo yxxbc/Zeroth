@@ -72,7 +72,10 @@ fn overlay_walk_keeps_message_and_tool_order() {
     // Tool output is never collapsed here.
     assert!(rows.iter().any(|r| r == "● Read(f)"), "{rows:?}");
     for line in ["L1", "L2", "L3"] {
-        assert!(any_row_has(&rows, line), "output line {line} missing: {rows:?}");
+        assert!(
+            any_row_has(&rows, line),
+            "output line {line} missing: {rows:?}"
+        );
     }
     // Chronology: user, text, tool with output, text.
     assert!(position_of(&rows, "hello") < position_of(&rows, "let me check"));
@@ -414,7 +417,10 @@ fn owned_rows_and_backtracking_agree_with_the_renderer() {
 
     app.record_user_message("appended after owned access");
     cache.warm(&app, 80);
-    assert!(cache.expanded.is_none(), "a commit should invalidate owned rows");
+    assert!(
+        cache.expanded.is_none(),
+        "a commit should invalidate owned rows"
+    );
     assert_eq!(cache.lines(&app, 80), transcript_lines(&app, 80));
 }
 
@@ -536,7 +542,10 @@ fn scrolling_reveals_later_output_and_hides_the_first_line() {
     let lines = transcript_lines(&app, buf.area.width);
     render_tool_view(buf.area, &mut buf, &app, &lines);
     let all = buffer_dump(&buf, 40);
-    assert!(!all.contains("line0"), "line0 should be scrolled away: {all:?}");
+    assert!(
+        !all.contains("line0"),
+        "line0 should be scrolled away: {all:?}"
+    );
     assert!(all.contains("line"), "later output should remain: {all:?}");
 }
 
@@ -597,10 +606,7 @@ fn user_stamp_uses_the_dim_timestamp_colour() {
 fn no_stamp_row_when_the_clock_was_never_injected() {
     let mut app = App::new();
     app.conversation.history = vec![msg(Role::User, "hi"), msg(Role::Assistant, "hello")];
-    assert_eq!(
-        rows_below_banner(&app, 60),
-        vec!["❯ hi", "", "● hello", ""]
-    );
+    assert_eq!(rows_below_banner(&app, 60), vec!["❯ hi", "", "● hello", ""]);
 }
 
 #[test]
@@ -615,7 +621,10 @@ fn shell_cell_in_overlay_has_dark_header_and_full_output() {
     app.conversation.history = vec![shell_header("ls"), HistoryItem::Tool(call)];
 
     let texts = overlay_rows(&app, 60);
-    assert!(texts.contains(&"! ls".to_string()), "dark header: {texts:?}");
+    assert!(
+        texts.contains(&"! ls".to_string()),
+        "dark header: {texts:?}"
+    );
     assert!(
         !texts.iter().any(|t| t.starts_with("● ls")),
         "the overlay should not add a bullet header: {texts:?}"
@@ -906,7 +915,10 @@ fn quit_hint_reports_what_esc_actually_does() {
         agent: Some("explorer".to_string()),
         agent_id: None,
     });
-    assert!(!asking.turn_active(), "a background request leaves the turn idle");
+    assert!(
+        !asking.turn_active(),
+        "a background request leaves the turn idle"
+    );
     assert!(!asking.overlay_esc_backtracks());
     let asking_hint = hint_row(&asking);
     assert!(
@@ -930,7 +942,7 @@ fn overlay_shows_a_message_handed_to_the_running_turn() {
     app.begin_stream();
     app.push_chunk("working");
     app.steered.push_back("also check the tests".to_string());
-    let text = plain_rows(&TranscriptCache::default().lines(&app, 40)).join("\n");
+    let text = plain_rows(TranscriptCache::default().lines(&app, 40)).join("\n");
     assert!(
         text.contains("❯ also check the tests"),
         "the steered message should be visible:\n{text}"
@@ -944,11 +956,11 @@ fn queueing_into_steered_invalidates_the_cache() {
     app.begin_stream();
     app.push_chunk("working");
     let mut cache = TranscriptCache::default();
-    let before = plain_rows(&cache.lines(&app, 40)).join("\n");
+    let before = plain_rows(cache.lines(&app, 40)).join("\n");
     assert!(!before.contains("❯ later"));
 
     app.steered.push_back("later".to_string());
-    let after = plain_rows(&cache.lines(&app, 40)).join("\n");
+    let after = plain_rows(cache.lines(&app, 40)).join("\n");
     assert!(
         after.contains("❯ later"),
         "the cached page should refresh after queueing:\n{after}"
@@ -1084,8 +1096,14 @@ fn expanded_item_uses_the_transcript_form() {
     let has_tail =
         |lines: &[ratatui::text::Line<'static>]| lines.iter().any(|row| plain(row).contains("six"));
 
-    assert!(!has_tail(&collapsed), "the collapsed peek should hide the tail");
-    assert!(has_tail(&expanded), "the expanded item should show all lines");
+    assert!(
+        !has_tail(&collapsed),
+        "the collapsed peek should hide the tail"
+    );
+    assert!(
+        has_tail(&expanded),
+        "the expanded item should show all lines"
+    );
     assert!(is_expandable(&history[0]));
 }
 
@@ -1094,11 +1112,11 @@ fn reclaiming_a_steer_repaints_its_pending_label() {
     let mut app = App::new();
     app.steered.push_back("same message".into());
     let mut cache = TranscriptCache::default();
-    let before = plain_rows(&cache.lines(&app, 80)).join("\n");
+    let before = plain_rows(cache.lines(&app, 80)).join("\n");
     assert!(before.contains("Pending current turn"), "{before}");
 
     app.reclaim_steered();
-    let after = plain_rows(&cache.lines(&app, 80)).join("\n");
+    let after = plain_rows(cache.lines(&app, 80)).join("\n");
     assert!(after.contains("Queued next turn"), "{after}");
     assert!(!after.contains("Pending current turn"), "{after}");
     assert_eq!(cache.lines(&app, 80), transcript_lines(&app, 80).as_slice());

@@ -145,12 +145,7 @@ pub trait HookSink: Send + Sync + std::fmt::Debug {
     /// Like every blocking method here it receives the agent's own
     /// [`CancelToken`]: Esc during startup has to reclaim its hook rather than
     /// wait out the handler's timeout.
-    fn subagent_start(
-        &self,
-        _id: &str,
-        _kind: &str,
-        _token: &CancelToken,
-    ) -> HookContexts {
+    fn subagent_start(&self, _id: &str, _kind: &str, _token: &CancelToken) -> HookContexts {
         HookContexts::default()
     }
 
@@ -167,12 +162,7 @@ pub trait HookSink: Send + Sync + std::fmt::Debug {
     /// firings within one turn `stop_hook_active` is true — the loop guard that
     /// hooks check themselves; the engine never refuses another block, and Esc
     /// remains the stop key.
-    fn stop(
-        &self,
-        _active: bool,
-        _message: &str,
-        _token: &CancelToken,
-    ) -> StopVerdict {
+    fn stop(&self, _active: bool, _message: &str, _token: &CancelToken) -> StopVerdict {
         StopVerdict::default()
     }
 
@@ -595,9 +585,7 @@ impl CommandHooks {
     ) -> HookContexts {
         let batch = self.run_event(HookEvent::SessionStart, Some(source), payload, cancel);
         started.report = HookReport::joined(started.report, self.report(&batch));
-        started
-            .contexts
-            .extend(batch.verdict().additional_context);
+        started.contexts.extend(batch.verdict().additional_context);
         started
     }
 
@@ -642,12 +630,7 @@ impl CommandHooks {
     /// `PostCompact` (`docs/tools/hooks.md`): the summary that replaces the
     /// conversation. Envelope only — it decides nothing, and the cell is
     /// whatever its hooks still had to say.
-    fn post_compact(
-        &self,
-        cause: &str,
-        summary: &str,
-        cancel: &CancelToken,
-    ) -> Option<HookReport> {
+    fn post_compact(&self, cause: &str, summary: &str, cancel: &CancelToken) -> Option<HookReport> {
         let payload =
             zeroth_model::hooks::post_compact_payload(&self.context_now(), cause, summary);
         let batch = self.run_event(HookEvent::PostCompact, Some(cause), &payload, cancel);
@@ -738,8 +721,7 @@ impl PipeReader {
                         // One byte past the cap, so `truncate_output` can tell
                         // "exactly full" from "overflowed" and only flag the
                         // latter.
-                        let room =
-                            (HOOK_OUTPUT_MAX_BYTES + 1).saturating_sub(captured.kept.len());
+                        let room = (HOOK_OUTPUT_MAX_BYTES + 1).saturating_sub(captured.kept.len());
                         captured.kept.extend_from_slice(&chunk[..n.min(room)]);
                     }
                     mark_eof(&reader);
@@ -902,14 +884,26 @@ const fn controls_continuation(event: HookEvent) -> bool {
 /// can say it. `UserPromptSubmit` is not among them (its block rejects the
 /// prompt), nor is `StopFailure`, whose output has nowhere to go.
 const fn block_is_advisory(event: HookEvent) -> bool {
-    matches!(event, HookEvent::SessionStart | HookEvent::SubagentStart | HookEvent::PreCompact | HookEvent::PostCompact)
+    matches!(
+        event,
+        HookEvent::SessionStart
+            | HookEvent::SubagentStart
+            | HookEvent::PreCompact
+            | HookEvent::PostCompact
+    )
 }
 
 /// Whether `event`'s hooks hand context to the model: their
 /// `additionalContext` (or plain stdout) is read by the conversation, the agent
 /// or the summary.
 const fn passes_context(event: HookEvent) -> bool {
-    matches!(event, HookEvent::SessionStart | HookEvent::UserPromptSubmit | HookEvent::SubagentStart | HookEvent::PreCompact)
+    matches!(
+        event,
+        HookEvent::SessionStart
+            | HookEvent::UserPromptSubmit
+            | HookEvent::SubagentStart
+            | HookEvent::PreCompact
+    )
 }
 
 /// What `event`'s hooks did, as its cell shows it (`docs/tools/hooks.md`, *The
@@ -1329,8 +1323,7 @@ impl HookSink for CommandHooks {
 
     fn subagent_start(&self, id: &str, kind: &str, token: &CancelToken) -> HookContexts {
         let scoped = self.tagged(id, kind);
-        let payload =
-            zeroth_model::hooks::subagent_start_payload(&scoped.context_now(), id, kind);
+        let payload = zeroth_model::hooks::subagent_start_payload(&scoped.context_now(), id, kind);
         let batch = scoped.run_event(HookEvent::SubagentStart, Some(kind), &payload, token);
         let report = scoped.report(&batch);
         HookContexts {

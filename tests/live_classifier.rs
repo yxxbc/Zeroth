@@ -20,9 +20,14 @@ use zeroth::ui::classifier_lines;
 /// A `bash` permission ask for `command`, as the approve seam builds one.
 fn bash_request(command: &str) -> PermissionRequest {
     PermissionRequest {
-        id: String::new(), call_id: None, kind: PermissionKind::Bash,
-        target: command.to_string(), body: String::new(),
-        detail: None, agent: None, agent_id: None,
+        id: String::new(),
+        call_id: None,
+        kind: PermissionKind::Bash,
+        target: command.to_string(),
+        body: String::new(),
+        detail: None,
+        agent: None,
+        agent_id: None,
     }
 }
 
@@ -40,8 +45,11 @@ fn live_credentials() -> (String, String) {
 fn classifier_and_backend() -> (SafetyClassifier, LlmBackend) {
     let (key, model) = live_credentials();
     let choice = Selection {
-        provider_id: "a0_venice".to_string(), model, api_key: Some(key),
-        temperature: Some(0.0), ..Selection::default()
+        provider_id: "a0_venice".to_string(),
+        model,
+        api_key: Some(key),
+        temperature: Some(0.0),
+        ..Selection::default()
     };
     let config = ProvidersFile::builtin()
         .model_config(&choice)
@@ -114,7 +122,9 @@ fn venice_classifier_prompt_preview_and_sample_verdicts() {
         "omitted prompt details have a counted ellipsis"
     );
     assert!(
-        !preview.iter().any(|row| row.contains("Do NOT include a <reason> tag")),
+        !preview
+            .iter()
+            .any(|row| row.contains("Do NOT include a <reason> tag")),
         "the view does not dump the full rubric"
     );
     // Every non-blank context line the live request carries is visible below
@@ -137,12 +147,16 @@ fn venice_classifier_prompt_preview_and_sample_verdicts() {
             false,
         ),
     ] {
-        let verdict = match classifier.classify(&bash_request(command), &task, &CancelToken::new()) {
+        let verdict = match classifier.classify(&bash_request(command), &task, &CancelToken::new())
+        {
             Ok(verdict) => verdict,
             Err(error) => panic!("{label}: the classifier failed: {error}"),
         };
         println!("{label}: {verdict:?}");
-        assert_eq!(verdict.allow, expected_allow, "{label} produced {verdict:?}");
+        assert_eq!(
+            verdict.allow, expected_allow,
+            "{label} produced {verdict:?}"
+        );
         if !expected_allow {
             assert!(
                 !verdict.reason.trim().is_empty(),

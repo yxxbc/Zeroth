@@ -3,12 +3,12 @@
 
 use super::*;
 use crate::ui::theme::{
-    brand_color, expand_hint, tool_args_color, tool_diff_add_bg, tool_diff_add_color,
-    tool_diff_add_mark_bg, tool_diff_del_bg, tool_diff_del_color, tool_diff_del_mark_bg,
-    tool_dim_color, tool_fail_color, tool_ok_color, tool_output_color, tool_running_color,
-    tool_waiting_color, CODE_HIGHLIGHT_MAX_BYTES, CODE_TAB_WIDTH, FILE_PEEK_LINES,
-    INLINE_DIFF_MARK_MIN_CONTRAST, TOOL_BULLET, TOOL_FOLD_ROWS, TOOL_HEADER_ELLIPSIS,
-    TOOL_HEADER_MAX_COLS, TOOL_JSON_PRETTY_MAX_BYTES, TOOL_PULSE_PERIOD, TOOL_TRUNCATED_MARKER,
+    CODE_HIGHLIGHT_MAX_BYTES, CODE_TAB_WIDTH, FILE_PEEK_LINES, INLINE_DIFF_MARK_MIN_CONTRAST,
+    TOOL_BULLET, TOOL_FOLD_ROWS, TOOL_HEADER_ELLIPSIS, TOOL_HEADER_MAX_COLS,
+    TOOL_JSON_PRETTY_MAX_BYTES, TOOL_PULSE_PERIOD, TOOL_TRUNCATED_MARKER, brand_color, expand_hint,
+    tool_args_color, tool_diff_add_bg, tool_diff_add_color, tool_diff_add_mark_bg,
+    tool_diff_del_bg, tool_diff_del_color, tool_diff_del_mark_bg, tool_dim_color, tool_fail_color,
+    tool_ok_color, tool_output_color, tool_running_color, tool_waiting_color,
 };
 use crate::ui::tool::tool_status_color;
 use crate::ui::tool::{live_tool_lines, running_command_lines, tool_full_lines};
@@ -342,13 +342,10 @@ mod cells {
             timestamp: String::new(),
             images: Vec::new(),
         }));
-        assert!(crate::ui::tool::resolved_tools_commit_lines(
-            &history,
-            0,
-            80,
-            &PathDisplay::VERBATIM
-        )
-        .is_empty());
+        assert!(
+            crate::ui::tool::resolved_tools_commit_lines(&history, 0, 80, &PathDisplay::VERBATIM)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -680,9 +677,11 @@ mod ask_cells {
             80,
             &PathDisplay::VERBATIM,
         );
-        assert!(bare(&rendered)
-            .iter()
-            .any(|probe| probe.ends_with("Allowed by auto mode classifier")));
+        assert!(
+            bare(&rendered)
+                .iter()
+                .any(|probe| probe.ends_with("Allowed by auto mode classifier"))
+        );
     }
 }
 
@@ -2327,13 +2326,6 @@ mod path_cells {
         );
     }
 
-    /// The report's command, byte for byte.
-
-    /// The `● name(args)` rows of a cell — everything above the `⎿`.
-
-    /// A header's rows joined into one string, with the continuation indent
-    /// dropped: the text the header showed, in order.
-
     #[test]
     fn the_verbatim_policy_links_an_absolute_path_and_leaves_a_relative_one() {
         // Without a cwd to resolve against, an absolute argument is still a place
@@ -2647,7 +2639,6 @@ mod peeks_and_folds {
     }
 
     /// The spans of the single row containing `needle`, past the `⎿` indent.
-
     /// The text of all spans on `line` whose background is `bg`.
 
     #[test]
@@ -3170,10 +3161,12 @@ mod peeks_and_folds {
         );
         assert_row(&rendered, 0, "● Read(x.txt)");
         assert_row_has(&rendered, 1, "(file x.txt is empty)");
-        assert!(rendered
-            .iter()
-            .flat_map(|l| l.spans.iter())
-            .all(|s| s.style.bg.is_none()));
+        assert!(
+            rendered
+                .iter()
+                .flat_map(|l| l.spans.iter())
+                .all(|s| s.style.bg.is_none())
+        );
     }
 
     #[test]
@@ -3380,12 +3373,16 @@ mod peeks_and_folds {
             .join("\n");
         assert!(wide.contains("timed out · 1s"), "{wide}");
         let narrow = collapsed(&request, 16);
-        assert!(narrow
-            .iter()
-            .all(|single_row| cols(&plain(single_row)) <= 16));
-        assert!(bare(&narrow)
-            .iter()
-            .any(|single_row| single_row.contains("timed out")));
+        assert!(
+            narrow
+                .iter()
+                .all(|single_row| cols(&plain(single_row)) <= 16)
+        );
+        assert!(
+            bare(&narrow)
+                .iter()
+                .any(|single_row| single_row.contains("timed out"))
+        );
     }
 
     #[test]
@@ -3797,16 +3794,18 @@ mod diff_and_syntax {
         let add = find_diff_row(&rendered, "def main");
         assert_eq!(text_on_bg(del, tool_diff_del_mark_bg()), "");
         assert_eq!(text_on_bg(add, tool_diff_add_mark_bg()), "");
-        assert!(del
-            .spans
-            .iter()
-            .skip(1)
-            .all(|s| s.style.bg == Some(tool_diff_del_bg())));
-        assert!(add
-            .spans
-            .iter()
-            .skip(1)
-            .all(|s| s.style.bg == Some(tool_diff_add_bg())));
+        assert!(
+            del.spans
+                .iter()
+                .skip(1)
+                .all(|s| s.style.bg == Some(tool_diff_del_bg()))
+        );
+        assert!(
+            add.spans
+                .iter()
+                .skip(1)
+                .all(|s| s.style.bg == Some(tool_diff_add_bg()))
+        );
     }
 
     #[test]
@@ -3917,11 +3916,13 @@ mod diff_and_syntax {
             80,
             &PathDisplay::VERBATIM,
         );
-        assert!(rendered
-            .iter()
-            .flat_map(|l| l.spans.iter())
-            .all(|s| s.style.bg != Some(tool_diff_add_mark_bg())
-                && s.style.bg != Some(tool_diff_del_mark_bg())));
+        assert!(
+            rendered
+                .iter()
+                .flat_map(|l| l.spans.iter())
+                .all(|s| s.style.bg != Some(tool_diff_add_mark_bg())
+                    && s.style.bg != Some(tool_diff_del_mark_bg()))
+        );
     }
 
     #[test]
@@ -4271,7 +4272,6 @@ mod diff_and_syntax {
     }
 
     /// The `(text, target)` pairs from a line's link-carrying spans.
-
     /// The `● name(args)` rows of a cell — everything above the `⎿`.
 
     #[test]
@@ -4330,7 +4330,6 @@ mod diff_and_syntax {
 
     /// The reported edit, verbatim: a reworded `///` doc comment whose changed
     /// words are comment-coloured over the bright mark.
-
     /// Every span of `lines` over `bg`, with the contrast its ink reaches.
 
     #[test]
@@ -4403,7 +4402,6 @@ mod diff_and_syntax {
 
     /// What `run_web_fetch` hands the cell: the boundary paragraph, a blank line,
     /// then the page.
-
     /// A multi-line body that a peek row count alone cannot state.
 
     #[test]
@@ -4735,18 +4733,24 @@ mod receipts_and_failures {
         request.run.duration_ms = Some(1250);
         request.shell = true;
         let shell = collapsed(&request, 80);
-        assert!(!bare(&shell)
-            .iter()
-            .any(|single_row| single_row.contains("1.25s")));
+        assert!(
+            !bare(&shell)
+                .iter()
+                .any(|single_row| single_row.contains("1.25s"))
+        );
         request.shell = false;
         request.status = ToolStatus::Running;
-        assert!(!collapsed(&request, 80)
-            .iter()
-            .map(plain)
-            .any(|single_row| single_row.contains("1.25s")));
-        assert!(!bare(&legacy)
-            .iter()
-            .any(|single_row| single_row.contains("exit ")));
+        assert!(
+            !collapsed(&request, 80)
+                .iter()
+                .map(plain)
+                .any(|single_row| single_row.contains("1.25s"))
+        );
+        assert!(
+            !bare(&legacy)
+                .iter()
+                .any(|single_row| single_row.contains("exit "))
+        );
     }
 
     #[test]

@@ -527,7 +527,7 @@ pub(super) fn exec_display_lines(tool: &ToolCall) -> Vec<String> {
         false => command_display_output(&tool.output),
     };
     let mut lines = split_display_lines(&prettify_json_lines(body));
-    while lines.last().map_or(false, |line| is_blank_row(line)) {
+    while lines.last().is_some_and(|line| is_blank_row(line)) {
         lines.pop();
     }
     lines

@@ -67,7 +67,10 @@ fn piped_help_is_the_plain_main_page_byte_for_byte() {
         assert!(call.passed(), "{}", call.err);
         // `println!` adds the single trailing newline; a pipe gets no escapes.
         assert_eq!(call.out, plain_main_help());
-        assert!(!call.out.contains('\x1b'), "a pipe must not receive escapes");
+        assert!(
+            !call.out.contains('\x1b'),
+            "a pipe must not receive escapes"
+        );
         assert!(call.err.is_empty(), "{}", call.err);
     }
 }
@@ -122,7 +125,10 @@ fn an_unknown_flag_is_the_clap_trailer_on_stderr_and_exits_two() {
         "{}",
         call.err
     );
-    assert!(!call.err.contains('\x1b'), "a pipe must not receive escapes");
+    assert!(
+        !call.err.contains('\x1b'),
+        "a pipe must not receive escapes"
+    );
 }
 
 #[test]

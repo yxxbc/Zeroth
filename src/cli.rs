@@ -443,8 +443,9 @@ fn parse_update_args(mut rest: impl Iterator<Item = String>) -> Result<Cli, Stri
     } else {
         return Err(format!("unrecognized update argument: {first}"));
     };
-    let channel = UpdateChannel::from_name(&channel_name)
-        .ok_or_else(|| format!("invalid update channel '{channel_name}': choose latest, rc, or dev"))?;
+    let channel = UpdateChannel::from_name(&channel_name).ok_or_else(|| {
+        format!("invalid update channel '{channel_name}': choose latest, rc, or dev")
+    })?;
     if let Some(extra) = rest.next() {
         return Err(format!("unexpected update argument: {extra}"));
     }
@@ -893,7 +894,12 @@ mod tests {
         ] {
             assert_eq!(cli(args), Ok(Cli::Help), "{args:?}");
         }
-        for args in [&["--version"][..], &["-V"], &["--version=1"], &["--resume", "-V"]] {
+        for args in [
+            &["--version"][..],
+            &["-V"],
+            &["--version=1"],
+            &["--resume", "-V"],
+        ] {
             assert_eq!(cli(args), Ok(Cli::Version), "{args:?}");
         }
     }
@@ -902,7 +908,10 @@ mod tests {
     fn an_unknown_flag_is_named_in_the_error() {
         for args in [&["--frobnicate"][..], &["-Z"], &["--print", "--nope", "x"]] {
             let err = cli(args).expect_err("must fail");
-            assert!(err.starts_with("unrecognized argument: "), "{args:?}: {err}");
+            assert!(
+                err.starts_with("unrecognized argument: "),
+                "{args:?}: {err}"
+            );
         }
         let err = cli(&["--frobnicate"]).expect_err("must fail");
         assert!(err.contains("--frobnicate"), "{err}");
@@ -918,7 +927,11 @@ mod tests {
 
     #[test]
     fn session_flags_are_exclusive() {
-        for args in [&["-c", "-r"][..], &["-r", "--continue"], &["--resume=", "-c"]] {
+        for args in [
+            &["-c", "-r"][..],
+            &["-r", "--continue"],
+            &["--resume=", "-c"],
+        ] {
             let err = cli(args).expect_err("must fail");
             assert!(
                 err.contains("--continue") && err.contains("--resume"),
@@ -937,10 +950,7 @@ mod tests {
 
     #[test]
     fn mcp_is_a_prompt_not_a_subcommand() {
-        assert_eq!(
-            cli(&["mcp"]),
-            tui(SessionStart::Fresh, Some("mcp"))
-        );
+        assert_eq!(cli(&["mcp"]), tui(SessionStart::Fresh, Some("mcp")));
     }
 
     #[test]
@@ -976,7 +986,10 @@ mod tests {
     #[test]
     fn a_second_positional_reports_the_quote_hint() {
         let err = cli(&["one", "two"]).expect_err("two positionals");
-        assert!(err.contains("one two") || err.contains("unexpected argument"), "{err}");
+        assert!(
+            err.contains("one two") || err.contains("unexpected argument"),
+            "{err}"
+        );
         assert!(err.contains("quote the prompt"), "{err}");
     }
 
@@ -1093,9 +1106,15 @@ mod tests {
             }))
         ));
         let err = cli(&["-p", "--fullscreen", "x"]).expect_err("headless has no screen");
-        assert!(err.contains("--fullscreen") && err.contains("--print"), "{err}");
+        assert!(
+            err.contains("--fullscreen") && err.contains("--print"),
+            "{err}"
+        );
         let err = cli(&["--fullscreen=1"]).expect_err("a value on --fullscreen");
-        assert!(err.contains("--fullscreen") && err.contains("no value"), "{err}");
+        assert!(
+            err.contains("--fullscreen") && err.contains("no value"),
+            "{err}"
+        );
         let err = cli(&["--fullscreen", "--fullscreen"]).expect_err("twice");
         assert!(err.contains("more than once"), "{err}");
     }
@@ -1116,7 +1135,10 @@ mod tests {
             headless(Some("x"), PrintOptions::default())
         );
         let err = cli(&["--verbose=yes", "-p", "x"]).expect_err("a value");
-        assert!(err.contains("--verbose") && err.contains("no value"), "{err}");
+        assert!(
+            err.contains("--verbose") && err.contains("no value"),
+            "{err}"
+        );
         let err = cli(&["-p", "--verbose", "--verbose", "x"]).expect_err("twice");
         assert!(err.contains("more than once"), "{err}");
     }
@@ -1178,10 +1200,7 @@ mod tests {
                     ..PrintOptions::default()
                 },
             );
-            assert_eq!(
-                cli(&["-p", "--output-format", format.label(), "x"]),
-                want
-            );
+            assert_eq!(cli(&["-p", "--output-format", format.label(), "x"]), want);
             let attached = format!("--output-format={}", format.label());
             assert_eq!(cli(&["x", &attached, "-p"]), want);
         }

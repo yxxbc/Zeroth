@@ -738,11 +738,17 @@ mod tests {
     use super::*;
 
     fn url_slices(text: &str) -> Vec<&str> {
-        find_urls(text).into_iter().map(|span| &text[span]).collect()
+        find_urls(text)
+            .into_iter()
+            .map(|span| &text[span])
+            .collect()
     }
 
     fn path_slices(text: &str) -> Vec<&str> {
-        find_paths(text).into_iter().map(|span| &text[span]).collect()
+        find_paths(text)
+            .into_iter()
+            .map(|span| &text[span])
+            .collect()
     }
 
     #[test]

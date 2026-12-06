@@ -447,11 +447,10 @@ impl CommandScope {
     /// The rule's bare name: either the labelled prefix or the whole command.
     #[must_use]
     pub fn label(&self) -> &str {
-        let named = match self {
+        match self {
             Self::Exact(command) => command.as_str(),
             Self::Prefixes { label, .. } => label.as_str(),
-        };
-        named
+        }
     }
 
     /// What the option-2 label and the boundary's toast show: a prefix rule
@@ -509,12 +508,12 @@ struct SplitCommand {
 /// The quote context the scanner is currently inside.
 #[derive(Clone, Copy)]
 enum Quote {
-    /// `'…'`, where only the closing quote is special.
-    SQuoted,
-    /// `"…"` and `$"…"`: backslashes escape and substitutions run.
-    DQuoted,
-    /// `$'…'`: backslashes escape (including `\'`) and nothing runs.
-    AnsicQuoted,
+    /// A single-quoted run, where only the closing quote is special.
+    Single,
+    /// A double-quoted run (and `$"…"`): backslashes escape, substitutions run.
+    Double,
+    /// A `$'…'` run: backslashes escape, including `\'`, and nothing runs.
+    Ansic,
 }
 
 /// Read `command` the way `bash -c` does, as far as segmentation matters. A
@@ -538,12 +537,12 @@ fn parse_command(command: &str) -> Option<SplitCommand> {
         if let Some(mode) = quoting {
             pending.push(c);
             match (mode, c) {
-                (Quote::SQuoted | Quote::AnsicQuoted, '\'') | (Quote::DQuoted, '"') => {
+                (Quote::Single | Quote::Ansic, '\'') | (Quote::Double, '"') => {
                     quoting = None;
                 }
-                (Quote::DQuoted | Quote::AnsicQuoted, '\\') => pending.extend(stream.next()),
-                (Quote::DQuoted, '`') => verbatim = true,
-                (Quote::DQuoted, '$') if stream.peek() == Some(&'(') => verbatim = true,
+                (Quote::Double | Quote::Ansic, '\\') => pending.extend(stream.next()),
+                (Quote::Double, '`') => verbatim = true,
+                (Quote::Double, '$') if stream.peek() == Some(&'(') => verbatim = true,
                 _ => {}
             }
             continue;
@@ -574,9 +573,9 @@ fn parse_command(command: &str) -> Option<SplitCommand> {
             '\'' | '"' => {
                 pending.push(c);
                 quoting = Some(if c == '\'' {
-                    Quote::SQuoted
+                    Quote::Single
                 } else {
-                    Quote::DQuoted
+                    Quote::Double
                 });
                 word_begin = false;
             }
@@ -584,8 +583,8 @@ fn parse_command(command: &str) -> Option<SplitCommand> {
                 pending.push(c);
                 word_begin = false;
                 match stream.peek() {
-                    Some('\'') => quoting = Some(Quote::AnsicQuoted),
-                    Some('"') => quoting = Some(Quote::DQuoted),
+                    Some('\'') => quoting = Some(Quote::Ansic),
+                    Some('"') => quoting = Some(Quote::Double),
                     Some('(') => verbatim = true,
                     _ => {}
                 }

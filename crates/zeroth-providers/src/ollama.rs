@@ -222,7 +222,10 @@ fn compose<'a>(cfg: &ModelConfig, tools: &[Value], messages: &'a [ChatMessage]) 
     // gaps without overriding them.
     let mut options = session_options(cfg);
     let mut extra = cfg.extra_body.clone();
-    let file_options = match extra.remove("options").and_then(|value| value.as_object().cloned()) {
+    let file_options = match extra
+        .remove("options")
+        .and_then(|value| value.as_object().cloned())
+    {
         Some(table) => table,
         None => serde_json::Map::new(),
     };
@@ -333,7 +336,6 @@ enum ImageData<'a> {
     Str(&'a str),
     Attachment(zeroth_model::types::AttachmentBase64<'a>),
 }
-
 
 impl std::fmt::Debug for ImageData<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -594,9 +596,8 @@ impl ChatAccumulator {
         if frame.last {
             self.mark_done(frame.why, frame.prompted, frame.generated);
         }
-        let silent = delta.response.is_empty()
-            && delta.reasoning.is_empty()
-            && delta.tool_calls.is_empty();
+        let silent =
+            delta.response.is_empty() && delta.reasoning.is_empty() && delta.tool_calls.is_empty();
         match (silent, self.closed) {
             (false, _) => Step::Delta(delta),
             (true, true) => Step::Done,
@@ -870,8 +871,7 @@ fn show_window(info: &BTreeMap<String, Value>, details: &ModelDetails) -> Option
 /// # Errors
 /// A decode error when the body isn't a show response.
 pub fn show_record(name: &str, body: &str) -> Result<CatalogRecord> {
-    let show: ShowBody =
-        serde_json::from_str(body).map_err(|e| LlmError::Decode(e.to_string()))?;
+    let show: ShowBody = serde_json::from_str(body).map_err(|e| LlmError::Decode(e.to_string()))?;
     let details = show.details.unwrap_or_default();
     let info = show.model_info.unwrap_or_default();
     Ok(CatalogRecord {
@@ -951,8 +951,7 @@ pub fn entry_of(
         id: record.name.clone(),
         provider: provider.to_string(),
         display_name: record.name.clone(),
-        reasoning: (supports(record, "thinking") == Some(true))
-            .then(|| ladder_for(&record.family)),
+        reasoning: (supports(record, "thinking") == Some(true)).then(|| ladder_for(&record.family)),
         vision: supports(record, "vision"),
         context: context_window(record, server_default, uncapped),
         // Ollama has no OpenAI-style output cap; `options.num_predict` is the
@@ -1020,8 +1019,9 @@ pub fn advice(status: u16, body: &str, model: &str) -> Option<String> {
             "{model} cannot see images — Ollama refused the attachment. Pick a \
              vision model with /model."
         )),
-        429 => Some("Ollama is rate-limiting this account — wait a moment and try again."
-            .to_string()),
+        429 => {
+            Some("Ollama is rate-limiting this account — wait a moment and try again.".to_string())
+        }
         502 => Some(format!(
             "Ollama could not reach the cloud model behind {model} (502) — try again in \
              a moment."
@@ -1185,7 +1185,8 @@ mod tests {
     fn a_user_knob_wins_and_the_files_other_knobs_ride_along() {
         let mut settings = ollama_cfg();
         settings.context = Some(8192);
-        settings.extra_body
+        settings
+            .extra_body
             .insert("keep_alive".to_string(), json!("30m"));
         settings.extra_body.insert(
             "options".to_string(),
@@ -1251,7 +1252,10 @@ mod tests {
 
     #[test]
     fn system_stays_system_and_a_developer_becomes_one() {
-        let messages = build_messages(&[chat_msg("system", "terse"), chat_msg("developer", "also kind")]);
+        let messages = build_messages(&[
+            chat_msg("system", "terse"),
+            chat_msg("developer", "also kind"),
+        ]);
         assert_eq!(messages[0], json!({"role":"system","content":"terse"}));
         assert_eq!(messages[1], json!({"role":"system","content":"also kind"}));
     }

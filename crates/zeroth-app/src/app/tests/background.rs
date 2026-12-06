@@ -41,8 +41,16 @@ fn enter_line(app: &mut App, text: &str) {
 #[test]
 fn a_leading_bang_yields_the_command_verbatim() {
     assert_eq!(shell_query("!ls -la"), Some("ls -la"));
-    assert_eq!(shell_query("!"), Some(""), "a bare bang is empty shell mode");
-    assert_eq!(shell_query("! echo hi"), Some(" echo hi"), "padding survives");
+    assert_eq!(
+        shell_query("!"),
+        Some(""),
+        "a bare bang is empty shell mode"
+    );
+    assert_eq!(
+        shell_query("! echo hi"),
+        Some(" echo hi"),
+        "padding survives"
+    );
     assert_eq!(shell_query("!/usr/bin/env"), Some("/usr/bin/env"));
 }
 
@@ -136,7 +144,11 @@ fn output_accumulates_and_the_tail_is_capped_at_line_edges() {
         app.bg_output("bash_1", &format!("{block}\n"));
     }
     let tail = &app.background()[0].output;
-    assert!(tail.len() <= 16 * 1024, "tail exceeds its cap: {}", tail.len());
+    assert!(
+        tail.len() <= 16 * 1024,
+        "tail exceeds its cap: {}",
+        tail.len()
+    );
     assert!(
         !tail.starts_with('x') || tail.split('\n').next().unwrap().len() == 1024,
         "truncation must not split a line"
@@ -156,7 +168,9 @@ fn a_screen_frame_replaces_the_previous_frame_wholesale() {
     assert_eq!(app.background()[0].output, ">>> 1+1\n2\n>>>");
 
     // 退出通知拍下最后这一帧作为尾巴。
-    let done = app.bg_exited("bash_1", Some(0), false).expect("shell exits");
+    let done = app
+        .bg_exited("bash_1", Some(0), false)
+        .expect("shell exits");
     assert_eq!(done.output_tail, ">>> 1+1\n2\n>>>");
     app.bg_screen("nope", "zzz"); // 无此 id，不 panic
 }
@@ -166,8 +180,13 @@ fn exit_removes_the_shell_and_hands_back_a_completion() {
     let mut app = blank();
     app.bg_started("bash_1", "ping x.com", Some("Ping x".into()), true, None);
     app.bg_output("bash_1", "64 bytes\n");
-    let done = app.bg_exited("bash_1", Some(0), false).expect("shell exits");
-    assert!(app.background().is_empty(), "the registry no longer lists it");
+    let done = app
+        .bg_exited("bash_1", Some(0), false)
+        .expect("shell exits");
+    assert!(
+        app.background().is_empty(),
+        "the registry no longer lists it"
+    );
     assert_eq!(done.id, "bash_1");
     assert_eq!(done.code, Some(0));
     assert!(!done.killed);
@@ -471,7 +490,10 @@ fn down_lights_the_footer_indicator_before_opening_anything() {
         app.panels.background_view,
         Some(BackgroundView::List { selected: 0 })
     );
-    assert!(!app.background_focused(), "the band takes over the highlight");
+    assert!(
+        !app.background_focused(),
+        "the band takes over the highlight"
+    );
 }
 
 #[test]
@@ -506,9 +528,15 @@ fn the_last_exit_clears_the_highlight() {
     let mut app = app_with_shells(&["a", "b"]);
     app.on_key(key(KeyCode::Down));
     app.bg_exited("bash_1", Some(0), false);
-    assert!(app.background_focused(), "one shell remains, so does the light");
+    assert!(
+        app.background_focused(),
+        "one shell remains, so does the light"
+    );
     app.bg_exited("bash_2", Some(0), false);
-    assert!(!app.background_focused(), "the light left with the last shell");
+    assert!(
+        !app.background_focused(),
+        "the light left with the last shell"
+    );
 }
 
 #[test]
@@ -817,7 +845,11 @@ fn the_display_clock_keeps_running_where_the_hint_gate_is_blank() {
 
     app.close_background_view();
     app.open_settings();
-    assert_eq!(app.background_hint_elapsed(), None, "the picker eats Ctrl+B");
+    assert_eq!(
+        app.background_hint_elapsed(),
+        None,
+        "the picker eats Ctrl+B"
+    );
     assert_eq!(
         app.command_elapsed(),
         Some(Duration::from_secs(5)),

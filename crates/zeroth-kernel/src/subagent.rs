@@ -76,10 +76,11 @@ pub fn agent_roots(
     if !is_home(cwd) {
         roots.push(local_agents_dir(cwd));
     }
-    if let Some(root) = project_root {
-        if root != cwd && !is_home(root) {
-            roots.push(local_agents_dir(root));
-        }
+    if let Some(root) = project_root
+        && root != cwd
+        && !is_home(root)
+    {
+        roots.push(local_agents_dir(root));
     }
     roots.extend(config_home.map(|base| base.join(AGENTS_DIR_NAME)));
     roots

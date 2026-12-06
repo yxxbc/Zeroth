@@ -76,7 +76,9 @@ impl UpdateChannel {
     /// # Errors
     /// The override is not `latest`, `rc` or `dev`.
     pub fn resolve(current: &str, override_value: Option<&str>) -> Result<Self, &'static str> {
-        let override_value = override_value.map(str::trim).filter(|value| !value.is_empty());
+        let override_value = override_value
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
         match override_value {
             None => Ok(parse_version(current)
                 .as_ref()
@@ -209,9 +211,9 @@ pub fn package_manager(exe: &Path) -> Option<PackageManager> {
     if has(".bun") {
         return Some(PackageManager::Bun);
     }
-    let yarn_global = segments.windows(3).any(|window| {
-        window[0] == "yarn" && window[1] == "global" && window[2] == "node_modules"
-    });
+    let yarn_global = segments
+        .windows(3)
+        .any(|window| window[0] == "yarn" && window[1] == "global" && window[2] == "node_modules");
     if yarn_global {
         return Some(PackageManager::Yarn);
     }
@@ -324,7 +326,8 @@ impl PartialOrd for Version {
 
 impl Ord for Version {
     fn cmp(&self, other: &Self) -> Ordering {
-        let core = (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch));
+        let core =
+            (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch));
         if core != Ordering::Equal {
             return core;
         }
@@ -578,10 +581,7 @@ fn preview_candidates(tags: &[&str], current: &str, channel: UpdateChannel) -> V
         candidates.push((version, bare.to_string()));
     }
     candidates.sort_by(|(left, _), (right, _)| left.cmp(right));
-    candidates
-        .into_iter()
-        .map(|(_, bare)| bare)
-        .collect()
+    candidates.into_iter().map(|(_, bare)| bare).collect()
 }
 
 /// Where the one-line installer comes from. This project's own repository
@@ -663,7 +663,8 @@ pub fn is_cargo_build_dir(exe: &Path) -> bool {
         return false;
     }
     let in_target = |dir: Option<&Path>| {
-        dir.and_then(Path::file_name).is_some_and(|name| name == "target")
+        dir.and_then(Path::file_name)
+            .is_some_and(|name| name == "target")
     };
     let above = profile.parent();
     in_target(above) || in_target(above.and_then(Path::parent))
@@ -794,7 +795,7 @@ fn select_release(
         }
         let better = best
             .as_ref()
-            .map_or(true, |(seen, _)| version.cmp(seen) == Ordering::Greater);
+            .is_none_or(|(seen, _)| version.cmp(seen) == Ordering::Greater);
         if better {
             best = Some((version, bare));
         }
@@ -899,11 +900,7 @@ pub fn fetch_channel(
     ))
 }
 
-fn fetch_channel_api(
-    current: &str,
-    channel: UpdateChannel,
-    api: &str,
-) -> Result<String, String> {
+fn fetch_channel_api(current: &str, channel: UpdateChannel, api: &str) -> Result<String, String> {
     let target = current_asset_target().ok_or("no release archive for this platform")?;
     let body = fetch_body(api, current)?;
     let releases: Vec<ListedRelease> = serde_json::from_slice(&body)
@@ -921,10 +918,7 @@ fn fetch_body(url: &str, current: &str) -> Result<Vec<u8>, String> {
         .map_err(|err| err.to_string())?;
     let response = http
         .get(url)
-        .header(
-            "user-agent",
-            zeroth_model::types::user_agent(current),
-        )
+        .header("user-agent", zeroth_model::types::user_agent(current))
         .send()
         .map_err(|err| format!("{url}: {err}"))?
         .error_for_status()
@@ -950,10 +944,7 @@ fn probe_asset(url: &str, current: &str) -> Result<bool, String> {
         .map_err(|err| err.to_string())?;
     let response = http
         .head(url)
-        .header(
-            "user-agent",
-            zeroth_model::types::user_agent(current),
-        )
+        .header("user-agent", zeroth_model::types::user_agent(current))
         .send()
         .map_err(|err| format!("{url}: {err}"))?;
     match response.status() {
@@ -977,7 +968,11 @@ mod tests {
             ("0.26.0-unknown", UpdateChannel::Latest),
         ];
         for (version, expected) in inferred {
-            assert_eq!(UpdateChannel::resolve(version, None), Ok(expected), "{version}");
+            assert_eq!(
+                UpdateChannel::resolve(version, None),
+                Ok(expected),
+                "{version}"
+            );
         }
         // Current names are latest / rc / dev; stable and preview remain
         // accepted so an old ZEROTH_UPDATE_CHANNEL does not break a launch.
@@ -1021,7 +1016,10 @@ mod tests {
         ];
         for (older, newer) in ordered {
             assert!(is_newer(older, newer), "{newer} should supersede {older}");
-            assert!(!is_newer(newer, older), "{older} must not supersede {newer}");
+            assert!(
+                !is_newer(newer, older),
+                "{older} must not supersede {newer}"
+            );
         }
         assert!(release_version("0.27.0-dev.20261203.01").is_none());
     }
@@ -1121,7 +1119,11 @@ mod tests {
         let plain = parse_version("0.1.0").expect("plain");
         assert_eq!((plain.major, plain.minor, plain.patch), (0, 1, 0));
         assert!(plain.pre.is_none());
-        assert_eq!(parse_version("v0.1.0"), parse_version("0.1.0"), "v is noise");
+        assert_eq!(
+            parse_version("v0.1.0"),
+            parse_version("0.1.0"),
+            "v is noise"
+        );
         assert_eq!(
             parse_version("1.2.3+build.7"),
             parse_version("1.2.3"),
@@ -1130,14 +1132,7 @@ mod tests {
         let pre = parse_version("0.2.0-rc.1").expect("pre-release");
         assert_eq!(pre.pre.as_deref(), Some("rc.1"));
         for bad in [
-            "",
-            "0.1",
-            "0.1.0.0",
-            "a.b.c",
-            "1.2.3-",
-            "01.0.0",
-            "v",
-            "0.1.0 ",
+            "", "0.1", "0.1.0.0", "a.b.c", "1.2.3-", "01.0.0", "v", "0.1.0 ",
         ] {
             assert!(parse_version(bad).is_none(), "{bad:?} must not parse");
         }

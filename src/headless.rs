@@ -132,7 +132,6 @@ pub fn stdin_read(arg: Option<&str>, kind: StdinKind) -> StdinRead {
         StdinKind::Terminal if asked_for => StdinRead::ToEnd,
         // A plain interactive terminal is never read.
         StdinKind::Terminal => StdinRead::Skip,
-
     }
 }
 
@@ -328,7 +327,6 @@ impl RunOutcome {
         }
     }
 }
-
 
 // ===== 运行写出的东西 =====
 
@@ -788,7 +786,10 @@ impl Reporter {
                 .iter()
                 .flat_map(|agent| {
                     [
-                        format!("● Agent({})", truncate_cols(&agent.description, ARGS_MAX_COLS)),
+                        format!(
+                            "● Agent({})",
+                            truncate_cols(&agent.description, ARGS_MAX_COLS)
+                        ),
                         format!("  ⎿ {}", agent_line(agent)),
                     ]
                 })
@@ -808,7 +809,12 @@ impl Reporter {
     }
 
     /// 把一条定案的历史写进事件流；`announced` 是调用开始时开过的条目 id。
-    fn stream_report(&mut self, item: &HistoryItem, announced: Option<String>, out: &mut Vec<Emit>) {
+    fn stream_report(
+        &mut self,
+        item: &HistoryItem,
+        announced: Option<String>,
+        out: &mut Vec<Emit>,
+    ) {
         let completed = |body: ItemKind<'_>, id: &str| {
             event_json(&JsonEvent::ItemCompleted {
                 item: ItemWire { id, body },
@@ -887,12 +893,20 @@ fn transport_name(label: &str) -> std::borrow::Cow<'static, str> {
 fn body_of(item: &HistoryItem) -> Option<ItemKind<'_>> {
     let body = match item {
         HistoryItem::Message(message) => match message.role {
-            Role::Assistant => ItemKind::AgentMessage { text: &message.text },
-            Role::User => ItemKind::UserMessage { text: &message.text },
-            Role::System => ItemKind::Notice { text: &message.text },
+            Role::Assistant => ItemKind::AgentMessage {
+                text: &message.text,
+            },
+            Role::User => ItemKind::UserMessage {
+                text: &message.text,
+            },
+            Role::System => ItemKind::Notice {
+                text: &message.text,
+            },
             Role::Shell | Role::Error => return None,
         },
-        HistoryItem::Reasoning(reasoning) => ItemKind::Reasoning { text: &reasoning.text },
+        HistoryItem::Reasoning(reasoning) => ItemKind::Reasoning {
+            text: &reasoning.text,
+        },
         HistoryItem::AgentGroup(group) => ItemKind::Subagents {
             background: group.background,
             agents: group
@@ -986,9 +1000,8 @@ fn agent_line(agent: &zeroth_model::types::AgentGroupEntry) -> String {
 fn last_line_of(item: &HistoryItem) -> Option<String> {
     match item {
         HistoryItem::Compaction(compaction) => {
-            let fmt = |n: u64| {
-                crate::ui::format_token_count(usize::try_from(n).unwrap_or(usize::MAX))
-            };
+            let fmt =
+                |n: u64| crate::ui::format_token_count(usize::try_from(n).unwrap_or(usize::MAX));
             Some(format!(
                 "● Context compacted · {} → {} tokens",
                 fmt(compaction.before),
@@ -1035,7 +1048,10 @@ fn last_line_of(item: &HistoryItem) -> Option<String> {
 
 /// The first log line: what is running, where, and on which model.
 fn start_header(start: &RunStart<'_>) -> String {
-    let mut line = format!("zeroth {} · {} · {}", start.version, start.model, start.cwd_display);
+    let mut line = format!(
+        "zeroth {} · {} · {}",
+        start.version, start.model, start.cwd_display
+    );
     if let Some(mode) = start.permission_mode {
         line.push_str(" · ");
         line.push_str(mode.label());
@@ -1059,7 +1075,6 @@ fn call_header(name: &str, args: &str) -> String {
     format!("● {}({summary})", crate::llm::tools::display_name(name))
 }
 
-
 /// `  ⎿ exit 0 · 238 lines`——一次调用的结局，压成一行。
 fn result_preview(call: &zeroth_model::tools::ToolCall) -> String {
     use zeroth_model::tools::ToolStatus;
@@ -1069,7 +1084,9 @@ fn result_preview(call: &zeroth_model::tools::ToolCall) -> String {
             initial_line(&call.output).unwrap_or_else(|| "not run".to_string())
         }
         // A read's output is the numbered body itself: say how much was read.
-        ToolStatus::Ok if call.name.eq_ignore_ascii_case("read") && !call.output.starts_with("Read ") => {
+        ToolStatus::Ok
+            if call.name.eq_ignore_ascii_case("read") && !call.output.starts_with("Read ") =>
+        {
             let count = call.output.lines().count();
             if count == 1 {
                 "read 1 line".to_string()
@@ -1079,8 +1096,7 @@ fn result_preview(call: &zeroth_model::tools::ToolCall) -> String {
         }
         _ => match exit_code_in(&call.output) {
             None => {
-                let first =
-                    initial_line(&call.output).unwrap_or_else(|| "(no output)".to_string());
+                let first = initial_line(&call.output).unwrap_or_else(|| "(no output)".to_string());
                 if call.status == ToolStatus::Failed {
                     format!("failed: {first}")
                 } else {
@@ -1094,7 +1110,6 @@ fn result_preview(call: &zeroth_model::tools::ToolCall) -> String {
     };
     format!("  ⎿ {shown}")
 }
-
 
 fn exit_code_in(output: &str) -> Option<(i64, usize)> {
     let (first, rest) = output.split_once('\n').unwrap_or((output, ""));
@@ -1145,11 +1160,8 @@ fn residue(end: &RunEnd<'_>) -> Vec<Emit> {
     if let Some(notice) = halt_notice(end.stopped_shells, "background command", None) {
         emits.push(notice);
     }
-    if let Some(notice) = halt_notice(
-        end.stopped_agents,
-        "background agent",
-        Some(AGENT_WAIT_ENV),
-    ) {
+    if let Some(notice) = halt_notice(end.stopped_agents, "background agent", Some(AGENT_WAIT_ENV))
+    {
         emits.push(notice);
     }
     emits
@@ -1228,7 +1240,6 @@ fn end_footer(end: &RunEnd<'_>) -> String {
     }
     line
 }
-
 
 /// 毫秒数，超出 `u64` 时饱和。
 fn milliseconds(duration: Duration) -> u64 {
@@ -1322,11 +1333,13 @@ enum JsonEvent<'a> {
     #[serde(rename = "item.completed")]
     ItemCompleted { item: ItemWire<'a> },
     #[serde(rename = "turn.completed")]
-    TurnCompleted { duration_ms: u64, usage: TurnTallies },
+    TurnCompleted {
+        duration_ms: u64,
+        usage: TurnTallies,
+    },
     #[serde(rename = "turn.failed")]
     TurnFailed { error: ErrorWire<'a> },
 }
-
 
 #[derive(serde::Serialize)]
 struct ItemWire<'a> {
@@ -1467,7 +1480,11 @@ mod tests {
     #[test]
     fn a_file_is_always_read_to_its_end() {
         for arg in [Some("summarize"), None, Some("-")] {
-            assert_eq!(stdin_read(arg, StdinKind::File), StdinRead::ToEnd, "{arg:?}");
+            assert_eq!(
+                stdin_read(arg, StdinKind::File),
+                StdinRead::ToEnd,
+                "{arg:?}"
+            );
         }
     }
 
@@ -1661,7 +1678,11 @@ mod tests {
 
     #[test]
     fn the_final_reply_is_the_answer() {
-        let run = [from_user("fix it"), from_assistant("Fixed."), summary_item(3)];
+        let run = [
+            from_user("fix it"),
+            from_assistant("Fixed."),
+            summary_item(3),
+        ];
         assert_eq!(final_answer(&run).as_deref(), Some("Fixed."));
     }
 
@@ -1798,14 +1819,30 @@ mod tests {
             assert_eq!(outcome.subtype(), subtype, "{outcome:?}");
             assert_eq!(outcome.error(), error, "{outcome:?}");
         }
-        check(RunOutcome::Interrupted(15), 143, "error_interrupted",
-              Some("interrupted by SIGTERM"));
-        check(RunOutcome::Interrupted(2), 130, "error_interrupted",
-              Some("interrupted by SIGINT"));
-        check(RunOutcome::MaxTurns("limit".into()), 1, "error_max_turns",
-              Some("limit"));
-        check(RunOutcome::Failed("boom".into()), 1, "error_during_execution",
-              Some("boom"));
+        check(
+            RunOutcome::Interrupted(15),
+            143,
+            "error_interrupted",
+            Some("interrupted by SIGTERM"),
+        );
+        check(
+            RunOutcome::Interrupted(2),
+            130,
+            "error_interrupted",
+            Some("interrupted by SIGINT"),
+        );
+        check(
+            RunOutcome::MaxTurns("limit".into()),
+            1,
+            "error_max_turns",
+            Some("limit"),
+        );
+        check(
+            RunOutcome::Failed("boom".into()),
+            1,
+            "error_during_execution",
+            Some("boom"),
+        );
         check(RunOutcome::Success, 0, "success", None);
     }
 
@@ -1938,10 +1975,7 @@ mod tests {
             summary_item(72),
         ]));
         let outcome = RunOutcome::Success;
-        emits.extend(reporter.finish(&end_fixture(
-            &outcome,
-            Some("Fixed the empty-input panic."),
-        )));
+        emits.extend(reporter.finish(&end_fixture(&outcome, Some("Fixed the empty-input panic."))));
         assert_eq!(
             stderr_lines(&emits),
             vec![
@@ -1952,10 +1986,7 @@ mod tests {
                 "Done in 1m 12s · 3 model replies · 42k tokens (31k cached)",
             ]
         );
-        assert_eq!(
-            stdout_lines(&emits),
-            vec!["Fixed the empty-input panic."]
-        );
+        assert_eq!(stdout_lines(&emits), vec!["Fixed the empty-input panic."]);
     }
 
     #[test]
@@ -2119,12 +2150,17 @@ mod tests {
     fn a_run_that_never_started_explains_and_still_emits_a_result() {
         let error = "no model is configured";
         let took = Duration::from_millis(5);
-        assert_eq!(not_started(OutputFormat::Text, error, took),
-                   [warning(error)]);
+        assert_eq!(
+            not_started(OutputFormat::Text, error, took),
+            [warning(error)]
+        );
         for format in [OutputFormat::Json, OutputFormat::StreamJson] {
             let emits = not_started(format, error, took);
-            assert_eq!(stderr_lines(&emits).as_slice(),
-                       [format!("zeroth: {error}")], "{format:?}");
+            assert_eq!(
+                stderr_lines(&emits).as_slice(),
+                [format!("zeroth: {error}")],
+                "{format:?}"
+            );
             let lines = stdout_lines(&emits);
             assert_eq!(lines.len(), 1, "{format:?}: {lines:?}");
             let result = json_value(&lines[0]);
@@ -2221,7 +2257,10 @@ mod tests {
             !lines.iter().any(|l| l.starts_with("zeroth: HTTP 400")),
             "{lines:?}"
         );
-        assert!(lines.iter().any(|l| l.starts_with("Failed after")), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.starts_with("Failed after")),
+            "{lines:?}"
+        );
     }
 
     #[test]
@@ -2245,16 +2284,35 @@ mod tests {
     fn the_log_withholds_exactly_the_final_answer() {
         let scenarios = [
             vec![from_user("q"), from_assistant("A"), summary_item(1)],
-            vec![from_user("q"), from_assistant("A"),
-                 tool_item("bash", ToolStatus::Ok, "Exit code: 0"),
-                 from_assistant("B"), summary_item(1)],
-            vec![from_user("q"), from_assistant("A"), reasoning_item(),
-                 from_assistant("B"), summary_item(1)],
-            vec![from_user("q"), from_assistant("A"), background_item(),
-                 summary_item(1), from_assistant("B"), summary_item(1)],
-            vec![from_user("q"), from_assistant("A"),
-                 hook_item("Stop hook feedback: x"), from_assistant("B"),
-                 summary_item(1)],
+            vec![
+                from_user("q"),
+                from_assistant("A"),
+                tool_item("bash", ToolStatus::Ok, "Exit code: 0"),
+                from_assistant("B"),
+                summary_item(1),
+            ],
+            vec![
+                from_user("q"),
+                from_assistant("A"),
+                reasoning_item(),
+                from_assistant("B"),
+                summary_item(1),
+            ],
+            vec![
+                from_user("q"),
+                from_assistant("A"),
+                background_item(),
+                summary_item(1),
+                from_assistant("B"),
+                summary_item(1),
+            ],
+            vec![
+                from_user("q"),
+                from_assistant("A"),
+                hook_item("Stop hook feedback: x"),
+                from_assistant("B"),
+                summary_item(1),
+            ],
             vec![from_user("q"), from_assistant("A"), from_error("boom")],
         ];
         for run in scenarios {
@@ -2267,13 +2325,19 @@ mod tests {
             }
             let answer = final_answer(&run);
             for item in &run {
-                let HistoryItem::Message(m) = item else { continue };
+                let HistoryItem::Message(m) = item else {
+                    continue;
+                };
                 if m.role != Role::Assistant {
                     continue;
                 }
                 let kept = answer.as_deref().is_some_and(|a| a.contains(&m.text));
-                assert_eq!(logged.contains(&m.text), !kept,
-                           "{:?} in {run:?}: logged {logged:?}", m.text);
+                assert_eq!(
+                    logged.contains(&m.text),
+                    !kept,
+                    "{:?} in {run:?}: logged {logged:?}",
+                    m.text
+                );
             }
         }
     }
@@ -2300,8 +2364,10 @@ mod tests {
         assert_eq!(events[0]["cwd"], "/home/u/proj");
         assert_eq!(events[0]["permission_mode"], "auto");
         assert_eq!(events[0]["resumed"], false);
-        assert_eq!((item(1)["id"].as_str(), item(1)["type"].as_str()),
-                   (Some("item_0"), Some("user_message")));
+        assert_eq!(
+            (item(1)["id"].as_str(), item(1)["type"].as_str()),
+            (Some("item_0"), Some("user_message"))
+        );
         assert_eq!(item(1)["text"], "fix it");
         assert_eq!(events[2]["type"], "item.started");
         assert_eq!(item(2)["id"], "item_1");
@@ -2374,8 +2440,10 @@ mod tests {
             .collect();
         let get = |n: usize| &events[n]["item"];
         assert_eq!(get(0)["type"], "agent_message");
-        assert_eq!((get(1)["type"].as_str(), get(1)["text"].as_str()),
-                   (Some("reasoning"), Some("think")));
+        assert_eq!(
+            (get(1)["type"].as_str(), get(1)["text"].as_str()),
+            (Some("reasoning"), Some("think"))
+        );
         assert_eq!(get(2)["type"], "tool_call");
         assert_eq!(get(2)["status"], "declined");
         assert_eq!(get(2)["output"], "The call was not run.");
@@ -2439,8 +2507,11 @@ mod tests {
         assert_eq!(events.len(), 2, "{events:?}");
         assert_eq!(events[0]["type"], "item.completed");
         assert_eq!(
-            (events[0]["item"]["id"].as_str(), events[0]["item"]["status"].as_str(),
-             events[0]["item"]["output"].as_str()),
+            (
+                events[0]["item"]["id"].as_str(),
+                events[0]["item"]["status"].as_str(),
+                events[0]["item"]["output"].as_str()
+            ),
             (Some("item_0"), Some("failed"), Some("Interrupted"))
         );
         assert_eq!(events[1]["type"], "result");
@@ -2462,11 +2533,17 @@ mod tests {
         assert_eq!(out.len(), 1, "{out:?}");
         let result = json_value(&out[0]);
         assert_eq!(
-            (result["type"].as_str(), result["subtype"].as_str(), result["is_error"].as_bool()),
+            (
+                result["type"].as_str(),
+                result["subtype"].as_str(),
+                result["is_error"].as_bool()
+            ),
             (Some("result"), Some("success"), Some(false))
         );
-        assert_eq!((result["result"].as_str(), result["session_id"].as_str()),
-                   (Some("A"), Some("18a9-1a2b")));
+        assert_eq!(
+            (result["result"].as_str(), result["session_id"].as_str()),
+            (Some("A"), Some("18a9-1a2b"))
+        );
         assert!(result.get("error").is_none(), "{result}");
         assert_eq!(result["model"], "gpt-5.5");
         assert_eq!(result["num_turns"], 3);
@@ -2477,13 +2554,19 @@ mod tests {
         assert_eq!(result["usage"]["cache_write_input_tokens"], 0);
         let denial = &result["permission_denials"][0];
         assert_eq!(
-            (denial["tool_name"].as_str(), denial["tool_use_id"].as_str(),
-             denial["tool_input"]["command"].as_str()),
+            (
+                denial["tool_name"].as_str(),
+                denial["tool_use_id"].as_str(),
+                denial["tool_input"]["command"].as_str()
+            ),
             (Some("bash"), Some("call_7"), Some("rm x"))
         );
         assert!(denial.get("agent").is_none(), "{denial}");
-        assert!(out[0].starts_with(r#"{"type":"result","subtype":"success","is_error":false"#),
-                "{}", out[0]);
+        assert!(
+            out[0].starts_with(r#"{"type":"result","subtype":"success","is_error":false"#),
+            "{}",
+            out[0]
+        );
     }
 
     #[test]
@@ -2491,9 +2574,8 @@ mod tests {
         let outcome = RunOutcome::MaxTurns("Stopped after 3 model replies".into());
         let mut end = end_fixture(&outcome, None);
         end.session_id = None;
-        let result = json_value(
-            &stdout_lines(&Reporter::new(OutputFormat::Json, false).finish(&end))[0],
-        );
+        let result =
+            json_value(&stdout_lines(&Reporter::new(OutputFormat::Json, false).finish(&end))[0]);
         assert_eq!(result["subtype"], "error_max_turns");
         assert_eq!(result["is_error"], true);
         assert_eq!(result["result"], "");
@@ -2509,7 +2591,11 @@ mod tests {
             encoded,
             r#"{"tool_name":"bash","tool_use_id":"call_7","tool_input":{"command":"rm -rf build"}}"#
         );
-        let sub = Denial::from(&refusal(PermissionKind::Bash, "rm -rf build", Some("explore")));
+        let sub = Denial::from(&refusal(
+            PermissionKind::Bash,
+            "rm -rf build",
+            Some("explore"),
+        ));
         let value = serde_json::to_value(&sub).expect("serializes");
         assert_eq!(value["agent"], "explore");
         for (kind, label) in [

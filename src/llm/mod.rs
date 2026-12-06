@@ -235,10 +235,7 @@ mod tests {
             let original = with_image();
             let copy = original.clone();
             assert!(
-                AttachmentUrl::ptr_eq(
-                    image_part(&original.content),
-                    image_part(&copy.content)
-                ),
+                AttachmentUrl::ptr_eq(image_part(&original.content), image_part(&copy.content)),
                 "one allocation, shared"
             );
         }

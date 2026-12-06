@@ -197,14 +197,17 @@ fn reminder_sections<'a>(
     // Where listings may start: after the instructions, when there are any.
     let mut listings_start = 0;
     let instructions = instructions.map(str::trim).filter(|text| !text.is_empty());
-    if let Some(docs) = instructions {
-        if let Some(at) = reminder.find(docs) {
-            cuts.push((0, Category::ProjectDocs));
-            listings_start = at + docs.len();
-        }
+    if let Some(docs) = instructions
+        && let Some(at) = reminder.find(docs)
+    {
+        cuts.push((0, Category::ProjectDocs));
+        listings_start = at + docs.len();
     }
     let headers = [
-        (Category::Secrets, zeroth_model::secrets::SECRET_LISTING_HEADER),
+        (
+            Category::Secrets,
+            zeroth_model::secrets::SECRET_LISTING_HEADER,
+        ),
         (Category::AgentTypes, crate::subagents::AGENT_LISTING_HEADER),
         (Category::Skills, crate::skills::SKILL_LISTING_HEADER),
     ];
@@ -561,10 +564,12 @@ mod tests {
 
     #[test]
     fn one_requests_cache_share_is_its_reads_over_its_input() {
-        let mut usage = TokenUsage::default();
-        usage.input = 400;
-        usage.output = 9;
-        usage.cached = 100;
+        let usage = TokenUsage {
+            input: 400,
+            output: 9,
+            cached: 100,
+            ..TokenUsage::default()
+        };
         assert_eq!(cache_share(&usage), Some(0.25), "100 of 400 input tokens");
         assert_eq!(
             cache_share(&TokenUsage::default()),
@@ -630,11 +635,7 @@ mod tests {
         assert_eq!(tokens(&breakdown, Category::SystemTools), 23);
         assert_eq!(
             pairs(&breakdown, Category::SystemTools),
-            vec![
-                pair("bash", 10),
-                pair("web_search", 8),
-                pair("read", 5)
-            ]
+            vec![pair("bash", 10), pair("web_search", 8), pair("read", 5)]
         );
         assert_eq!(item_count(&breakdown, Category::SystemTools), 3);
         let categories: Vec<Category> = breakdown.slices.iter().map(|s| s.category).collect();
@@ -790,10 +791,7 @@ mod tests {
         let text = reminder(&[&docs, &skills]);
         let breakdown = reminder_docs(&text, &docs);
         let closing = "\n</system-reminder>".len();
-        assert_eq!(
-            tokens(&breakdown, Category::Skills),
-            skills.len() + closing
-        );
+        assert_eq!(tokens(&breakdown, Category::Skills), skills.len() + closing);
         assert_eq!(
             sorted_labels(&breakdown, Category::Skills),
             ["dataviz", "haiku-writer"]
@@ -1056,8 +1054,13 @@ mod tests {
     fn the_categories_read_as_the_page_names_them() {
         let labels: Vec<&str> = Category::ALL.iter().map(|c| c.label()).collect();
         let expected = [
-            "System prompt", "System tools", "Project docs",
-            "Skills", "Agent types", "Secrets", "Messages",
+            "System prompt",
+            "System tools",
+            "Project docs",
+            "Skills",
+            "Agent types",
+            "Secrets",
+            "Messages",
         ];
         assert_eq!(labels, expected);
         assert_eq!(Category::SystemTools.unit(), ("tool", "tools"));

@@ -121,9 +121,7 @@ fn inset_wrapped(text: &str, style: Style, width: u16) -> Vec<Line<'static>> {
     let room = narrow_width(MODEL_INDENT, width);
     super::wrap::wrap_text(text, room)
         .into_iter()
-        .map(|piece| {
-            Line::from(vec![Span::raw(MODEL_INDENT), Span::styled(piece, style)])
-        })
+        .map(|piece| Line::from(vec![Span::raw(MODEL_INDENT), Span::styled(piece, style)]))
         .collect()
 }
 
@@ -233,12 +231,7 @@ fn accent_parts(active: bool) -> (String, Style, Style) {
 /// An item's title row: marker, checkbox, title and — for a changed item — its
 /// badge. When the row is folded, what the item runs is appended as one
 /// `…`-cut row.
-fn item_title_row(
-    item: &ReviewItem,
-    highlighted: bool,
-    folded: bool,
-    width: u16,
-) -> Line<'static> {
+fn item_title_row(item: &ReviewItem, highlighted: bool, folded: bool, width: u16) -> Line<'static> {
     let (marker, marker_style, title_style) = accent_parts(highlighted);
     let (checkbox, checkbox_style) = if item.checked {
         (ASK_CHECKED, Style::new().fg(ask_picked_color()))
@@ -302,7 +295,11 @@ fn truncated(mut rows: Vec<Line<'static>>, cap: usize, width: u16) -> Vec<Line<'
     }
     rows.truncate(cap.max(1));
     if let Some(last) = rows.last_mut() {
-        let joined: String = last.spans.iter().map(|span| span.content.as_ref()).collect();
+        let joined: String = last
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
         let style = last.spans.last().map_or_default(|span| span.style);
         let inset = detail_column();
         let body = joined.get(inset..).unwrap_or_default().trim_end();
@@ -361,7 +358,7 @@ fn hint_rows(whole: bool, width: u16) -> Vec<Line<'static>> {
 }
 
 /// Every section/item pair in display order.
-fn flattened<'a>(page: &'a ReviewPage) -> Vec<(&'a ReviewSection, &'a ReviewItem)> {
+fn flattened(page: &ReviewPage) -> Vec<(&ReviewSection, &ReviewItem)> {
     page.sections
         .iter()
         .flat_map(|section| section.items.iter().map(move |item| (section, item)))

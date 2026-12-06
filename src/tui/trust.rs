@@ -37,7 +37,11 @@ impl<T: Clone> ProjectFile<T> {
     /// `(path, fingerprint, parse)` — but only for a file that parsed.
     fn approval_basis(&self) -> Option<(String, String, T)> {
         let parsed = self.parsed.as_ref().ok()?.clone();
-        Some((self.path.display().to_string(), self.fingerprint.clone(), parsed))
+        Some((
+            self.path.display().to_string(),
+            self.fingerprint.clone(),
+            parsed,
+        ))
     }
 }
 
@@ -125,7 +129,10 @@ impl TrustState {
                 zeroth::i18n::tui::trust_scope_user(),
             ));
         }
-        let project_hooks = self.project.as_ref().and_then(|project| project.hooks.as_ref());
+        let project_hooks = self
+            .project
+            .as_ref()
+            .and_then(|project| project.hooks.as_ref());
         if let Some(file) = project_hooks
             && let Ok(parsed) = &file.parsed
         {
@@ -245,9 +252,8 @@ impl TrustState {
         let Some(path) = self.ledger_path.as_ref() else {
             return Ok(());
         };
-        let not_saved = |err: &dyn std::fmt::Display| {
-            zeroth::i18n::tui::trust_not_saved(&err.to_string())
-        };
+        let not_saved =
+            |err: &dyn std::fmt::Display| zeroth::i18n::tui::trust_not_saved(&err.to_string());
         let existing = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -477,7 +483,10 @@ mod tests {
         assert_eq!(page.sections.len(), 1, "one file, one section");
         let items = &page.sections[0].items;
         assert_eq!(items.len(), 1, "the one configured hook");
-        assert!(items[0].change.is_none(), "a new hook carries no change badge");
+        assert!(
+            items[0].change.is_none(),
+            "a new hook carries no change badge"
+        );
         assert!(items[0].checked, "it starts selected");
     }
 
@@ -523,7 +532,9 @@ mod tests {
         .expect("the fixture parses");
         state.user_file = Some((PathBuf::from(&source), changed));
 
-        let page = state.hooks_page(None).expect("a changed hook opens the review");
+        let page = state
+            .hooks_page(None)
+            .expect("a changed hook opens the review");
         let items = &page.sections[0].items;
         assert_eq!(items.len(), 1, "the changed hook");
         assert!(

@@ -2281,9 +2281,10 @@ mod tests {
     fn what_cannot_be_seen_stays_open() {
         let eventfd =
             "tfd:        4 events:       19 data:           986650  pos:0 ino:80e sdev:10";
-        let mut unreadable = on_a_terminal()
-            .watches(3, &[eventfd])
-            .at(4, "anon_inode:[eventfd]", ANON);
+        let mut unreadable =
+            on_a_terminal()
+                .watches(3, &[eventfd])
+                .at(4, "anon_inode:[eventfd]", ANON);
         unreadable.infos.clear();
         assert_eq!(
             judge(&epoll_line(3), &unreadable),
@@ -2317,7 +2318,9 @@ mod tests {
             on_a_terminal()
                 .watches(
                     3,
-                    &[&format!("tfd: {fd:8} events:       19 data:               0")],
+                    &[&format!(
+                        "tfd: {fd:8} events:       19 data:               0"
+                    )],
                 )
                 .at(4, "socket:[9]", SOCKET)
         };
@@ -2402,10 +2405,7 @@ mod tests {
             .at(11, "pipe:[77]", PIPE)
             .at(13, "pipe:[78]", PIPE_2)
             .bytes_at(0x7f00_0000, poll_array(&[(11, 0x1), (13, 0x1)]));
-        assert_eq!(
-            judge(&poll_line(0x7f00_0000, 2), &cargo),
-            Thread::Elsewhere
-        );
+        assert_eq!(judge(&poll_line(0x7f00_0000, 2), &cargo), Thread::Elsewhere);
         let writer = on_a_terminal().bytes_at(0x7f00_1000, poll_array(&[(1, 0x4)]));
         assert_eq!(
             judge(&poll_line(0x7f00_1000, 1), &writer),
@@ -2419,10 +2419,7 @@ mod tests {
         // bash's readline at its prompt: a `pselect6` over one descriptor, the
         // read set marking descriptor 0 — and make on its jobserver pipe.
         let bash = on_a_terminal().bytes_at(0x7ffd_1000, select_set(&[0], 1));
-        assert_eq!(
-            judge(&select_line(1, 0x7ffd_1000), &bash),
-            Thread::Terminal
-        );
+        assert_eq!(judge(&select_line(1, 0x7ffd_1000), &bash), Thread::Terminal);
         let make = on_a_terminal()
             .at(3, "pipe:[77]", PIPE)
             .bytes_at(0x7ffd_2000, select_set(&[3], 1));
@@ -2601,11 +2598,7 @@ mod tests {
     fn a_tree_on_other_things_waits_elsewhere() {
         let cases: [(&[Thread], bool, Probe); 3] = [
             (&[Thread::Busy, Thread::Elsewhere], false, Probe::Elsewhere),
-            (
-                &[Thread::Elsewhere, Thread::Maybe],
-                false,
-                Probe::Polling,
-            ),
+            (&[Thread::Elsewhere, Thread::Maybe], false, Probe::Polling),
             (&[Thread::Elsewhere], true, Probe::Unknown),
         ];
         for (tree, blind, expected) in cases {
@@ -2784,9 +2777,7 @@ mod tests {
         let mut session = spawn(crate::subprocess::test_detach_helper(), cmdline).expect("spawns");
         let path = terminal_path(&session.master).expect("the terminal has a path");
         let pid = session.child.id();
-        (&session.master)
-            .write_all(keys.as_bytes())
-            .expect("types");
+        (&session.master).write_all(keys.as_bytes()).expect("types");
         let mut work = Work::default();
         let started = Instant::now();
         while started.elapsed() < Duration::from_millis(1500) {

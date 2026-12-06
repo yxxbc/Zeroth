@@ -103,12 +103,7 @@ fn dim_indented_body(text: &str, width: u16) -> Vec<Line<'static>> {
     let body_width = width.saturating_sub(BULLET_WIDTH).max(1);
     wrap_text(text, body_width)
         .into_iter()
-        .map(|row| {
-            Line::from(vec![
-                Span::raw(INDENT.to_string()),
-                Span::styled(row, dim),
-            ])
-        })
+        .map(|row| Line::from(vec![Span::raw(INDENT.to_string()), Span::styled(row, dim)]))
         .collect()
 }
 

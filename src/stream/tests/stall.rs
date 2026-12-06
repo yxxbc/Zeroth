@@ -38,13 +38,8 @@ fn joining_a_cancelled_stall_waits_out_the_whole_stall() {
 /// in order.
 fn turn_events(how_long: Duration, prompt: &str) -> Vec<StreamEvent> {
     let (tx, mut rx) = unbounded_channel();
-    let handle = StallAi::new(how_long).spawn(
-        prompt.to_string(),
-        vec![],
-        vec![],
-        tx,
-        CancelToken::new(),
-    );
+    let handle =
+        StallAi::new(how_long).spawn(prompt.to_string(), vec![], vec![], tx, CancelToken::new());
     handle.join().unwrap();
     let mut seen = Vec::new();
     while let Ok(event) = rx.try_recv() {
@@ -58,7 +53,11 @@ fn an_undisturbed_stall_runs_an_ordinary_turn() {
     // Left alone it is a normal turn; the smoke suite leans on this to rehearse
     // a turn that hangs without being interrupted.
     let events = turn_events(Duration::from_millis(10), "ping");
-    assert_eq!(events.len(), 2, "one chunk, then the done marker: {events:?}");
+    assert_eq!(
+        events.len(),
+        2,
+        "one chunk, then the done marker: {events:?}"
+    );
     assert!(matches!(events[0], StreamEvent::Chunk(_)));
     assert_eq!(events[1], StreamEvent::StreamDone);
 }

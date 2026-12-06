@@ -36,7 +36,9 @@ fn style_of(segments: &[(String, Style)], needle: &str) -> Style {
 }
 
 fn has_link(links: &[(String, String)], text: &str, target: &str) -> bool {
-    links.iter().any(|(shown, url)| shown == text && url == target)
+    links
+        .iter()
+        .any(|(shown, url)| shown == text && url == target)
 }
 
 #[test]
@@ -65,7 +67,10 @@ fn a_markdown_link_marks_its_text_and_shown_url() {
     let target = "https://x.com/d";
     let segments = rendered("see [docs](https://x.com/d) ok");
     let links = links_of(&segments);
-    assert!(has_link(&links, "docs", target), "link text clickable: {links:?}");
+    assert!(
+        has_link(&links, "docs", target),
+        "link text clickable: {links:?}"
+    );
     assert!(
         has_link(&links, target, target),
         "shown URL clickable: {links:?}"
@@ -96,7 +101,8 @@ fn nested_emphasis_inside_a_link_text_keeps_the_target() {
 #[test]
 fn code_spans_link_urls_without_changing_their_text_or_style() {
     let base = Style::new().add_modifier(Modifier::BOLD);
-    let code = "curl  \"https://one.example.test/?token=0123456789abcdef\" https://two.example.test/path";
+    let code =
+        "curl  \"https://one.example.test/?token=0123456789abcdef\" https://two.example.test/path";
     let segments = inline_spans(&parse_inline(&format!("`{code}`")), base);
     let expected: Vec<(String, String)> = [
         "https://one.example.test/?token=0123456789abcdef",
@@ -227,7 +233,8 @@ fn a_markdown_targets_decoration_parens_stay_prose() {
 fn literal_url_marking_handles_every_style_boundary_and_multiple_urls() {
     let bold = Style::new().add_modifier(Modifier::BOLD);
     let italic = Style::new().add_modifier(Modifier::ITALIC);
-    let text = "λ ['https://one.example.test/a_(b)!','https://two.example.test/日本?q=one&two=2?'] end";
+    let text =
+        "λ ['https://one.example.test/a_(b)!','https://two.example.test/日本?q=one&two=2?'] end";
     let urls = [
         "https://one.example.test/a_(b)!",
         "https://two.example.test/日本?q=one&two=2?",
@@ -243,7 +250,10 @@ fn literal_url_marking_handles_every_style_boundary_and_multiple_urls() {
         ];
         let marked = crate::ui::inline::linkify_code_segments(pieces);
         assert_eq!(
-            marked.iter().map(|(text, _)| text.as_str()).collect::<String>(),
+            marked
+                .iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<String>(),
             text,
             "bytes survive at {split}"
         );
@@ -291,7 +301,10 @@ fn literal_url_marking_crosses_syntax_styles_and_preserves_unicode_and_spacing()
     let actual = crate::ui::inline::linkify_code_segments(segments.clone());
     let links = links_of(&actual);
     assert_eq!(
-        links.iter().map(|(shown, _)| shown.as_str()).collect::<String>(),
+        links
+            .iter()
+            .map(|(shown, _)| shown.as_str())
+            .collect::<String>(),
         TARGET,
         "the URL crosses the style boundary whole"
     );

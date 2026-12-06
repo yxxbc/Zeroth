@@ -148,9 +148,7 @@ pub(super) fn export_menu_rows(app: &App, width: u16) -> u16 {
 /// the running turn. Limited by the terminal height.
 #[must_use]
 pub fn export_picker_height(app: &App, width: u16, term_height: u16) -> Option<u16> {
-    if app.menus.export_picker.is_none() {
-        return None;
-    }
+    app.menus.export_picker.as_ref()?;
     let rows = export_menu_rows(app, width);
     Some(super::layout::view_height(app, width, rows, term_height))
 }

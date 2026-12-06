@@ -118,11 +118,9 @@ impl PermissionStore {
             PermissionKind::Write | PermissionKind::Edit => self.save_mode(gate.mode()),
             // A rule saves the allowlist and nothing else — the live mode may
             // be this run's seed and must not be written.
-            PermissionKind::Bash => config::save_permission_commands(
-                self.path.as_deref(),
-                &self.project,
-                &gate.rules(),
-            ),
+            PermissionKind::Bash => {
+                config::save_permission_commands(self.path.as_deref(), &self.project, &gate.rules())
+            }
             // A session approval is not a rule; there is nothing to save.
             PermissionKind::Session => {}
         }

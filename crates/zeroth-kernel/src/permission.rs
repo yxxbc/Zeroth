@@ -542,9 +542,8 @@ impl PermissionGate {
     pub fn wait(&self, id: &str, cancelled: &dyn Fn() -> bool) -> Option<PermissionDecision> {
         let mut guard = self.lock();
         loop {
-            match guard.decisions.remove(id) {
-                Some(decision) => return Some(decision),
-                None => {}
+            if let Some(decision) = guard.decisions.remove(id) {
+                return Some(decision);
             }
             if cancelled() {
                 return None;
@@ -1617,8 +1616,10 @@ mod tests {
         let mut file = PermissionsFile::parse(
             r#"{"projects":{"/proj":{"allow_commands":["ls *"],"mode":"edit"}}}"#,
         );
-        let mut rules = PermissionRules::default();
-        rules.mode = PermissionMode::Manual;
+        let mut rules = PermissionRules {
+            mode: PermissionMode::Manual,
+            ..PermissionRules::default()
+        };
         rules.prefixes.insert(String::from("ls"));
         rules.remember(&bash("cargo test"));
         file.record_commands("/proj", &rules);

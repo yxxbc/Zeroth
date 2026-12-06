@@ -204,8 +204,7 @@ fn every_pre_split_public_symbol_is_still_reachable() {}
 
 #[test]
 fn the_application_reexports_the_workspace_provider_policy_types() {
-    let mode: zeroth::llm::reasoning::ThinkingMode =
-        zeroth_providers::reasoning::ThinkingMode::Off;
+    let mode: zeroth::llm::reasoning::ThinkingMode = zeroth_providers::reasoning::ThinkingMode::Off;
     assert_eq!(
         zeroth::llm::reasoning::reasoning_effort_value(mode),
         Some("none")

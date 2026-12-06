@@ -58,7 +58,10 @@ fn wrapped_inset(text: &str, color: Color, width: u16) -> Vec<Line<'static>> {
     let rows = wrap_output(text, room as u16);
     rows.into_iter()
         .map(|row| {
-            Line::from(vec![Span::raw(ASK_INDENT), Span::styled(row, Style::new().fg(color))])
+            Line::from(vec![
+                Span::raw(ASK_INDENT),
+                Span::styled(row, Style::new().fg(color)),
+            ])
         })
         .collect()
 }
@@ -90,10 +93,7 @@ fn tab_bar(prompt: &AskPrompt, width: u16) -> Line<'static> {
         .bg(ask_chip_current_bg());
     let mut spans = vec![Span::raw(ASK_INDENT)];
     if prompt.has_submit_tab() {
-        spans.extend([
-            Span::styled(ASK_ARROW_LEFT, dim),
-            Span::raw(ASK_CHIP_GAP),
-        ]);
+        spans.extend([Span::styled(ASK_ARROW_LEFT, dim), Span::raw(ASK_CHIP_GAP)]);
     }
     for (i, question) in prompt.request.questions.iter().enumerate() {
         if i > 0 {
@@ -579,7 +579,11 @@ fn other_lines(
     }
     let mut spans = lead_spans(selected, number);
     if question.multi_select {
-        let mark = if state.other_chosen { ASK_CHECKED } else { ASK_UNCHECKED };
+        let mark = if state.other_chosen {
+            ASK_CHECKED
+        } else {
+            ASK_UNCHECKED
+        };
         let mark_style = if state.other_chosen {
             Style::new().fg(ask_picked_color())
         } else {
@@ -625,8 +629,8 @@ fn render_preview(
         .filter(|row| *row != AskRow::Chat)
         .collect();
     // 左列取最宽的行，但既给面板留下可用宽度，也不超过总宽的一半。
-    let max_left = ((f32::from(page_width) * ASK_LEFT_MAX_SHARE) as usize)
-        .max(content_column() + 8);
+    let max_left =
+        ((f32::from(page_width) * ASK_LEFT_MAX_SHARE) as usize).max(content_column() + 8);
     let label_room = |row: &AskRow| match *row {
         AskRow::Option(i) => cols(&question.options[i].label),
         AskRow::Other => cols(ask_other_label()).max(cols(state.other.trim())),
@@ -685,7 +689,14 @@ fn render_preview(
                 let top = left.len();
                 let mut inner_seat = None;
                 let rendered = other_lines(
-                    app, prompt, question, state, selected, entry_room, top, &mut inner_seat,
+                    app,
+                    prompt,
+                    question,
+                    state,
+                    selected,
+                    entry_room,
+                    top,
+                    &mut inner_seat,
                 );
                 left.extend(rendered.into_iter().map(|line| line.spans));
                 if let Some((vrow, col)) = inner_seat {
@@ -982,10 +993,7 @@ fn render_review(
             *marker = Some(lines.len());
         }
         let mut spans = lead_spans(selected, Some(i + 1));
-        spans.push(Span::styled(
-            (*label).to_string(),
-            selected_style(selected),
-        ));
+        spans.push(Span::styled((*label).to_string(), selected_style(selected)));
         lines.push(Line::from(spans));
     }
 }

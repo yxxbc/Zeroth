@@ -88,7 +88,10 @@ mod tests {
         }
 
         fn joined_settled(&self) -> String {
-            self.screens.iter().map(|(settled, _)| settled.as_str()).collect()
+            self.screens
+                .iter()
+                .map(|(settled, _)| settled.as_str())
+                .collect()
         }
     }
 

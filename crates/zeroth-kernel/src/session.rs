@@ -22,10 +22,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::agents::AgentStatus;
 use crate::checkpoint::Checkpoint;
+use zeroth_model::hooks::{HookReport, HookSaid, RanHook};
 pub use zeroth_model::session::{
     SessionSnippet, SessionSummary, project_name_from_cwd, relative_age, title_of,
 };
-use zeroth_model::hooks::{HookReport, HookSaid, RanHook};
 use zeroth_model::status::TurnSummary;
 use zeroth_model::tools::{ToolCall, ToolStatus};
 use zeroth_model::types::STATUS_VERBS;
@@ -754,13 +754,12 @@ const LEGACY_DONE_VERBS: &[&str] = &["Done", "Finished", "Completed", "Wrapped u
 /// tense or a [`LEGACY_DONE_VERBS`] entry — or `Done` for one this build does
 /// not know: [`TurnSummary::verb`] is `&'static str`.
 fn verb_static(name: &str) -> &'static str {
-    let known = STATUS_VERBS
+    let mut known = STATUS_VERBS
         .iter()
         .map(|verb| verb.done)
         .chain(LEGACY_DONE_VERBS.iter().copied());
     known
-        .filter(|verb| *verb == name)
-        .next()
+        .find(|verb| *verb == name)
         .unwrap_or(LEGACY_DONE_VERBS[0])
 }
 
@@ -1032,13 +1031,13 @@ pub fn retain_usage(usage: &mut Vec<RequestUsage>, len: usize) {
 pub fn parse_checkpoints(text: &str) -> Vec<Checkpoint> {
     let mut checkpoints = Vec::new();
     for raw in text.lines() {
-        if let Ok(record) = serde_json::from_str::<LineRecord>(raw.trim()) {
-            if let ItemRecord::Checkpoint(cp) = record.item {
-                checkpoints.push(Checkpoint {
-                    after: cp.after,
-                    commit: cp.commit,
-                });
-            }
+        if let Ok(record) = serde_json::from_str::<LineRecord>(raw.trim())
+            && let ItemRecord::Checkpoint(cp) = record.item
+        {
+            checkpoints.push(Checkpoint {
+                after: cp.after,
+                commit: cp.commit,
+            });
         }
     }
     checkpoints
@@ -1321,20 +1320,18 @@ fn push_history_item(items: &mut Vec<HistoryItem>, record: ItemRecord) {
                     active_form: task.active_form,
                 })
                 .collect();
-            items.push(HistoryItem::TaskCall(
-                zeroth_model::tasks::TaskCallRecord {
-                    tasks: zeroth_state::tasks::TaskStore::from_parts(tasks, record.next_id),
-                    position: record.position,
-                    call_id: record.call_id,
-                    batch: record.batch,
-                    name: record.name,
-                    args: record.args,
-                    arguments: record.arguments,
-                    output: record.output,
-                    ok: record.ok,
-                    timestamp: record.timestamp,
-                },
-            ));
+            items.push(HistoryItem::TaskCall(zeroth_model::tasks::TaskCallRecord {
+                tasks: zeroth_state::tasks::TaskStore::from_parts(tasks, record.next_id),
+                position: record.position,
+                call_id: record.call_id,
+                batch: record.batch,
+                name: record.name,
+                args: record.args,
+                arguments: record.arguments,
+                output: record.output,
+                ok: record.ok,
+                timestamp: record.timestamp,
+            }));
         }
         // Checkpoints live in the same file but are not transcript entries —
         // `parse_checkpoints` reads them for code reset. Skipping them here
@@ -1365,7 +1362,11 @@ pub fn preview_of(items: &[HistoryItem]) -> Option<String> {
         let HistoryItem::Message(message) = item else {
             continue;
         };
-        let flat = message.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let flat = message
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         if flat.is_empty() {
             continue;
         }
@@ -1416,7 +1417,11 @@ pub fn extract_summary_details(items: &[HistoryItem]) -> (usize, Vec<SessionSnip
             Role::Assistant => false,
             Role::Error | Role::System => continue,
         };
-        let flat = message.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let flat = message
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         if flat.is_empty() {
             continue;
         }
@@ -1539,17 +1544,15 @@ pub fn append_session_title(path: &Path, title: &str, stamp: &str) -> std::io::R
 /// clipped to 400 characters for title generation).
 #[must_use]
 pub fn first_turn_texts(items: &[HistoryItem]) -> Option<(String, String)> {
-    let user = items
-        .iter()
-        .find_map(|item| match item {
-            HistoryItem::Message(m) if m.role == Role::User && !m.text.trim().is_empty() => {
-                Some(clip_chars(m.text.trim(), 400))
-            }
-            HistoryItem::Message(m) if m.role == Role::Shell && !m.text.trim().is_empty() => {
-                Some(clip_chars(&format!("! {}", m.text.trim()), 400))
-            }
-            _ => None,
-        })?;
+    let user = items.iter().find_map(|item| match item {
+        HistoryItem::Message(m) if m.role == Role::User && !m.text.trim().is_empty() => {
+            Some(clip_chars(m.text.trim(), 400))
+        }
+        HistoryItem::Message(m) if m.role == Role::Shell && !m.text.trim().is_empty() => {
+            Some(clip_chars(&format!("! {}", m.text.trim()), 400))
+        }
+        _ => None,
+    })?;
     let assistant = items
         .iter()
         .find_map(|item| match item {

@@ -98,7 +98,7 @@ pub fn utf8_locale(var: impl Fn(&str) -> Option<String>) -> Option<(&'static str
     let effective = ["LC_ALL", "LC_CTYPE", "LANG"]
         .into_iter()
         .filter(|name| has_it(&var, name))
-        .find_map(|name| var(name));
+        .find_map(&var);
     if effective.as_deref().is_some_and(names_utf8) {
         return None;
     }

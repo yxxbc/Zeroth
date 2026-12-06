@@ -539,10 +539,10 @@ fn is_callable(record: &serde_json::Value) -> bool {
     let Some(capabilities) = copilot_capabilities(record) else {
         return true;
     };
-    if let Some(kind) = capabilities.get("type").and_then(serde_json::Value::as_str) {
-        if kind != "chat" {
-            return false;
-        }
+    if let Some(kind) = capabilities.get("type").and_then(serde_json::Value::as_str)
+        && kind != "chat"
+    {
+        return false;
     }
     let endpoints = record
         .get("supported_endpoints")
@@ -782,10 +782,10 @@ fn vision_support_of(record: &serde_json::Value) -> Option<bool> {
     if let Some(caps) = anthropic_capabilities(record) {
         return Some(supported(caps.get("image_input")));
     }
-    if let Some(arch) = record.get("architecture").filter(|a| a.is_object()) {
-        if let Some(answer) = architecture_vision(arch) {
-            return Some(answer);
-        }
+    if let Some(arch) = record.get("architecture").filter(|a| a.is_object())
+        && let Some(answer) = architecture_vision(arch)
+    {
+        return Some(answer);
     }
     // GitHub Copilot's `capabilities.supports.vision`. It never sends `false` —
     // an unsupported capability is simply absent — so once the object exists,

@@ -355,7 +355,10 @@ impl SessionIo {
     #[must_use]
     pub fn origin_mark(&self) -> Mark {
         let created = self.lock().created;
-        Mark { at: created, seq: 0 }
+        Mark {
+            at: created,
+            seq: 0,
+        }
     }
 
     /// Monitor: fold one chunk of output into both views. Returns the replies
@@ -1266,7 +1269,9 @@ mod tests {
     }
 
     fn status_calm() -> Status {
-        Status::Running { waiting: Waiting::No }
+        Status::Running {
+            waiting: Waiting::No,
+        }
     }
 
     fn input_report(term: &SessionIo) -> String {
@@ -1320,7 +1325,11 @@ mod tests {
     fn a_prompt_settles_and_the_report_says_so() {
         let term = Arc::new(SessionIo::new(true));
         let from = term.begin_wait();
-        feed_after(&term, Duration::from_millis(30), &[b"Python 3\r\n", b">>> "]);
+        feed_after(
+            &term,
+            Duration::from_millis(30),
+            &[b"Python 3\r\n", b">>> "],
+        );
         assert_eq!(
             wait_until(&term, WaitKind::Launch, from),
             WaitEnd::Settled(Settle::Prompt)
@@ -1504,12 +1513,7 @@ mod tests {
                     }
                 })
             };
-            let end = wait_for(
-                &term,
-                WaitKind::Input,
-                from,
-                Duration::from_millis(2_600),
-            );
+            let end = wait_for(&term, WaitKind::Input, from, Duration::from_millis(2_600));
             let wanted = if takes_keys {
                 Settle::Prompt
             } else {
@@ -1575,7 +1579,8 @@ mod tests {
         let from = term.begin_wait();
         let end = wait_for(&term, WaitKind::Wait, from, Duration::from_millis(1_500));
         assert_eq!(end, WaitEnd::Settled(Settle::Timeout));
-        let waiting = report::Waiting::of(term.waiting(WaitKind::Wait, from), term.password_prompt());
+        let waiting =
+            report::Waiting::of(term.waiting(WaitKind::Wait, from), term.password_prompt());
         let report = term.look("s1", Status::Running { waiting });
         assert!(
             report.starts_with("Running (session s1)\nScreen ("),
@@ -1643,7 +1648,10 @@ mod tests {
         };
         for mode in [Some(KEY_BY_KEY), Some(RELAY), None] {
             let term = make(mode, GH_FRAME, None);
-            assert!(term.waiting(WaitKind::Launch, term.origin_mark()), "{mode:?}");
+            assert!(
+                term.waiting(WaitKind::Launch, term.origin_mark()),
+                "{mode:?}"
+            );
         }
         let prompt = make(Some(LINE_MODE), b"\x1b[?1049h\x1b[HName: ", None);
         assert!(
@@ -1973,13 +1981,27 @@ mod tests {
         let term = SessionIo::new(true);
         let from = term.begin_wait();
         assert_eq!(
-            term.wait(WaitKind::Wait, from, BUDGET, &|| true, &never, &mut |_, _| {}),
+            term.wait(
+                WaitKind::Wait,
+                from,
+                BUDGET,
+                &|| true,
+                &never,
+                &mut |_, _| {}
+            ),
             WaitEnd::Cancelled
         );
         let _ = term.end_wait();
         let from = term.begin_wait();
         assert_eq!(
-            term.wait(WaitKind::Wait, from, BUDGET, &never, &|| true, &mut |_, _| {}),
+            term.wait(
+                WaitKind::Wait,
+                from,
+                BUDGET,
+                &never,
+                &|| true,
+                &mut |_, _| {}
+            ),
             WaitEnd::Handoff
         );
         let _ = term.end_wait();
@@ -2048,7 +2070,10 @@ mod tests {
             lines.last(),
             Some("127.0.0.1 - - \"GET /400 HTTP/1.1\" 200 -")
         );
-        assert!(report.lines().all(|line| !line.starts_with(' ')), "{report}");
+        assert!(
+            report.lines().all(|line| !line.starts_with(' ')),
+            "{report}"
+        );
     }
 
     #[test]
@@ -2112,10 +2137,7 @@ mod tests {
         term.note_input(b"\x1b[C");
         term.typing_for(Duration::from_secs(30));
         for kind in [WaitKind::Input, WaitKind::Wait] {
-            assert!(
-                !term.waiting(kind, from),
-                "{kind:?}: keys are still queued"
-            );
+            assert!(!term.waiting(kind, from), "{kind:?}: keys are still queued");
         }
     }
 
@@ -2203,7 +2225,10 @@ mod tests {
             }
         }
         term.absorb(b"42\r\n> ");
-        assert!(term.lock().keys_wanted(), "the next prompt answers the line");
+        assert!(
+            term.lock().keys_wanted(),
+            "the next prompt answers the line"
+        );
         term.absorb(b"\r\n");
         assert!(term.lock().keys_wanted(), "the prompt released the hold");
     }
@@ -2322,7 +2347,9 @@ mod tests {
         // `.editor` mode: the line is typed from column zero with no prompt in
         // front of it — its silence is waiting for the next line.
         let term = raw();
-        term.absorb(b"> .editor\r\n// Entering editor mode (Ctrl+D to finish, Ctrl+C to cancel)\r\n");
+        term.absorb(
+            b"> .editor\r\n// Entering editor mode (Ctrl+D to finish, Ctrl+C to cancel)\r\n",
+        );
         term.note_repl_input(b"function f() {\r");
         term.absorb(b"function f() {\r\n");
         pause_prompt_quiet();
@@ -2399,10 +2426,7 @@ mod tests {
         term.note_repl_input(b"await sleep(8000)\r");
         term.absorb(b"await sleep(8000)\r\r\n");
         term.announce();
-        assert!(
-            !term.take_unseen_prompt(Duration::ZERO),
-            "still evaluating"
-        );
+        assert!(!term.take_unseen_prompt(Duration::ZERO), "still evaluating");
         term.absorb(b"undefined\r\n> ");
         assert!(
             term.take_unseen_prompt(Duration::ZERO),
@@ -2896,10 +2920,7 @@ mod tests {
                 };
                 assert!(!term.password_prompt(), "{mode:?}, {output:?}");
                 for kind in [WaitKind::Input, WaitKind::Wait] {
-                    assert!(
-                        !term.waiting(kind, from),
-                        "{kind:?}, {mode:?}, {output:?}"
-                    );
+                    assert!(!term.waiting(kind, from), "{kind:?}, {mode:?}, {output:?}");
                     assert_eq!(
                         wait_for(&term, kind, from, Duration::ZERO),
                         WaitEnd::Settled(Settle::Timeout),
@@ -2936,7 +2957,10 @@ mod tests {
                 state.last_input = Some(quiet_from);
             }
             assert!(term.password_prompt(), "{probe:?}");
-            assert!(term.waiting(WaitKind::Input, term.origin_mark()), "{probe:?}");
+            assert!(
+                term.waiting(WaitKind::Input, term.origin_mark()),
+                "{probe:?}"
+            );
         }
     }
 
@@ -3239,7 +3263,10 @@ mod tests {
             "not the quiet fallback"
         );
         term.note_input(b"\r");
-        assert!(!term.password_prompt(), "the Enter: the answer is on its way");
+        assert!(
+            !term.password_prompt(),
+            "the Enter: the answer is on its way"
+        );
     }
 
     #[test]

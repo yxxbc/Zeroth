@@ -487,7 +487,12 @@ impl SafetyClassifier {
     /// Transport/API failures or an unparseable reply. The caller
     /// ([`crate::approval::approve_call`]) then falls back to the ordinary
     /// user prompt.
-    pub fn classify(&self, request: &PermissionRequest, context: &str, cancel: &CancelToken) -> Result<ClassifierVerdict, String> {
+    pub fn classify(
+        &self,
+        request: &PermissionRequest,
+        context: &str,
+        cancel: &CancelToken,
+    ) -> Result<ClassifierVerdict, String> {
         let cwd = self.working_dir();
         let key = VerdictCacheKey {
             cwd: cwd.clone(),
@@ -500,9 +505,7 @@ impl SafetyClassifier {
         }
         let messages = vec![
             zeroth_providers::wire::ChatMessage::system(self.system_prompt()),
-            zeroth_providers::wire::ChatMessage::user(classifier_prompt(
-                request, &cwd, context,
-            )),
+            zeroth_providers::wire::ChatMessage::user(classifier_prompt(request, &cwd, context)),
         ];
         let reply = self
             .client
@@ -843,9 +846,7 @@ mod tests {
         // This one constant is shared with the Ctrl+D classifier page, which
         // draws the request's shape, so the two cannot drift apart.
         assert_eq!(ACTION_TO_REVIEW_HEADER, "## Action to review");
-        let review_at = prompt
-            .find(ACTION_TO_REVIEW_HEADER)
-            .expect("review header");
+        let review_at = prompt.find(ACTION_TO_REVIEW_HEADER).expect("review header");
         assert!(task_at < review_at, "context precedes the action: {prompt}");
         assert!(
             prompt.contains("```\nls -la\n```"),

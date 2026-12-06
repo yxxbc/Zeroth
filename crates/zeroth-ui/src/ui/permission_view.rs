@@ -217,10 +217,7 @@ fn take_body(source: Vec<(String, Color)>, budget: usize) -> (Vec<Line<'static>>
     let hidden = source.len().saturating_sub(budget.max(1));
     let shown = source.len() - hidden;
     let taken = source.into_iter().take(shown).collect();
-    (
-        styled_rows(taken, PERMISSION_COMMAND_INDENT),
-        hidden,
-    )
+    (styled_rows(taken, PERMISSION_COMMAND_INDENT), hidden)
 }
 
 /// The `bash` prompt's body: the wrapped command followed by the model's own
@@ -315,7 +312,9 @@ fn context_chunks(app: &App, width: u16) -> Vec<Vec<Line<'static>>> {
     // conversation that is not painted here, and a stray context cell is what
     // context is meant to avoid; the prompt then opens with its own rule, the
     // idle shape.
-    let raised_here = app.permission().and_then(|prompt| prompt.request.agent_id.as_deref())
+    let raised_here = app
+        .permission()
+        .and_then(|prompt| prompt.request.agent_id.as_deref())
         == app.overlays.agent_view.as_deref();
     if !raised_here {
         return Vec::new();
@@ -329,11 +328,7 @@ fn context_chunks(app: &App, width: u16) -> Vec<Vec<Line<'static>>> {
 
 /// Context chunks for the main screen: the live agent group, then the queue,
 /// with any open read/search group merged into the first chunk.
-fn main_view_chunks(
-    app: &App,
-    width: u16,
-    asked: Option<&str>,
-) -> Vec<Vec<Line<'static>>> {
+fn main_view_chunks(app: &App, width: u16, asked: Option<&str>) -> Vec<Vec<Line<'static>>> {
     let mut chunks = Vec::new();
     let agents = live_agent_group_lines(app, width);
     if !agents.is_empty() {
@@ -403,9 +398,7 @@ fn queue_chunks<'a>(
     width: u16,
     paths: &PathDisplay,
 ) -> Vec<Vec<Line<'static>>> {
-    queue
-        .map(|tool| tool_lines(tool, width, paths))
-        .collect()
+    queue.map(|tool| tool_lines(tool, width, paths)).collect()
 }
 
 /// The dim summary row standing in for sibling cells the cap collapsed; each
@@ -712,7 +705,12 @@ fn build_prompt(
     // The option spans were recorded relative to `below`, which now sits at the
     // end of `frame`: shift them past the frame's own prefix, then past any
     // context flowing above the page.
-    let shift = options_base + if context.is_empty() { 0 } else { context.len() + 1 };
+    let shift = options_base
+        + if context.is_empty() {
+            0
+        } else {
+            context.len() + 1
+        };
     for (span, _) in &mut option_spans {
         *span = (span.start + shift)..(span.end + shift);
     }
@@ -749,8 +747,7 @@ fn context_is_stable(app: &App) -> bool {
     if app.agent_group().is_some() {
         return false;
     }
-    !app
-        .tool_queue()
+    !app.tool_queue()
         .iter()
         .any(|tool| tool.status == ToolStatus::Running)
 }
@@ -826,8 +823,12 @@ fn painted_option_rows(
         if start >= end {
             continue;
         }
-        let top = area.y.saturating_add(u16::try_from(start - from).unwrap_or(u16::MAX));
-        let bottom = area.y.saturating_add(u16::try_from(end - from).unwrap_or(u16::MAX));
+        let top = area
+            .y
+            .saturating_add(u16::try_from(start - from).unwrap_or(u16::MAX));
+        let bottom = area
+            .y
+            .saturating_add(u16::try_from(end - from).unwrap_or(u16::MAX));
         painted.push((top..bottom, *index));
     }
     painted

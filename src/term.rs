@@ -160,11 +160,7 @@ impl InlineViewport {
     /// 进入 raw mode，并在底部为 live region 保留 `min_height` 行，锚定到当前光标行（与 ratatui 安置内联 viewport 的方式一致）。通过 stdin 查询光标——并且，当环境没有指定图形协议时，查询终端是否支持 kitty 的协议（`term::query`）——在一次同步读取中完成；这里这样做是安全的，因为它运行在主线程上，在循环的 `EventStream` 存在之前（不变量 1）。
     pub fn init(min_height: u16) -> io::Result<Self> {
         // 预先决定是否开启键盘增强，这样 panic hook 捕获到相同的答案，并且只在我们推送过时才弹出栈。
-        let kbd_flags = !keyboard_enhancement_disabled(
-            std::env::var(NO_KBD_ENV)
-                .ok()
-                .as_deref(),
-        );
+        let kbd_flags = !keyboard_enhancement_disabled(std::env::var(NO_KBD_ENV).ok().as_deref());
         install_panic_guard(kbd_flags);
         enable_raw_mode()?;
         // 从这里开始，每个可能失败的步骤都在 raw mode 开启的状态下运行，而当 init 本身失败时，调用方没有 viewport 可以 `restore()`——一个裸的 `?` 会让父 shell 滞留在 raw mode 中（具体情形：DSR 光标查询超时）。在传播错误之前，先展开终端状态（panic hook 的清理逻辑，但不含 alt screen）。
@@ -249,11 +245,7 @@ impl InlineViewport {
     ///
     /// [`init`]: InlineViewport::init
     pub fn init_full() -> io::Result<Self> {
-        let kbd_flags = !keyboard_enhancement_disabled(
-            std::env::var(NO_KBD_ENV)
-                .ok()
-                .as_deref(),
-        );
+        let kbd_flags = !keyboard_enhancement_disabled(std::env::var(NO_KBD_ENV).ok().as_deref());
         install_panic_guard(kbd_flags);
         enable_raw_mode()?;
         Self::init_full_raw(kbd_flags).inspect_err(|_| {
@@ -577,7 +569,12 @@ impl InlineViewport {
             self.region.height = height;
         }
         self.drain_queue()?;
-        let repin = ui::repin(self.region.y, self.region.height, height, self.canvas.height);
+        let repin = ui::repin(
+            self.region.y,
+            self.region.height,
+            height,
+            self.canvas.height,
+        );
         // 工具权限提示按同一规则增长——它上方的聊天内容滚入终端的**真正** scrollback，因此用户可以在它询问时向上滚动阅读（`docs/state/permissions.md`；它取代的覆盖式几何完全没有任何 buffer 来容纳那些行，这会被理解为“终端滚动被禁用了”——在 kitty 中最糟）。但移动是单向的：收回到 composer 无法重新填充增长时滚走的内容（也无法填充打开提示下方提交所滚走的内容——批量操作中一个单元格在连续提示之间完成），因此记录它，循环会用清除重建来回应提示关闭，而不是用普通收缩把盒子搁浅在空白带上方。
         if ui::region_is_modal(app) && (flushing || repin.scroll_up > 0) {
             self.modal_moved = true;
@@ -608,7 +605,12 @@ impl InlineViewport {
         render: impl FnOnce(Rect, &mut Buffer),
         app: &App,
     ) -> io::Result<()> {
-        let repin = ui::repin(self.region.y, self.region.height, height, self.canvas.height);
+        let repin = ui::repin(
+            self.region.y,
+            self.region.height,
+            height,
+            self.canvas.height,
+        );
         let region = Rect::new(0, repin.top, self.canvas.width, height);
         let mut buf = Buffer::empty(region);
         render(region, &mut buf);
@@ -617,10 +619,9 @@ impl InlineViewport {
         let visible = ui::cursor_visible(app);
         if repin.scroll_up == 0
             && repin.clear_below == 0
-            && self
-                .baseline
-                .as_ref()
-                .is_some_and(|baseline| baseline.area == region && changed_cells(baseline, &buf).is_empty())
+            && self.baseline.as_ref().is_some_and(|baseline| {
+                baseline.area == region && changed_cells(baseline, &buf).is_empty()
+            })
             && self.inline_seat == Some((x, y, visible))
         {
             return Ok(());
@@ -652,7 +653,10 @@ impl InlineViewport {
     ) -> io::Result<()> {
         // `force_show` 表示调用方为本帧隐藏了光标（scrollback 刷新或 reflow），因此下面的 Show 是必须的。否则只有当帧本身在屏幕上移动光标时——滚动、收缩或完整重绘——才隐藏光标。普通 diff 从不隐藏：光标只是被安置到新位置，这是对 IME 和 cursor trail 安全的 harness 所用的模型（每帧先隐藏再显示才会让 kitty 的 trail 和 fcitx 的 preedit 闪烁）。
         let was_visible = self.inline_seat.map(|(_, _, visible)| visible);
-        let full_repaint = self.baseline.as_ref().is_none_or(|baseline| baseline.area != buf.area);
+        let full_repaint = self
+            .baseline
+            .as_ref()
+            .is_none_or(|baseline| baseline.area != buf.area);
         let hidden = force_show
             || ((full_repaint || repin.scroll_up > 0 || repin.clear_below > 0)
                 && was_visible != Some(false));
@@ -1025,9 +1029,7 @@ impl InlineViewport {
             }
         };
         // 把（隐藏的）光标安置在 overlay 最后文本的末尾——即结尾的 `q/esc/… to quit` 提示（[`ui::overlay_cursor_seat`]）——而不是把它留在单元格绘制结束的任何位置（空白的右下角）。隐藏让它不可见，但带光标移动动画的终端仍会朝位置动画，因此过去打开 Ctrl+O / Ctrl+D 会让动画拖向虚无；现在它落在提示上。内联 `render_frame` 通过 [`ui::cursor_position`] 以相同方式安置光标。
-        let seated = self
-            .sink
-            .set_cursor_position(Position::new(seat_x, seat_y));
+        let seated = self.sink.set_cursor_position(Position::new(seat_x, seat_y));
         let ended = queue!(self.sink, EndSynchronizedUpdate);
         let painted = drawn
             .and(seated)

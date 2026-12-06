@@ -1151,7 +1151,10 @@ fn q_cancels_the_preview_without_truncating() {
     exchange(&mut app, "first", "a");
     app.on_key(press(KeyCode::Esc));
     app.on_key(press(KeyCode::Esc));
-    assert_eq!(app.on_key(press(KeyCode::Char('q'))), Action::ToggleToolView);
+    assert_eq!(
+        app.on_key(press(KeyCode::Char('q'))),
+        Action::ToggleToolView
+    );
     assert_eq!(app.nav.view, View::Conversation);
     assert_eq!(app.conversation.history.len(), 3, "nothing was dropped");
     assert!(app.editor.input.is_empty(), "nothing was prefilled");

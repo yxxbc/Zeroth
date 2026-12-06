@@ -79,9 +79,8 @@ fn described_key_app() -> App {
             name: "OpenRouter".into(),
             env_var: "OPENROUTER_API_KEY".into(),
             configured: false,
-            description:
-                "One key for models from every major lab, billed from a single balance."
-                    .into(),
+            description: "One key for models from every major lab, billed from a single balance."
+                .into(),
             key_url: "https://openrouter.ai/workspaces/default/keys".into(),
         }],
         Vec::new(),
@@ -291,7 +290,11 @@ fn provider_step_marks_configured_choices_without_env_vars() {
         "hint row: {:?}",
         row(&buf, 7, 60)
     );
-    assert!(row(&buf, 8, 60).contains("esc back"), "{:?}", row(&buf, 8, 60));
+    assert!(
+        row(&buf, 8, 60).contains("esc back"),
+        "{:?}",
+        row(&buf, 8, 60)
+    );
     assert!(row(&buf, 9, 60).starts_with('─'), "bottom rule");
 }
 
@@ -414,7 +417,11 @@ fn unmatched_provider_filter_collapses_to_placeholder_and_hint() {
     let onboarding = app.overlays.key_onboarding.as_ref().expect("open");
     let texts = page_rows(onboarding, 78);
 
-    assert_eq!(texts.len(), 8, "the collapsed page is eight rows: {texts:?}");
+    assert_eq!(
+        texts.len(),
+        8,
+        "the collapsed page is eight rows: {texts:?}"
+    );
     assert!(list_is_rule(&texts[0]), "{texts:?}");
     assert!(texts[1].contains('❯'), "{texts:?}");
     assert_eq!(texts[2], "", "{texts:?}");
@@ -528,7 +535,10 @@ fn method_root_hides_the_caret_like_any_question() {
     let onboarding = app.overlays.key_onboarding.as_ref().unwrap();
     let rows = crate::ui::login_view::key_onboarding_lines(onboarding, 70, 200).len() as u16;
     let (_, y) = cursor_position(Rect::new(0, 0, 70, rows), &app);
-    assert_eq!(y, DEVICE_CURSOR_ROW, "the hidden caret belongs on the title");
+    assert_eq!(
+        y, DEVICE_CURSOR_ROW,
+        "the hidden caret belongs on the title"
+    );
 }
 
 #[test]
@@ -547,13 +557,19 @@ fn tiny_terminal_keeps_the_root_question_and_caret_on_its_title() {
             .unwrap_or_else(|| panic!("{height}: the title should survive: {texts:#?}"));
         if height >= 2 {
             assert!(
-                texts.iter().any(|text| text == "  → Sign in with an API key"),
+                texts
+                    .iter()
+                    .any(|text| text == "  → Sign in with an API key"),
                 "{height}: the highlighted way in should survive: {texts:#?}"
             );
         }
         let area = Rect::new(0, 0, 70, u16::try_from(texts.len()).expect("row count"));
         let (_, y) = cursor_position(area, &app);
-        assert_eq!(usize::from(y), title, "{height}: caret on the title: {texts:#?}");
+        assert_eq!(
+            usize::from(y),
+            title,
+            "{height}: caret on the title: {texts:#?}"
+        );
     }
 }
 
@@ -567,7 +583,9 @@ fn short_terminal_keeps_both_ways_in_without_flowing() {
         assert!(texts.len() <= usize::from(height), "{height}: {texts:#?}");
         if height >= 2 {
             assert!(
-                texts.iter().any(|text| text == "  → Sign in with an API key"),
+                texts
+                    .iter()
+                    .any(|text| text == "  → Sign in with an API key"),
                 "{height}: the highlighted row should survive: {texts:#?}"
             );
         }
@@ -666,7 +684,10 @@ fn key_step_explains_the_provider_and_links_its_key_page() {
     let onboarding = app.overlays.key_onboarding.as_ref().unwrap();
     let lines = crate::ui::login_view::key_onboarding_lines(onboarding, 70, 200);
     let text = lines.iter().map(plain).collect::<Vec<_>>().join("\n");
-    assert!(text.contains("every major lab"), "description missing: {text}");
+    assert!(
+        text.contains("every major lab"),
+        "description missing: {text}"
+    );
     assert!(
         text.contains("Create a key at https://openrouter.ai/workspaces/default/keys"),
         "the key page is missing: {text}"
@@ -791,7 +812,10 @@ fn compact_provider_window_follows_the_selection() {
 
     let whole = u16::try_from(page_at_height(&app, 70, 200).len()).expect("row count");
     let notes_env = |page: &[String]| page.iter().any(|text| text.contains("Keys are saved to"));
-    assert!(notes_env(&page_at_height(&app, 70, whole)), "whole at natural height");
+    assert!(
+        notes_env(&page_at_height(&app, 70, whole)),
+        "whole at natural height"
+    );
     assert!(
         !notes_env(&page_at_height(&app, 70, whole - 1)),
         "one row short is compact"
@@ -861,7 +885,11 @@ fn key_field_caret_follows_the_bottom_anchor() {
         .expect("the field");
     let height = u16::try_from(page.len() - 2).expect("row count");
     let (_, y) = cursor_position(Rect::new(0, 0, 70, height), &app);
-    assert_eq!(usize::from(y), field - 2, "two rows should be skipped: {page:#?}");
+    assert_eq!(
+        usize::from(y),
+        field - 2,
+        "two rows should be skipped: {page:#?}"
+    );
 }
 
 #[test]
@@ -907,7 +935,9 @@ fn local_filter_with_no_match_says_so() {
     app.overlays.key_onboarding.as_mut().unwrap().query = "zzz".into();
     let texts = page_rows(app.overlays.key_onboarding.as_ref().unwrap(), 70);
     assert!(
-        texts.iter().any(|text| text.contains("No matching servers")),
+        texts
+            .iter()
+            .any(|text| text.contains("No matching servers")),
         "{texts:?}"
     );
 }
@@ -925,7 +955,10 @@ fn server_page_asks_for_address_and_offers_the_current_one() {
         "{texts:?}"
     );
     let joined = texts.join("\n");
-    assert!(joined.contains("Open models running in LM Studio"), "{joined}");
+    assert!(
+        joined.contains("Open models running in LM Studio"),
+        "{joined}"
+    );
     assert!(
         joined.contains("Install it from https://lmstudio.ai/download"),
         "{joined}"

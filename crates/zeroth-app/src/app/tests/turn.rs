@@ -105,10 +105,7 @@ fn ctrl_c_clears_the_draft_even_mid_stream() {
     let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
     assert_eq!(app.on_key(ctrl_c), Action::None);
     assert!(app.editor.input.is_empty());
-    assert!(
-        app.running(),
-        "clearing the draft never touches the turn"
-    );
+    assert!(app.running(), "clearing the draft never touches the turn");
 }
 
 /// 重发的消息不会在持久化历史里与上一条相邻重复。
@@ -135,10 +132,7 @@ fn esc_dismissing_the_band_wins_over_interrupt_mid_turn() {
     assert!(app.shortcuts_open);
     assert_eq!(app.on_key(press(KeyCode::Esc)), Action::None);
     assert!(!app.shortcuts_open);
-    assert!(
-        app.running(),
-        "dismissing the band never touches the turn"
-    );
+    assert!(app.running(), "dismissing the band never touches the turn");
     assert_eq!(
         app.on_key(press(KeyCode::Esc)),
         Action::Interrupt,
@@ -369,8 +363,7 @@ fn an_interrupt_says_each_call_was_interrupted() {
     app.start_tool_batch(&ping_batch());
     app.begin_tool("Bash", "ping google.com");
     app.set_command_elapsed(Some(Duration::from_millis(900)));
-    let InterruptedTurn::Kept { tools, .. } = app.stop_round(1).expect("a turn was active")
-    else {
+    let InterruptedTurn::Kept { tools, .. } = app.stop_round(1).expect("a turn was active") else {
         panic!("a running call is kept, not undone");
     };
     let kind = Some(zeroth_kernel::stream::ToolErrorKind::Interrupted);
@@ -557,8 +550,7 @@ fn interrupt_turn_resolves_a_running_tool_as_failed() {
     app.start_round();
     app.chunk("before the cell ");
     app.begin_tool("Bash", "sleep 100"); // flush happens loop-side; buffer keeps streaming
-    let InterruptedTurn::Kept { tools, .. } = app.stop_round(0).expect("a turn was active")
-    else {
+    let InterruptedTurn::Kept { tools, .. } = app.stop_round(0).expect("a turn was active") else {
         panic!("streamed output is kept, not undone");
     };
     let [cell] = tools.as_slice() else {
@@ -602,8 +594,11 @@ fn interrupt_mid_batch_resolves_the_running_call_and_every_waiting_sibling() {
     app.start_round();
     app.start_tool_batch(&ping_batch());
     app.begin_tool("Bash", "ping google.com"); // the front is now Running
-    let InterruptedTurn::Kept { tools, notice: memo, .. } =
-        app.stop_round(0).expect("a turn was active")
+    let InterruptedTurn::Kept {
+        tools,
+        notice: memo,
+        ..
+    } = app.stop_round(0).expect("a turn was active")
     else {
         panic!("a running cell means output streamed — kept, not undone");
     };
@@ -649,7 +644,12 @@ fn interrupt_while_the_whole_batch_still_waits_resolves_every_call() {
     app.add_user("ping them all");
     app.start_round();
     app.start_tool_batch(&ping_batch());
-    let Some(InterruptedTurn::Kept { tools, notice: memo, .. }) = app.stop_round(0) else {
+    let Some(InterruptedTurn::Kept {
+        tools,
+        notice: memo,
+        ..
+    }) = app.stop_round(0)
+    else {
         panic!("an announced batch is output — kept, not undone");
     };
     assert_eq!(tools.len(), 3, "{tools:?}");
@@ -712,8 +712,9 @@ fn fail_stream_mid_batch_resolves_every_call_in_the_batch() {
 /// 回执（`docs/input/interrupt.md`，“被中断的回合保留的
 /// 回执”）。
 fn finish_and_keep(app: &mut App, elapsed_secs: u64) -> Option<TurnSummary> {
-    let InterruptedTurn::Kept { summary: receipt, .. } =
-        app.stop_round(elapsed_secs).expect("a turn was active")
+    let InterruptedTurn::Kept {
+        summary: receipt, ..
+    } = app.stop_round(elapsed_secs).expect("a turn was active")
     else {
         panic!("a turn that produced output is kept, not undone");
     };
@@ -2588,8 +2589,11 @@ fn a_shell_turn_ends_without_a_summary_or_phantom_message() {
 fn interrupting_a_shell_turn_resolves_the_command_as_failed() {
     let mut app = fresh();
     app.begin_shell("sleep 5");
-    let InterruptedTurn::Kept { tools, notice: memo, .. } =
-        app.stop_round(0).expect("a turn was in flight")
+    let InterruptedTurn::Kept {
+        tools,
+        notice: memo,
+        ..
+    } = app.stop_round(0).expect("a turn was in flight")
     else {
         panic!("a shell turn has a running cell, so it is kept, not undone");
     };

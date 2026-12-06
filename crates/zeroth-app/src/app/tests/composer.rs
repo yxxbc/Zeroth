@@ -29,10 +29,7 @@ fn over_cutoff(ch: char, extra: usize) -> String {
 }
 
 fn ctrl_or_alt(ch: char) -> KeyEvent {
-    KeyEvent::new(
-        KeyCode::Char(ch),
-        KeyModifiers::CONTROL | KeyModifiers::ALT,
-    )
+    KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
 
 // ----- plain typing and rubout -----
@@ -133,7 +130,10 @@ fn large_paste_stores_the_raw_text_but_sends_it_verbatim() {
     // A placeholder is never painted with its payload, so the stored text
     // can keep tabs and still round-trip exactly on send.
     let mut app = fresh();
-    let payload = format!("x\t{}", "y".repeat(zeroth_text::paste::LARGE_PASTE_CHAR_THRESHOLD));
+    let payload = format!(
+        "x\t{}",
+        "y".repeat(zeroth_text::paste::LARGE_PASTE_CHAR_THRESHOLD)
+    );
     app.on_paste(&payload);
     assert_eq!(app.pasted[0].1, payload, "the stored copy is unmodified");
     let outcome = app.on_key(key(KeyCode::Enter));
@@ -150,7 +150,11 @@ fn large_paste_expands_to_full_text_on_submit() {
         "the draft displays only a placeholder"
     );
     let outcome = app.on_key(key(KeyCode::Enter));
-    assert_eq!(outcome, Action::Submit(payload), "the payload itself is sent");
+    assert_eq!(
+        outcome,
+        Action::Submit(payload),
+        "the payload itself is sent"
+    );
     assert!(app.pasted.is_empty(), "the pair is spent by the submit");
 }
 
@@ -678,7 +682,11 @@ fn typing_builds_the_query_and_previews_the_newest_match() {
     let search = app.overlays.history_search.as_ref().expect("search open");
     assert_eq!(search.query, "git");
     assert_eq!(search.state, SearchState::Match { selected: 0 });
-    assert_eq!(app.editor.input.text(), "git push", "the newest hit previews");
+    assert_eq!(
+        app.editor.input.text(),
+        "git push",
+        "the newest hit previews"
+    );
 }
 
 #[test]
@@ -780,7 +788,10 @@ fn backspace_on_an_empty_shell_composer_exits_shell_mode() {
     let mut app = fresh();
     type_query(&mut app, "!");
     app.on_key(key(KeyCode::Backspace));
-    assert!(!app.shell_mode, "rubbing out the absorbed bang exits the mode");
+    assert!(
+        !app.shell_mode,
+        "rubbing out the absorbed bang exits the mode"
+    );
     assert_eq!(app.editor.input.text(), "");
 }
 
@@ -845,7 +856,10 @@ fn typing_filters_the_rows_and_reseats_the_selection() {
     type_chars(&mut app, "wrap");
     let picker = app.overlays.resume_picker.as_ref().unwrap();
     assert_eq!(picker.query, "wrap");
-    assert_eq!(picker.selected, 0, "editing the query reseats the highlight");
+    assert_eq!(
+        picker.selected, 0,
+        "editing the query reseats the highlight"
+    );
     // Case-insensitive substring match over the preview text.
     let matches = picker.matches();
     assert_eq!(matches.len(), 2);
@@ -873,7 +887,10 @@ fn a_paste_joins_the_picker_search_query_flattened() {
     app.paste_into_resume_search("wrap\n   bug");
     let picker = app.overlays.resume_picker.as_ref().unwrap();
     assert_eq!(picker.query, "wrap bug");
-    assert_eq!(picker.selected, 0, "editing the query reseats the highlight");
+    assert_eq!(
+        picker.selected, 0,
+        "editing the query reseats the highlight"
+    );
     app.paste_into_resume_search("  \n ");
     assert_eq!(
         app.overlays.resume_picker.as_ref().unwrap().query,

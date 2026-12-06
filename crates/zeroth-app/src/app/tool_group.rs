@@ -259,8 +259,7 @@ pub fn group_run(items: &[HistoryItem], paths: &PathDisplay) -> Option<usize> {
 /// ends in such a run (only members and pass-through items appear since the
 /// last item that is neither).
 fn trailing_group_start(history: &[HistoryItem], paths: &PathDisplay) -> Option<usize> {
-    let joins =
-        |item: &HistoryItem| matches!(item, HistoryItem::Tool(tool) if is_group_member(tool, paths));
+    let joins = |item: &HistoryItem| matches!(item, HistoryItem::Tool(tool) if is_group_member(tool, paths));
     let begin = match history
         .iter()
         .rposition(|item| !joins(item) && !passes_through(item))
@@ -270,7 +269,7 @@ fn trailing_group_start(history: &[HistoryItem], paths: &PathDisplay) -> Option<
     };
     history[begin..]
         .iter()
-        .position(|item| joins(item))
+        .position(joins)
         .map(|offset| begin + offset)
 }
 
@@ -437,17 +436,10 @@ impl App {
     /// reply, a call of another kind, a steered message, a notice, or the end
     /// of the turn.
     pub fn close_tool_group(&mut self) -> Option<Range<usize>> {
-        let start = match self.tool_group.take() {
-            Some(start) => start,
-            None => return None,
-        };
+        let start = self.tool_group.take()?;
         self.group_hint = GroupHint::default();
         let range = start..self.conversation.history.len();
-        if range.is_empty() {
-            None
-        } else {
-            Some(range)
-        }
+        if range.is_empty() { None } else { Some(range) }
     }
 
     /// The history range the open group holds: recorded, but absent from
@@ -540,7 +532,11 @@ impl App {
             .iter()
             .take_while(|tool| tool.status == ToolStatus::Running)
             .count();
-        items.extend(leading[..started].iter().map(|tool| GroupHintItem::Call(tool)));
+        items.extend(
+            leading[..started]
+                .iter()
+                .map(|tool| GroupHintItem::Call(tool)),
+        );
         items.extend(self.group_drafts().map(GroupHintItem::Draft));
         if items.is_empty()
             && let Some(first) = leading.first()
@@ -589,10 +585,13 @@ impl App {
     /// cell (`docs/ui/tool-groups.md`, *Scratchpad edits*).
     #[must_use]
     pub fn draft_ends_group(&self) -> bool {
-        self.turn.tool_drafts.previews().any(|draft| match draft.path() {
-            Some(path) => !self.path_display.in_scratchpad(path),
-            None => false,
-        })
+        self.turn
+            .tool_drafts
+            .previews()
+            .any(|draft| match draft.path() {
+                Some(path) => !self.path_display.in_scratchpad(path),
+                None => false,
+            })
     }
 
     /// Advances the open group's `⎿` row by the boundary's frame clock `now`

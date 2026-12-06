@@ -22,7 +22,10 @@ impl super::conversation::Conversation {
             return;
         }
         let backend = self.models.backend();
-        let viewed = self.app.viewed_agent().map(|agent| agent.agent_type.clone());
+        let viewed = self
+            .app
+            .viewed_agent()
+            .map(|agent| agent.agent_type.clone());
         let (tools, for_agent) = match viewed {
             Some(agent_type) => (backend.agent_tool_definitions(&agent_type), true),
             None => (backend.tool_definitions(), false),

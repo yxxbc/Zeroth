@@ -6,12 +6,12 @@
 //! and unit-tested; [`OpenAiClient::stream_chat`] is the boundary that issues
 //! the blocking request and drains it. See `docs/providers/llm.md`.
 
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 use std::{borrow::Cow, io::Read};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 
-use serde_json::json;
 use serde::Deserialize;
+use serde_json::json;
 
 use super::body::{BodyReader, BodySource, streamed_request};
 use super::{ChatMessage, LlmError, Result};
@@ -287,10 +287,7 @@ impl OpenAiClient {
         // not accept it can have it removed with `drop_params` (through
         // `drop_refused`, applied last) — a kwarg can change it, but TOML has
         // no null, so never remove it there.
-        fields.insert(
-            "stream_options".to_string(),
-            json!({"include_usage": true}),
-        );
+        fields.insert("stream_options".to_string(), json!({"include_usage": true}));
 
         // Models with explicit caching (anthropic/qwen ids reached through an
         // OpenRouter-style aggregator) cache only marked blocks: give a copy
@@ -318,7 +315,11 @@ impl OpenAiClient {
             // keys ("Unrecognized key(s)"), so `session_id` stays
             // OpenRouter-gated.
             fields.insert("prompt_cache_key".to_string(), json!(key));
-            let openrouter = self.cfg.api_base.to_ascii_lowercase().contains("openrouter");
+            let openrouter = self
+                .cfg
+                .api_base
+                .to_ascii_lowercase()
+                .contains("openrouter");
             if openrouter {
                 fields.insert("session_id".to_string(), json!(key));
             }
@@ -956,7 +957,10 @@ fn drain_responses(
         SseStep::Continue
     })?;
     let mut outcome = StreamOutcome {
-        text: crate::thinking::ChatStreamResult { response: text, reasoning },
+        text: crate::thinking::ChatStreamResult {
+            response: text,
+            reasoning,
+        },
         tool_calls,
         ..StreamOutcome::default()
     };
@@ -1023,7 +1027,10 @@ fn drain_anthropic(
     let thinking = acc.thinking_blocks().to_vec();
     let (tool_calls, finish_reason, usage) = acc.finish();
     let mut outcome = StreamOutcome {
-        text: crate::thinking::ChatStreamResult { response: text, reasoning },
+        text: crate::thinking::ChatStreamResult {
+            response: text,
+            reasoning,
+        },
         tool_calls,
         finish_reason,
         usage,
@@ -1119,11 +1126,10 @@ fn pump_lines(
                 // A clean EOF. A server that wrote its last frame without a
                 // trailing newline still gets it parsed; a bare `[DONE]`
                 // becomes a no-op line.
-                if !line.is_empty() {
-                    match on_line(&line) {
-                        SseStep::Fail(error) => return Err(error),
-                        _ => {}
-                    }
+                if !line.is_empty()
+                    && let SseStep::Fail(error) = on_line(&line)
+                {
+                    return Err(error);
                 }
                 return Ok(());
             }
@@ -1328,13 +1334,11 @@ impl ToolCallAccumulator {
         };
         {
             let entry = &mut self.calls[slot];
-            match id.filter(|id| !id.is_empty()) {
-                Some(fresh) => entry.id = fresh.to_string(),
-                None => {}
+            if let Some(fresh) = id.filter(|id| !id.is_empty()) {
+                entry.id = fresh.to_string();
             }
-            match name.filter(|name| !name.is_empty()) {
-                Some(fresh) => entry.name = fresh.to_string(),
-                None => {}
+            if let Some(fresh) = name.filter(|name| !name.is_empty()) {
+                entry.name = fresh.to_string();
             }
             if let Some(fragment) = arguments {
                 entry.arguments.push_str(fragment);

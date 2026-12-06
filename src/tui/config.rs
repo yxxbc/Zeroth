@@ -290,7 +290,9 @@ fn choices_where(
             description: entry
                 .and_then(|p| p.description.clone())
                 .unwrap_or_default(),
-            key_url: entry.and_then(|p| p.api_key_url.clone()).unwrap_or_default(),
+            key_url: entry
+                .and_then(|p| p.api_key_url.clone())
+                .unwrap_or_default(),
             name: entry.map_or_else(|| id.clone(), |p| p.name.clone()),
             env_var: key_env_name(providers, &id),
             id,
@@ -335,7 +337,12 @@ pub(crate) fn local_choices(providers: &ProvidersFile, env_file: &EnvFile) -> Ve
             // Show what was stored: the user's (or `/login`'s) own text.
             Some(var) => resolve_env(env_file, var).unwrap_or_else(|| own_address(entry)),
             // Fixed in the block — test exactly this.
-            None => entry.kwargs.api_base.trim().trim_end_matches('/').to_string(),
+            None => entry
+                .kwargs
+                .api_base
+                .trim()
+                .trim_end_matches('/')
+                .to_string(),
         };
         rows.push(LocalChoice {
             configured: is_configured(providers, env_file, id),
@@ -1306,12 +1313,19 @@ fn remember_in(
     let subject = if chosen == Scope::User {
         String::new()
     } else {
-        path.parent()
-            .and_then(Path::parent)
-            .map_or_else(|| cwd.display().to_string(), |root| root.display().to_string())
+        path.parent().and_then(Path::parent).map_or_else(
+            || cwd.display().to_string(),
+            |root| root.display().to_string(),
+        )
     };
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    let upgraded = append_entry(&existing, chosen, &subject, chosen.free_form_section(), entry);
+    let upgraded = append_entry(
+        &existing,
+        chosen,
+        &subject,
+        chosen.free_form_section(),
+        entry,
+    );
     // Same policy as the `remember` tool: crossing the trigger compacts instead
     // of refusing, and keeps the pre-compaction file as a backup.
     let fitted = fit_budget(&upgraded, chosen, &subject, budget);
@@ -1518,7 +1532,11 @@ mod tests {
     fn logout_masks_specific_and_generic_credentials_and_login_restores_resolution() {
         let dir = tempfile::tempdir().unwrap();
         let env_path = dir.path().join(".env");
-        std::fs::write(&env_path, "OPENROUTER_API_KEY=old\nZEROTH_API_KEY=generic\n").unwrap();
+        std::fs::write(
+            &env_path,
+            "OPENROUTER_API_KEY=old\nZEROTH_API_KEY=generic\n",
+        )
+        .unwrap();
         let providers = ProvidersFile::builtin();
         let after_logout =
             EnvFile::disconnect(&env_path, "openrouter", "OPENROUTER_API_KEY", &[]).unwrap();
@@ -1673,9 +1691,7 @@ mod tests {
     fn a_full_file_compacts_keeps_the_new_entry_and_saves_a_backup() {
         let fixture = Layout::new();
         // The budget fits the skeleton plus one entry; a second one overflows.
-        fixture
-            .remember_with(480, None, &"a".repeat(150))
-            .unwrap();
+        fixture.remember_with(480, None, &"a".repeat(150)).unwrap();
         let (_, note) = fixture
             .remember_with(480, None, &"b".repeat(150))
             .expect("the second write compacts rather than refuses");
@@ -1687,7 +1703,10 @@ mod tests {
 
         let seen = std::fs::read_to_string(fixture.project_file()).unwrap();
         assert!(seen.len() <= 480, "{}", seen.len());
-        assert!(!seen.contains(&"a".repeat(150)), "the oldest entry made room");
+        assert!(
+            !seen.contains(&"a".repeat(150)),
+            "the oldest entry made room"
+        );
         assert!(seen.contains(&"b".repeat(150)), "新条目已写入");
         let backup = std::fs::read_to_string(fixture.repo.join(".zeroth/memory.md.bak")).unwrap();
         assert!(backup.contains(&"a".repeat(150)), "旧文件已备份");
@@ -1697,11 +1716,7 @@ mod tests {
     fn a_zero_budget_disables_memory_entirely() {
         let fixture = Layout::new();
         fixture.remember(None, "fact").unwrap();
-        assert_eq!(
-            fixture.load(0),
-            None,
-            "a zero budget reads nothing at all"
-        );
+        assert_eq!(fixture.load(0), None, "a zero budget reads nothing at all");
     }
 
     #[test]
@@ -1710,7 +1725,11 @@ mod tests {
         // Put an over-cap file in place directly, then read it small.
         let path = fixture.project_file();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, format!("# Project memory\n\n- {}\n", "😀".repeat(100))).unwrap();
+        std::fs::write(
+            &path,
+            format!("# Project memory\n\n- {}\n", "😀".repeat(100)),
+        )
+        .unwrap();
 
         let section = fixture.load(60).unwrap();
         assert!(
@@ -1727,7 +1746,10 @@ mod tests {
     #[test]
     fn append_user_prompt_note_reads_user_md_without_affecting_missing_home() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(append_user_prompt_note("base".into(), Some(dir.path())), "base");
+        assert_eq!(
+            append_user_prompt_note("base".into(), Some(dir.path())),
+            "base"
+        );
         std::fs::write(dir.path().join("USER.md"), "  Developer: BlackCat  \n").unwrap();
         assert_eq!(
             append_user_prompt_note("   ".into(), Some(dir.path())),

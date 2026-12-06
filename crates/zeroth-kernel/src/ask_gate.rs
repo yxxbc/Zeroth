@@ -214,8 +214,16 @@ mod tests {
     #[test]
     fn a_decline_and_a_chat_resolve_red_with_their_stop_and_wait_results() {
         let cases: [(AskDecision, &str, &str); 2] = [
-            (AskDecision::Declined, crate::ask::DECLINED_HEADLINE, "declined"),
-            (AskDecision::Chat, crate::ask::CHAT_HEADLINE, "Chat about this"),
+            (
+                AskDecision::Declined,
+                crate::ask::DECLINED_HEADLINE,
+                "declined",
+            ),
+            (
+                AskDecision::Chat,
+                crate::ask::CHAT_HEADLINE,
+                "Chat about this",
+            ),
         ];
         for (decision, headline, needle) in cases {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -271,10 +279,7 @@ mod tests {
             assert!(!outcome.ok, "nothing was submitted");
             let kind = outcome.error_kind;
             assert_eq!(kind, Some(zeroth_model::events::ToolErrorKind::TimedOut));
-            let row = format!(
-                "· Pick one? {}",
-                if partial { "→ B" } else { "(A / B)" }
-            );
+            let row = format!("· Pick one? {}", if partial { "→ B" } else { "(A / B)" });
             assert!(outcome.output.contains(&row), "got {}", outcome.output);
             assert_leads_with(&outcome.output, &format!("{headline} 10m"));
             let context = outcome.context.expect("the model reads the instruction");

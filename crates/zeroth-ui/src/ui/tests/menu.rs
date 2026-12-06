@@ -207,7 +207,7 @@ fn palette_respects_its_command_and_row_ceilings() {
             let lines = command_menu_lines(&palette("/", selected), width);
             let shown = command_entries(&lines);
             assert!(
-                shown.len() >= 1 && shown.len() <= MENU_MAX_COMMANDS,
+                !shown.is_empty() && shown.len() <= MENU_MAX_COMMANDS,
                 "{width} cols, selection {selected}: {shown:?}"
             );
             assert!(
@@ -272,7 +272,6 @@ fn keys_at(line: &Line<'_>) -> Vec<(usize, String)> {
     }
     found
 }
-
 
 #[test]
 fn the_palette_keeps_the_highlight_centered_as_it_scrolls() {
@@ -690,10 +689,7 @@ fn every_description_starts_in_one_column() {
     let (_counter, entries) = painted.split_last().expect("entries and a counter");
     for row in entries {
         let (_description, leading) = row.spans.split_last().expect("a non-empty row");
-        let width_before: usize = leading
-            .iter()
-            .map(|span| cols(span.content.as_ref()))
-            .sum();
+        let width_before: usize = leading.iter().map(|span| cols(span.content.as_ref())).sum();
         assert_eq!(
             width_before,
             MENU_DESC_COL,
@@ -964,18 +960,7 @@ fn the_band_spends_a_wider_terminal_on_columns_not_rows() {
     };
     let widths = [40u16, 50, 60, 80, 87, 100, 120, 140, 200, 260];
     let want_columns = [1usize, 2, 2, 3, 3, 4, 4, 5, 6, 6];
-    let want_rows = [
-        shortcuts().len(),
-        9,
-        9,
-        6,
-        6,
-        5,
-        5,
-        4,
-        3,
-        3,
-    ];
+    let want_rows = [shortcuts().len(), 9, 9, 6, 6, 5, 5, 4, 3, 3];
     for (i, width) in widths.into_iter().enumerate() {
         assert_eq!(
             shape(width),
@@ -1161,8 +1146,7 @@ fn a_narrow_terminal_drops_the_connectives_to_keep_two_columns() {
     // 完整措辞立刻恢复。
     let full = minimum_width(|w| {
         let lines = shortcut_band(false, false, w);
-        lines.len() < shortcuts().len()
-            && plain(&lines[0]).starts_with("  / for commands")
+        lines.len() < shortcuts().len() && plain(&lines[0]).starts_with("  / for commands")
     });
     assert_eq!(full, 53, "two columns, full wording");
     let terse = minimum_width(|w| shortcut_band(false, false, w).len() < shortcuts().len());
@@ -1209,7 +1193,10 @@ fn every_label_opens_with_a_connective_the_terse_wording_drops() {
         let opens = label.starts_with(" for ") || label.starts_with(" to ");
         assert!(opens, "{key}{label:?} opens with no connective");
         assert!(
-            label.trim_start_matches(" for ").trim_start_matches(" to ").len() > 0,
+            !label
+                .trim_start_matches(" for ")
+                .trim_start_matches(" to ")
+                .is_empty(),
             "{key}{label:?} has nothing after its connective"
         );
     }
@@ -1708,8 +1695,14 @@ fn file_menu_lines_lists_names_with_the_selection_highlighted() {
     // root), never the raw path as one blob.
     let main = plain(&lines[0]);
     let readme = plain(&lines[1]);
-    assert!(main.contains("main.rs") && main.contains("src/"), "{main:?}");
-    assert!(readme.contains("READ.md") && readme.contains("./"), "{readme:?}");
+    assert!(
+        main.contains("main.rs") && main.contains("src/"),
+        "{main:?}"
+    );
+    assert!(
+        readme.contains("READ.md") && readme.contains("./"),
+        "{readme:?}"
+    );
     // The selected entry (index 1) gets the arrow and the selection ink; quiet
     // rows are inset by the marker's width.
     assert!(readme.starts_with("→ "), "{readme:?}");
@@ -1746,7 +1739,18 @@ fn file_menu_rows_split_name_parent_and_kind_into_columns() {
     }
     // Columns align by display width: the `→` marker occupies one column but
     // three bytes, so measure in cells.
-    let parent_column = |row: &str| column_of(row, if row.contains("cv.pdf") { "public/assets/" } else if row.contains("assets") { "public/" } else { "./" });
+    let parent_column = |row: &str| {
+        column_of(
+            row,
+            if row.contains("cv.pdf") {
+                "public/assets/"
+            } else if row.contains("assets") {
+                "public/"
+            } else {
+                "./"
+            },
+        )
+    };
     // The parent column follows the widest visible name plus two spaces —
     // six-cell names here, so it opens at column ten.
     for row in &texts[..3] {
@@ -1837,7 +1841,10 @@ fn the_file_picker_keeps_the_highlight_centered() {
             .map(|n| format!("f{n}.rs"))
             .collect();
         assert_eq!(names, want, "the window at selection {selected}");
-        assert_eq!(row, marked_rows[i], "the marked row at selection {selected}");
+        assert_eq!(
+            row, marked_rows[i],
+            "the marked row at selection {selected}"
+        );
     }
 }
 
@@ -1930,7 +1937,11 @@ fn skill_menu_rows_counts_closed_placeholder_and_capped_matches() {
     let cases = [
         (App::new(), 0u16, "closed"),
         (skill_app("$zzz", 0), 1, "placeholder"),
-        (skill_app_many("$", 12, 0), SKILL_MENU_MAX_ROWS + 1, "capped five + counter"),
+        (
+            skill_app_many("$", 12, 0),
+            SKILL_MENU_MAX_ROWS + 1,
+            "capped five + counter",
+        ),
     ];
     for (state, want, what) in cases {
         assert_eq!(skill_menu_rows(&state, 80), want, "{what}");
@@ -2028,7 +2039,10 @@ fn the_skill_picker_keeps_the_highlight_centered() {
             .map(|n| format!("skill-{n}"))
             .collect();
         assert_eq!(names, want, "the window at selection {selected}");
-        assert_eq!(row, marked_rows[i], "the marked row at selection {selected}");
+        assert_eq!(
+            row, marked_rows[i],
+            "the marked row at selection {selected}"
+        );
     }
 }
 
@@ -2125,7 +2139,10 @@ fn skill_menu_truncates_the_description_with_an_ellipsis() {
     let state = skill_app("$", 0);
     let texts = trimmed_rows(&skill_menu_lines(&state, 42));
     assert!(cols(&texts[0]) <= 42, "{texts:?}");
-    assert!(texts[0].ends_with('…'), "the long description is cut: {texts:?}");
+    assert!(
+        texts[0].ends_with('…'),
+        "the long description is cut: {texts:?}"
+    );
     assert!(
         texts[1].ends_with("Run the linter in house style"),
         "the short description keeps its tail: {texts:?}"

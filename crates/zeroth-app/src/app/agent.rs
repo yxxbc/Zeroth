@@ -176,7 +176,11 @@ impl App {
     /// linger sweep runs or a second `x` removes it.
     #[must_use]
     pub fn visible_agents(&self) -> Vec<&AgentRun> {
-        self.roster.agents.iter().filter(|run| !run.hidden).collect()
+        self.roster
+            .agents
+            .iter()
+            .filter(|run| !run.hidden)
+            .collect()
     }
 
     /// The entry the composer's session view shows, when a view is open.
@@ -336,7 +340,11 @@ impl App {
     /// around its model-facing `output`, record the [`AgentGroup`], and clear
     /// the live cell. The loop commits the returned group's tree cell. Rows
     /// linger until the sweep; background members keep running.
-    pub fn finish_agent_group(&mut self, background: bool, results: &[AgentCallDone]) -> AgentGroup {
+    pub fn finish_agent_group(
+        &mut self,
+        background: bool,
+        results: &[AgentCallDone],
+    ) -> AgentGroup {
         for call in results {
             let Some(run) = self.roster.agents.iter_mut().find(|run| run.id == call.id) else {
                 continue;
@@ -718,9 +726,9 @@ impl App {
         if notice.resumed {
             return;
         }
-        let counters = self.agent(&notice.id).map(|run| {
-            (run.tokens, snapshot_tool_headers(run), run.tool_uses)
-        });
+        let counters = self
+            .agent(&notice.id)
+            .map(|run| (run.tokens, snapshot_tool_headers(run), run.tool_uses));
         let mut changed = false;
         for item in &mut self.conversation.history {
             let HistoryItem::AgentGroup(group) = item else {
@@ -933,9 +941,7 @@ impl App {
             return Action::None;
         }
         match self.viewed_agent() {
-            Some(run) if !run.queued.is_empty() => Action::ReclaimAgentChat {
-                id: run.id.clone(),
-            },
+            Some(run) if !run.queued.is_empty() => Action::ReclaimAgentChat { id: run.id.clone() },
             _ => Action::None,
         }
     }

@@ -273,7 +273,8 @@ impl ReplySource for DummyAi {
                 inputs: &inputs,
                 chunk_delay,
             };
-            match scenario::select(&cue, permissions.is_some(), ask.is_some(), agents.is_some()).play
+            match scenario::select(&cue, permissions.is_some(), ask.is_some(), agents.is_some())
+                .play
             {
                 // A gated demo asks, blocking on the permission gate the way
                 // a real backend's tool thread does, and streams as answers

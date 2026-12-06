@@ -386,8 +386,7 @@ mod tests {
         let (frozen, mut store) = filled();
         let baseline_styles = store.style_table.len();
         let tail = (0..300u16).map(|id| {
-            let carrier =
-                Style::new().underline_color(Color::Rgb(0x80, (id >> 8) as u8, id as u8));
+            let carrier = Style::new().underline_color(Color::Rgb(0x80, (id >> 8) as u8, id as u8));
             Line::from(Span::styled("界👩‍💻".repeat(100), carrier)).style(carrier)
         });
         store.extend(tail);
@@ -455,7 +454,9 @@ mod tests {
             usize::MAX,
         ];
         let mut stream = Vec::new();
-        samples.iter().for_each(|&value| pack_index(&mut stream, value));
+        samples
+            .iter()
+            .for_each(|&value| pack_index(&mut stream, value));
         let mut at = 0;
         for (index, want) in samples.iter().enumerate() {
             assert_eq!(unpack_index(&stream, &mut at), *want, "sample {index}");

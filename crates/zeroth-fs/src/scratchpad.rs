@@ -110,8 +110,11 @@ pub fn is_session_scratchpad(path: &Path) -> bool {
     // Four consecutive names: our per-user root, a session, the leaf, then
     // something inside it. The root is `zeroth-` plus a decimal uid.
     names.windows(4).any(|window| {
-        let uid = window[0].to_str().and_then(|name| name.strip_prefix("zeroth-"));
-        let ours = uid.is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+        let uid = window[0]
+            .to_str()
+            .and_then(|name| name.strip_prefix("zeroth-"));
+        let ours = uid
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
         ours && window[2] == SCRATCHPAD_LEAF
     })
 }
@@ -128,13 +131,19 @@ mod tests {
 
     #[test]
     fn the_session_root_is_per_user_and_per_session() {
-        assert_eq!(root(), PathBuf::from("/tmp/zeroth-1000/18cea7cc0aee22c0-5d77f"));
+        assert_eq!(
+            root(),
+            PathBuf::from("/tmp/zeroth-1000/18cea7cc0aee22c0-5d77f")
+        );
     }
 
     #[test]
     fn the_root_holds_a_scratchpad_beside_a_tasks_dir() {
         let base = "/tmp/zeroth-1000/18cea7cc0aee22c0-5d77f";
-        assert_eq!(scratchpad_dir(&root()), PathBuf::from(format!("{base}/scratchpad")));
+        assert_eq!(
+            scratchpad_dir(&root()),
+            PathBuf::from(format!("{base}/scratchpad"))
+        );
         assert_eq!(tasks_dir(&root()), PathBuf::from(format!("{base}/tasks")));
         // The downscaled payloads re-sent each turn sit beside them
         // (docs/ui/images.md "Memory").

@@ -61,11 +61,7 @@ fn main() -> io::Result<()> {
     // `-p --jobs`: several sessions in one process (docs/cli/batch.md) — the
     // same headless run per job on a bounded pool. It manages its own threads
     // and runtime, so it never enters the async mains.
-    if boot
-        .print
-        .as_ref()
-        .is_some_and(|opts| opts.jobs.is_some())
-    {
+    if boot.print.as_ref().is_some_and(|opts| opts.jobs.is_some()) {
         std::process::exit(tui::batch::run(boot));
     }
     // `-p`: the same session without a screen (docs/cli/headless.md) — no

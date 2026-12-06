@@ -30,7 +30,7 @@ fn announced_batch(trace: &[StreamEvent]) -> &[ToolCallSummary] {
 
 /// 第一个满足 `want` 的事件下标。
 fn first_at(trace: &[StreamEvent], want: impl Fn(&StreamEvent) -> bool) -> Option<usize> {
-    trace.iter().position(|ev| want(ev))
+    trace.iter().position(want)
 }
 
 /// 满足 `want` 的事件个数。
@@ -80,7 +80,12 @@ fn a_table_prompt_streams_a_pure_table_turn() {
 
 #[test]
 fn turn_events_ends_with_stream_done() {
-    for prompt in ["x", "hello there", "show me a table", "call agents for weather"] {
+    for prompt in [
+        "x",
+        "hello there",
+        "show me a table",
+        "call agents for weather",
+    ] {
         assert_eq!(
             turn(prompt).last(),
             Some(&StreamEvent::StreamDone),
@@ -109,7 +114,11 @@ fn turn_events_acknowledges_attached_images_up_front() {
     // 证明打字的图片通道确实走到了后端。
     let prompt = "what is this";
     let plain = reply(prompt);
-    assert_eq!(plain, dummy_response(prompt), "the plain reply is untouched");
+    assert_eq!(
+        plain,
+        dummy_response(prompt),
+        "the plain reply is untouched"
+    );
     let with_images = format!("Looking at your 2 images. {plain}");
     assert_eq!(chunk_text(&turn_events(prompt, 2)), with_images);
 }
@@ -134,10 +143,9 @@ fn a_compact_prompt_plays_a_text_only_summary_turn() {
     let text = chunk_text(&trace);
     assert!(!text.is_empty(), "the summary has a body");
     assert!(
-        trace.iter().all(|ev| matches!(
-            ev,
-            StreamEvent::Chunk(_) | StreamEvent::StreamDone
-        )),
+        trace
+            .iter()
+            .all(|ev| matches!(ev, StreamEvent::Chunk(_) | StreamEvent::StreamDone)),
         "a compact turn is text only: {trace:?}"
     );
     assert_eq!(trace.last(), Some(&StreamEvent::StreamDone));
@@ -171,7 +179,10 @@ fn turn_events_announces_a_parallel_batch_before_its_tools() {
     let batch_at = first_at(&trace, |ev| matches!(ev, StreamEvent::ToolBatch(_)))
         .expect("the dummy announces a batch");
     let calls = announced_batch(&trace);
-    assert!(calls.len() >= 2, "the batch holds several parallel calls: {calls:?}");
+    assert!(
+        calls.len() >= 2,
+        "the batch holds several parallel calls: {calls:?}"
+    );
     let first_start =
         first_at(&trace, |ev| matches!(ev, StreamEvent::ToolStart { .. })).expect("tools run");
     assert!(
@@ -333,7 +344,10 @@ fn cell_lines(prompt: &str, wanted: &str) -> Vec<ratatui::text::Line<'static>> {
 
 /// 去掉样式，只留一行渲染文字。
 fn text_of(line: &ratatui::text::Line<'_>) -> String {
-    line.spans.iter().map(|span| span.content.as_ref()).collect()
+    line.spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect()
 }
 
 /// 把单元格逐行渲染成纯文本，尾部空白先去掉。
@@ -457,7 +471,11 @@ fn the_demo_s_read_really_renders_as_a_numbered_file_cell() {
     // 行号是暗的，源码按路径后缀做语法高亮；这两点把文件单元格和纯文本
     // 一瞥区分开。
     let source_row = &lines[11]; // 源码第 10 行：`def card() -> str:`
-    assert_eq!(source_row.spans[1].content.trim(), "10", "a dim line number");
+    assert_eq!(
+        source_row.spans[1].content.trim(),
+        "10",
+        "a dim line number"
+    );
     let keyword = source_row
         .spans
         .iter()
@@ -873,10 +891,9 @@ fn a_markdown_prompt_streams_a_long_structured_document_token_by_token() {
     let text = chunk_text(&trace);
     assert_eq!(text, MARKDOWN_TOUR, "the chunks rebuild the document");
     assert!(
-        trace.iter().all(|ev| matches!(
-            ev,
-            StreamEvent::Chunk(_) | StreamEvent::StreamDone
-        )),
+        trace
+            .iter()
+            .all(|ev| matches!(ev, StreamEvent::Chunk(_) | StreamEvent::StreamDone)),
         "a markdown turn is text only: {trace:?}"
     );
     assert_eq!(trace.last(), Some(&StreamEvent::StreamDone));

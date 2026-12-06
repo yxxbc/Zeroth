@@ -72,7 +72,10 @@ pub fn expanded_item_lines(
 
 /// Render a message item, returning its rows and, for a user message, the
 /// number of rows the backtrack preview reverses.
-fn message_item(m: &zeroth_model::types::Message, width: u16) -> (Vec<Line<'static>>, Option<usize>) {
+fn message_item(
+    m: &zeroth_model::types::Message,
+    width: u16,
+) -> (Vec<Line<'static>>, Option<usize>) {
     let mut rows = message_lines(m.role, &m.text, width);
     let user_rows = (m.role == Role::User).then_some(rows.len());
     if m.role == Role::User {
@@ -756,7 +759,7 @@ pub(super) fn overlay_header(title: &str, width: u16) -> Line<'static> {
     // parity, whereas every spaced-caps title ends on the same one.
     let start = cols(&text);
     text.extend((start..width as usize).map(|col| {
-        if (col - start) % 2 == 0 {
+        if (col - start).is_multiple_of(2) {
             ' '
         } else {
             '/'
@@ -787,7 +790,8 @@ pub(super) fn labeled_separator(
     let pct = if max == 0 {
         100
     } else {
-        (scroll.min(max) * 100 + max / 2) / max
+        // 四舍五入到整百分比。
+        (scroll.min(max) * 100).div_ceil(max).min(100)
     };
     rule_with_labels(width, lead, &format!(" {pct}% "))
 }

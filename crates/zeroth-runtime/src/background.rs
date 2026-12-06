@@ -331,8 +331,9 @@ impl Inner {
     /// 会话即使遇到许多已退出的后台 shell 也保持有界。
     fn push_unread_exit(&mut self, id: String, exit: UnreadExit) {
         const UNREAD_EXITS_MAX: usize = 32;
-        if self.unread_exits.contains_key(&id) {
-            self.unread_exits.insert(id, exit);
+        // 已经在册：就地替换，不动淘汰计数。
+        if let Some(slot) = self.unread_exits.get_mut(&id) {
+            *slot = exit;
             return;
         }
         if self.unread_exits.len() >= UNREAD_EXITS_MAX {
@@ -934,10 +935,7 @@ impl BackgroundRegistry {
         }
         let mut list: Vec<Listed> = Vec::new();
         for (id, command, started, io) in tasks {
-            let waiting = Waiting::of(
-                io.waiting(WaitKind::Input, io.mark()),
-                io.password_prompt(),
-            );
+            let waiting = Waiting::of(io.waiting(WaitKind::Input, io.mark()), io.password_prompt());
             list.push(Listed {
                 id,
                 command,
@@ -1071,7 +1069,11 @@ impl BackgroundRegistry {
             return;
         }
         let code = task.io.exit().flatten();
-        let owner = task.launch.origin.as_ref().map(|origin| origin.agent_id.clone());
+        let owner = task
+            .launch
+            .origin
+            .as_ref()
+            .map(|origin| origin.agent_id.clone());
         let ended = EndedSession {
             reader: owner,
             observed,
@@ -1080,7 +1082,11 @@ impl BackgroundRegistry {
         };
         inner.remember_ended(id, ended);
         if !observed {
-            let owner = task.launch.origin.as_ref().map(|origin| origin.agent_id.clone());
+            let owner = task
+                .launch
+                .origin
+                .as_ref()
+                .map(|origin| origin.agent_id.clone());
             let unread = UnreadExit {
                 note: ExitNote::Unposted,
                 owner,
@@ -1151,20 +1157,15 @@ impl BackgroundRegistry {
     ///
     /// [`take_background_request`]: BackgroundRegistry::take_background_request
     pub fn request_background(&self) {
-        self.inner
-            .lock()
-            .expect("registry lock")
-            .background_request = BackgroundRequest::Any;
+        self.inner.lock().expect("registry lock").background_request = BackgroundRequest::Any;
     }
 
     /// 只为调用 `call_id` 抬起 Ctrl+B 闩锁：只有那个调用的运行器会取走它。
     /// 多条命令同时运行时，提示画在哪个单元格下，TUI 就为哪个调用抬起它；
     /// 兄弟调用照常运行。
     pub fn request_background_for(&self, call_id: &str) {
-        self.inner
-            .lock()
-            .expect("registry lock")
-            .background_request = BackgroundRequest::Call(call_id.to_string());
+        self.inner.lock().expect("registry lock").background_request =
+            BackgroundRequest::Call(call_id.to_string());
     }
 
     /// 取走**全局** Ctrl+B 闩锁，返回此前是否有待处理的。指名调用的闩锁会
@@ -1198,10 +1199,7 @@ impl BackgroundRegistry {
     /// 丢掉过期的 Ctrl+B 闩锁：每条前台命令启动时都会清除它，所以错过一条
     /// 命令的按键不会把下一条送进后台。
     pub fn clear_background_request(&self) {
-        self.inner
-            .lock()
-            .expect("registry lock")
-            .background_request = BackgroundRequest::Lowered;
+        self.inner.lock().expect("registry lock").background_request = BackgroundRequest::Lowered;
     }
 
     /// 把一条面向模型的通知发布到看板，不带任何标记——任何报告都取不回它。
@@ -1375,9 +1373,7 @@ impl BackgroundRegistry {
     fn claim_board_exit(&self, id: &str, caller: Option<&str>) -> Option<Option<ClaimedExit>> {
         let mut guard = self.inner.lock().expect("registry lock");
         let inner = &mut *guard;
-        let Some(exit) = inner.unread_exits.get_mut(id) else {
-            return None;
-        };
+        let exit = inner.unread_exits.get_mut(id)?;
         if !exit.claimable_by(caller) {
             return Some(None);
         }
@@ -1455,9 +1451,10 @@ impl BackgroundRegistry {
     /// （[`retract_agent_resume_notice`](Self::retract_agent_resume_notice)）
     /// 不在此列。
     pub fn retract_agent_notice(&self, agent: &str, run: u64) -> bool {
-        self.inner.lock().expect("registry lock").retract(|notice| {
-            notice.agent.as_deref() == Some(agent) && notice.run == Some(run)
-        })
+        self.inner
+            .lock()
+            .expect("registry lock")
+            .retract(|notice| notice.agent.as_deref() == Some(agent) && notice.run == Some(run))
     }
 
     /// 从看板取走 `agent` 在 `run` 之前各次运行的完成通知（尚未被取走的），
@@ -1472,8 +1469,8 @@ impl BackgroundRegistry {
         let mut keep = Vec::new();
         let mut taken = Vec::new();
         for notice in queued {
-            let earlier = notice.agent.as_deref() == Some(agent)
-                && notice.run.is_some_and(|of| of < run);
+            let earlier =
+                notice.agent.as_deref() == Some(agent) && notice.run.is_some_and(|of| of < run);
             if earlier {
                 taken.push(notice);
             } else {
