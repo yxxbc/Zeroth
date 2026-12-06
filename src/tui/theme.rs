@@ -1,11 +1,10 @@
-//! The `/theme` picker at the boundary: applying a selection
+//! `/theme` at the boundary: turning a picked theme into what the user sees
 //! (`docs/ui/theme.md`).
 //!
-//! The pure side ([`zeroth::app::App::theme`]) already holds the new
-//! theme when the picker's Enter lands here; what has to *happen* — the
-//! `theme.json` write, the palette switch, the repaint in the new colours,
-//! the confirming toast — lives at the boundary, the
-//! `tui::mascot::Session::select_mascot` pattern.
+//! By the time Enter arrives here the pure side has already settled on the
+//! new theme. What remains is the doing: writing `theme.json`, making the
+//! palette ambient, repainting in it, and confirming with a toast — the same
+//! shape `tui::mascot::Session::select_mascot` follows.
 
 use std::io;
 
@@ -15,22 +14,24 @@ use zeroth::ui;
 use super::{Session, config};
 
 impl Session<'_> {
-    /// Enter/Space in the `/theme` picker: persist the choice, switch the
-    /// palette the renderers read, and repaint everything in it.
+    /// Enter (or Space) in the `/theme` picker. Three steps, in this order,
+    /// because each one depends on the previous:
     ///
-    /// The colours of every committed row are baked into scrollback, so the
-    /// one way to recolour the conversation is the standard purge rebuild
-    /// (`repaint_active_view`), which re-renders the whole history — the
-    /// banner, every cell, the in-flight partial — under the palette
-    /// [`ui::activate_theme`] has just made ambient; the transcript and
-    /// context caches key on that same theme and rebuild on their next read
-    /// (`docs/ui/theme.md`). The toast is raised first so the rebuilt frame
-    /// already carries the confirmation, and the palette switches before
-    /// the rebuild so the rebuild is what paints it.
+    /// 1. the choice is persisted, so the next launch starts in it;
+    /// 2. [`ui::activate_theme`] makes it the palette the renderers read;
+    /// 3. the view is rebuilt, since scrollback rows keep the colours they
+    ///    were committed with — only a purge rebuild (`repaint_active_view`)
+    ///    recolours history, and it re-renders the banner, every cell and the
+    ///    partial reply under the palette just made ambient. The transcript and
+    ///    context caches key on the theme too, so they refill on next read.
+    ///
+    /// The toast goes up before the rebuild for that reason: the rebuilt frame
+    /// then carries the confirmation instead of one paint later.
     pub(crate) fn select_theme(&mut self, theme: Theme) -> io::Result<()> {
         config::save_theme(config::theme_json_path().as_deref(), theme);
         ui::activate_theme(theme);
-        self.toast(zeroth::i18n::theme_set(theme.name()), ToastKind::Info);
+        let confirmation = zeroth::i18n::theme_set(theme.name());
+        self.toast(confirmation, ToastKind::Info);
         self.repaint_active_view()
     }
 }

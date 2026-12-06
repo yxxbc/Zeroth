@@ -1,13 +1,13 @@
-//! herdr support at the boundary (`docs/architecture/herdr.md`): finding the pane and the
-//! name herdr can resume this binary by, and feeding the library's
-//! [`Tracker`] what the session is doing at every loop bottom, its reports
-//! into the [`Reporter`]'s worker.
+//! The herdr side of the boundary (`docs/architecture/herdr.md`): which pane
+//! this process lives in, what name herdr should use to bring it back, and the
+//! hand-off of "what the session is doing" into the reporter's worker thread.
 //!
-//! The loop never touches the socket: [`Session::sync_herdr`] derives the
-//! session's activity (`herdr::activity`, pure) and posts a report only when
-//! the tracker says something changed — a compare on the common path, no
-//! I/O — and the worker writes it, retries a failed one, keeps a delivered
-//! one alive and releases the pane last, under bounded waits throughout.
+//! Nothing here touches a socket on the hot path. [`Session::sync_herdr`]
+//! derives the activity value (`herdr::activity`, a pure function), asks the
+//! tracker whether it differs from the last one — an equality check, no I/O —
+//! and only then posts. The worker owns the rest: writing the report, retrying
+//! one that failed, keeping a delivered one fresh, and releasing the pane last,
+//! every wait bounded.
 
 use std::path::PathBuf;
 
@@ -15,57 +15,56 @@ use zeroth::herdr::{self, Reporter, Tracker};
 
 use super::Session;
 
-/// The session's line to herdr: what to tell it, and the worker that does.
+/// Everything the session needs to keep herdr informed: the tracker that
+/// decides *whether* to speak, and the worker that speaks.
 pub(crate) struct HerdrReporter {
     tracker: Tracker,
     reporter: Reporter,
 }
 
 impl HerdrReporter {
-    /// The reporter for the herdr pane this process runs in, its worker
-    /// started — `None` outside herdr, with `ZEROTH_HERDR` off, off Unix,
-    /// or when the thread cannot be started.
+    /// Starts the reporter when this process runs inside a herdr pane whose
+    /// worker thread can be spawned: `None` elsewhere, with `ZEROTH_HERDR`
+    /// disabled, on a non-Unix host, or when the thread cannot start.
     pub(crate) fn start() -> Option<Self> {
         if !cfg!(unix) {
             return None;
         }
-        let pane = herdr::pane(|key| std::env::var(key).ok())?;
-        Some(Self {
-            tracker: Tracker::new(resume_bin()),
-            reporter: Reporter::spawn(pane)?,
-        })
+        let reporter = Reporter::spawn(herdr::pane(env_lookup)?)?;
+        let tracker = Tracker::new(resume_bin());
+        Some(Self { tracker, reporter })
     }
 
-    /// Hand the pane back to herdr on the way out, waiting at most
-    /// `herdr::RELEASE_WAIT` for it to land. (Dropping the reporter releases
-    /// it too, which is what covers a loop that bails out on an error.)
+    /// Gives the pane back on the way out, waiting no longer than
+    /// `herdr::RELEASE_WAIT`. Dropping the reporter releases it as well, which
+    /// is what covers a loop that leaves through an error.
     pub(crate) fn release(&mut self) {
         self.reporter.release(herdr::RELEASE_WAIT);
     }
 }
 
 impl Session<'_> {
-    /// Tell herdr what the session is doing now, when that changed — run at
-    /// every loop bottom (after the recorder's sync, so a conversation's
-    /// first message names the session its file was just created under) and
-    /// once at the end of bootstrap. A no-op outside herdr.
+    /// Reports the session's activity if it changed. Runs at each turn's
+    /// bottom — after the recorder syncs, so that a brand-new conversation
+    /// reports the id of the file just created for it — and once when
+    /// bootstrap finishes. Costs nothing outside herdr.
     pub(crate) fn sync_herdr(&mut self) {
         let Some(herdr) = self.herdr.as_mut() else {
             return;
         };
         let activity = herdr::activity(&self.conversation.app);
-        if let Some(report) = herdr
+        let report = herdr
             .tracker
-            .update(&activity, self.conversation.recorder.session_id())
-        {
+            .update(&activity, self.conversation.recorder.session_id());
+        if let Some(report) = report {
             herdr.reporter.post(report);
         }
     }
 
-    /// The turn ended on a backend `error`: hold the pane blocked on it —
-    /// what herdr flags as needing attention, where idle would announce the
-    /// work done — until a turn starts again or the conversation is replaced
-    /// or rewound.
+    /// A turn that ended on a backend `error` leaves the pane blocked instead
+    /// of idle, so herdr marks it as needing attention rather than as work
+    /// finished. That holds until the next turn begins, or until the
+    /// conversation is replaced or rewound.
     pub(crate) fn herdr_turn_failed(&mut self, error: &str) {
         if let Some(herdr) = self.herdr.as_mut() {
             herdr
@@ -75,17 +74,25 @@ impl Session<'_> {
     }
 }
 
-/// The resume command's first word: the name this binary was invoked by, when
-/// an executable of that name is on `PATH` — herdr types the resume command
-/// into the pane's shell, so a name it cannot find there would fail exactly
-/// when it is needed (and herdr replays no history for a pane that has one).
+/// The first word of the resume command: the name this binary was called by,
+/// but only when an executable of that name resolves on `PATH`. herdr types
+/// the command into the pane's shell, so an unresolvable name would fail at
+/// the one moment it matters — and herdr keeps no history to recover a pane
+/// that already holds one.
 fn resume_bin() -> Option<String> {
-    let arg0 = std::env::args().next();
-    let bin = zeroth::cli::bin_name(arg0.as_deref());
-    zeroth::subprocess::find_on_path(
+    let called_as = std::env::args().next();
+    let bin = zeroth::cli::bin_name(called_as.as_deref());
+    let search_path = std::env::var_os("PATH");
+    let resolved = zeroth::subprocess::find_on_path(
         &bin,
-        std::env::var_os("PATH").as_deref(),
+        search_path.as_deref(),
         zeroth::subprocess::is_executable_file,
-    )
-    .map(|_: PathBuf| bin)
+    );
+    resolved.map(|_: PathBuf| bin)
+}
+
+/// A key from the process environment — what `herdr::pane` reads the pane's
+/// identity through.
+fn env_lookup(key: &str) -> Option<String> {
+    std::env::var(key).ok()
 }
