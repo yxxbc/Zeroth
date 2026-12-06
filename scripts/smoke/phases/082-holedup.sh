@@ -4,47 +4,47 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# mid-stream overlay round-trips neither lose NOR DOUBLE rows,
-# and a resize under the overlay still purge-rebuilds cleanly. The return
-# flushes exactly the not-yet-flushed queue; bouncing through the overlay
-# three times while the reply streams must leave every committed row in the
-# terminal exactly once, and the resize-under-overlay return (the one case
-# that still rebuilds — the emulator reflowed the main screen underneath)
-# must not duplicate them either.
+# Three bounces through the overlay while the reply streams. Each return
+# flushes exactly the rows that have not been flushed yet, so every committed
+# row must end up in the terminal once — no loss, no duplicate. The last bounce
+# happens after a resize lands underneath the overlay; that return still has to
+# purge-rebuild (the emulator reflowed the main screen) and must not double
+# anything either.
 S82="${S}_holedup"
 launch "$S82" 80 24
 submit "$S82" "$USER_MSG"
-wait_for 4 "$S82" -F "$EXPECT_REPLY" # wait for the stream to begin
-for _ in 1 2 3; do # bounce while it streams
+wait_for 4 "$S82" -F "$EXPECT_REPLY" # the stream is running
+
+for _round in 1 2 3; do
 	tmux send-keys -t "$S82" C-o
 	sleep 0.6
 	tmux send-keys -t "$S82" C-o
 	sleep 0.4
 done
-tmux send-keys -t "$S82" C-o # a resize lands UNDER the overlay…
+
+tmux send-keys -t "$S82" C-o # the overlay is open when the resize lands…
 sleep 0.3
 tmux resize-window -t "$S82" -x 70 -y 20 2>/dev/null
 sleep 0.4
-tmux send-keys -t "$S82" C-o # …so this return purge-rebuilds
+tmux send-keys -t "$S82" C-o # …so this return is the purge-rebuild path
 sleep 0.5
-for _ in $(seq 1 100); do
-	if tmux capture-pane -t "$S82" -p -S - | grep -qE "$SUMMARY_RE"; then
-		break
-	fi
-	sleep 0.15
-done
+
+wait_for 20 "$S82" -S - -- -E "$SUMMARY_RE" || fail "the turn never reported a summary after the round-trips"
 sleep 0.5
-dedup="$(tmux capture-pane -t "$S82" -p -S -)"
-echo "==== Phase 82: after three mid-stream round-trips + a resize under the overlay ===="
-printf '%s\n' "$dedup" | tail -40
+screen="$(tmux capture-pane -t "$S82" -p -S -)"
+dump "after three mid-stream round-trips + a resize under the overlay" "$(printf '%s\n' "$screen" | tail -40)"
+
+# Every committed marker must be on screen exactly once.
+once() {
+	local marker="$1" seen
+	seen="$(printf '%s\n' "$screen" | grep -cF "$marker")"
+	[ "$seen" -eq 1 ] || fail "'$marker' appears $seen times after overlay round-trips (expected exactly 1)"
+}
 for marker in "❯ $USER_MSG" "$EXPECT_REPLY" "Read(about.py)" "Edit(about.py)" "Bash(python3 about.py)" "$SETTLED_REPLY"; do
-	count=$(printf '%s\n' "$dedup" | grep -cF "$marker")
-	if [ "$count" -ne 1 ]; then
-		fail "'$marker' appears $count times after overlay round-trips (expected exactly 1)"
-	fi
+	once "$marker"
 done
-count=$(count_summaries "$dedup")
-if [ "$count" -ne 1 ]; then
-	fail "the turn summary appears $count times after overlay round-trips (expected exactly 1)"
-fi
+
+summaries="$(count_summaries "$screen")"
+[ "$summaries" -eq 1 ] || fail "the turn summary appears $summaries times after overlay round-trips (expected exactly 1)"
+
 tmux kill-session -t "$S82" 2>/dev/null

@@ -66,7 +66,7 @@ fn a_mid_word_dollar_never_opens_the_picker() {
 #[test]
 fn shell_flavored_queries_keep_the_picker_closed() {
     // `$1` is a positional parameter and `$PATH` an environment variable —
-    // codex's classification; the band closes the moment the query turns
+    // classification; the band closes the moment the query turns
     // into shell talk.
     let mut app = skilled_app();
     type_str(&mut app, "costs $1");
@@ -108,7 +108,7 @@ fn leaving_the_mention_closes_the_picker() {
     let mut app = skilled_app();
     type_str(&mut app, "$dataviz");
     assert!(app.overlays.skill_picker.is_some());
-    // The terminator ends the mention — codex's trailing-space close.
+    // The terminator ends the mention — trailing-space close.
     type_str(&mut app, " ");
     assert!(app.overlays.skill_picker.is_none());
 }
@@ -213,7 +213,7 @@ fn enter_accepts_instead_of_submitting_while_the_picker_is_open() {
 #[test]
 fn accepting_mid_text_reuses_the_following_space() {
     // "Hello world $skill …generate": a mention typed in front of existing
-    // text. codex's advance_past_completion_separator — the accept reuses
+    // text. advance_past_completion_separator — the accept reuses
     // the space already following the mention rather than doubling it, and
     // the cursor lands past it, ready to keep typing.
     let mut app = skilled_app();

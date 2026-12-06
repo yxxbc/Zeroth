@@ -145,7 +145,7 @@ pub fn run_bash(
 /// (docs/tools/bash-tools.md): stdin `/dev/null`, combined stdout+stderr folded
 /// the way a terminal would show it and kept with both ends ([`PipeOutput`]),
 /// streamed as it arrives so the TUI tails the running cell
-/// (`docs/ui/tool-streaming.md`), framed as codex does (`Exit code: N` +
+/// (`docs/ui/tool-streaming.md`), framed as does (`Exit code: N` +
 /// output). A `wait` that passes hands the command to the background
 /// registry, still running, as a session; with no registry to hold it, it is
 /// stopped there.

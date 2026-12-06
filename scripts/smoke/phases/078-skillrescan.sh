@@ -4,68 +4,73 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# skills are RE-WALKED every turn (docs/tools/skills.md). Discovery
-# used to run once at startup, so a skill added mid-session — or one the agent
-# had just written for you — stayed invisible until a restart. Boot against an
-# EMPTY skills dir, plant a SKILL.md while the session is running, take one
-# turn, and both surfaces must have it: the `<system-reminder>` listing in the
-# derived context (Ctrl+D) and the `/skills` menu. The listing is the sharp
-# one — it rides `skills_offered`, which reads the Skills row's availability,
-# so a rescan that re-rendered it BEFORE re-deriving availability shipped the
-# listing a turn late (it looked exactly like the rescan not working).
-S78="${S}_skillrescan"
-RS_CFG="$(mktemp -d)"
-RS_DIR="$(mktemp -d)"
-APP_RS="env ZEROTH_PROJECT_CONFIG=0 ZEROTH_CONFIG_DIR=$RS_CFG ZEROTH_CHECKPOINTS=0 ZEROTH_HISTORY_FILE=/dev/null ZEROTH_SKILLS_DIR=$RS_DIR ZEROTH_STARTUP_DELAY_MS=$SMOKE_STARTUP_MS $BIN"
-launch "$S78" 90 32 "$APP_RS"
-# Nothing on disk yet: the menu opens on the where-would-one-go placeholder.
-tmux send-keys -t "$S78" -l "/skills"
+# Skill discovery must run at the START of every turn, not once at launch.
+# Otherwise a skill dropped into the skills tree during a session — or one the
+# agent writes itself — remains invisible until a restart. The phase launches
+# against an EMPTY skills directory, confirms the `/skills` page shows its
+# "No skills found" placeholder, plants a SKILL.md while the app is running,
+# takes one turn, and checks both surfaces: the derived context (Ctrl+D) and
+# the `/skills` menu now know the new skill. The context listing is the strict
+# one — it reads the Skills row's availability, which a rescan must refresh
+# before re-deriving, or the listing arrives one turn late.
+rescan_sess="${S}_skillrescan"
+rescan_cfg="$(mktemp -d "$SMOKE_TMP/skillcfg.XXXXXX")"
+rescan_skills="$(mktemp -d "$SMOKE_TMP/skills.XXXXXX")"
+rescan_app="env ZEROTH_PROJECT_CONFIG=0 ZEROTH_CONFIG_DIR=$rescan_cfg ZEROTH_CHECKPOINTS=0 ZEROTH_HISTORY_FILE=/dev/null ZEROTH_SKILLS_DIR=$rescan_skills ZEROTH_STARTUP_DELAY_MS=$SMOKE_STARTUP_MS $BIN"
+launch "$rescan_sess" 90 32 "$rescan_app"
+
+# No skill on disk yet: the page explains where one would go.
+type_text "$rescan_sess" "/skills"
 sleep 0.3
-tmux send-keys -t "$S78" Enter
-sleep 0.6
-rescan_empty="$(tmux capture-pane -t "$S78" -p)"
-echo "==== Phase 78: the menu before any skill exists ===="
-printf '%s\n' "$rescan_empty"
-expect_has "$rescan_empty" -F "No skills found. Add one at:" "an empty skills dir did not open on the placeholder"
-tmux send-keys -t "$S78" Escape
-sleep 0.4
-# …now plant one while the session is running.
-mkdir -p "$RS_DIR/late-skill"
-cat >"$RS_DIR/late-skill/SKILL.md" <<'SKILL'
+keys "$rescan_sess" Enter
+empty_menu="$(wait_pane 5 "$rescan_sess" -F "No skills found. Add one at:")"
+dump "the skills page with nothing installed" "$empty_menu"
+expect_has "$empty_menu" -F "No skills found. Add one at:" "an empty skills tree did not show the placeholder page"
+keys "$rescan_sess" Escape
+wait_for 5 "$rescan_sess" -E '^❯' || fail "the skills page did not close"
+
+# Plant a skill under the running process.
+mkdir -p "$rescan_skills/late-skill"
+cat >"$rescan_skills/late-skill/SKILL.md" <<'SKILL'
 ---
 name: late-skill
 description: Planted mid-session by the smoke suite
 ---
-Late body.
+Body added while the app runs.
 SKILL
-# One turn re-walks the roots at its start.
-submit "$S78" "hello there"
-wait_for 24 "$S78" -S -80 -- -E "$SUMMARY_RE"
-# Ctrl+D: the listing must name it in THIS turn's context, not the next one's.
-# The view opens tail-following, and the listing is a LEADING fragment, so jump
-# to the top before reading it.
-tmux send-keys -t "$S78" C-d
+
+# The next turn re-walks the roots when it starts.
+submit "$rescan_sess" "hello there"
+wait_for 24 "$rescan_sess" -S -80 -- -E "$SUMMARY_RE"
+
+# Ctrl+D: the listing must be present in THIS turn's context. The pager opens
+# tail-following and the reminder is long (memory comes first), so jump Home and
+# page through the message rather than trusting a single viewport.
+keys "$rescan_sess" C-d
 sleep 0.8
-tmux send-keys -t "$S78" Home
+keys "$rescan_sess" Home
 sleep 0.5
-rescan_ctx="$(tmux capture-pane -t "$S78" -p)"
-echo "==== Phase 78: the derived context after the rescan ===="
-printf '%s\n' "$rescan_ctx" | grep -A4 "skills are available" || true
-for expect in "The following skills are available for use with the Skill tool" \
-	"late-skill: Planted mid-session by the smoke suite"; do
-	expect_has "$rescan_ctx" -F "$expect" "the mid-session skill is missing from the context: '$expect'"
+context_pages="$(pane "$rescan_sess")"
+for _ in 1 2 3 4; do
+	keys "$rescan_sess" NPage
+	sleep 0.4
+	context_pages+=$'\n'"$(pane "$rescan_sess")"
 done
-tmux send-keys -t "$S78" q
-sleep 0.6
-# …and the menu lists it without a restart.
-tmux send-keys -t "$S78" -l "/skills"
+dump "the derived context after the rescan (all sampled pages)" "$context_pages"
+expect_has "$context_pages" -F "The following skills are available for use with the Skill tool" \
+	"the mid-session skill is missing from the context listing header"
+expect_has "$context_pages" -F "late-skill: Planted mid-session by the smoke suite" \
+	"the mid-session skill is missing from the context listing"
+keys "$rescan_sess" q
+wait_for 5 "$rescan_sess" -E '^❯' || fail "the context view did not close"
+
+# The menu, with no restart, lists it too.
+type_text "$rescan_sess" "/skills"
 sleep 0.3
-tmux send-keys -t "$S78" Enter
-sleep 0.6
-rescan_menu="$(tmux capture-pane -t "$S78" -p)"
-echo "==== Phase 78: the menu after the rescan ===="
-printf '%s\n' "$rescan_menu"
-expect_has "$rescan_menu" -E "late-skill +✔ enabled" "the mid-session skill never reached the /skills menu"
-expect_has "$rescan_menu" -F "1 skill · 1 enabled" "the menu's header did not count the mid-session skill"
-tmux kill-session -t "$S78" 2>/dev/null
-rm -rf "$RS_CFG" "$RS_DIR"
+keys "$rescan_sess" Enter
+menu_after="$(wait_pane 5 "$rescan_sess" -E "late-skill +✔ enabled")"
+dump "the skills page after the rescan" "$menu_after"
+expect_has "$menu_after" -E "late-skill +✔ enabled" "the new skill never appeared in the /skills menu"
+expect_has "$menu_after" -F "1 skill · 1 enabled" "the menu header did not count the new skill"
+tmux kill-session -t "$rescan_sess" 2>/dev/null
+rm -rf "$rescan_cfg" "$rescan_skills"

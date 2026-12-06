@@ -103,7 +103,7 @@ impl RunRecorder {
 /// The base36 alphabet agent ids are drawn from (the task-id alphabet).
 const AGENT_ID_ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
-/// A Claude-Code-style agent id — an `a` prefix + 8 lowercase base36 chars
+/// agent id — an `a` prefix + 8 lowercase base36 chars
 /// (`a7k2m9x4q`), the background registry's `task_id` shape with its own
 /// prefix so a shell id can never be mistaken for an agent id. Deterministic
 /// in `seed` (pure, testable); the registry feeds fresh entropy per launch.

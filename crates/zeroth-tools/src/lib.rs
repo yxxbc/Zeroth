@@ -6,8 +6,7 @@
 //! - 工具**定义**（[`tool_specs`]）——请求 `tools` 数组里的 Chat Completions
 //!   `{"type":"function", …}` 条目；
 //! - **参数**结构与 JSON 解析（[`BashArgs`] 等）；
-//! - **编辑引擎**（[`apply_edit`]）——精确的 `old_string`→`new_string` 替换，
-//!   遵循 Claude Code 的约定；
+//! - **编辑引擎**（[`apply_edit`]）——精确的 `old_string`→`new_string` 替换；
 //! - **读取格式化器**（[`format_read`]）——与 write/edit 正文相同的
 //!   `{n:>W} {text}` 行号栅栏；
 //! - 一个小型行级 **diff**（[`diff_lines`]），驱动 `(+A −D)` 摘要与

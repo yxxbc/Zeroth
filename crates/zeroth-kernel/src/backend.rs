@@ -754,7 +754,7 @@ fn chat_message<U: Into<AttachmentUrl>>(
 
 /// 按 `loaded_deferred` 重建下一轮的 client：核心工具始终在，加载过的
 /// 延迟工具在后续请求里追加自己的完整 schema。工具集小是主上下文
-/// 可控的关键（Claude Code 的 ToolSearch 同一思路）。
+/// 可控的关键。
 fn with_loaded_tools(
     client: &OpenAiClient,
     core: &[serde_json::Value],
@@ -845,7 +845,7 @@ impl ReplySource for LlmBackend {
             let mut compact_retry =
                 compact.then(|| crate::compact_retry::CompactRetry::new(&messages));
             // 回合的开启 hooks（docs/tools/hooks.md）：先排空 SessionStart，
-            // 再 UserPromptSubmit —— 都在后端线程上，codex 的放置方式，因此
+            // 再 UserPromptSubmit —— 都在后端线程上，的放置方式，因此
             // 什么都不会阻塞循环或首帧绘制，Esc 通过运行器的取消轮询收割
             // 慢 hook。每条记录都会被记录（HookNote → 转录、rollout、之后
             // 每个上下文），并追加到提示词之后的边缘处 —— 绝不在前面，那会

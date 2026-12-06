@@ -40,6 +40,8 @@ fn main() -> io::Result<()> {
     // The detached-exec helper hook FIRST (see the module doc): a helper re-exec
     // never returns from here, so nothing above it may touch the terminal.
     zeroth::subprocess::run_detached_exec_if_requested();
+    // 尽早固定分配器参数（尚未起 tokio/工作线程），防止大块内存滞留在线程 arena。
+    let _ = zeroth_heap::tune();
     // The UI's language from the environment (`ZEROTH_LANG` first, then the
     // locale vars). The library defaults to English so tests stay portable.
     zeroth::i18n::set_lang(zeroth::i18n::detect());

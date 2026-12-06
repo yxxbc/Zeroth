@@ -899,7 +899,7 @@ fn then_descriptions_go_and_rows_stay() {
 
 #[test]
 fn then_rows_window_and_chips_go_last() {
-    // codex 的顺序：列表先缩成窗口时页签还在……
+    // 的顺序：列表先缩成窗口时页签还在……
     let mut app = App::new();
     open_modal(&mut app, vec![verbose_question(), coffee_style()]);
     let page_ladder = page_ladder(&app, 60);

@@ -81,13 +81,13 @@ PALETTE_ENTRY="${PALETTE_ROW}[a-z0-9-]+ {2,}[^ /]"
 # The dummy AI pauses before streaming (so the status indicator shows first) —
 # 3s by default. Every phase runs with a SHORT delay so the turns stream
 # promptly; the phases that want a visible pause set their own.
-SMOKE_STARTUP_MS="${SMOKE_STARTUP_MS:-200}"
+SMOKE_STARTUP_MS="${SMOKE_STARTUP_MS:-50}"
 # The cadence every polling helper samples the pane at.
-SMOKE_POLL_INTERVAL="${SMOKE_POLL_INTERVAL:-0.1}"
+SMOKE_POLL_INTERVAL="${SMOKE_POLL_INTERVAL:-0.03}"
 # The pause between typing a message and pressing Enter: a burst of keys is
 # what `paste::PasteBurst` treats as a paste, so an Enter riding straight on
 # the text would be read as part of it.
-SMOKE_TYPE_SETTLE="${SMOKE_TYPE_SETTLE:-0.2}"
+SMOKE_TYPE_SETTLE="${SMOKE_TYPE_SETTLE:-0.04}"
 
 # ---------------------------------------------------------------------------
 # The environment the suite states rather than inherits (docs/design.md, "The

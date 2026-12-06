@@ -360,7 +360,7 @@ fn every_prefix_matches_the_batch_render() {
         // 列按全宽定尺，因此扣留整表的已提交仍必须逐 head/宽度匹配批量
         // （含窄宽收缩）。
         "files:\n\n| Database | Modified |\n|----------|----------|\n| `core.db` | **Jul 13** |\n| plain.db | today |\n\nend",
-        // 单元格长到在较窄扫描宽度下网格太挤而翻成 codex 风格键/值**记录**
+        // 单元格长到在较窄扫描宽度下网格太挤而翻成 风格键/值**记录**
         // （`docs/ui/table-streaming.md`）：该块（非首条记录前有 `─`）与网格一样
         // 整块缓冲、整体稳定，因此已提交加最终冲刷仍必须逐 head/宽度等于批量渲染。
         "summary:\n\n| Component | Description of the thing |\n|-----------|--------------------------|\n| Parser | Reads and validates the input tokens |\n| Renderer | Draws styled cells into the terminal |\n\ndone",
@@ -404,7 +404,7 @@ fn every_prefix_matches_the_batch_render() {
         "- a bullet with **bold** and `code` that wraps over rows\n- next item",
         "intro\n\n- [x] done task\n- [ ] pending task\n\nafter",
         "* star bullet\n+ plus bullet\ndone",
-        // --- Codex 块版式（`docs/ui/markdown.md` 的 *Block layout*）：容器栈、
+        // --- 块版式（`docs/ui/markdown.md` 的 *Block layout*）：容器栈、
         // 各作用域的最后一块与待定空行都逐行串联，它们发出的分隔符（块前、
         // 多行项与其兄弟之间）必须与批量渲染在同一位置提交，每个 head/宽度皆然。---
         "1. an item long enough to wrap at the narrow widths here\n1. next\n1. last\n\nafter",

@@ -137,7 +137,7 @@ fn matching_commands_filters_by_name_prefix_case_insensitively() {
 /// exit 是 quit 的别名，不自占一行。
 #[test]
 fn exit_is_an_alias_of_quit_and_gets_no_row_of_its_own() {
-    // codex 同样响应 `/quit` 与 `/exit`；面板仍只列一
+    // 同样响应 `/quit` 与 `/exit`；面板仍只列一
     // 行——别名只加宽查找。
     let mut app = App::new();
     type_str(&mut app, "/exit");
@@ -280,7 +280,7 @@ fn leaving_and_re_entering_command_mode_reopens_the_palette() {
 /// 面板以简洁描述列出 /init。
 #[test]
 fn the_palette_lists_init_with_a_concise_description() {
-    // codex 的描述带着产品名（“……instructions for
+    // 的描述带着产品名（“……instructions for
     // zeroth”）；面板要求描述简洁且
     // 不含产品名。
     let init = COMMANDS
@@ -290,7 +290,7 @@ fn the_palette_lists_init_with_a_concise_description() {
     let cmd = &COMMANDS[init];
     assert_eq!(cmd.description, "Create an AGENTS.md contributor guide");
     assert_eq!(cmd.effect, CommandEffect::Init);
-    // codex 的面板相邻关系：Init 紧挨在 Compact 之前列出
+    // 的面板相邻关系：Init 紧挨在 Compact 之前列出
     // （它的枚举顺序）——与文档一致，像 MENU_MAX_ROWS 一样被钉住。
     let compact = COMMANDS
         .iter()
@@ -302,12 +302,12 @@ fn the_palette_lists_init_with_a_concise_description() {
 /// 空闲时 /init 提交预置提示词。
 #[test]
 fn slash_init_submits_the_canned_prompt_when_idle() {
-    // codex 的 /init 就是 submit_user_message(INIT_PROMPT)：整段预置
+    // 的 /init 就是 submit_user_message(INIT_PROMPT)：整段预置
     // 提示词作为普通用户回合发出——回显成 ❯ 消息、
     // 记录、打检查点——具体工作由模型的工具循环完成。
     // 尾部空白会被裁掉：文件末尾的换行会折成
     // 一个空行，message_lines 会把它填充成 ❯ 单元格下方一条
-    // 多余的全宽暗色行（codex 在渲染时也做同样的
+    // 多余的全宽暗色行（在渲染时也做同样的
     // 裁剪，即 display_lines 的 trim_end_matches）。
     let mut app = App::new();
     type_str(&mut app, "/init");
@@ -367,7 +367,7 @@ fn the_palette_never_opens_in_shell_mode() {
 /// 回合中 /resume 被提示拒绝。
 #[test]
 fn slash_resume_mid_turn_is_rejected_with_a_toast() {
-    // codex 在任务运行时阻止 /resume（它会整体替换
+    // 在任务运行时阻止 /resume（它会整体替换
     // 对话）——选择器绝不在活动回合之上打开，而
     // 拒绝是短暂提示，不是滚动区里的一条记录。
     let mut app = App::new();
@@ -418,7 +418,7 @@ fn tier_rows(app: &App) -> Vec<String> {
 #[test]
 fn the_registry_has_no_static_fast_command() {
     // 快速模式是由模型清单派生的逐 tier 命令
-    // （codex 的 `SlashCommandItem::ServiceTier`）：不列任何 tier 的模型
+    // ：不列任何 tier 的模型
     // 不会有对应行，面板绝不提供切不过去的速度。
     assert!(
         COMMANDS.iter().all(|c| c.name != "fast"),
@@ -443,7 +443,7 @@ fn the_registry_has_no_static_fast_command() {
 /// 每个列出的 tier 都在 model 之后成为命令。
 #[test]
 fn every_listed_tier_becomes_a_command_right_after_model() {
-    // codex 把 tier 命令直接插在 /model 之后，每个列出的 tier
+    // 把 tier 命令直接插在 /model 之后，每个列出的 tier
     // 一条，按记录里的顺序；行的描述就是
     // 后端为该 tier 给出的费用说明。
     let mut app = App::new();
@@ -522,7 +522,7 @@ fn set_speed_seeds_and_clears_the_state() {
 /// tier 命令切换对应 tier，并把选择交给循环。
 #[test]
 fn a_tier_command_toggles_its_tier_and_hands_the_loop_the_selection() {
-    // codex 的 `toggle_service_tier_from_ui`：命令的 tier 未被选中时就选它，
+    // 的 `toggle_service_tier_from_ui`：命令的 tier 未被选中时就选它，
     // 已选中则回到 standard——另一个 tier 的命令
     // 直接切到那个 tier，中间不必经过 standard。
     let mut app = App::new();

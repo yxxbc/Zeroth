@@ -1,7 +1,7 @@
 //! Command-line arguments — the pure core of `--help`, the `[PROMPT]`
 //! shortcut, `--continue` and `--resume` (see `docs/cli/cli.md`).
 //!
-//! Claude-Code-style session flags: `--continue` reopens the newest
+//! session flags: `--continue` reopens the newest
 //! conversation recorded in the current directory, `--resume {id}` a
 //! specific one, bare `--resume` boots into the `/resume` picker, a quoted
 //! `[PROMPT]` is sent as the first turn of whichever session those open —
@@ -84,7 +84,7 @@ pub struct PrintOptions {
     /// `--output-format`: how the run reports.
     pub output_format: OutputFormat,
     /// `--max-turns`: the most model replies the lead agent may make over
-    /// the whole run — Claude Code's agentic turns. `None` is no limit.
+    /// the whole run — agentic turns. `None` is no limit.
     pub max_turns: Option<NonZeroUsize>,
     /// `--verbose`: log each step of the run to stderr. Without it stderr
     /// says only what went wrong or needs attention.
@@ -116,7 +116,7 @@ pub enum SessionStart {
 // ===== the --help pages (docs/cli/cli.md) =====
 
 /// The `--help` page's description: what running the command *does*, in
-/// one line — both references' shape (codex's "If no subcommand is
+/// one line — both references' shape ("If no subcommand is
 /// specified, options will be forwarded to the interactive CLI", Claude
 /// Code's "starts an interactive session by default, use -p/--print for
 /// non-interactive output"). A help page is opened to find out how to
@@ -530,7 +530,7 @@ where
                 // unless that argument is itself a flag. An explicitly
                 // empty attached value (`--resume=`) is bare and never goes
                 // hunting for the next argument. Otherwise greedy, like
-                // Claude Code's: `--resume "fix the bug"` names a session,
+                // : `--resume "fix the bug"` names a session,
                 // not a prompt.
                 let id = match value {
                     Some(id) if !id.is_empty() => Some(id),
@@ -747,7 +747,7 @@ fn is_flag(arg: &str) -> bool {
 /// Take `arg` as the `[PROMPT]`: the one positional, non-blank. A second
 /// one is refused by name with the quoting hint — never joined, since
 /// `zeroth write a -c program` would otherwise read `-c` as
-/// `--continue` and lose a word of the prompt (Claude Code errors here too).
+/// `--continue` and lose a word of the prompt .
 fn take_prompt(slot: &mut Option<String>, arg: String) -> Result<(), String> {
     if slot.is_some() {
         return Err(format!(
@@ -1033,7 +1033,7 @@ mod tests {
 
     #[test]
     fn resume_still_takes_the_next_argument_as_its_id_greedily() {
-        // Claude Code's rule: `--resume "fix the bug"` looks "fix the bug"
+        // rule: `--resume "fix the bug"` looks "fix the bug"
         // up as an id (and fails at resolution) rather than guessing it was
         // a prompt — the prompt for a reopened session names the session
         // first.

@@ -4,65 +4,63 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# The AskUserQuestion idle timeout (docs/tools/ask.md). With
-# ZEROTH_ASK_TIMEOUT_SECS=8 the dummy's question demo waits eight seconds
-# of IDLENESS: the modal's closing rule counts down, a key press starts the
-# wait over, and once nothing is touched the question resolves unanswered —
-# the red "User did not finish answering within 8s" cell keeping the one
-# answer given — while the turn carries on to its closing reply, the
-# composer draft typed before the modal comes back, and Ctrl+D shows the
-# model read the keep-working result rather than a stop-and-wait.
-S128="${S}_asktimeout"
-APP_AT="env $CFG_ENV_NOHIST ZEROTH_STARTUP_DELAY_MS=800 ZEROTH_ASK_TIMEOUT_SECS=8 $BIN"
-launch "$S128" 100 44 "$APP_AT"
-submit "$S128" "ask me some questions"
+# The AskUserQuestion modal counts idle seconds (ZEROTH_ASK_TIMEOUT_SECS=8).
+# The demo asks two questions: an answer starts the clock again, a stray key
+# restarts it too, and only true silence lets it expire. On expiry the red
+# "User did not finish answering within 8s" cell must keep the answer that was
+# given, the turn must continue to its closing reply, a draft typed before the
+# modal must return to the composer, and Ctrl+D must show the model read the
+# keep-working result — never the decline's stop-and-wait text.
+ask_sess="${S}_asktimeout"
+ask_app="env $CFG_ENV_NOHIST ZEROTH_STARTUP_DELAY_MS=800 ZEROTH_ASK_TIMEOUT_SECS=8 $BIN"
+launch "$ask_sess" 100 44 "$ask_app"
+submit "$ask_sess" "ask me some questions"
 sleep 0.3
-# Typed while the request is on its way — this draft must survive the modal.
-type_text "$S128" "a draft typed while it asks"
-modal="$(wait_pane 10 "$S128" -F "Timeout: ")" ||
-	fail "the modal never showed its countdown"
-dump "the question counts down in its closing rule" "$modal"
-# 2 picks Latte: the first question is answered, and the key starts the wait
-# over — the clock now runs out 8s from here unless another key comes.
-type_text "$S128" "2"
-sleep 4
-before="$(pane "$S128")"
-# Halfway there, a plain ↓ says the user is still here: the count jumps back.
-keys "$S128" Down
-restarted="$(wait_pane 3 "$S128" -F "Timeout: 0:08")" ||
-	fail "a key did not start the wait over (no 0:08 after ↓)"
-dump "↓ started the wait over" "$restarted"
-# Past the deadline the pick had set — still open, because of the ↓.
-sleep 6
-alive="$(pane "$S128")"
-dump "past the first deadline, still waiting" "$alive"
-# Then, untouched, it runs out on its own and the turn goes on.
-carried="$(wait_pane 15 "$S128" -F "$SETTLED_REPLY")" ||
-	fail "the turn never carried on to its closing reply"
-settled="$(wait_settled 10 "$S128" -F "a draft typed while it asks")" ||
-	fail "the draft never came back to the composer"
-dump "timed out; the agent carried on and the draft is back" "$settled"
-# What the model read: the keep-working result with the answer it was given,
-# never the decline's stop-and-wait (Ctrl+D shows the context as sent).
-keys "$S128" C-d
-context="$(wait_pane 5 "$S128" -F "is not available")"
-dump "Ctrl+D — the tool result the model read" "$context"
-# The page word-wraps under the ⎿ gutter: flatten every run of whitespace —
-# the row breaks and the gutter's indent alike — to one space.
-context_flat="$(printf '%s' "$context" | tr '\n' ' ' | tr -s ' ')"
-keys "$S128" C-d
-tmux kill-session -t "$S128" 2>/dev/null
+type_text "$ask_sess" "a draft typed while it asks"
 
-note "the AskUserQuestion idle timeout — countdown, key restarts, expiry, the cell, the carry-on, the draft"
-expect_has "$modal" -F "What's your favorite way to drink coffee?" "the modal showed the wrong page"
-expect_has "$before" -E "Timeout: 0:0[3-5]" "the countdown did not run down while idle"
-expect_has "$alive" -F "Timeout: " "the question expired on the deadline the key had replaced"
-expect_has "$carried" -F "User did not finish answering within 8s" "the timeout cell is missing its headline"
-expect_has "$carried" -F "→ Latte" "the timeout cell dropped the answer given before the user left"
-expect_has "$carried" -F "carrying on without you" "the demo did not carry on after the timeout"
-expect_has "$settled" -F "❯ a draft typed while it asks" "the composer draft did not come back"
-expect_lacks "$settled" -F "Timeout: " "the countdown outlived its question"
-expect_has "$context_flat" -F "did not respond for 8s and is not available. Continue working with the answers below" \
-	"the model did not read the keep-working result"
-expect_has "$context_flat" -F "Latte" "the model did not read the answer given before the user left"
-expect_lacks "$context_flat" -F "STOP what you are doing" "the model read the decline's stop-and-wait instead"
+modal="$(wait_pane 10 "$ask_sess" -F "Timeout: ")" || fail "the modal's countdown never appeared"
+dump "countdown in the modal's closing rule" "$modal"
+
+# "2" chooses Latte on the first question; the same key restarts the idle clock.
+type_text "$ask_sess" "2"
+sleep 4
+before_expiry="$(pane "$ask_sess")"
+keys "$ask_sess" Down
+restarted="$(wait_pane 3 "$ask_sess" -F "Timeout: 0:08")" ||
+	fail "a keypress did not restart the idle clock (no 0:08 after Down)"
+dump "Down restarted the countdown" "$restarted"
+
+# The original deadline has passed, but the Down key reset it, so it stays open.
+sleep 6
+still_open="$(pane "$ask_sess")"
+dump "still waiting after the first deadline" "$still_open"
+
+# Left alone, it expires and the turn proceeds.
+carried="$(wait_pane 15 "$ask_sess" -F "$SETTLED_REPLY")" ||
+	fail "the turn did not continue after the timeout"
+settled="$(wait_settled 10 "$ask_sess" -F "a draft typed while it asks")" ||
+	fail "the draft did not return to the composer"
+dump "timed out, turn continued, draft restored" "$settled"
+
+keys "$ask_sess" C-d
+context="$(wait_pane 5 "$ask_sess" -F "is not available")"
+dump "Ctrl+D: the tool result the model received" "$context"
+# The context page wraps under the ⎿ gutter; collapse newlines and indentation
+# to single spaces before matching a sentence that crosses rows.
+flat_context="$(printf '%s' "$context" | tr '\n' ' ' | tr -s ' ')"
+keys "$ask_sess" C-d
+tmux kill-session -t "$ask_sess" 2>/dev/null
+
+note "AskUserQuestion idle timeout: countdown, key restart, expiry, result cell, carry-on, draft"
+expect_has "$modal" -F "What's your favorite way to drink coffee?" "the modal displayed the wrong question"
+expect_has "$before_expiry" -E "Timeout: 0:0[3-5]" "the countdown did not tick down while idle"
+expect_has "$still_open" -F "Timeout: " "the question expired at the deadline the keypress replaced"
+expect_has "$carried" -F "User did not finish answering within 8s" "the timeout cell's headline is missing"
+expect_has "$carried" -F "→ Latte" "the timeout cell lost the answer given before the user left"
+expect_has "$carried" -F "carrying on without you" "the demo did not continue after the timeout"
+expect_has "$settled" -F "❯ a draft typed while it asks" "the composer draft was not restored"
+expect_lacks "$settled" -F "Timeout: " "the countdown survived its question"
+expect_has "$flat_context" -F "did not respond for 8s and is not available. Continue working with the answers below" \
+	"the model did not receive the keep-working result"
+expect_has "$flat_context" -F "Latte" "the model did not receive the answer given before the user left"
+expect_lacks "$flat_context" -F "STOP what you are doing" "the model received the decline's stop-and-wait text instead"

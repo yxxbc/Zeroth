@@ -1,6 +1,6 @@
 //! Frame scheduling — coalesce many redraw requests into rate-limited draws.
 //!
-//! Ported from openai/codex's `FrameRequester`/`FrameScheduler`, with one
+//! Ported from openai/`FrameRequester`/`FrameScheduler`, with one
 //! addition: a keypress that edits the composer carries its own urgency, so it
 //! does not queue behind the animation floor while a reply streams
 //! (`docs/architecture/input-latency.md`). The pure parts
@@ -37,7 +37,7 @@ pub struct FrameRequest {
 }
 
 /// The scheduler's idle sleep when nothing is pending — effectively "never" until
-/// the next request wakes it (mirrors codex's `ONE_YEAR` placeholder).
+/// the next request wakes it .
 const IDLE_SLEEP: Duration = Duration::from_secs(60 * 60 * 24 * 365);
 
 /// Rate-limits emitted frames: ordinary requests to one per

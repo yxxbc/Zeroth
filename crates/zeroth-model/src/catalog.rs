@@ -184,7 +184,7 @@ impl ReasoningSupport {
 /// as it routes every other request.
 pub const STANDARD_LABEL: &str = "standard";
 
-/// One speed tier a model's `/models` record lists — codex's
+/// One speed tier a model's `/models` record lists —
 /// `ModelServiceTier`, verbatim: the **id** is the wire value the request
 /// carries (`priority`), the **name** what a catalog shows (`Fast`), and the
 /// **description** the backend's own one-line cost statement (`1.5x speed,
@@ -206,7 +206,7 @@ pub struct ServiceTier {
 }
 
 impl ServiceTier {
-    /// The fast tier's wire id — codex's `ServiceTier::Fast.request_value()`.
+    /// The fast tier's wire id — `ServiceTier::Fast.request_value()`.
     pub const FAST_ID: &'static str = "priority";
     /// The fast tier's catalog name.
     pub const FAST_NAME: &'static str = "Fast";
@@ -226,14 +226,14 @@ impl ServiceTier {
 
     /// The fast tier as the **legacy** catalog marker names it — a record
     /// carrying `additional_speed_tiers: ["fast"]` and no `service_tiers`
-    /// list (codex's `SPEED_TIER_FAST`, which its own parse still honours).
+    /// list .
     /// No description: the marker carries none.
     #[must_use]
     pub fn fast() -> Self {
         Self::new(Self::FAST_ID, Self::FAST_NAME, "")
     }
 
-    /// Is this codex's *fast mode* tier? Decided by either half — the wire
+    /// Is this *fast mode* tier? Decided by either half — the wire
     /// id `priority` or a name of `fast` — since a catalog may spell one and
     /// not the other; `ultrafast` is a tier of its own.
     #[must_use]
@@ -254,7 +254,7 @@ impl ServiceTier {
         }
     }
 
-    /// The slash command's name for this tier — codex's rule
+    /// The slash command's name for this tier — rule
     /// (`ServiceTierCommand::name = tier.name.to_lowercase()`, so `/fast`,
     /// `/ultrafast`): the [`label`] as **one palette token**. A bare
     /// `/token` ends at whitespace (`app::command_query`) and a catalog is
@@ -338,7 +338,7 @@ impl SpeedState {
             .map_or_else(|| STANDARD_LABEL.to_string(), ServiceTier::label)
     }
 
-    /// Run the tier `id`'s command — codex's `toggle_service_tier_from_ui`:
+    /// Run the tier `id`'s command — `toggle_service_tier_from_ui`:
     /// **standard** when `id` is the selection, else `id`'s tier, so `/fast`
     /// on a fast session is the way back and `/ultrafast` on one switches
     /// straight over with no standard step between. An `id` the model does
@@ -392,7 +392,7 @@ pub struct ModelEntry {
     /// （`zeroth_model::limits::DEFAULT_MAX_OUTPUT_TOKENS`）。见
     /// `experiments/provider-matrix/research.md`。
     pub max_output: Option<u64>,
-    /// The **speed tiers** the record lists — codex's fast mode
+    /// The **speed tiers** the record lists — fast mode
     /// (`docs/providers/fast-mode.md`): a `priority` tier means the model can be asked
     /// for priority processing, and `/fast` cycles through whatever is here.
     /// Empty for every list that says nothing about tiers (all but the

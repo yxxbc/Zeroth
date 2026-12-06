@@ -502,7 +502,7 @@ pub(super) fn preview_tool_lines(app: &App, width: u16) -> Vec<Line<'static>> {
         // moved to the background with Ctrl+B, and a wait on a session that
         // already runs there ended — hint what the key does under the live
         // cell (`ctrl_b_hint`), but only once the command has been running a
-        // few seconds (`TOOL_BACKGROUND_HINT_DELAY`), Claude-Code-style: a
+        // few seconds (`TOOL_BACKGROUND_HINT_DELAY`), : a
         // command that finishes right away never flashes the hint (Ctrl+B
         // still works the whole time — only the hint waits). The command's
         // own elapsed is boundary-injected each frame
@@ -625,7 +625,7 @@ pub(super) fn strip_lines(
     // The queued messages, styled like sent user messages (❯ bullet, dark
     // background, wrapped), stacked below the status's gap and just above the
     // box's top rule — only while a turn streams (the only time the queue is
-    // non-empty). codex's pending-input preview, in our user-message style.
+    // non-empty). pending-input preview, in our user-message style.
     lines.extend(queued_lines(app, width));
     // The transient toast, on the strip's very last row — directly above the
     // box's top rule, below the status/queue when a turn streams and directly
@@ -681,7 +681,7 @@ fn render_composer(
     block.render(bx.frame, buf);
 
     // While a Ctrl+R search previews a match, the query's occurrences in it
-    // light up reversed+bold (codex's textarea highlight); otherwise the rows
+    // light up reversed+bold ; otherwise the rows
     // render as single plain spans.
     // 草稿的选区（拖动或全选留下的）：整段反色，等下一次编辑替换它。
     let selection = app.editor.input.selection();
@@ -1188,7 +1188,7 @@ pub fn render_workspace_live_cached(
         render_spinner_picker(body, buf, app);
         return SessionBarHits::default();
     }
-    // …and the inline `/theme` picker, codex's theme picker in the family's
+    // …and the inline `/theme` picker, theme picker in the family's
     // frame (its preview beside the list on a wide terminal). See
     // `docs/ui/theme.md`.
     if app.menus.theme_picker.is_some() {

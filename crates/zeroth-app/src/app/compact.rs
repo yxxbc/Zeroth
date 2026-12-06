@@ -10,7 +10,7 @@ use super::*;
 /// `● Context compacted` cell being its record. See `docs/architecture/compact.md`.
 pub const COMPACT_VERB: &str = "Compacting";
 
-/// The auto-compact trigger's numerator/denominator: codex's threshold is
+/// The auto-compact trigger's numerator/denominator: threshold is
 /// **90% of the context window** (`(context_window * 9) / 10`,
 /// `ModelInfo::auto_compact_token_limit`). Past it, the loop starts a compact
 /// turn on its own at the next idle boundary. See `docs/architecture/compact.md`.
@@ -28,14 +28,14 @@ impl App {
     ///   is true (the strip shows, Enter queues, [`fail_stream`] works) but
     ///   the visible reply stays empty: chunks divert into the summary buffer
     ///   via [`push_chunk`](App::push_chunk), so the summary is never rendered
-    ///   (codex parity) while the tally ticks;
+    ///   while the tally ticks;
     /// - a fixed-verb status ([`COMPACT_VERB`] → `Compacting…`) that never
     ///   rotates and does **not** advance the walk through the status verbs
     ///   (the verb cursor is untouched).
     ///
     /// The boundary spawns the summarize request; [`finish_compact`] lands the
     /// marker at `StreamDone`, while an interrupt/error/`/clear` drops the
-    /// buffer — the old context stands (codex swaps only at the very end).
+    /// buffer — the old context stands .
     ///
     /// [`fail_stream`]: App::fail_stream
     /// [`finish_compact`]: App::finish_compact
@@ -107,7 +107,7 @@ impl App {
             .history
             .push(HistoryItem::Compaction(compaction.clone()));
         // The gauge drops by the estimate of what the summary replaced
-        // (codex's recompute_token_usage) — what the provider counts beyond
+        // — what the provider counts beyond
         // the estimate, its framing and its own rendering of the tool
         // schemas, stays — and the marker records the shrink.
         self.refresh_context_used();
@@ -267,7 +267,7 @@ impl App {
 
     /// Whether the loop should start an **auto-compact** turn at the next idle
     /// boundary: the `/settings` **Auto compact** knob is on, the window is
-    /// known, the gauge is past codex's 90% threshold, no turn is in flight,
+    /// known, the gauge is past 90% threshold, no turn is in flight,
     /// the last compact attempt isn't still blocking (one per user turn), and
     /// the conversation derives a non-empty context to summarize. See
     /// `docs/architecture/compact.md` / `docs/state/settings.md`.
@@ -291,7 +291,7 @@ impl App {
     }
 }
 
-/// Where auto-compaction runs for a `window`-token context window: codex's
+/// Where auto-compaction runs for a `window`-token context window:
 /// 90% (`ModelInfo::auto_compact_token_limit`). The trigger
 /// ([`App::should_auto_compact`]) and the `/context` page's headroom
 /// (`docs/architecture/context-usage.md`) both read it, so the page can never show a

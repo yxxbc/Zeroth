@@ -690,7 +690,7 @@ fn live_call_full_lines(
 /// Where the transcript scroll must sit to show `target` in a `viewport`-row
 /// window: up to its top when it is above, down just enough when it is below,
 /// unmoved when already visible — and its top when it is taller than the
-/// window (codex's `scroll_chunk_into_view`).
+/// window .
 pub(super) fn scroll_into_view(current: usize, target: &Range<usize>, viewport: usize) -> usize {
     if target.start < current {
         target.start
@@ -735,7 +735,7 @@ pub fn backtrack_scroll(app: &App, width: u16, screen_height: u16) -> Option<usi
 
 /// The pager's title row: `/ ` tiled across the width (a `/` on every even
 /// column) with `/ Transcript` overlaid from the left edge, all dim — the
-/// ordinary sheet header, not codex's spaced caps.
+/// ordinary sheet header, not spaced caps.
 fn tool_view_header(width: u16) -> Line<'static> {
     overlay_header(TOOL_VIEW_TITLE, width)
 }
@@ -764,7 +764,7 @@ pub(super) fn overlay_header(title: &str, width: u16) -> Line<'static> {
 
 /// The pager's bottom rule: a dim `─` separator carrying the scroll position
 /// as a right-aligned ` {pct}% ` one dash in from the right edge — 0% at the
-/// top, 100% at the bottom (or whenever everything fits) — codex's transcript
+/// top, 100% at the bottom (or whenever everything fits) — transcript
 /// overlay bottom bar.
 pub(super) fn tool_view_separator(width: u16, scroll: usize, max: usize) -> Line<'static> {
     labeled_separator(width, scroll, max, None)
@@ -823,7 +823,7 @@ fn rule_with_labels(width: u16, lead: Option<&str>, label: &str) -> Line<'static
     ))
 }
 
-/// Render the full-screen tool-output view — codex's Ctrl+T transcript pager:
+/// Render the full-screen tool-output view — Ctrl+T transcript pager:
 /// the slash-tiled title row, then the scrolling conversation transcript
 /// (messages + every tool call's full output), windowed by `App::tool_scroll`
 /// (clamped so it can't run past the end) with `~` filler on the body rows
@@ -871,7 +871,7 @@ fn render_tool_view_window(
 
     let dim = Style::new().fg(tool_dim_color());
     // While a backtrack preview highlights a message, the close-hint row
-    // shows the preview's keys instead (codex's highlighted-pager footer —
+    // shows the preview's keys instead (highlighted-pager footer —
     // docs/input/backtrack.md); the scroll keys above keep working either way.
     // Outside a preview the row tells the truth about Esc: when it would
     // *begin* the preview (idle with a previous user message — the shared

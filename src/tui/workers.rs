@@ -92,9 +92,78 @@ pub(crate) fn spawn_update_check(
     });
 }
 
+/// 在后台线程为当前会话生成简短标题并追加写入 rollout 文件末尾。
+pub(crate) fn spawn_session_title(
+    cfg: ModelConfig,
+    path: PathBuf,
+    user_text: String,
+    assistant_text: String,
+    tx: tokio::sync::mpsc::UnboundedSender<super::conversation::WorkerEvent>,
+) {
+    std::thread::spawn(move || {
+        let cancel = CancelToken::new();
+        let Some(title) =
+            zeroth::session::summarize_session_title(&cfg, &user_text, &assistant_text, &cancel)
+        else {
+            return;
+        };
+        let stamp = super::host::utc_stamp();
+        if zeroth::session::append_session_title(&path, &title, &stamp).is_ok() {
+            let _ = tx.send(super::conversation::WorkerEvent::SessionTitle { path, title });
+        }
+    });
+}
+
+/// 串行后台补全还没有 `title` 记录的历史会话（每次只读文件头 64 KiB + 间隔 50ms，
+/// 防止大量历史同时触发限流或磁盘峰值）。
+pub(crate) fn spawn_backfill_titles(
+    cfg: ModelConfig,
+    paths: Vec<PathBuf>,
+    cancel: CancelToken,
+    tx: tokio::sync::mpsc::UnboundedSender<super::conversation::WorkerEvent>,
+) {
+    if paths.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        const BACKFILL_CAP: usize = 20;
+        for path in paths.into_iter().take(BACKFILL_CAP) {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let Some(head) = super::resume::read_head_for_title(&path) else {
+                continue;
+            };
+            let Some((_, items)) = zeroth::session::parse_session(&head) else {
+                continue;
+            };
+            let Some((user_text, assistant_text)) = zeroth::session::first_turn_texts(&items)
+            else {
+                continue;
+            };
+            let Some(title) = zeroth::session::summarize_session_title(
+                &cfg,
+                &user_text,
+                &assistant_text,
+                &cancel,
+            ) else {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                continue;
+            };
+            let stamp = super::host::utc_stamp();
+            if zeroth::session::append_session_title(&path, &title, &stamp).is_ok() {
+                let _ = tx.send(super::conversation::WorkerEvent::SessionTitle { path, title });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
+}
+
 /// Max entries the `@` picker's worker indexes — bounds each walk's
 /// memory/time, and so how many matches the picker can ever hold, since
-/// every match goes back (codex's nucleo walk is similarly capped). A walk
+/// every match goes back . A walk
 /// that reaches it says so, and the band's count owns up to it.
 const FILE_INDEX_CAP: usize = 10_000;
 /// Directory names the walk skips, on top of every hidden (dotfile) entry.
@@ -221,7 +290,7 @@ fn own_name(path: &str, start: usize, is_dir: bool) -> &str {
 /// time (`docs/input/file-search.md`). The walk is per-query (bounded by
 /// [`FILE_INDEX_CAP`]) rather than cached at startup, so a file the agent just
 /// created — or anything else new on disk — appears in the picker immediately;
-/// codex gets the same freshness by starting a new walk per `@`-token session.
+/// gets the same freshness by starting a new walk per `@`-token session.
 /// Exits when the request channel closes (app exit).
 /// It only *sends* on the tokio channel; it never reads stdin (invariant 1).
 pub(crate) fn spawn_file_search_worker(
@@ -257,7 +326,7 @@ pub(crate) fn spawn_file_search_worker(
     })
 }
 
-/// Dispatch a file search when the active `@token` query changes — codex's
+/// Dispatch a file search when the active `@token` query changes —
 /// `StartFileSearch` on every token change. `last` is the boundary's record of
 /// the query last sent, so an unchanged query (or a non-edit key) sends nothing.
 pub(crate) fn dispatch_file_search(
@@ -280,7 +349,7 @@ pub(crate) fn dispatch_file_search(
 /// writing a temp file harmlessly (like the shell pipe readers); it only
 /// *sends* — never a stdin reader (invariant 1). Each Ctrl+V spawns its own
 /// worker, so a double-press attaches two placeholders in completion order —
-/// what codex's synchronous handler does too, minus the UI freeze.
+/// what synchronous handler does too, minus the UI freeze.
 pub(crate) fn spawn_image_paste(
     dir: PathBuf,
     tx: tokio::sync::mpsc::UnboundedSender<super::conversation::WorkerEvent>,
@@ -364,6 +433,11 @@ impl Session<'_> {
                 // the row is the caller's (every other worker does the same).
                 self.frame.schedule_frame();
             }
+            super::conversation::WorkerEvent::SessionTitle { path, title } => {
+                if self.conversation.app.update_resume_title(&path, title) {
+                    self.frame.schedule_frame();
+                }
+            }
         }
         Ok(())
     }
@@ -424,7 +498,7 @@ pub(crate) fn image_dimensions(path: &std::path::Path) -> Option<(u32, u32)> {
 }
 
 impl super::conversation::Conversation {
-    /// Kick off a file search when the active `@token` query changed — codex's
+    /// Kick off a file search when the active `@token` query changed —
     /// `StartFileSearch` on every token change. The last query sent is the
     /// boundary's own record, so an unchanged query (or a non-edit key) sends
     /// nothing.

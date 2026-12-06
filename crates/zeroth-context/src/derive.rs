@@ -93,11 +93,11 @@ pub fn context_messages_with(
 
 pub(crate) fn derive_history_into(out: &mut Derived, history: &[HistoryItem]) {
     // A `/compact` marker (docs/architecture/compact.md): the *last* one wins, and
-    // everything before it derives as codex's compacted shape — the budgeted
+    // everything before it derives as compacted shape — the budgeted
     // recent user texts, then the summary bridge — with the items after it
     // deriving normally. Earlier markers sit before the last one, so a prior
     // compaction's summary is structurally excluded (only real user texts
-    // collect); codex needs an `is_summary_message` prefix check for the same
+    // collect); needs an `is_summary_message` prefix check for the same
     // exclusion because its summaries are plain user messages.
     if let Some(cut) = history
         .iter()
@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn an_empty_summary_bridges_as_no_summary_available() {
-        // Codex's fallback when the model streamed nothing.
+        // fallback when the model streamed nothing.
         let history = vec![message(Role::User, "hi"), compaction("")];
         let ctx = context_messages(&history);
         assert!(
@@ -609,7 +609,7 @@ mod tests {
 
     #[test]
     fn pre_marker_user_images_do_not_ride_the_compacted_context() {
-        // Codex re-emits retained user messages as plain text — attachments
+        // re-emits retained user messages as plain text — attachments
         // drop from the model's view (the paths stay owned by history).
         let history = vec![
             HistoryItem::Message(Message {
@@ -712,7 +712,7 @@ mod tests {
 
     #[test]
     fn user_instructions_survive_compaction_at_the_front() {
-        // Codex keeps its initial context (the instructions among it) through
+        // keeps its initial context (the instructions among it) through
         // a compaction; ours re-derives, so the fragment leads the compacted
         // shape too — before the budgeted user texts and the bridge. The
         // budget walk reads *history*, which the instructions never enter, so

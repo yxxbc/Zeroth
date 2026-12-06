@@ -4,55 +4,56 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# /compact runs codex's summarization turn against the dummy and
-# lands the marker (docs/architecture/compact.md). An empty conversation is rejected with the
-# 'Nothing to compact' toast; after a real turn, /compact streams the dummy's
-# canned summary into the compact buffer (NEVER rendered — the pane must not
-# show the summary text), commits the '● Context compacted' cell with the
-# transcript above it untouched, and the Ctrl+D context-debug view then derives
-# the COMPACTED context: the SUMMARY_PREFIX bridge in place of the old reply
-# (the old assistant text gone from the derivation, the user text retained).
-S50="${S}_compact"
-launch "$S50" 80 24
-# Empty conversation: nothing to compact → the transient toast.
-tmux send-keys -t "$S50" -l "/compact"
+# The compact path (docs/architecture/compact.md) treats /compact as codex's
+# summarize turn: the dummy's canned summary is streamed into the compact
+# buffer but never painted, and only the marker cell reaches the conversation.
+# An empty session refuses the command with a toast. Once a real turn exists,
+# the transcript above stays put, the summary text stays invisible, and the
+# Ctrl+D derivation switches to the SUMMARY_PREFIX bridge: the prior assistant
+# reply drops out of context while the user text survives.
+sess="${S}_compact"
+launch "$sess" 80 24
+
+# Nothing has been said yet — /compact should only flash its warning.
+type_text "$sess" "/compact"
 sleep 0.3
-tmux send-keys -t "$S50" Enter
-compact_empty="$(wait_pane 3 "$S50" -S -20 -- -F "Nothing to compact")" # up to ~3s
-echo "==== captured pane (/compact with nothing to compact) ===="
-printf '%s\n' "$compact_empty"
-# A real turn first (every dummy reply ends on the hand-off paragraph),
-# settled like Phase 28: the tail committed AND the screen stable.
-submit "$S50" "hello there"
-compact_prev=""
-for _ in $(seq 1 60); do # up to ~12s
-	compact_cur="$(tmux capture-pane -t "$S50" -p)"
-	if printf '%s' "$compact_cur" | grep -qF "$SETTLED_REPLY" && [ "$compact_cur" = "$compact_prev" ]; then
-		break
-	fi
-	compact_prev="$compact_cur"
-	sleep 0.2
-done
-tmux send-keys -t "$S50" -l "/compact"
+keys "$sess" Enter
+blank_compact="$(wait_pane 3 "$sess" -S -20 -- -F "Nothing to compact")"
+dump "captured pane (/compact with nothing to compact)" "$blank_compact"
+
+# Put one real turn on the transcript; every canned reply closes on the same
+# hand-off sentence, so wait for it to appear and the screen to stop moving.
+submit "$sess" "hello there"
+wait_settled 12 "$sess" -F "$SETTLED_REPLY"
+
+type_text "$sess" "/compact"
 sleep 0.3
-tmux send-keys -t "$S50" Enter
-compact_pane="$(wait_pane 20 "$S50" -S -80 -- -F "Context compacted")" # up to ~20s (the dummy pause + the summary stream)
-echo "==== captured pane (after /compact — marker cell, summary never rendered) ===="
-printf '%s\n' "$compact_pane"
-# The derived context is now the compacted shape: Ctrl+D shows the bridge.
-tmux send-keys -t "$S50" C-d
+keys "$sess" Enter
+compacted="$(wait_pane 20 "$sess" -S -80 -- -F "Context compacted")"
+dump "captured pane (after /compact — marker cell, summary never rendered)" "$compacted"
+
+# After compaction the derived context should carry the bridge instead of the
+# old reply.
+keys "$sess" C-d
 sleep 0.6
-compact_ctx="$(tmux capture-pane -t "$S50" -p)"
-echo "==== captured pane (Ctrl+D context-debug after /compact) ===="
-printf '%s\n' "$compact_ctx"
-tmux send-keys -t "$S50" q
+derived="$(pane "$sess")"
+dump "captured pane (Ctrl+D context-debug after /compact)" "$derived"
+keys "$sess" q
 sleep 0.4
-tmux kill-session -t "$S50" 2>/dev/null
-echo "==== Phase 50: /compact — empty-reject, marker cell, hidden summary, compacted Ctrl+D ===="
-expect_has "$compact_empty" -F "Nothing to compact" "/compact on an empty conversation did not toast 'Nothing to compact'"
-expect_has "$compact_pane" -F "Context compacted" "the '● Context compacted' cell never committed"
-expect_has "$compact_pane" -F "hello there" "the transcript above the marker was not preserved (append-only compaction)"
-expect_lacks "$compact_pane" -F "canned handoff summary" "the streamed summary text rendered into the conversation (it must stay hidden)"
-expect_has "$compact_ctx" -F "A previous model worked on this problem" "Ctrl+D does not show the SUMMARY_PREFIX bridge (the derivation did not compact)"
-expect_lacks "$compact_ctx" -F "Happy to help" "the old assistant reply is still in the derived context (it must compact away)"
-expect_has "$compact_ctx" -F "hello there" "the recent user message dropped from the compacted context (the budget walk must keep it)"
+tmux kill-session -t "$sess" 2>/dev/null
+
+note "/compact — empty-reject, marker cell, hidden summary, compacted Ctrl+D"
+expect_has "$blank_compact" -F "Nothing to compact" \
+	"an empty conversation did not answer /compact with the 'Nothing to compact' toast"
+expect_has "$compacted" -F "Context compacted" \
+	"the '● Context compacted' cell was never committed"
+expect_has "$compacted" -F "hello there" \
+	"the transcript above the compaction marker was lost (the append-only view regressed)"
+expect_lacks "$compacted" -F "canned handoff summary" \
+	"the streamed summary was painted into the conversation instead of staying hidden"
+expect_has "$derived" -F "A previous model worked on this problem" \
+	"Ctrl+D lacks the SUMMARY_PREFIX bridge — the context was not derived as compacted"
+expect_lacks "$derived" -F "Happy to help" \
+	"the old assistant reply still appears in the compacted derivation"
+expect_has "$derived" -F "hello there" \
+	"the compacted derivation dropped the recent user message (the budget walk should retain it)"

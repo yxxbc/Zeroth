@@ -11,7 +11,7 @@
 //!      ◻ Write core logic › blocked by #1
 //! ```
 //!
-//! **空闲时**，同样的行移到输入框上方，并带一行独立的计数（Claude Code 的
+//! **空闲时**，同样的行移到输入框上方，并带一行独立的计数（的
 //! `isStandalone` 任务列表），这样还有活没干完的计划在用户思考下一步时依然
 //! 可见——此时没有 spinner 可供悬挂：
 //!
@@ -54,7 +54,7 @@ pub(super) fn task_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     idle_task_lines(app.tasks(), width)
 }
 
-/// 空闲时的**独立**块：Claude Code 的暗色计数行
+/// 空闲时的**独立**块：的暗色计数行
 /// `1 tasks (0 done, 1 open)`（数字加粗，有任务在跑时中间插入
 /// `N in progress`），下面是与回合内清单相同的行，只是按输入框的内缩对齐，
 /// 而不是挂在没有 spinner 的 `⎿` 栏上。
@@ -69,7 +69,7 @@ pub fn idle_task_lines(store: &TaskStore, width: u16) -> Vec<Line<'static>> {
 }
 
 /// 计数行：`{total} tasks ({done} done[, {n} in progress], {open} open)`，
-/// 整体暗色、数字加粗（Claude Code 的独立页头）。永不按单复数变化
+/// 整体暗色、数字加粗。永不按单复数变化
 /// （固定 `1 tasks`），与参考实现一致。
 fn task_count_line(store: &TaskStore) -> Line<'static> {
     let counts = store.counts();

@@ -25,7 +25,7 @@ pub const TOOL_BULLET: &str = "● ";
 pub const TOOL_FAIL_BULLET: &str = "✗ ";
 
 /// Prefix for the first result line: indent + a turnstile glyph + two spaces
-/// (Claude-Code's two-space corner). Continuation lines are indented by its
+/// . Continuation lines are indented by its
 /// display width so a multi-line result aligns under the content (see
 /// [`result_row`]).
 pub const TOOL_RESULT_PREFIX: &str = "  ⎿  ";
@@ -83,7 +83,7 @@ pub const TOOL_HEADER_MAX_COLS: usize = 120;
 pub const TOOL_HEADER_MAX_ROWS: usize = 1;
 
 /// How many display **rows** of its output a settled exec cell shows *above
-/// the fold* — Claude Code's three — before the rest collapses behind the
+/// the fold* — three — before the rest collapses behind the
 /// `… +N lines (ctrl+o to expand)` hint (`docs/ui/long-lines.md`). An output of
 /// exactly `TOOL_FOLD_ROWS + 1` rows shows whole: a hint hiding one row would
 /// cost the very row it hides. So the block is at most [`TOOL_PEEK_ROWS`]
@@ -98,7 +98,7 @@ pub const SEARCH_LINE_SEPARATOR: &str = " │ ";
 
 /// The size cap on the display-only JSON reshaping of an exec cell's output
 /// (`docs/ui/long-lines.md` *Pretty JSON*): an output longer than this many
-/// bytes is shown as it came — Claude Code's own 10 000-character guard,
+/// bytes is shown as it came — own 10 000-character guard,
 /// which bounds the `Value` tree the reshaping parses per render.
 pub const TOOL_JSON_PRETTY_MAX_BYTES: usize = 10_000;
 
@@ -200,7 +200,7 @@ pub const REASONING_TEXT_MODIFIER: Modifier = Modifier::ITALIC;
 /// [`SHIMMER_BAND_HALF_WIDTH`] wide inside a period of the text plus twice
 /// [`SHIMMER_PADDING`]).
 ///
-/// Deliberately *not* codex's grey: that makes a verb read as grey text with
+/// Deliberately *not* grey: that makes a verb read as grey text with
 /// a white wave, which is right for a metric and wrong for a header — at rest
 /// it is indistinguishable from the dim body under it. This near-white floor reads as **bold white**, with the wave a
 /// brightening on top rather than the only thing making it visible — the one
@@ -227,7 +227,7 @@ pub fn reasoning_label_color() -> Color {
 // ---------------------------------------------------------------------------
 
 /// How long a command must have been running before its preview shows the
-/// `(ctrl+b to run in background)` hint — Claude-Code-style, so a command that
+/// `(ctrl+b to run in background)` hint — , so a command that
 /// finishes right away never flashes it (Ctrl+B itself still works the whole
 /// time; only the discoverability hint waits). Gated on the boundary-injected
 /// [`App::background_hint_elapsed`]. See `docs/tools/background.md`.
@@ -293,7 +293,7 @@ pub fn agent_notice_resumed_color() -> Color {
 /// is a role tag, not a running state.)
 ///
 /// In the **live region** the bullet does not sit still — it **blinks**
-/// ([`bullet_span`](super::tool::bullet_span)), Claude-Code's running dot:
+/// ([`bullet_span`](super::tool::bullet_span)), running dot:
 /// shown in this one grey for half of every [`TOOL_PULSE_PERIOD`], then
 /// hidden behind blanks of its own width for the other half. It is the only
 /// colour a running bullet ever wears — there is no dimmer second shade for
@@ -345,7 +345,7 @@ pub fn tool_waiting_color() -> Color {
 
 /// Green — a tool that finished successfully. A vivid, saturated green (rather
 /// than the old muted `#98C379`) so the `●` success bullet clearly stands out,
-/// Claude-Code style. Shared by the `+`-line diff colour, the active-model tick
+/// builtin style. Shared by the `+`-line diff colour, the active-model tick
 /// and the context view's assistant tag ([`tool_diff_add_color`] etc.).
 pub fn tool_ok_color() -> Color {
     palette().success
@@ -387,13 +387,13 @@ pub fn tool_dim_color() -> Color {
 
 // ===== The task tools' live checklist (docs/tools/task-tools.md) =====
 
-/// The checklist's status glyphs — Claude Code's `figures` trio: pending's
+/// The checklist's status glyphs — `figures` trio: pending's
 /// empty square, in-progress's filled square, completed's tick.
 pub const TASK_PENDING_GLYPH: &str = "◻";
 pub const TASK_IN_PROGRESS_GLYPH: &str = "◼";
 pub const TASK_COMPLETED_GLYPH: &str = "✔";
 
-/// The in-progress glyph's colour — the system cyan (Claude Code paints its
+/// The in-progress glyph's colour — the system cyan (paints its
 /// filled square in the brand colour; cyan is this TUI's accent). The
 /// subject beside it renders bold in the normal reply colour.
 pub fn task_in_progress_color() -> Color {
@@ -401,12 +401,12 @@ pub fn task_in_progress_color() -> Color {
 }
 
 /// The completed glyph's green ([`tool_ok_color`]); the subject beside it is
-/// dim and struck through — Claude Code's done row.
+/// dim and struck through — done row.
 pub fn task_completed_color() -> Color {
     tool_ok_color()
 }
 
-/// The dim `› blocked by #1, #2` suffix's marker (Claude Code's
+/// The dim `› blocked by #1, #2` suffix's marker (
 /// `figures.pointerSmall`).
 pub const TASK_BLOCKED_MARKER: &str = "›";
 
@@ -417,24 +417,24 @@ pub const TASK_BLOCKED_MARKER: &str = "›";
 pub const TASK_IDLE_INDENT: &str = "  ";
 
 /// The most checklist rows shown in the strip before the tail folds into a
-/// dim `… +N pending` summary row (Claude Code caps at ten and prioritises
+/// dim `… +N pending` summary row (caps at ten and prioritises
 /// what is actionable — see `ui::tasks`).
 pub const TASK_MAX_ROWS: usize = 10;
 
 // ===== The spinner tip (docs/ui/tips.md) =====
 
 /// The label opening the tip row, after the `⎿` gutter
-/// ([`TOOL_RESULT_PREFIX`]) — Claude Code's `Tip: `.
+/// ([`TOOL_RESULT_PREFIX`]) — `Tip: `.
 pub const TIP_LABEL: &str = "Tip: ";
 
-/// Dim grey — the whole tip row, gutter, label and text alike: Claude Code
+/// Dim grey — the whole tip row, gutter, label and text alike:
 /// dims it throughout, a hint beside the work rather than a line that
 /// competes with it.
 pub fn tip_color() -> Color {
     tool_dim_color()
 }
 
-/// Green — an added (`+`) line in an `edit`/`write` diff cell (codex's diff
+/// Green — an added (`+`) line in an `edit`/`write` diff cell (diff
 /// look, adapted to the `⎿` gutter; see `docs/tools/tools.md`).
 pub fn tool_diff_add_color() -> Color {
     tool_ok_color()
@@ -446,14 +446,14 @@ pub fn tool_diff_del_color() -> Color {
 }
 
 /// Dark-green background tint of an added row in a numbered `edit`/`write`
-/// cell (codex's dark-theme add tint): the syntax-coloured text reads over it
+/// cell : the syntax-coloured text reads over it
 /// and the row pads to the full width, like the user-message block.
 pub fn tool_diff_add_bg() -> Color {
     palette().diff_add_bg
 }
 
-/// Dark-red background tint of a removed row (codex's dark-theme delete
-/// tint); the removed text is additionally dimmed, codex-style.
+/// Dark-red background tint of a removed row (dark-theme delete
+/// tint); the removed text is additionally dimmed, .
 pub fn tool_diff_del_bg() -> Color {
     palette().diff_del_bg
 }
@@ -513,8 +513,7 @@ pub const INLINE_DIFF_MIN_COMMON_PCT: usize = 30;
 pub const INLINE_DIFF_MAX_CELLS: usize = 40_000;
 
 /// The display-row budget — and ceiling — of a `read`/`write`/`edit` cell's
-/// inline peek before the `… +N lines (ctrl+o to expand)` hint (Claude-Code's
-/// ~10-row Write preview): the peek starts numbered lines while it has rows
+/// inline peek before the `… +N lines (ctrl+o to expand)` hint (/// ~10-row Write preview): the peek starts numbered lines while it has rows
 /// of this budget left and shows each one whole when the rows left hold it;
 /// the one line that needs more is cut on the last row with
 /// [`FILE_PEEK_CUT_MARKER`], so no line, however long, carries the peek past
@@ -528,7 +527,7 @@ pub const FILE_PEEK_LINES: usize = 10;
 pub const FILE_PEEK_CUT_MARKER: &str = "…";
 
 /// The model tools whose output is a file change — rendered as the numbered,
-/// syntax-highlighted codex-style cell when the output is in the
+/// syntax-highlighted cell when the output is in the
 /// `llm::tools` gutter format ([`file_cell_lines`]), or with the legacy
 /// first-char `+`/`-` colouring when it isn't (old sessions, error bodies).
 /// A `!` shell command is never one (its output is command output).

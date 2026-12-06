@@ -10,7 +10,7 @@
 //! The registry is static, but the palette is not quite: the active model's
 //! **speed tiers** each get a row of their own — `/fast`, `/ultrafast`,
 //! whatever the listing names — spliced in after `/model` by
-//! [`App::commands`], codex's `SlashCommandItem::ServiceTier`
+//! [`App::commands`], `SlashCommandItem::ServiceTier`
 //! (`docs/providers/fast-mode.md`). Nothing about a tier is hardcoded here: the rows
 //! are built from what the record said, so a tier the backend adds tomorrow
 //! is a command the day it is listed.
@@ -21,24 +21,24 @@ pub use zeroth_model::types::INIT_PROMPT;
 use super::super::*;
 
 /// The toast shown when `/copy` writes the last response to the clipboard —
-/// codex's info event, verbatim. See `docs/ui/copy.md`.
+/// info event, verbatim. See `docs/ui/copy.md`.
 pub const COPY_OK_NOTICE: &str = "Copied last message to clipboard";
 
-/// The toast shown when `/copy` finds no assistant response to copy — codex's
+/// The toast shown when `/copy` finds no assistant response to copy —
 /// wording, but not its error kind: nothing failed, so it is the
 /// [`Action::Toast`] `/export` and `/compact` raise when they have nothing to
 /// act on. See `docs/ui/copy.md`, `docs/ui/toast.md`.
 pub const COPY_EMPTY_NOTICE: &str = "No agent response to copy";
 
 /// The transient toast shown when `/resume` is run while a turn is active —
-/// codex blocks the command mid-task (`slash_command_blocked_by_active_task`)
+/// blocks the command mid-task (`slash_command_blocked_by_active_task`)
 /// instead of racing the stream (it would swap the whole conversation). Shown as
 /// an [`Action::Toast`] rather than a committed message — a soft rejection the
 /// user needn't keep. See `docs/state/resume.md` / `docs/ui/toast.md`.
 pub const RESUME_BUSY_NOTICE: &str = "/resume is disabled while a task is in progress";
 
 /// The transient toast shown when `/init` is run while a turn is active —
-/// codex disables it during a task (`available_during_task`); submitting would
+/// disables it during a task (`available_during_task`); submitting would
 /// race the running stream with a second turn. The `/compact` toast pattern.
 /// See `docs/state/init.md` / `docs/ui/toast.md`.
 pub const INIT_BUSY_NOTICE: &str = "/init is disabled while a task is in progress";
@@ -62,7 +62,7 @@ pub const BUG_USAGE_NOTICE: &str = "Usage: /bug <problem> — files a redacted i
 pub const BUG_BUSY_NOTICE: &str = "/bug is disabled while a task is in progress";
 
 /// The transient toast shown when `/compact` is run while a turn is active —
-/// codex disables it during a task (`available_during_task`); ours rejects with
+/// disables it during a task (`available_during_task`); ours rejects with
 /// the `/resume` toast pattern. See `docs/architecture/compact.md` / `docs/ui/toast.md`.
 pub const COMPACT_BUSY_NOTICE: &str = "/compact is disabled while a task is in progress";
 
@@ -104,10 +104,10 @@ pub enum CommandEffect {
     /// Ctrl+O shows it) — or, with nothing recorded, rejects with an
     /// [`EXPORT_EMPTY_NOTICE`] toast. See `docs/ui/export.md`.
     Export,
-    /// Run codex's `/init`: submit the canned [`INIT_PROMPT`] as a regular
+    /// Run `/init`: submit the canned [`INIT_PROMPT`] as a regular
     /// user turn asking the model to generate an `AGENTS.md` contributor
     /// guide (`docs/state/init.md`) — or reject with an [`INIT_BUSY_NOTICE`] toast
-    /// while a turn is active (codex's `available_during_task` is `false`).
+    /// while a turn is active .
     Init,
     /// File a bug report: `/bug <problem>` submits [`BUG_PROMPT`] with the
     /// user's problem interpolated, so the model reproduces it, sanitizes it
@@ -115,9 +115,9 @@ pub enum CommandEffect {
     /// (`docs/state/bug.md`) — or rejects with a [`BUG_USAGE_NOTICE`] (no
     /// problem typed) / [`BUG_BUSY_NOTICE`] (mid-turn).
     Bug,
-    /// Run codex's `/compact`: a summarization turn whose reply becomes the
+    /// Run `/compact`: a summarization turn whose reply becomes the
     /// context bridge (`docs/architecture/compact.md`) — or reject with a
-    /// [`COMPACT_BUSY_NOTICE`] toast while a turn is active (codex disables
+    /// [`COMPACT_BUSY_NOTICE`] toast while a turn is active (disables
     /// it mid-task) / a [`COMPACT_EMPTY_NOTICE`] toast when the derived
     /// context is empty.
     Compact,
@@ -141,7 +141,7 @@ pub enum CommandEffect {
     /// path. See `docs/state/agent-memory.md`.
     Remember,
     /// Open the `/resume` session picker — or reject with a
-    /// [`RESUME_BUSY_NOTICE`] toast while a turn is active (codex blocks it
+    /// [`RESUME_BUSY_NOTICE`] toast while a turn is active (blocks it
     /// mid-task; it swaps the whole conversation). See `docs/state/resume.md`.
     Resume,
     /// Review the working tree and index in a full-screen Git diff viewer.
@@ -151,7 +151,7 @@ pub enum CommandEffect {
     /// switch only rebinds the *next* turn's backend. See `docs/providers/llm.md` /
     /// `docs/ui/toast.md`.
     Model,
-    /// Toggle one of the active model's **speed tiers** — codex's per-tier
+    /// Toggle one of the active model's **speed tiers** — per-tier
     /// commands, `/fast`, `/ultrafast`, … (`docs/providers/fast-mode.md`). The row
     /// exists only while the model's record lists the tier, and running it
     /// selects the tier — or, when it is the selection already, standard —
@@ -198,7 +198,7 @@ pub enum CommandEffect {
     /// composer, and a change reaches the very next tool call. See
     /// `docs/state/secrets.md`.
     Secrets,
-    /// Exit the app (`/quit` — codex's `/quit`/`/exit`, "exit Codex").
+    /// Exit the app .
     Quit,
     /// Schedule a recurring or self-paced `/loop`.
     Loop,
@@ -218,7 +218,7 @@ pub enum CommandEffect {
 pub struct SlashCommand {
     /// The command name **without** the leading slash (e.g. `"clear"`), lowercase.
     pub name: Cow<'static, str>,
-    /// Other spellings that select this row, without the slash — codex's
+    /// Other spellings that select this row, without the slash —
     /// `/exit` for `/quit`. An alias never gets a palette row of its own: it
     /// rides the one row and is what makes the command findable by either
     /// name (see [`matching_commands`]).
@@ -240,7 +240,7 @@ impl SlashCommand {
         Self::builtin_with_aliases(name, &[], description, effect)
     }
 
-    /// A built-in row with alternate spellings — codex's `/quit` also answers
+    /// A built-in row with alternate spellings — `/quit` also answers
     /// to `/exit`. Aliases only widen the lookup; the palette still lists the
     /// one canonical row.
     #[must_use]
@@ -265,7 +265,7 @@ impl SlashCommand {
         self.name.starts_with(query) || self.aliases.iter().any(|alias| alias.starts_with(query))
     }
 
-    /// The row for one speed tier the active model lists — codex's
+    /// The row for one speed tier the active model lists —
     /// `ServiceTierCommand`: named by [`ServiceTier::command_name`] (`fast`,
     /// `ultrafast`), described by the backend's own cost statement for the
     /// tier (`1.5x speed, increased usage` — the price of the speed said
@@ -329,20 +329,20 @@ pub const COMMANDS: &[SlashCommand] = &[
     ),
     // `/bug <problem>` files a redacted issue in the project repo — an
     // argument-taking command like `/cd`, so a bare `/bug` is a usage toast.
-    // Before `/init` so codex's Init-then-Compact adjacency is kept.
+    // Before `/init` so Init-then-Compact adjacency is kept.
     SlashCommand::builtin(
         "bug",
         "Report a bug — files a redacted GitHub issue",
         CommandEffect::Bug,
     ),
-    // Codex says "…with instructions for Codex" — the palette keeps its
+    // says "…with instructions for builtin" — the palette keeps its
     // descriptions concise and product-name-free.
     SlashCommand::builtin(
         "init",
         "Create an AGENTS.md contributor guide",
         CommandEffect::Init,
     ),
-    // Codex's wording ("summarize conversation to prevent hitting the
+    // wording ("summarize conversation to prevent hitting the
     // context limit") was the palette's longest row; this says the same
     // thing inside the standard 80-column description room.
     SlashCommand::builtin(
@@ -351,7 +351,7 @@ pub const COMMANDS: &[SlashCommand] = &[
         CommandEffect::Compact,
     ),
     // The window's two commands sit together: the one that frees it, then
-    // the one that shows what fills it (`/init` keeps codex's place right
+    // the one that shows what fills it (`/init` keeps place right
     // before `/compact`).
     SlashCommand::builtin(
         "context",
@@ -359,8 +359,8 @@ pub const COMMANDS: &[SlashCommand] = &[
         CommandEffect::Context,
     ),
     SlashCommand::builtin("resume", "Resume a saved chat", CommandEffect::Resume),
-    // The directory the tools run in — codex's session-only cousin of `-C`,
-    // and Claude Code's `/cd`: the conversation stays, the work moves. The
+    // The directory the tools run in — session-only cousin of `-C`,
+    // and `/cd`: the conversation stays, the work moves. The
     // path is typed as an argument, so the palette row explains, and Enter on
     // it bare answers with the usage line. See `docs/state/change-directory.md`.
     SlashCommand::builtin(

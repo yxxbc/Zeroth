@@ -281,7 +281,7 @@ fn a_silent_run_is_no_cell_and_neither_is_chatter_an_event_does_not_read() {
 
 #[test]
 fn a_hook_that_broke_is_an_error_row_saying_what_broke_not_a_dropped_warning() {
-    // 该行说明出了什么问题，即 Claude Code 的 `Stop hook error:` 行，
+    // 该行说明出了什么问题，即 的 `Stop hook error:` 行，
     // 以及是哪个 hook：折叠单元格列出各行时不带它们的 hook，因此
     // 由多个 hook 组成的单元格否则会把出错的哪个留给 Ctrl+O。hook 用
     // 它的标签表示 —— 内联程序的第一行，绝不是全文 —— 而展开的单元格
@@ -342,7 +342,7 @@ fn a_hook_that_broke_is_an_error_row_saying_what_broke_not_a_dropped_warning() {
 #[test]
 fn a_block_where_there_is_nothing_to_block_is_a_message_for_the_user() {
     // SessionStart、SubagentStart 和压缩事件没有什么可被阻止的，
-    // Claude Code 只把这类 hook 的 stderr 显示给用户 —— 所以原因是
+    // 只把这类 hook 的 stderr 显示给用户 —— 所以原因是
     // 一条消息行：绝非反馈，因为没有东西基于它继续，也绝不被丢弃。
     for event in [
         HookEvent::SessionStart,
@@ -834,7 +834,7 @@ fn post_tool_use_sees_the_output_and_turns_a_block_into_model_feedback() {
 
 #[test]
 fn a_failed_call_fires_post_tool_use_failure_not_post_tool_use() {
-    // Claude Code 的拆分（`docs/tools/hooks.md`）：PostToolUse 属于成功，
+    // 的拆分（`docs/tools/hooks.md`）：PostToolUse 属于成功，
     // PostToolUseFailure 属于失败 —— 按工具名匹配，错误放在载荷中，
     // 回答相同（模型读到的上下文，单元格上的一条注记）。
     let probe = std::env::temp_dir().join("zeroth-hook-post-failure-probe.json");
@@ -879,7 +879,7 @@ fn a_failed_call_fires_post_tool_use_failure_not_post_tool_use() {
 
 #[test]
 fn stop_failure_matches_the_error_type_and_a_subagents_round_fires_none() {
-    // Claude Code 的 StopFailure：matcher 是错误类型，事件是会话的轮次结束
+    // 的 StopFailure：matcher 是错误类型，事件是会话的轮次结束
     // ——子 agent 失败的一轮不算（带标签的 sink 保持安静，与它的 Stop 一样）。
     let probe = std::env::temp_dir().join("zeroth-hook-stop-failure-probe.jsonl");
     let _ = std::fs::remove_file(&probe);
@@ -915,7 +915,7 @@ fn stop_failure_matches_the_error_type_and_a_subagents_round_fires_none() {
 
 #[test]
 fn a_permission_prompt_notifies_without_holding_the_prompt_up() {
-    // Claude Code 的 Notification(permission_prompt)：在提示词打开时触发，
+    // 的 Notification(permission_prompt)：在提示词打开时触发，
     // 仅作观察 —— 慢的通知器（webhook、桌面通知）绝不能在用户已作答后
     // 延迟这次调用。
     let probe = std::env::temp_dir().join("zeroth-hook-notification-probe.json");
@@ -1477,7 +1477,7 @@ fn a_tagged_sinks_stop_fires_subagent_stop_and_matches_the_agent_type() {
 
 #[test]
 fn a_stop_hooks_continue_false_outranks_its_own_block() {
-    // codex 的聚合规则：一个说 *停止一切* 的 hook 并不是
+    // 的聚合规则：一个说 *停止一切* 的 hook 并不是
     // 在要求再来一轮，即使它也声明了阻止。
     let hooks = hooks_for(
         r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":
@@ -1590,7 +1590,7 @@ fn payloads_report_the_live_permission_mode_and_conversation() {
 
 #[test]
 fn session_start_drains_the_queued_sources_once_and_matches_on_them() {
-    // codex 的待处理来源模型：bootstrap/`/clear`/`/resume` 排队一个
+    // 的待处理来源模型：bootstrap/`/clear`/`/resume` 排队一个
     // 来源，下一轮开头会排空它们全部，matcher 按来源字符串进行匹配。
     // 第二次排空什么也找不到。
     let file = HooksFile::parse(
@@ -1647,7 +1647,7 @@ fn session_start_hooks(command: &str) -> CommandHooks {
 
 #[test]
 fn a_session_start_fired_as_the_session_opens_runs_in_the_background() {
-    // Claude Code 的时机（`docs/tools/hooks.md`）：SessionStart 在会话打开时
+    // 的时机（`docs/tools/hooks.md`）：SessionStart 在会话打开时
     // 于后台运行，因此用户可以立即输入 —— 而第一轮会等待它，使其上下文
     // 仍然生效。
     let hooks = session_start_hooks("sleep 1; echo 'the build id is ZX-4417'");
@@ -1690,7 +1690,7 @@ fn a_cancelled_turn_leaves_the_session_start_for_the_next_one() {
 #[test]
 fn a_discarded_session_start_applies_to_nothing_and_is_reaped() {
     // 在 hook 仍在运行时发生 `/clear` 或切换：它们返回的内容不再适用于
-    // 该会话（Claude Code 的规则），并且会杀死 handler 而不是让它继续
+    // 该会话，并且会杀死 handler 而不是让它继续
     // 运行。
     let probe = std::env::temp_dir().join("zeroth-hook-discarded-start-probe");
     let _ = std::fs::remove_file(&probe);
@@ -1956,7 +1956,7 @@ fn a_subagent_start_context_opens_the_agent_wrapped_like_the_sessions() {
 #[test]
 fn session_end_runs_under_a_hard_budget_and_matches_on_the_reason() {
     // 退出绝不能卡在 hook 上：整个事件的上限约为 2 秒，无论 handler 自己
-    // 的超时是多少。matcher 按原因匹配，这是 Claude Code 的规则。
+    // 的超时是多少。matcher 按原因匹配，这是 的规则。
     let probe = std::env::temp_dir().join("zeroth-hook-end-probe.json");
     let _ = std::fs::remove_file(&probe);
     let hooks = hooks_for(&format!(
@@ -2098,6 +2098,6 @@ fn the_project_dir_is_exported_under_both_names() {
     let written = std::fs::read_to_string(&probe).expect("the hook ran");
     let (ours, theirs) = written.split_once('|').expect("both vars");
     assert!(!ours.is_empty(), "ZEROTH_PROJECT_DIR is set");
-    assert_eq!(ours, theirs, "the Claude Code alias matches");
+    assert_eq!(ours, theirs, "the alias matches");
     let _ = std::fs::remove_file(&probe);
 }

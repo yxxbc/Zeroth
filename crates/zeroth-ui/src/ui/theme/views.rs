@@ -4,7 +4,7 @@ use super::palette::{bright, palette};
 use super::wrap::lerp_color;
 use super::*;
 
-// --- Tool-output view (the Ctrl+O full-screen overlay) — codex's Ctrl+T
+// --- Tool-output view (the Ctrl+O full-screen overlay) — Ctrl+T
 // transcript pager: a slash-tiled dim title row over a scrolling body (the
 // full conversation transcript — every message plus every tool call's
 // *complete* (expanded) output — with vi-style `~` filler rows past its end),
@@ -12,17 +12,17 @@ use super::*;
 // key-hint rows above a final blank row. ---
 
 /// The pager's title, overlaid on the slash tiling as `/ Transcript`
-/// (the ordinary sheet title, not codex's spaced caps).
+/// .
 pub const TOOL_VIEW_TITLE: &str = "Transcript";
 
 /// Rows of chrome above the scrolling body (the slash-tiled title row).
 pub const TOOL_VIEW_TITLE_ROWS: u16 = 1;
 
 /// Rows of chrome below the body: the `─` separator carrying the scroll
-/// percentage, two key-hint rows, and the final blank row (codex's pager).
+/// percentage, two key-hint rows, and the final blank row .
 pub const TOOL_VIEW_FOOTER_ROWS: u16 = 4;
 
-/// First key-hint row under the separator (codex's pager hints, all dim).
+/// First key-hint row under the separator .
 pub const TOOL_VIEW_HINT_KEYS: &str = " ↑/↓ to scroll   pgup/pgdn to page   home/end to jump";
 
 /// Second key-hint row: every key that closes the overlay.
@@ -36,7 +36,7 @@ pub const TOOL_VIEW_HINT_QUIT: &str = " q/esc/ctrl+o to quit";
 pub const TOOL_VIEW_HINT_QUIT_EDIT: &str = " q/ctrl+o to quit   esc to edit prev";
 
 /// Second key-hint row while a backtrack preview highlights a user message —
-/// codex's highlighted-pager footer (`docs/input/backtrack.md`); it replaces
+/// highlighted-pager footer (`docs/input/backtrack.md`); it replaces
 /// [`TOOL_VIEW_HINT_QUIT`], whose Esc meaning the preview takes over.
 pub const TOOL_VIEW_HINT_BACKTRACK: &str =
     " esc/← to edit prev   → to edit next   enter to edit message   q to cancel";
@@ -233,7 +233,7 @@ pub fn context_tool_color() -> Color {
     palette().purple
 }
 
-// --- /resume session picker (the other alternate-screen overlay) — codex's
+// --- /resume session picker (the other alternate-screen overlay) —
 // resume picker, sized down (docs/state/resume.md): the same slash-tiled title
 // chrome as the transcript pager, a type-to-search line, dense one-line
 // session rows (`❯ {age:12}{preview}`, the palette's selection-by-colour),
@@ -242,7 +242,7 @@ pub fn context_tool_color() -> Color {
 /// The picker's spaced-caps title, overlaid on the slash tiling.
 pub const RESUME_TITLE: &str = "R E S U M E";
 
-/// The dim search-line placeholder while the query is empty (codex's).
+/// The dim search-line placeholder while the query is empty .
 pub const RESUME_SEARCH_PLACEHOLDER: &str = "Type to search";
 
 /// The search line's prefix once a query is typed.
@@ -252,35 +252,35 @@ pub const RESUME_SEARCH_PROMPT: &str = "Search: ";
 /// own placeholder carries the type-to-search hint.
 pub const RESUME_HINTS: &str = " ↑/↓ select   enter resume   esc cancel   tab + ←/→ filter/sort";
 
-/// The dim list placeholder when nothing was ever saved (codex's).
+/// The dim list placeholder when nothing was ever saved .
 pub const RESUME_NO_SESSIONS: &str = "No sessions yet";
 
-/// The dim list placeholder when the query matches nothing (codex's).
+/// The dim list placeholder when the query matches nothing .
 pub const RESUME_NO_MATCH: &str = "No results for your search";
 
-/// The age column's width in the dense rows — codex's 12-col relative date.
+/// The age column's width in the dense rows — 12-col relative date.
 pub const RESUME_AGE_WIDTH: usize = 12;
 
 /// The two-space inset shared by the search line and the placeholder rows
 /// (the row marker is the same width, so everything lines up).
 pub const RESUME_INDENT: &str = "  ";
 
-/// The selected row's marker; unselected rows get spaces (codex's `❯ `).
+/// The selected row's marker; unselected rows get spaces .
 pub const RESUME_MARKER: &str = "❯ ";
 
-/// The selected row's full-width background tint — codex blends white over
+/// The selected row's full-width background tint — blends white over
 /// the terminal background; a grey lift noticeably lighter than the
 /// user-message block plays that role here.
 pub fn resume_selected_bg() -> Color {
     palette().selection_bg
 }
 
-/// The Tab-focused toolbar control's active value — codex's magenta.
+/// The Tab-focused toolbar control's active value — magenta.
 pub fn resume_focus_color() -> Color {
     palette().purple
 }
 
-/// The gap between the toolbar's Filter and Sort tab pairs (codex's).
+/// The gap between the toolbar's Filter and Sort tab pairs .
 pub const RESUME_TOOLBAR_GAP: &str = "   ";
 
 /// The smallest gap kept between the search text and the toolbar before the
@@ -423,7 +423,7 @@ pub const LOGIN_UNCONFIGURED_LABEL: &str = " unconfigured";
 
 /// The method step's title — the root's question, over its three ways in.
 /// "Login" is the command's own word and the sign-in method choice's
-/// (`Select ChatGPT Codex login method:`), so the two questions read alike.
+/// , so the two questions read alike.
 pub const LOGIN_METHOD_TITLE: &str = "Select login method";
 
 /// The dim hint under the method step (the root: Esc closes).
@@ -532,7 +532,7 @@ pub const SETTINGS_SUBTITLE: &str = "Changes take effect at once and persist acr
 pub const SETTINGS_MENU_MAX_ROWS: u16 = 5;
 
 /// The list rows a **compact** page shows — the page a picker builds instead
-/// of its whole one on a terminal too short for that. codex's minimum result
+/// of its whole one on a terminal too short for that. minimum result
 /// rows (`selection_picker_layout.rs`): what is optional yields first — a
 /// description, a preview, the counter, then a header — so the search line,
 /// these rows and the hint stay on screen. One size for the whole family, so
@@ -653,7 +653,7 @@ pub const SPINNER_PREVIEW_GAP: usize = THEME_PREVIEW_GAP;
 /// preview under the list.
 pub const SPINNER_PREVIEW_MIN_COLS: usize = THEME_PREVIEW_MIN_COLS;
 
-// --- The inline `/theme` picker (docs/ui/theme.md). codex's theme picker in
+// --- The inline `/theme` picker (docs/ui/theme.md). theme picker in
 // this TUI's dress: the family's header, frame and `❯` search line over one
 // row per colour theme (the family's `→` on the selection, a `(n/total)`
 // counter under the window), each row wearing a swatch of its own accents,
@@ -690,11 +690,11 @@ pub const THEME_MENU_MAX_ROWS: u16 = 10;
 /// column, so the swatches line up down the list.
 pub const THEME_MENU_GAP: usize = 3;
 
-/// Columns between the list column and the preview beside it — codex's
+/// Columns between the list column and the preview beside it —
 /// side gap plus its panel inset.
 pub const THEME_PREVIEW_GAP: usize = 4;
 
-/// The narrowest preview column the side-by-side page lays out (codex's
+/// The narrowest preview column the side-by-side page lays out (
 /// `WIDE_PREVIEW_MIN_WIDTH`): the room the sample needs unwrapped, so the
 /// block keeps its height at every width that gets it. A terminal with less
 /// than the list, the gap and this stacks the preview under the list.

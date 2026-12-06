@@ -7,7 +7,7 @@ use crate::events::ToolRun;
 use crate::tool_names::{BASH_SEND_DISPLAY, BASH_SESSION_TOOL_DISPLAY, BASH_WAIT_DISPLAY};
 /// The output recorded on a tool that was still running when the user
 /// interrupted: it resolves as [`ToolStatus::Failed`] with this explanation
-/// (codex: an aborted tool "may have partially executed").
+/// .
 pub const INTERRUPT_TOOL_OUTPUT: &str = "Interrupted by user";
 
 /// The output recorded on a tool that was still running when the backend

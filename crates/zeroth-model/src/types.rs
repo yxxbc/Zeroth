@@ -20,8 +20,8 @@ use crate::tool_names::{
     BASH_KILL_TOOL, BASH_LIST_TOOL, BASH_SEND_TOOL, BASH_SESSION_TOOL_NAME, BASH_WAIT_TOOL,
 };
 use crate::tools::ToolCall;
+use std::cell::RefCell;
 use std::fmt;
-use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -40,7 +40,7 @@ pub enum Role {
     /// A `!` shell command the user ran — the header line of its cell, rendered
     /// like a user message but with a `! ` bullet (`! pwd` on the dark
     /// user-style background). Its tool's `⎿` output sits **flush** below it
-    /// (no blank spacer), forming the codex-style exec cell. Recorded by
+    /// (no blank spacer), forming the exec cell. Recorded by
     /// `App::begin_shell` when the command starts, so a mid-run resize
     /// repaints it. See `docs/input/shell-command.md`.
     Shell,
@@ -174,7 +174,7 @@ pub enum View {
     /// The full-screen tool-output viewer.
     ToolOutput,
     /// The full-screen `/resume` session picker — the other alternate-screen
-    /// overlay (codex's `resume_picker`). See `docs/state/resume.md`.
+    /// overlay . See `docs/state/resume.md`.
     ResumePicker,
     /// The full-screen Ctrl+D context-debug view: the raw LLM context window
     /// (system prompt + every derived context message, placeholders and
@@ -631,14 +631,14 @@ impl BackgroundNotice {
 }
 
 /// A `/compact` marker's payload: the model-written handoff summary the
-/// context derivation bridges into every later request, codex's local
+/// context derivation bridges into every later request, local
 /// compaction (`docs/architecture/compact.md`). Renders as the `● Context compacted` cell
 /// (the summary body expands in the Ctrl+O transcript only).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Compaction {
     /// The compact turn's full streamed reply — the handoff summary (may be
     /// empty when the model streamed nothing; the derivation substitutes
-    /// codex's "(no summary available)").
+    /// "(no summary available)").
     pub summary: String,
     /// Wall-clock stamp (recorded like every item's; never displayed).
     pub timestamp: String,
@@ -790,7 +790,7 @@ pub fn format_elapsed(secs: u64) -> String {
     format!("{}h {}m", minutes / 60, minutes % 60)
 }
 
-/// Codex's `/init` prompt (`prompts/init.md`, its `prompt_for_init_command.md`
+/// `/init` prompt (`prompts/init.md`, its `prompt_for_init_command.md`
 /// verbatim): generate an `AGENTS.md` contributor guide — never overwriting an
 /// existing one. Submitted as a **regular user turn** (`Action::Submit`), so
 /// the model's agentic tool loop does the exploring and writing; the prompt is
@@ -902,24 +902,156 @@ impl AgentTools {
 
 /// An attachment's encoded `data:` URL, shared rather than copied.
 ///
-/// A paste is megabytes of base64, and the turn's messages are copied for
-/// every round: the string behind this handle is allocated once and every
-/// copy points at it. Derefs to the URL text, so it reads like the `String`
-/// it replaced.
 #[derive(Clone, PartialEq, Eq)]
-pub struct AttachmentUrl(Arc<String>);
+enum AttachmentInner {
+    Inline(String),
+    File {
+        mime: Box<str>,
+        path: PathBuf,
+        bytes_len: u64,
+    },
+}
+
+/// 附件图片引用：优先保存磁盘路径与长度，仅在测试或内联 URL 场景持有完整字符串；
+/// 真正走流式 HTTP 发送时按 48 KiB 分块从磁盘读出并现编 base64，不在内存保留整图数据。
+#[derive(Clone, PartialEq, Eq)]
+pub struct AttachmentUrl(Arc<AttachmentInner>);
+
+/// 线程局部流式附件注册钩子：由 `zeroth-providers::body` 在写出请求体期间激活，
+/// 把磁盘文件附件注册为流式 base64 占位标记，使 `zeroth-model` 保持零反向依赖。
+pub type AttachmentStreamHook = fn(&str, &Path, u64, bool) -> Option<String>;
+
+thread_local! {
+    static STREAM_HOOK: RefCell<Option<AttachmentStreamHook>> = const { RefCell::new(None) };
+}
+
+/// 在当前线程设置或清除附件流式序列化钩子，并返回旧值。
+pub fn swap_attachment_stream_hook(
+    hook: Option<AttachmentStreamHook>,
+) -> Option<AttachmentStreamHook> {
+    STREAM_HOOK.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), hook))
+}
+
+fn try_stream_token(mime: &str, path: &Path, bytes_len: u64, with_prefix: bool) -> Option<String> {
+    STREAM_HOOK
+        .with(|slot| (*slot.borrow()).and_then(|hook| hook(mime, path, bytes_len, with_prefix)))
+}
 
 impl AttachmentUrl {
-    /// Whether two handles share one allocation — what a cache hit means.
+    /// 构造指向磁盘图片文件的轻量附件句柄（不在内存分配 `data:` URL 字符串）。
+    #[must_use]
+    pub fn from_file(mime: impl Into<Box<str>>, path: PathBuf, bytes_len: u64) -> Self {
+        Self(Arc::new(AttachmentInner::File {
+            mime: mime.into(),
+            path,
+            bytes_len,
+        }))
+    }
+
+    /// 两个句柄是否共享同一份底层分配。
     #[must_use]
     pub fn ptr_eq(a: &Self, b: &Self) -> bool {
         Arc::ptr_eq(&a.0, &b.0)
     }
 
-    /// The URL text.
+    /// 若是内联字符串变体，返回其切片；磁盘流式附件返回 `None`。
     #[must_use]
-    pub fn as_str(&self) -> &str {
-        self.0.as_str()
+    pub fn inline_str(&self) -> Option<&str> {
+        match self.0.as_ref() {
+            AttachmentInner::Inline(s) => Some(s.as_str()),
+            AttachmentInner::File { .. } => None,
+        }
+    }
+
+    /// 若是磁盘流式附件，返回 `(mime, path, bytes_len)`。
+    #[must_use]
+    pub fn file_parts(&self) -> Option<(&str, &Path, u64)> {
+        match self.0.as_ref() {
+            AttachmentInner::File {
+                mime,
+                path,
+                bytes_len,
+            } => Some((mime, path, *bytes_len)),
+            AttachmentInner::Inline(_) => None,
+        }
+    }
+
+    /// 该句柄在内存缓存中的估算字节占用。
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        match self.0.as_ref() {
+            AttachmentInner::Inline(s) => s.len(),
+            AttachmentInner::File { path, mime, .. } => {
+                std::mem::size_of::<AttachmentInner>() + mime.len() + path.as_os_str().len()
+            }
+        }
+    }
+
+    /// 读取为完整 `data:` URL（仅用于非流式测试或序列化回退路径）。
+    #[must_use]
+    pub fn to_data_url(&self) -> std::borrow::Cow<'_, str> {
+        match self.0.as_ref() {
+            AttachmentInner::Inline(s) => std::borrow::Cow::Borrowed(s.as_str()),
+            AttachmentInner::File {
+                mime,
+                path,
+                bytes_len,
+            } => {
+                let mut out = format!("data:{mime};base64,");
+                if let Ok(file) = std::fs::File::open(path) {
+                    let mut reader = std::io::BufReader::new(file);
+                    let len_hint = usize::try_from(*bytes_len).unwrap_or(0);
+                    out.reserve(len_hint.div_ceil(3) * 4);
+                    let mut buf = vec![0u8; 48 * 1024];
+                    loop {
+                        let mut filled = 0;
+                        while filled < buf.len() {
+                            match std::io::Read::read(&mut reader, &mut buf[filled..]) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => filled += n,
+                            }
+                        }
+                        base64_encode_into(&buf[..filled], &mut out);
+                        if filled < buf.len() {
+                            break;
+                        }
+                    }
+                }
+                std::borrow::Cow::Owned(out)
+            }
+        }
+    }
+}
+
+/// 仅序列化纯 base64 主体（不含 `data:<mime>;base64,` 前缀）的轻量包装，供 Anthropic / Ollama 使用。
+pub struct AttachmentBase64<'a>(pub &'a AttachmentUrl);
+
+impl serde::Serialize for AttachmentBase64<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0.0.as_ref() {
+            AttachmentInner::Inline(s) => {
+                let payload = s
+                    .strip_prefix("data:")
+                    .and_then(|rest| rest.split_once(";base64,"))
+                    .map_or(s.as_str(), |(_, p)| p);
+                serializer.serialize_str(payload)
+            }
+            AttachmentInner::File {
+                mime,
+                path,
+                bytes_len,
+            } => {
+                if let Some(token) = try_stream_token(mime, path, *bytes_len, false) {
+                    return serializer.serialize_str(&token);
+                }
+                let url = self.0.to_data_url();
+                let payload = url
+                    .strip_prefix("data:")
+                    .and_then(|rest| rest.split_once(";base64,"))
+                    .map_or(url.as_ref(), |(_, p)| p);
+                serializer.serialize_str(payload)
+            }
+        }
     }
 }
 
@@ -937,41 +1069,57 @@ pub fn is_bash_family(name: &str) -> bool {
     ) || name == BASH_SESSION_TOOL_NAME
 }
 
-impl Deref for AttachmentUrl {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        self.0.as_str()
-    }
-}
-
 impl fmt::Display for AttachmentUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0.as_str())
+        f.write_str(&self.to_data_url())
     }
 }
 
 impl fmt::Debug for AttachmentUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.0.as_str(), f)
+        match self.0.as_ref() {
+            AttachmentInner::Inline(s) => fmt::Debug::fmt(s.as_str(), f),
+            AttachmentInner::File {
+                mime,
+                path,
+                bytes_len,
+            } => f
+                .debug_struct("AttachmentUrl::File")
+                .field("mime", mime)
+                .field("path", path)
+                .field("bytes_len", bytes_len)
+                .finish(),
+        }
     }
 }
 
 impl From<String> for AttachmentUrl {
     fn from(url: String) -> Self {
-        Self(Arc::new(url))
+        Self(Arc::new(AttachmentInner::Inline(url)))
     }
 }
 
 impl From<&str> for AttachmentUrl {
     fn from(url: &str) -> Self {
-        Self(Arc::new(url.to_string()))
+        Self(Arc::new(AttachmentInner::Inline(url.to_string())))
     }
 }
 
 impl serde::Serialize for AttachmentUrl {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.0.as_str())
+        match self.0.as_ref() {
+            AttachmentInner::Inline(s) => serializer.serialize_str(s.as_str()),
+            AttachmentInner::File {
+                mime,
+                path,
+                bytes_len,
+            } => {
+                if let Some(token) = try_stream_token(mime, path, *bytes_len, true) {
+                    return serializer.serialize_str(&token);
+                }
+                serializer.serialize_str(&self.to_data_url())
+            }
+        }
     }
 }
 
@@ -1420,8 +1568,7 @@ impl Withdrawn {
     }
 }
 
-/// Format a working directory for the footer, codex-style
-/// (`format_directory_display`): `~` for the home directory itself, `~/rel`
+/// Format a working directory for the footer, /// (`format_directory_display`): `~` for the home directory itself, `~/rel`
 /// for paths under it (component-wise, so `/home/userx` is *not* under
 /// `/home/user`), and the absolute path as-is otherwise — or when no home is
 /// known, or the one given is not absolute (`$HOME` set but empty, whose

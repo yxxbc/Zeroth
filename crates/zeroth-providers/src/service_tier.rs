@@ -33,7 +33,7 @@ mod tests {
 
     #[test]
     fn a_tiers_label_is_its_lowercased_name() {
-        // The footer and the toast wear the tier's name as codex's session
+        // The footer and the toast wear the tier's name as session
         // header does — `fast` — never the wire id (`priority` says nothing
         // to a user who pressed /fast).
         assert_eq!(fast().label(), "fast");
@@ -72,7 +72,7 @@ mod tests {
 
     #[test]
     fn a_tier_command_is_named_by_its_lowercased_name() {
-        // Codex's rule (`ServiceTierCommand::name = tier.name.to_lowercase()`):
+        // rule (`ServiceTierCommand::name = tier.name.to_lowercase()`):
         // the row is `/fast` for `Fast` and `/ultrafast` for `Ultrafast` —
         // never the wire id, since `/priority` says nothing to a user.
         assert_eq!(fast().command_name(), "fast");
@@ -108,7 +108,7 @@ mod tests {
 
     #[test]
     fn toggling_a_listed_tier_selects_it_and_toggling_it_again_is_standard() {
-        // Codex's `toggle_service_tier_from_ui`: the command's tier when it
+        // `toggle_service_tier_from_ui`: the command's tier when it
         // is not the selection, the explicit default when it is.
         let mut state = SpeedState::new(vec![fast()], None).unwrap();
         assert_eq!(state.toggle("priority"), Some(fast()), "standard → fast");

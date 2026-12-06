@@ -354,7 +354,7 @@ fn read_of_a_png_attaches_the_image() {
     );
     assert!(out.output.contains("PNG"), "sniffed format: {}", out.output);
     assert!(out.output.contains("3x2"), "dimensions: {}", out.output);
-    // 简洁，Claude-Code 风格：一行事实，路径留给
+    // 简洁，builtin 风格：一行事实，路径留给
     // `● Read({path})` 标题和随后的 `[image]` 说明。
     assert_eq!(
         out.output.lines().count(),
@@ -368,7 +368,10 @@ fn read_of_a_png_attaches_the_image() {
         out.output
     );
     let url = out.image.expect("the data: URL rides beside the text");
-    assert!(url.starts_with("data:image/png;base64,"), "got {url}");
+    assert!(
+        url.to_data_url().starts_with("data:image/png;base64,"),
+        "got {url}"
+    );
     assert!(
         !out.output.contains("base64"),
         "the URL never pollutes the text output: {}",
@@ -412,7 +415,10 @@ fn read_image_mime_follows_the_sniffed_content_not_the_extension() {
     assert!(out.ok, "got {}", out.output);
     assert!(out.output.contains("JPEG"), "got {}", out.output);
     let url = out.image.expect("attached");
-    assert!(url.starts_with("data:image/jpeg;base64,"), "got {url}");
+    assert!(
+        url.to_data_url().starts_with("data:image/jpeg;base64,"),
+        "got {url}"
+    );
 }
 
 #[test]
@@ -666,7 +672,7 @@ fn write_creates_a_new_file_and_reports_it() {
     std::fs::remove_file(&path).ok();
     assert!(out.ok);
     assert_eq!(written, "one\ntwo\n");
-    // Claude-Code 风格的头部，放在 cwd 相对的显示路径上——临时目录
+    // builtin 风格的头部，放在 cwd 相对的显示路径上——临时目录
     // 位于 cwd 之外，所以路径显示为 `../` 的向上爬升，而不是完整的
     // 绝对参数。
     assert_eq!(
@@ -702,7 +708,7 @@ fn write_over_existing_content_shows_a_diff() {
         "got {}",
         out.output
     );
-    // diff 正文带有行号（codex 的带编号 hunk）。
+    // diff 正文带有行号。
     assert!(out.output.contains("2 -old"), "got {}", out.output);
     assert!(out.output.contains("2 +new"));
 }
@@ -1050,7 +1056,7 @@ fn run_in_background_returns_a_backgrounded_launch_at_once() {
         .expect("the outcome carries the task id");
     assert!(
         task_id.starts_with('b') && task_id.len() == 9,
-        "a claude-code-style id: {task_id}"
+        "a -style id: {task_id}"
     );
     assert!(
         out.output.contains(&format!("session {task_id}")) && out.output.contains(".output"),
@@ -1137,7 +1143,7 @@ fn a_background_request_hands_a_running_command_off_mid_run() {
         .expect("the outcome carries the task id");
     assert!(
         task_id.starts_with('b') && task_id.len() == 9,
-        "a claude-code-style id: {task_id}"
+        "a -style id: {task_id}"
     );
     // 模型请求的是前台运行——结果必须说明是*用户*移动了它，
     // 否则模型会一直等待完整输出，一轮又一轮地轮询日志

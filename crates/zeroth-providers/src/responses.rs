@@ -86,7 +86,7 @@ fn request<'a>(cfg: &ModelConfig, tools: &[Value], messages: &'a [ChatMessage]) 
             json!({"effort": effort, "summary": "auto"}),
         );
     }
-    // Codex's fast mode (`docs/providers/fast-mode.md`): the tier's id rides
+    // fast mode (`docs/providers/fast-mode.md`): the tier's id rides
     // top-level, and standard sends nothing — that is the backend's own
     // default, not a value it needs told.
     if let Some(tier) = cfg.service_tier.as_deref() {
@@ -120,7 +120,7 @@ impl RequestSource {
 
 impl super::body::BodySource for RequestSource {
     fn write_to(&self, out: &mut dyn std::io::Write) -> serde_json::Result<()> {
-        serde_json::to_writer(out, &request(&self.cfg, &self.tools, &self.messages))
+        super::body::write_json_streaming(out, &request(&self.cfg, &self.tools, &self.messages))
     }
 }
 
@@ -169,9 +169,15 @@ enum TypedItem<'a> {
 #[derive(Debug, serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Part<'a> {
-    InputText { text: Cow<'a, str> },
-    InputImage { image_url: &'a str },
-    OutputText { text: Cow<'a, str> },
+    InputText {
+        text: Cow<'a, str>,
+    },
+    InputImage {
+        image_url: &'a zeroth_model::types::AttachmentUrl,
+    },
+    OutputText {
+        text: Cow<'a, str>,
+    },
 }
 
 /// The conversation split into `instructions` and `input`.
@@ -1062,14 +1068,14 @@ mod tests {
             panic!("an image part: {content:?}");
         };
         assert!(
-            std::ptr::eq(image_url.as_ptr(), url.as_ptr()) && image_url.len() == url.len(),
+            zeroth_model::types::AttachmentUrl::ptr_eq(image_url, &url),
             "the part points at the shared encoding"
         );
     }
 
     #[test]
     fn the_selected_speed_tier_rides_as_the_top_level_service_tier() {
-        // Codex's fast mode on the wire (docs/providers/fast-mode.md): the tier's id,
+        // fast mode on the wire (docs/providers/fast-mode.md): the tier's id,
         // top-level, beside `reasoning` — and nothing at all for standard,
         // the backend's own default, rather than a `"default"` it would
         // have to know.

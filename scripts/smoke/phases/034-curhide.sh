@@ -4,80 +4,71 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# the hardware cursor is HIDDEN for the whole of a redraw so a
-# terminal cursor-trail animation (kitty) can't streak across the screen when a
-# reflow drags the cursor around — the fix for "the cursor animation starts on
-# top" on a resize (term.rs hides the cursor right after opening the frame's
-# synchronized update and reshows it only at the prompt seat). RECORD THE RAW
-# OUTPUT STREAM (pipe-pane, like Phase 15) across a resize: the Purge reflow
-# homes the cursor to the top (ESC[H) and clears the screen (ESC[2J/ESC[3J), so
-# the frame must emit a Hide (ESC[?25l) BEFORE that home/clear and a Show
-# (ESC[?25h) after. Pre-fix the reflow only ever Showed the cursor at the end, so
-# no ESC[?25l ever rode the resize frame → the visible cursor got dragged to the
-# top → the trail.
+# A redraw must keep the hardware cursor hidden from start to finish, otherwise
+# a terminal that animates the cursor (kitty) streaks from wherever the last
+# seat was when a reflow drags it to the top. term.rs hides the cursor just
+# after opening the frame's synchronized update and shows it again only at the
+# prompt seat. To see that, record the raw output stream across a resize (the
+# same pipe-pane trick as phase 15): the purge reflow homes to the top (ESC[H)
+# and clears (ESC[2J/ESC[3J), so the frame has to emit Hide (ESC[?25l) before
+# that home/clear and Show (ESC[?25h) after it.
 S34="${S}_curhide"
-RAW34="$(mktemp)"
+stream_file="$(mktemp)"
 launch "$S34" 80 24
 submit "$S34" "hello there"
-curhide_done=0
-for _ in $(seq 1 200); do # up to ~20s for the committed summary (a seated box)
-	if tmux capture-pane -t "$S34" -p | grep -qE "^$SUMMARY_RE"; then
-		curhide_done=1
-		break
-	fi
-	sleep 0.1
-done
-# Record raw app output, then resize twice (width AND height → the Purge reflow
-# rebuilds from history, homing the cursor to the top first).
-tmux pipe-pane -t "$S34" -o "cat > $RAW34"
+
+turn_settled=0
+if wait_summaries 20 "$S34" 1 >/dev/null; then
+	turn_settled=1
+fi
+
+# Capture output, then resize in both dimensions so the purge reflow rebuilds
+# from history and re-homes the cursor.
+tmux pipe-pane -t "$S34" -o "cat > $stream_file"
 sleep 0.2
 tmux resize-window -t "$S34" -x 100 -y 30
 sleep 0.6
 tmux resize-window -t "$S34" -x 72 -y 20
 sleep 0.6
-tmux pipe-pane -t "$S34" # stop recording
-# Tokenise each cursor Hide/Show and each screen home/clear onto its own line
-# (NR = stream order), then reason about the ordering: at least one Hide, the
-# first Hide before the first home/clear, and a Show after the Hide.
-cursor_hide_tokens=$(sed \
-	-e $'s/\x1b\[?25l/\\\n@HIDE@\\\n/g' \
-	-e $'s/\x1b\[?25h/\\\n@SHOW@\\\n/g' \
-	-e $'s/\x1b\[2J/\\\n@CLR@\\\n/g' \
-	-e $'s/\x1b\[3J/\\\n@CLR@\\\n/g' \
-	-e $'s/\x1b\[H/\\\n@HOME@\\\n/g' \
-	"$RAW34" | awk '
-	/@HIDE@/ { hide++; if (first_hide == 0) first_hide = NR; next }
-	/@SHOW@/ { show++; last_show = NR; next }
-	/@CLR@/  { clr++;  if (first_clr  == 0) first_clr  = NR; next }
-	/@HOME@/ { home++; if (first_home == 0) first_home = NR; next }
-	END {
-		earliest = first_clr
-		if (first_home > 0 && (earliest == 0 || first_home < earliest)) earliest = first_home
-		before = (hide > 0 && earliest > 0 && first_hide < earliest) ? 1 : 0
-		shown  = (show > 0 && (hide == 0 || first_hide < last_show)) ? 1 : 0
-		printf "ch_hide=%d ch_show=%d ch_clrhome=%d ch_before=%d ch_shown=%d",
-			hide + 0, show + 0, (clr + home) + 0, before, shown
-	}')
-rm -f "$RAW34"
-tmux kill-session -t "$S34" 2>/dev/null
-echo "==== Phase 34: resize reflow raw-stream cursor tokens — $cursor_hide_tokens ===="
-eval "$cursor_hide_tokens"
+tmux pipe-pane -t "$S34"
 
-# Phase 34: a resize reflow hides the hardware cursor before homing/clearing the
-# screen (so kitty's cursor-trail can't streak from the top) and reshows it at
-# the prompt seat. Read from the RAW output stream recorded across the resize.
-if [ "${curhide_done:-0}" -ne 1 ]; then
+# Give every marker its own line so NR is the stream order, then measure:
+# HIDE/CLR/HOME positions decide whether the hide landed before the reflow.
+cursor_report="$(sed \
+	-e $'s/\x1b\[?25l/\\\n<<HIDDEN>>\\\n/g' \
+	-e $'s/\x1b\[?25h/\\\n<<SHOWN>>\\\n/g' \
+	-e $'s/\x1b\[2J/\\\n<<WIPE>>\\\n/g' \
+	-e $'s/\x1b\[3J/\\\n<<WIPE>>\\\n/g' \
+	-e $'s/\x1b\[H/\\\n<<TOP>>\\\n/g' \
+	"$stream_file" | awk '
+	/<<HIDDEN>>/ { hide_total++; if (!hide_first) hide_first = NR; next }
+	/<<SHOWN>>/  { show_total++; last_show = NR; next }
+	/<<WIPE>>/   { wipe_total++; if (!wipe_first) wipe_first = NR; next }
+	/<<TOP>>/    { wipe_total++; if (!wipe_first) wipe_first = NR; next }
+	END {
+		hidden_early = (hide_total > 0 && wipe_first > 0 && hide_first < wipe_first)
+		shown_late   = (show_total > 0 && hide_first > 0 && hide_first < last_show)
+		printf "hide_count=%d show_count=%d wipe_count=%d hide_before_wipe=%d show_after_hide=%d\n",
+			hide_total + 0, show_total + 0, wipe_total + 0, hidden_early ? 1 : 0, shown_late ? 1 : 0
+	}')"
+rm -f "$stream_file"
+tmux kill-session -t "$S34" 2>/dev/null
+
+note "resize reflow raw-stream cursor tokens — $cursor_report"
+eval "$cursor_report"
+
+if [ "${turn_settled:-0}" -ne 1 ]; then
 	fail "precondition — the turn never finished, the resize reflow was never probed"
 fi
-if [ "${ch_clrhome:-0}" -eq 0 ]; then
+if [ "${wipe_count:-0}" -eq 0 ]; then
 	fail "precondition — the resize produced no screen home/clear in the raw stream (did the reflow run?)"
 fi
-if [ "${ch_hide:-0}" -eq 0 ]; then
+if [ "${hide_count:-0}" -eq 0 ]; then
 	fail "the resize reflow never HID the cursor (no ESC[?25l) — kitty's cursor-trail streaks from the top"
 fi
-if [ "${ch_before:-0}" -ne 1 ]; then
+if [ "${hide_before_wipe:-0}" -ne 1 ]; then
 	fail "the cursor was hidden only AFTER the screen was homed/cleared — the cursor-trail already fired"
 fi
-if [ "${ch_shown:-0}" -ne 1 ]; then
+if [ "${show_after_hide:-0}" -ne 1 ]; then
 	fail "the cursor was not reshown (ESC[?25h) at its prompt seat after the reflow — it would stay hidden"
 fi

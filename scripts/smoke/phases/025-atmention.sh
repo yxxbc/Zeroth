@@ -4,118 +4,131 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# `@` file-path mentions (docs/input/file-search.md). Typing `@query`
-# opens a file picker BELOW the box listing workspace files that fuzzy-match the
-# query (fetched asynchronously by a background walk+rank worker) in columned
-# `→ name  parent/  File|Dir` rows, five at a time over a `(n/total)` counter
-# that counts every match, the highlight riding the middle row; Enter inserts
-# the highlighted path into the composer, replacing the `@token`; and the walk
-# is per-query, so a file created after startup shows up too. Launch in a temp
-# dir with known files so the match set is deterministic.
-S22="${S}_atmention"
-ATDIR="$(mktemp -d)"
-: >"$ATDIR/alpha_smoke.txt"
-: >"$ATDIR/readme_notes.md"
-mkdir -p "$ATDIR/subdir"
-: >"$ATDIR/subdir/beta_smoke.txt"
-# Twelve files `@pick_` matches and nothing else does — more than the eight
-# the worker used to send back — ranked pick_01 … pick_12 (one score, one
-# length, so the name decides).
-for n in 01 02 03 04 05 06 07 08 09 10 11 12; do
-	: >"$ATDIR/pick_$n.txt"
+# The `@` file picker (docs/input/file-search.md). A `@query` in the composer
+# opens a picker under the box with the workspace files that fuzzy-match the
+# query, produced by a background walk-and-rank worker. Rows are columned —
+# `→ name  parent/  File|Dir` — five at a time over a `(n/total)` counter that
+# counts every match, with the highlight on the middle row. Enter drops the
+# highlighted path into the composer in place of the `@token`. The worker runs
+# per query, so a file created after startup still shows up. The session runs
+# in a temp directory with a known tree, which keeps the match set predictable.
+AT_SESSION="${S}_atmention"
+tree="$(mktemp -d)"
+mkdir -p "$tree/subdir"
+: >"$tree/alpha_smoke.txt"
+: >"$tree/readme_notes.md"
+: >"$tree/subdir/beta_smoke.txt"
+
+# Twelve `pick_NN.txt` files that only `@pick_` matches, one score and one
+# length apiece, so their ranking is purely by name (pick_01 … pick_12). That
+# is more than the best-eight cap the worker used to apply.
+for slot in 01 02 03 04 05 06 07 08 09 10 11 12; do
+	: >"$tree/pick_$slot.txt"
 done
-# The session starts in $ATDIR, so the binary needs an ABSOLUTE path ($APP's is
-# relative to the project dir); the app then walks $ATDIR for the @ picker.
-APP_ABS="env $CFG_ENV ZEROTH_STARTUP_DELAY_MS=$SMOKE_STARTUP_MS $BIN_ABS"
-launch -c "$ATDIR" "$S22" 80 24 "$APP_ABS"
-# A bare `@` lists the whole workspace the way a directory listing reads: the
-# cwd's own entries first — the directory, then the files — and a level down
-# last, so the sixteen entries open on subdir/ and end on the nested file.
-file_names() {
+
+# The session starts inside $tree, so the binary has to be named absolutely
+# (the shared $APP is relative to the checkout).
+at_app="env $CFG_ENV ZEROTH_STARTUP_DELAY_MS=$SMOKE_STARTUP_MS $BIN_ABS"
+launch -c "$tree" "$AT_SESSION" 80 24 "$at_app"
+
+send() { tmux send-keys -t "$AT_SESSION" "$@"; }
+snap() { pane "$AT_SESSION"; }
+
+# The visible entries in listing order, one space-separated line.
+entry_order() {
 	printf '%s\n' "$1" | grep -E '^(→ |  )[^ ]+ +[^ ]+ +(File|Dir)$' |
 		sed -E 's/^(→ |  )([^ ]+) .*/\2/' | tr '\n' ' '
 }
-tmux send-keys -t "$S22" -l "@"
-at_bare="$(wait_pane 3 "$S22" -E '^  \(1/16\)$')"
-echo "==== captured pane (a bare @ lists the workspace) ===="
-printf '%s\n' "$at_bare"
-tmux send-keys -t "$S22" Up
-at_bare_last="$(wait_pane 3 "$S22" -E '^  \(16/16\)$')"
-echo "==== captured pane (a bare @ wrapped to its last entry) ===="
-printf '%s\n' "$at_bare_last"
-# Esc dismisses the picker and Backspace takes the lone `@` back out (apart,
-# so the two never reach the app as one Alt+Backspace).
-tmux send-keys -t "$S22" Escape
-sleep 0.2
-tmux send-keys -t "$S22" BSpace
-sleep 0.3
-tmux send-keys -t "$S22" -l "see @alpha"
-at_open="$(wait_pane 3 "$S22" -F "alpha_smoke.txt")" # up to ~3s: the worker walks + ranks, the picker shows
-echo "==== captured pane (@ file picker open) ===="
-printf '%s\n' "$at_open"
-# Enter accepts the highlighted file: the `@alpha` token becomes the path + a space.
-tmux send-keys -t "$S22" Enter
-sleep 0.3
-at_inserted="$(tmux capture-pane -t "$S22" -p)"
-echo "==== captured pane (file path inserted into the composer) ===="
-printf '%s\n' "$at_inserted"
-# A file created AFTER startup (what the agent does when asked to create one)
-# must appear in a later `@` search: the worker walks the cwd afresh per query
-# instead of serving a startup-cached list (docs/input/file-search.md).
-: >"$ATDIR/gamma_new.txt"
-tmux send-keys -t "$S22" -l " @gamma"
-at_fresh="$(wait_pane 3 "$S22" -F "gamma_new.txt")" # up to ~3s for the fresh walk to list the new file
-echo "==== captured pane (@ picker lists a file created after startup) ===="
-printf '%s\n' "$at_fresh"
-# Every match, five at a time: the band lists five of the twelve over a
-# `(n/total)` counter that counts all twelve, ↓ walks the highlight to the
-# middle row and the list scrolls under it (the `/` palette's window), and ↑
-# from the first wraps to the twelfth — reachable because the worker now sends
-# back every match rather than the best eight.
-tmux send-keys -t "$S22" -l " @pick_"
-at_many="$(wait_pane 3 "$S22" -E '^  \(1/12\)$')"
-echo "==== captured pane (@ picker over twelve matches) ===="
-printf '%s\n' "$at_many"
-tmux send-keys -t "$S22" Down Down Down
-at_centered="$(wait_pane 3 "$S22" -E '^  \(4/12\)$')"
-echo "==== captured pane (@ picker with its highlight centered) ===="
-printf '%s\n' "$at_centered"
-tmux send-keys -t "$S22" Up Up Up Up
-at_wrapped="$(wait_pane 3 "$S22" -E '^  \(12/12\)$')"
-echo "==== captured pane (@ picker wrapped to its last match) ===="
-printf '%s\n' "$at_wrapped"
-tmux kill-session -t "$S22" 2>/dev/null
-rm -rf "$ATDIR"
 
-# Phase 25: the `@` file picker (docs/input/file-search.md). Typing "@alpha" lists the
-# matching workspace file above the box; Enter inserts its path into the composer.
-expect_has "$at_open" -F "alpha_smoke.txt" "typing '@alpha' did not list the matching file in the picker above the box"
-# The picker floats above the box; the session footer keeps its row.
-expect_has "$at_open" -F "dummy_model_name" "the session footer vanished while the @ file picker is open"
-expect_has "$at_inserted" -F "❯ see alpha_smoke.txt" "Enter did not insert the highlighted file path into the composer (expected '❯ see alpha_smoke.txt')"
-# The picker closed on accept: the session footer returns to its row.
-expect_has "$at_inserted" -F "dummy_model_name ·" "the session footer did not return after the @ file picker closed on accept"
-# The columned row layout (docs/input/file-search.md): the selected row carries the
-# `→` marker, then the name, the `./` parent column, and the `File` kind label.
-expect_has "$at_open" -E "→ alpha_smoke\.txt +\./ +File" "the @ picker row is not the columned '→ name  ./  File' layout"
-# The fresh-walk fix: a file created after startup appears in a later search.
-expect_has "$at_fresh" -F "gamma_new.txt" "a file created after startup never appeared in the @ picker (stale startup index)"
-# Every match, five at a time, over the counter.
-pick_rows() { printf '%s\n' "$1" | grep -E '^(→ |  )pick_[0-9]+\.txt +\./ +File' || true; }
-expect_eq "$(pick_rows "$at_many" | wc -l | tr -d ' ')" "5" "the @ picker does not show five of its twelve matches"
-expect_has "$at_many" -E '^→ pick_01\.txt ' "the @ picker does not open on its best match"
-expect_lacks "$at_many" -F "pick_06.txt" "the @ picker shows a sixth match in its five-row window"
-expect_has "$at_many" -E '^  \(1/12\)$' "the @ picker's counter does not count all twelve matches"
-# Centered: three steps down put pick_04 on the middle row, pick_01 scrolled out.
-expect_has "$(pick_rows "$at_centered" | sed -n 3p)" -E '^→ pick_04\.txt ' "the @ picker's highlight is not on its middle row"
-expect_has "$(pick_rows "$at_centered" | sed -n 1p)" -E '^  pick_02\.txt ' "the @ picker's window did not scroll to keep its highlight centered"
-expect_lacks "$at_centered" -F "pick_01.txt" "the @ picker kept its first match in view with the highlight past the middle"
-# Wrapped: the twelfth match is reachable, flush with the window's bottom.
-expect_has "$(pick_rows "$at_wrapped" | sed -n 5p)" -E '^→ pick_12\.txt ' "↑ from the first match did not wrap to the twelfth"
-expect_lacks "$at_wrapped" -F "pick_07.txt" "the @ picker's window did not follow the highlight to the end of the list"
 # A bare `@` reads like a directory listing: the cwd's own entries first, the
-# directory ahead of the files, and the nested file last (16/16), where
-# shortest-path-first had mixed the levels together.
-expect_eq "$(file_names "$at_bare")" "subdir alpha_smoke.txt pick_01.txt pick_02.txt pick_03.txt " \
-	"a bare @ does not open on the cwd's own entries, the directory first"
-expect_has "$at_bare_last" -E '^→ beta_smoke\.txt +subdir/ +File$' "a bare @ does not end on the nested file"
+# directory ahead of the files, the nested file last — sixteen entries opening
+# on subdir/ and ending on beta_smoke.txt.
+send -l "@"
+bare_open="$(wait_pane 3 "$AT_SESSION" -E '^  \(1/16\)$')"
+dump "a bare @ lists the workspace" "$bare_open"
+
+send Up
+bare_wrapped="$(wait_pane 3 "$AT_SESSION" -E '^  \(16/16\)$')"
+dump "a bare @ wrapped to its last entry" "$bare_wrapped"
+
+# Esc closes the picker; Backspace removes the lone `@` on its own, sent apart
+# so the app never sees the pair as one Alt+Backspace.
+send Escape
+sleep 0.2
+send BSpace
+sleep 0.3
+
+send -l "see @alpha"
+picker_open="$(wait_pane 3 "$AT_SESSION" -F "alpha_smoke.txt")"
+dump "@ file picker open" "$picker_open"
+
+# Enter accepts the highlighted file: the `@alpha` token becomes its path plus
+# a trailing space.
+send Enter
+sleep 0.3
+composer="$(snap)"
+dump "the path inserted into the composer" "$composer"
+
+# A file made after startup (as the agent would when asked) must be findable
+# by a later search: the worker re-walks the cwd per query instead of serving
+# a list cached at launch.
+: >"$tree/gamma_new.txt"
+send -l " @gamma"
+fresh_picker="$(wait_pane 3 "$AT_SESSION" -F "gamma_new.txt")"
+dump "@ picker lists a file created after startup" "$fresh_picker"
+
+# Every match is sent back now, five at a time over a counter covering all
+# twelve. ↓↓ walks the highlight to the middle row while the list scrolls; ↑
+# from the first wraps all the way to the twelfth.
+send -l " @pick_"
+many_open="$(wait_pane 3 "$AT_SESSION" -E '^  \(1/12\)$')"
+dump "@ picker over twelve matches" "$many_open"
+
+send Down Down Down
+centered="$(wait_pane 3 "$AT_SESSION" -E '^  \(4/12\)$')"
+dump "@ picker with its highlight centered" "$centered"
+
+send Up Up Up Up
+wrapped="$(wait_pane 3 "$AT_SESSION" -E '^  \(12/12\)$')"
+dump "@ picker wrapped to its last match" "$wrapped"
+
+tmux kill-session -t "$AT_SESSION" 2>/dev/null
+rm -rf "$tree"
+
+# The matching file is listed above the box while the picker is open…
+expect_has "$picker_open" -F "alpha_smoke.txt" "typing '@alpha' listed no matching file in the picker"
+# …and the picker floats, leaving the footer on its row.
+expect_has "$picker_open" -F "dummy_model_name" "the footer vanished while the picker was open"
+
+expect_has "$composer" -F "❯ see alpha_smoke.txt" "Enter did not insert the highlighted path (expected '❯ see alpha_smoke.txt')"
+expect_has "$composer" -F "dummy_model_name ·" "the footer did not return after the picker accepted a file"
+
+# The columned layout: marker, name, the `./` parent column, the kind label.
+expect_has "$picker_open" -E "→ alpha_smoke\.txt +\./ +File" "the picker row is not the columned '→ name  ./  File' layout"
+
+expect_has "$fresh_picker" -F "gamma_new.txt" "a file created after startup never appeared (stale startup index)"
+
+# Every match, five rows at a time, over a counter that counts all of them.
+pick_cells() {
+	printf '%s\n' "$1" | grep -E '^(→ |  )pick_[0-9]+\.txt +\./ +File' || true
+}
+expect_eq "$(pick_cells "$many_open" | wc -l | tr -d ' ')" "5" "the picker shows a number of its twelve matches other than five"
+expect_has "$many_open" -E '^→ pick_01\.txt ' "the picker does not open on its best match"
+expect_lacks "$many_open" -F "pick_06.txt" "the picker's five-row window shows a sixth match"
+expect_has "$many_open" -E '^  \(1/12\)$' "the picker's counter does not cover all twelve matches"
+
+# Centered: ↓↓↓ puts pick_04 on the middle row and scrolls pick_01 away.
+expect_has "$(pick_cells "$centered" | sed -n 3p)" -E '^→ pick_04\.txt ' "the picker's highlight is not on the middle row"
+expect_has "$(pick_cells "$centered" | sed -n 1p)" -E '^  pick_02\.txt ' "the picker's window did not scroll to keep the highlight centered"
+expect_lacks "$centered" -F "pick_01.txt" "the picker still shows its first match with the highlight past the middle"
+
+# Wrapped: the twelfth match is reachable and sits flush with the window's
+# bottom.
+expect_has "$(pick_cells "$wrapped" | sed -n 5p)" -E '^→ pick_12\.txt ' "↑ from the first match did not wrap to the twelfth"
+expect_lacks "$wrapped" -F "pick_07.txt" "the picker's window did not follow the highlight to the end of the list"
+
+# A bare `@`: the cwd's own entries first, the directory before the files,
+# instead of shortest-path-first mixing the levels.
+expect_eq "$(entry_order "$bare_open")" "subdir alpha_smoke.txt pick_01.txt pick_02.txt pick_03.txt " \
+	"a bare @ does not open on the cwd's own entries with the directory first"
+expect_has "$bare_wrapped" -E '^→ beta_smoke\.txt +subdir/ +File$' "a bare @ does not end on the nested file"

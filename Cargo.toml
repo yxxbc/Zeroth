@@ -134,6 +134,61 @@ opt-level = 1
 [profile.dev.package."*"]
 opt-level = 3
 
+# 本地 workspace/path crate 保持与根包一致的轻量优化（opt-level = 1），避免被
+# `package."*": opt-level = 3` 误伤导致每次修改触发全量 -O3 编译。
+[profile.dev.package.zeroth-app]
+opt-level = 1
+[profile.dev.package.zeroth-context]
+opt-level = 1
+[profile.dev.package.zeroth-fs]
+opt-level = 1
+[profile.dev.package.zeroth-heap]
+opt-level = 1
+[profile.dev.package.zeroth-host]
+opt-level = 1
+[profile.dev.package.zeroth-ipc]
+opt-level = 1
+[profile.dev.package.zeroth-kernel]
+opt-level = 1
+[profile.dev.package.zeroth-media]
+opt-level = 1
+[profile.dev.package.zeroth-model]
+opt-level = 1
+[profile.dev.package.zeroth-providers]
+opt-level = 1
+[profile.dev.package.zeroth-runtime]
+opt-level = 1
+[profile.dev.package.zeroth-state]
+opt-level = 1
+[profile.dev.package.zeroth-text]
+opt-level = 1
+[profile.dev.package.zeroth-tools]
+opt-level = 1
+[profile.dev.package.zeroth-tools-ask]
+opt-level = 1
+[profile.dev.package.zeroth-tools-bash]
+opt-level = 1
+[profile.dev.package.zeroth-tools-file]
+opt-level = 1
+[profile.dev.package.zeroth-tools-memory]
+opt-level = 1
+[profile.dev.package.zeroth-tools-search]
+opt-level = 1
+[profile.dev.package.zeroth-tools-skill]
+opt-level = 1
+[profile.dev.package.zeroth-tools-tasks]
+opt-level = 1
+[profile.dev.package.zeroth-tools-web]
+opt-level = 1
+[profile.dev.package.zeroth-ui]
+opt-level = 1
+[profile.dev.package.zeroth-web]
+opt-level = 1
+
+# 测试二进制仅保留行号表，大幅减少 28 个集成测试二进制的链接时间与磁盘体积。
+[profile.test]
+debug = "line-tables-only"
+
 # `release` is the profile `cargo install`, CI's release checks and every
 # "build it and measure it" harness use, so it is the **shipped size**, not a
 # fast local build: fat LTO, one codegen unit, size-first optimization,

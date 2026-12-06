@@ -278,7 +278,7 @@ fn every_row_carries_its_own_live_glyph() {
 
 #[test]
 fn a_wide_terminal_lays_the_preview_beside_the_list() {
-    // codex 式并排选择器，与 /theme 一致：左列列表，右列是高亮样式的
+    // 式并排选择器，与 /theme 一致：左列列表，右列是高亮样式的
     // 说明与示例状态行，所有预览行从同一列开始。
     let rendered = rendered(&open_ui(), WIDE);
     let comet = entry_for(&rendered, "comet");

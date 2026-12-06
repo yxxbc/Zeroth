@@ -258,7 +258,7 @@ fn entry_of(record: &serde_json::Value, provider: &str) -> Option<ModelEntry> {
 /// ChatGPT backend's `service_tiers`, each `{id, name, description}` in the
 /// record's order (a tier without a string id is skipped; a nameless one is
 /// named by its id). With no such list, the older `additional_speed_tiers:
-/// ["fast"]` marker still means the fast tier, as codex's own parse reads it
+/// ["fast"]` marker still means the fast tier, as own parse reads it
 /// (`ModelPreset::supports_fast_mode`). Every other provider's record says
 /// nothing about tiers and reads as none.
 fn service_tiers_of(record: &serde_json::Value) -> Vec<ServiceTier> {
@@ -341,7 +341,7 @@ fn lmstudio_loaded_context(record: &serde_json::Value) -> Option<u64> {
 /// other providers send. Every Copilot-specific sniff hangs off this, so a
 /// bare OpenAI-style list is untouched by all of them — and so is any other
 /// server's `capabilities` object: a gateway's flat booleans (OmniRoute's)
-/// sit beside a `supported_endpoints` naming the **upstream's** API, which
+/// sit beside a `supported_endpoints` naming the **** API, which
 /// [`is_callable`]'s Copilot rule would have read as a model this client
 /// cannot call.
 fn copilot_capabilities(record: &serde_json::Value) -> Option<&serde_json::Value> {
@@ -434,7 +434,7 @@ fn flat_capability(record: &serde_json::Value, key: &str) -> Option<bool> {
 /// counts `"none"` as a tier, so the explicit disable `Off` sends is offered
 /// only where the list names it. A list naming no level — or none at all —
 /// is the gateway saying the level isn't adjustable, and offers no Ctrl+T:
-/// not even Off, which it would pass upstream unchecked as the effort `none`
+/// not even Off, which it would pass builtin unchecked as the effort `none`
 /// to a model that never listed it.
 fn flat_reasoning(record: &serde_json::Value) -> Option<ReasoningSupport> {
     let tiers: Vec<&str> = record
@@ -922,7 +922,7 @@ fn context_window_of(record: &serde_json::Value) -> Option<u64> {
 }
 
 /// The share of a ChatGPT model's nominal window the backend actually accepts
-/// a prompt in, when the record doesn't say. Codex's own default — and the
+/// a prompt in, when the record doesn't say. own default — and the
 /// live listing does *not* send the field, so this is the value in force.
 const DEFAULT_EFFECTIVE_CONTEXT_PERCENT: u64 = 95;
 
@@ -1686,10 +1686,10 @@ mod tests {
     #[test]
     fn a_gateway_model_that_thinks_without_tiers_offers_no_ctrl_t() {
         // No level listed — no `effort_tiers` at all (the gateway's built-in
-        // Codex rows), the empty list it sends for a family that takes none,
+        // rows), the empty list it sends for a family that takes none,
         // or a list naming no level this client knows — is the gateway saying
         // the level isn't adjustable. Not even Off: the gateway turns Off
-        // into the effort `none` and passes it upstream unchecked, to a model
+        // into the effort `none` and passes it builtin unchecked, to a model
         // that never listed it.
         for caps in [
             r#""tool_calling":true,"reasoning":true,"thinking":true"#,
@@ -1709,7 +1709,7 @@ mod tests {
     #[test]
     fn a_gateways_levels_are_read_where_it_names_no_thinking_flag() {
         // The gateway writes `thinking` only for a model one of its capability
-        // sources knows. A model it discovered upstream arrives with the
+        // sources knows. A model it discovered builtin arrives with the
         // levels that discovery, or the gateway's own runtime learning, found
         // — and no `thinking` key at all. The levels still say what it takes.
         let body = gateway_record(
@@ -1771,7 +1771,7 @@ mod tests {
 
     #[test]
     fn a_gateways_upstream_endpoints_never_take_its_models_off_the_list() {
-        // OmniRoute lists a Codex model it discovered under the upstream's own
+        // OmniRoute lists a model it discovered under the own
         // endpoints, `["responses"]`, and serves it over chat completions all
         // the same, translating each request. Only Copilot's record names the
         // endpoints a model answers on *there*; read as Copilot's, the

@@ -1,5 +1,5 @@
 //! 旋转提示（`docs/ui/tips.md`）：轮次跑了几秒之后，状态行下方挂出的那行
-//! 灰色 `⎿  Tip: …`，也就是 Claude Code 的 spinner tip。
+//! 灰色 `⎿ Tip: …`，也就是 的 spinner tip。
 //!
 //! 这里是纯逻辑部分：提示词取自哪份目录、一轮的提示何时出现又何时换下
 //! （[`tip_slot`]），以及按用户保存的 `tips.json`——它记住 **Show tips**

@@ -4,65 +4,92 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# The lost-connection wait (docs/providers/offline.md). A provider file points the real
-# backend at a loopback port nothing listens on, so every connect is refused
-# at once — the shape a provider gives from a machine with no route to it.
-# The turn must not fail: the status line wears the amber `Waiting for
-# internet…` verb with its `offline for Ns` clause, and the `No connection to
-# 127.0.0.1:{port} — trying again · N attempts` row hangs under it, the count
-# ticking as the backend keeps trying. Then a stub chat-completions server
-# starts on that port — the network "comes back" — and the very next attempt
-# gets through: the reply streams and the turn settles like any other, every
-# trace of the wait gone. A second half interrupts a wait with Esc: nothing
-# streamed, so the submission is undone and the message is back in the
-# composer with no notice (docs/input/interrupt.md).
-S129="${S}_offline"
-OFF_CFG="$(mktemp -d "$SMOKE_TMP/offline-cfg.XXXXXX")"
-OFF_DIR="$(work_dir offline)"
-# A port that is free now — and so refuses connects until the stub binds it.
-OFF_PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
-cat >"$OFF_CFG/providers.toml" <<PROVIDERS
+# The lost-connection wait (docs/providers/offline.md). Point the real backend
+# at a loopback port with nothing listening and every connect is refused
+# instantly — exactly what a provider looks like from a machine with no route
+# to it. The turn must survive: the status line switches to the amber
+# `Waiting for internet…` verb with its `offline for Ns` clause, and beneath it
+# hangs `No connection to 127.0.0.1:{port} — trying again · N attempts`, whose
+# count keeps climbing as the backend retries. Then a stub chat-completions
+# server binds that port, the network "returns", and the very next attempt
+# succeeds: the reply streams, the turn settles normally, and every trace of
+# the wait is gone. A second act interrupts a wait with Esc: with nothing
+# streamed the submission is rolled back and the text is merely a draft in the
+# composer again, with no notice committed (docs/input/interrupt.md).
+OFF="${S}_offline"
+cfg="$(mktemp -d "$SMOKE_TMP/offline-cfg.XXXXXX")"
+cwd="$(work_dir offline)"
+
+# Bind port 0, read back what the kernel chose, and release it: the port is
+# free now, so connects refuse until our stub claims it.
+pick_port() {
+	python3 - <<'PY'
+import socket
+probe = socket.socket()
+probe.bind(("127.0.0.1", 0))
+print(probe.getsockname()[1])
+PY
+}
+port="$(pick_port)"
+
+write_provider() { # write_provider PORT
+	cat >"$cfg/providers.toml" <<PROVIDERS
 [providers.flaky]
 name = "Flaky"
-api_model_base = "http://127.0.0.1:$OFF_PORT/v1"
+api_model_base = "http://127.0.0.1:$1/v1"
 
 [providers.flaky.kwargs]
-api_base = "http://127.0.0.1:$OFF_PORT/v1"
+api_base = "http://127.0.0.1:$1/v1"
 PROVIDERS
-# A key resolves for the provider and a selection is saved (Phase 118's
-# trick), so the launch activates the real backend on the stub's model.
-cat >"$OFF_CFG/config.json" <<'CONFIG'
+}
+write_provider "$port"
+
+# A key resolves for the provider and a saved selection points at it (the
+# Phase 118 trick), so startup brings the real backend up on the stub's model.
+cat >"$cfg/config.json" <<'CONFIG'
 { "provider": "flaky", "model": "stub-model" }
 CONFIG
-# The loopback request must not be sent to a developer's HTTPS proxy.
-OFF_ENV="-u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy -u ALL_PROXY -u all_proxy ZEROTH_UPDATE_CHECK=0 ZEROTH_PROJECT_CONFIG=0 ZEROTH_CONFIG_DIR=$OFF_CFG ZEROTH_SESSIONS_DIR=$OFF_CFG/sessions ZEROTH_HISTORY_FILE=/dev/null ZEROTH_CHECKPOINTS=0 ZEROTH_SKILLS_DIR=$SMOKE_SKILLS ZEROTH_AGENTS_DIR=$SMOKE_AGENTS ZEROTH_PROVIDERS_FILE=$OFF_CFG/providers.toml ZEROTH_API_KEY=not-a-real-key ZEROTH_TIPS=0"
-APP_OFF="env $OFF_ENV $BIN_ABS"
 
-# ---- half one: the wait, then the provider comes back ----
-launch -c "$OFF_DIR" "$S129" 100 30 "$APP_OFF"
-up="$(wait_pane 5 "$S129" -F "stub-model")" ||
+# Keep the loopback request away from any developer HTTPS proxy.
+off_env="-u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy -u ALL_PROXY -u all_proxy ZEROTH_UPDATE_CHECK=0 ZEROTH_PROJECT_CONFIG=0 ZEROTH_CONFIG_DIR=$cfg ZEROTH_SESSIONS_DIR=$cfg/sessions ZEROTH_HISTORY_FILE=/dev/null ZEROTH_CHECKPOINTS=0 ZEROTH_SKILLS_DIR=$SMOKE_SKILLS ZEROTH_AGENTS_DIR=$SMOKE_AGENTS ZEROTH_PROVIDERS_FILE=$cfg/providers.toml ZEROTH_API_KEY=not-a-real-key ZEROTH_TIPS=0"
+off_app="env $off_env $BIN_ABS"
+
+# ---- act one: wait it out, then the provider returns ----
+launch -c "$cwd" "$OFF" 100 30 "$off_app"
+wait_for 5 "$OFF" -F "stub-model" ||
 	fail "the footer never named the stub model (the real backend did not activate)"
-submit "$S129" "$USER_MSG"
-waiting="$(wait_pane 10 "$S129" -F "Waiting for internet…")" ||
+submit "$OFF" "$USER_MSG"
+waiting="$(wait_pane 10 "$OFF" -F "Waiting for internet…")" ||
 	fail "the status line never showed the wait (did the refused connect fail the turn instead?)"
 dump "the wait, first announcement" "$waiting"
-# The second attempt lands after the 1s backoff: the count ticks on while
-# the start of the outage holds.
-ticking="$(wait_pane 10 "$S129" -E "· [2-9][0-9]* attempts")" ||
+
+# The second attempt arrives after the 1s backoff, so the count advances while
+# the opening stretch of the outage is still on screen.
+ticking="$(wait_pane 10 "$OFF" -E "· [2-9][0-9]* attempts")" ||
 	fail "the attempt count never moved on from 1"
 dump "the wait, a later attempt" "$ticking"
-note "the stub provider comes up on port $OFF_PORT"
-python3 - "$OFF_PORT" <<'PY' &
+
+note "the stub provider comes up on port $port"
+python3 - "$port" <<'PY' &
 import json, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-port = int(sys.argv[1])
+listen_port = int(sys.argv[1])
+PIECES = ("Back ", "online — ", "the reply ", "streams ", "as before.")
 
-def chunk(text, finish=None):
+
+def event(text, finish):
     return "data: " + json.dumps({
-        "id": "stub", "object": "chat.completion.chunk", "model": "stub-model",
-        "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": finish}],
+        "id": "stub",
+        "object": "chat.completion.chunk",
+        "model": "stub-model",
+        "choices": [{
+            "index": 0,
+            "delta": {"role": "assistant", "content": text},
+            "finish_reason": finish,
+        }],
     }) + "\n\n"
+
 
 class Stub(BaseHTTPRequestHandler):
     def do_POST(self):
@@ -70,37 +97,43 @@ class Stub(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")
         self.end_headers()
-        for piece in ["Back ", "online — ", "the reply ", "streams ", "as before."]:
-            self.wfile.write(chunk(piece).encode())
+        for part in PIECES:
+            self.wfile.write(event(part, None).encode())
             self.wfile.flush()
-        self.wfile.write(chunk("", "stop").encode())
+        self.wfile.write(event("", "stop").encode())
         self.wfile.write(b"data: [DONE]\n\n")
         self.wfile.flush()
 
     def do_GET(self):
-        data = json.dumps({"data": [{"id": "stub-model"}]}).encode()
+        body = json.dumps({"data": [{"id": "stub-model"}]}).encode()
         self.send_response(200)
         self.send_header("content-type", "application/json")
-        self.send_header("content-length", str(len(data)))
+        self.send_header("content-length", str(len(body)))
         self.end_headers()
-        self.wfile.write(data)
+        self.wfile.write(body)
 
     def log_message(self, *_args):
         pass
 
-HTTPServer(("127.0.0.1", port), Stub).serve_forever()
+
+HTTPServer(("127.0.0.1", listen_port), Stub).serve_forever()
 PY
-OFF_SERVER=$!
-smoke_on_exit "kill $OFF_SERVER 2>/dev/null"
-for _ in $(seq 1 30); do # wait for the stub to listen
-	python3 -c "import socket, sys; s = socket.socket(); s.settimeout(0.2); sys.exit(0 if s.connect_ex(('127.0.0.1', $OFF_PORT)) == 0 else 1)" && break
+server=$!
+smoke_on_exit "kill $server 2>/dev/null"
+
+# Give the stub up to ~3s to start accepting.
+tries=0
+until python3 -c "import socket, sys; s = socket.socket(); s.settimeout(0.2); sys.exit(0 if s.connect_ex(('127.0.0.1', $port)) == 0 else 1)"; do
+	tries=$((tries + 1))
+	[ "$tries" -ge 30 ] && break
 	sleep 0.1
 done
-# The next attempt gets through (at most the 5s cap away): the reply streams
-# and the turn settles as any other.
-resumed="$(wait_pane 20 "$S129" -F "streams as before.")" ||
+
+# Within the 5s cap the next attempt gets through: the reply streams and the
+# turn settles like any other.
+resumed="$(wait_pane 20 "$OFF" -F "streams as before.")" ||
 	fail "the reply never streamed once the provider was back"
-settled="$(wait_pane 10 "$S129" -E "^$SUMMARY_RE")" ||
+settled="$(wait_pane 10 "$OFF" -E "^$SUMMARY_RE")" ||
 	fail "the turn never settled after the reply"
 dump "the provider is back; the turn settled" "$settled"
 
@@ -108,40 +141,33 @@ note "the wait — the verb, the clause, the row, the count, and the recovery"
 expect_has "$waiting" -E "Waiting for internet… \([0-9]+s · ↑ [0-9]+ tokens · offline for [0-9]+s · esc to interrupt\)" \
 	"the status line does not read as the wait with its offline clause"
 expect_lacks "$waiting" -F "Working…" "the turn's own verb showed beside the wait"
-expect_has "$waiting" -E "⎿ +\(*·\)* +No connection to 127\.0\.0\.1:$OFF_PORT — trying again · 1 attempt$" \
+expect_has "$waiting" -E "⎿ +\(*·\)* +No connection to 127\.0\.0\.1:$port — trying again · 1 attempt$" \
 	"the row under the line does not name the host with its first attempt"
 expect_lacks "$waiting" -F "retrying" "a lost connection was counted as a bounded retry"
 expect_lacks "$waiting" -F "request failed" "the refused connect failed the turn"
-expect_has "$ticking" -E "No connection to 127\.0\.0\.1:$OFF_PORT — trying again · [2-9][0-9]* attempts" \
+expect_has "$ticking" -E "No connection to 127\.0\.0\.1:$port — trying again · [2-9][0-9]* attempts" \
 	"the attempt count did not tick"
 expect_has "$resumed" -F "Back online — the reply streams as before." "the reply did not stream whole"
 expect_lacks "$settled" -F "Waiting for internet" "the wait outlived the request that got through"
 expect_lacks "$settled" -F "No connection to" "the row outlived the request that got through"
 expect_lacks "$settled" -F "Conversation interrupted" "the recovery was reported as an interrupt"
 expect_lacks "$settled" -F "could not reach" "the wait surfaced as an error"
-kill "$OFF_SERVER" 2>/dev/null
-tmux kill-session -t "$S129" 2>/dev/null
+kill "$server" 2>/dev/null
+tmux kill-session -t "$OFF" 2>/dev/null
 
-# ---- half two: Esc while waiting undoes the submission ----
-S129B="${S}_offline_esc"
-OFF_PORT_B="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
-cat >"$OFF_CFG/providers.toml" <<PROVIDERS
-[providers.flaky]
-name = "Flaky"
-api_model_base = "http://127.0.0.1:$OFF_PORT_B/v1"
-
-[providers.flaky.kwargs]
-api_base = "http://127.0.0.1:$OFF_PORT_B/v1"
-PROVIDERS
-launch -c "$OFF_DIR" "$S129B" 100 30 "$APP_OFF"
-wait_for 5 "$S129B" -F "stub-model" || fail "the second launch never named the stub model"
-submit "$S129B" "is anyone there"
-waiting_b="$(wait_pane 10 "$S129B" -F "Waiting for internet…")" ||
-	fail "the second wait never showed"
-keys "$S129B" Escape
-undone="$(wait_settled 10 "$S129B" -F "❯ is anyone there")" ||
+# ---- act two: Esc during a wait undoes the submission ----
+OFF2="${S}_offline_esc"
+port2="$(pick_port)"
+write_provider "$port2"
+launch -c "$cwd" "$OFF2" 100 30 "$off_app"
+wait_for 5 "$OFF2" -F "stub-model" || fail "the second launch never named the stub model"
+submit "$OFF2" "is anyone there"
+wait_pane 10 "$OFF2" -F "Waiting for internet…" >/dev/null || fail "the second wait never showed"
+keys "$OFF2" Escape
+undone="$(wait_settled 10 "$OFF2" -F "❯ is anyone there")" ||
 	fail "Esc did not hand the unsent message back to the composer"
 dump "Esc mid-wait: the submission undone" "$undone"
+
 note "Esc while waiting — the undo, no notice, no trace of the wait"
 expect_has "$undone" -F "❯ is anyone there" "the message is not back in the composer"
 expect_lacks "$undone" -F "Conversation interrupted" "a notice was committed for a turn that streamed nothing"

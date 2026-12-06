@@ -13,7 +13,7 @@ pub use zeroth_model::types::display_cwd;
 
 /// How many rows the pending messages occupy in the strip at `width`: the total
 /// wrapped height of every one of them (each styled like a user message),
-/// uncapped — the whole backlog shows, codex-style; 0 when nothing is pending.
+/// uncapped — the whole backlog shows, ; 0 when nothing is pending.
 /// [`live_height`] reserves this and [`render_live`] paints exactly this many —
 /// the two must agree (both go through [`queued_lines`], so they can't drift).
 /// `live_height`'s terminal-height clamp still bounds the region as a whole.
@@ -320,7 +320,7 @@ fn indent_queued_line(line: Line<'static>) -> Line<'static> {
 /// Rows the session-context footer occupies under the box: one once `main.rs`
 /// has injected the session info ([`zeroth_app::app::App::set_session_info`]) and
 /// no band is open — the palette / `?` shortcuts band **displaces** the footer
-/// (codex's popups and shortcut overlay take its row the same way) — else
+/// — else
 /// zero. [`live_height`] adds this; [`render_live`] paints exactly this many —
 /// the two must agree, like [`menu_rows`].
 #[must_use]
@@ -357,7 +357,7 @@ pub fn footer_height(app: &App) -> u16 {
     u16::from(app.host.session.is_some())
 }
 
-/// The primed-backtrack footer line (codex's `esc_backtrack_hint`): the
+/// The primed-backtrack footer line : the
 /// `FOOTER_INDENT`, the `esc` key bold-cyan like the search-line hint keys,
 /// then the dim ` again to edit previous message` label. Takes the footer
 /// slot while [`zeroth_app::app::Backtrack::primed`]. See `docs/input/backtrack.md`.
@@ -379,9 +379,9 @@ pub fn backtrack_hint_line() -> Line<'static> {
 }
 
 /// The footer's single line: the `FOOTER_INDENT`, then `{model} · {cwd}` —
-/// codex's status line with theme colours on: the model in the accent, the
+/// status line with theme colours on: the model in the accent, the
 /// path in green, the ` · ` separators dim (`docs/ui/footer.md`) — cut with a
-/// trailing `…` when it overflows `width` (codex's
+/// trailing `…` when it overflows `width` (
 /// `truncate_line_with_ellipsis_if_overflow`). A reasoning-capable model
 /// carries its thinking mode right beside the name (`{model} {mode}`, Ctrl+T
 /// cycles it — `docs/providers/reasoning.md`), in the status line's thinking colour.
@@ -679,7 +679,7 @@ pub fn toast_line(app: &App, width: u16) -> Line<'static> {
 }
 
 /// The `!` shell-mode footer line: the `FOOTER_INDENT` then `Shell mode` in
-/// red (`shell_mode_color()`) — codex's `shell_mode_footer_line`. Shown in the
+/// red (`shell_mode_color()`) — `shell_mode_footer_line`. Shown in the
 /// footer slot whenever the composer holds a `!command` (see
 /// `docs/input/shell-command.md`).
 #[must_use]
@@ -693,7 +693,7 @@ pub fn shell_mode_line() -> Line<'static> {
     ])
 }
 
-/// The Ctrl+R search's footer-slot line — codex's
+/// The Ctrl+R search's footer-slot line —
 /// `history_search_footer_line`: the dim `reverse-i-search: ` prompt behind
 /// the `FOOTER_INDENT`, the query cyan, then per state the accept/cancel
 /// hints (keys cyan **bold**, labels dim) or the red no-match notice. The

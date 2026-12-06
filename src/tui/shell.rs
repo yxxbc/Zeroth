@@ -33,7 +33,7 @@ pub(crate) const SHELL_QUIT_KILL_WINDOW: Duration = Duration::from_millis(250);
 
 /// 一条 `!` 命令最多在内存里留这么多字节，其余抽干即丢（单元格补一个 `…`）。
 /// 这样峰值内存有界，`tree ~/` 之类的输出撑不爆 RSS——早先「把完整输出存文件」
-/// 的做法仍然会先读进内存，正是要避免的（codex 同样在内存里截断）。
+/// 的做法仍然会先读进内存，正是要避免的。
 /// 见 `docs/input/shell-command.md`。
 const SHELL_OUTPUT_MAX_BYTES: usize = 100_000;
 

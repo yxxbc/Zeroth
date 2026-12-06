@@ -606,6 +606,16 @@ impl ModelSession {
         &self.active_model
     }
 
+    /// 返回当前可用于后台生成会话标题的真实模型配置；Dummy 或未配置模型返回 `None`。
+    pub(crate) fn title_model_config(&self) -> Option<ModelConfig> {
+        if !self.real_backend {
+            return None;
+        }
+        let provider = self.active_provider.as_deref()?;
+        self.config_for(provider, &self.active_model, None, None, None, None, None)
+            .filter(ModelConfig::is_usable)
+    }
+
     /// footer gauge + auto-compact 窗口：环境变量覆盖优先，否则为
     /// 当前激活 model 已知的窗口（`docs/architecture/compact.md`）。
     pub(crate) fn context_window(&self) -> Option<u64> {
@@ -1068,7 +1078,7 @@ impl ModelSession {
     }
 
     /// 立即在后台触发已排队的 `SessionStart` source——
-    /// Claude Code 的时序：用户可以立刻输入，第一回合
+    /// 的时序：用户可以立刻输入，第一回合
     /// 等待 hooks，因此它们的上下文仍能落位（`docs/tools/hooks.md`）。
     /// 没有 hooks 或没有真实后端时，source 会继续排队，等待
     /// 第一个同时具备两者的回合。
@@ -1266,7 +1276,7 @@ impl ModelSession {
     ) -> bool {
         let mode = thinking.and_then(|(_, mode)| *mode);
         // 当新 model 列出相同档位时，/fast 选择会跨切换延续——
-        // codex 会为任何支持它的 model 保留已配置的档位——否则回退到
+        // 会为任何支持它的 model 保留已配置的档位——否则回退到
         // 标准（docs/providers/fast-mode.md）。
         let speed = SpeedState::new(service_tiers, self.active_tier());
         let tier = speed.as_ref().and_then(|s| s.tier.clone());
@@ -1590,7 +1600,7 @@ impl ModelSession {
         Some(thinking)
     }
 
-    /// `/compact` 回合所运行的、一次性**无 tools** 后端（codex
+    /// `/compact` 回合所运行的、一次性**无 tools** 后端（
     /// 发送不带工具的 summarize 请求）：同样的 persona +
     /// environment prompt，不注入 background-notice。见 `docs/architecture/compact.md`。
     ///

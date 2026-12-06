@@ -35,7 +35,6 @@ use zeroth::frame;
 use zeroth::paste::PasteBurst;
 use zeroth::project_doc;
 use zeroth::scratchpad;
-use zeroth::session;
 use zeroth::stream::StreamEvent;
 use zeroth::term::InlineViewport;
 use zeroth::ui;
@@ -425,6 +424,21 @@ impl<'t> Session<'t> {
                 // shown anywhere.
                 let tips_file = config::load_tips_file(config::tips_json_path().as_deref());
                 settings.tips = tips_file.enabled;
+                // 若未通过环境变量 ZEROTH_LANG 显式指定语言，则应用用户在 settings.json 保存的语言选择。
+                if std::env::var("ZEROTH_LANG")
+                    .ok()
+                    .is_none_or(|v| v.trim().is_empty())
+                {
+                    match settings.language {
+                        zeroth::settings::LanguageSetting::Auto => {}
+                        zeroth::settings::LanguageSetting::En => {
+                            zeroth::i18n::set_lang(zeroth::i18n::Lang::En);
+                        }
+                        zeroth::settings::LanguageSetting::Zh => {
+                            zeroth::i18n::set_lang(zeroth::i18n::Lang::Zh);
+                        }
+                    }
+                }
                 (config::apply_setting_overrides(settings), tips_file.next)
             }
         };
@@ -436,7 +450,7 @@ impl<'t> Session<'t> {
         // publishes into (below) and the sink reads at dispatch time. The
         // rest of the live handles ride beside it: the gate (a Shift+Tab cycle
         // reaches the very next payload), the SessionStart source queue —
-        // seeded with `startup`, drained codex-style at the first turn's top
+        // seeded with `startup`, drained at the first turn's top
         // so nothing blocks the first paint — and the synthetic-turn mark.
         let hook_handles = zeroth::llm::hooks::HookHandles {
             gate: permissions.gate().cloned(),
@@ -648,6 +662,8 @@ impl<'t> Session<'t> {
                 device_rx,
                 device_cancel: None,
                 device_expires: None,
+                title_requested: false,
+                title_backfill_cancel: None,
                 model_tx,
                 model_rx,
                 probe_tx,
@@ -744,7 +760,7 @@ impl<'t> Session<'t> {
         let reviewing = session.open_startup_review();
         session.paint_first_frame(picker)?;
         // SessionStart (docs/tools/hooks.md), in the background as the session
-        // opens — Claude Code's timing: the user can type at once, and the
+        // opens — timing: the user can type at once, and the
         // first turn (a [PROMPT]'s below included) waits for the hooks so
         // their context lands. `startup`, or `resume` for a
         // --continue/--resume boot; a bare --resume waits for its picker,
@@ -831,7 +847,7 @@ impl<'t> Session<'t> {
         // would be a lie.
         let mode = self.conversation.permissions.mode();
         self.conversation.app.set_permission_mode(mode);
-        // The project's AGENTS.md instructions (codex's project doc,
+        // The project's AGENTS.md instructions (project doc,
         // docs/state/project-doc.md): discovered root→cwd and injected like the system
         // prompt — the context derivation prepends them, the Ctrl+D view and the
         // token estimate carry them from the first frame. Refreshed at every turn
@@ -1034,14 +1050,16 @@ impl<'t> Session<'t> {
     fn apply_startup(&mut self, startup: Option<StartupSession>) -> bool {
         match startup {
             Some(StartupSession::Load(loaded)) => {
-                let LoadedSession {
-                    path,
-                    text,
+                let LoadedSession { path, parsed } = *loaded;
+                let zeroth::session::ParsedSession {
                     meta,
                     items,
-                } = *loaded;
-                let session_checkpoints = session::parse_checkpoints(&text);
-                let recorded_model = session::parse_model(&text);
+                    checkpoints: session_checkpoints,
+                    model: recorded_model,
+                    usage,
+                    has_title,
+                    torn,
+                } = parsed;
                 // A headless resume leaves the working tree as it is: in a
                 // pipeline the tree is whatever the pipeline made it, and
                 // reverting it to the conversation's last checkpoint would
@@ -1053,6 +1071,7 @@ impl<'t> Session<'t> {
                         .conversation
                         .restore_final_checkpoint(&session_checkpoints);
                 let count = items.len();
+                self.conversation.title_requested = has_title;
                 self.conversation.app.load_session(items);
                 // `paint_first_frame` commits the loaded transcript with no
                 // rebuild to look for its pictures, so look now: a paste gets
@@ -1069,7 +1088,6 @@ impl<'t> Session<'t> {
                 // before the recorder adopts the file, which is told whether
                 // that record is what the session now runs.
                 let model = self.restore_session_model(recorded_model.as_ref());
-                let torn = !text.is_empty() && !text.ends_with('\n');
                 self.conversation.recorder.adopt(
                     path,
                     meta,
@@ -1078,7 +1096,7 @@ impl<'t> Session<'t> {
                     session_checkpoints,
                     // Each request's usage line stays where it sat
                     // (docs/state/rollout-records.md).
-                    session::parse_usage(&text),
+                    usage,
                     self.conversation.app.history_generation(),
                     recorded_model,
                     model.honoured,
@@ -1208,7 +1226,7 @@ impl<'t> Session<'t> {
         // SessionEnd (docs/tools/hooks.md): after the turn and the agents were
         // cancelled above, so none of their hooks can land after the
         // session's end — and under the sink's own 2 s budget, so a quit
-        // never hangs on a hook. Claude Code's reason for an interactive
+        // never hangs on a hook. reason for an interactive
         // quit is `prompt_input_exit`; a headless run's end is `other`.
         self.conversation
             .models
@@ -1271,7 +1289,7 @@ impl<'t> Session<'t> {
             .app
             .set_tool_definitions(self.conversation.models.backend().tool_definitions());
         self.conversation.app.sync_context_used();
-        // Auto-compact (docs/architecture/compact.md): past codex's 90%-of-window threshold,
+        // Auto-compact (docs/architecture/compact.md): past 90%-of-window threshold,
         // start the summarization turn on our own at this idle boundary — the loop
         // bottom sees every turn end and gauge change. `should_auto_compact`
         // pre-checks are cheap (the context derivation runs only once every gate

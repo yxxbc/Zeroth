@@ -78,7 +78,7 @@ pub enum Action {
     /// to the system clipboard. The decision is pure — with no response to copy
     /// the command returns [`Action::Toast`] instead — and the loop does the
     /// clipboard I/O (`zeroth_media::clipboard::copy_to_clipboard`) and raises the
-    /// success/failure toast — codex's `/copy`. See `docs/ui/copy.md`.
+    /// success/failure toast — `/copy`. See `docs/ui/copy.md`.
     Copy(String),
     /// The user pressed Enter on a `!`-prefixed line from an idle composer: run
     /// the carried command (the text after the `!`, trimmed) locally. The loop
@@ -110,11 +110,11 @@ pub enum Action {
         id: String,
     },
     /// The user pressed Esc while a turn was in flight: stop the generation
-    /// (cancel + reap the backend, then [`App::interrupt_turn`]) — codex-style.
+    /// (cancel + reap the backend, then [`App::interrupt_turn`]) — .
     Interrupt,
     /// `/compact` from an idle composer with a non-empty context: run the
     /// summarization turn. The loop calls [`App::begin_compact`], derives the
-    /// context, pushes codex's summarization prompt as its final user entry,
+    /// context, pushes summarization prompt as its final user entry,
     /// and spawns the request on a one-off **tools-free** backend — the
     /// summary streams into the compact buffer (never rendered) and
     /// [`App::finish_compact`] appends the marker at `StreamDone`. See
@@ -125,7 +125,7 @@ pub enum Action {
     /// result to [`App::open_resume_picker`]. See `docs/state/resume.md`.
     OpenResumePicker,
     /// The `/resume` picker was dismissed (Esc on an empty query, or Ctrl+C —
-    /// codex's from-a-session picker closes rather than quits): [`App::nav`]
+    /// from-a-session picker closes rather than quits): [`App::nav`]
     /// is already back on the conversation; the loop leaves the alternate
     /// screen and repaints, the Ctrl+O return.
     CloseResumePicker,
@@ -133,7 +133,7 @@ pub enum Action {
     /// file at this path. The loop reads + parses it (the I/O), calls
     /// [`App::load_session`], and adopts the file for further recording —
     /// or commits a red notice if the read fails, the current conversation
-    /// unharmed (codex). See `docs/state/resume.md`.
+    /// unharmed . See `docs/state/resume.md`.
     ResumeSession(PathBuf),
     /// Raise a transient info [`Toast`](crate::app::Toast) above the box — a
     /// confirmation or soft rejection that self-clears (e.g. `/resume` or

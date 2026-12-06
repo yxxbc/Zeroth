@@ -52,7 +52,7 @@ pub fn format_read(content: &str, offset: Option<usize>, limit: Option<usize>) -
     out
 }
 
-/// 文件工具 `path` 在摘要行中的紧凑显示形式——Claude Code 的观感：`cwd` 下的
+/// 文件工具 `path` 在摘要行中的紧凑显示形式——的观感：`cwd` 下的
 /// 文件显示相对路径（`src/main.rs`），外面的文件用 `../` 向上爬
 /// （`../../README.md`）。工具 Schema 要求模型给**绝对**路径，而
 /// `● Write({path})` 表头原样回显参数，所以角落那一行改用这个更短的形式，
@@ -116,7 +116,7 @@ pub fn is_file_tool(display_name: &str) -> bool {
 }
 
 /// 一次图片 `read` 的原始字节上限——3.75 MB，这样 base64 形式（4/3 膨胀）
-/// 仍低于主流提供方最严格的单图 5 MB 限制。Claude Code 的 Read 使用同一个
+/// 仍低于主流提供方最严格的单图 5 MB 限制。的 Read 使用同一个
 /// 上限。超过时读取失败，并给出可恢复消息，让模型先缩小图片。
 pub const READ_IMAGE_MAX_BYTES: usize = 3 * 1024 * 1024 + 768 * 1024;
 

@@ -2,8 +2,8 @@
 //! （见 `docs/state/project-doc.md`）。
 //!
 //! `/init` 负责生成 `AGENTS.md`；本模块负责每回合把它（以及嵌套的若干份）读回来，
-//! 让上下文一直带着项目自己的规矩。发现规则沿用 codex 的
-//! `codex-rs/core/src/agents_md.rs`：从 cwd 向上找到最近的 `.git` 标记作为项目根，
+//! 让上下文一直带着项目自己的规矩。发现规则沿用 的
+//! `builtin-rs/core/src/agents_md.rs`：从 cwd 向上找到最近的 `.git` 标记作为项目根，
 //! 再把根到 cwd 之间每一层的 `AGENTS.md` 收进来，总字节数上限 32 KiB。
 //!
 //! 渲染同样沿参考实现：每份文件一个

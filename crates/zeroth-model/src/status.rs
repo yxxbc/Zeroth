@@ -12,7 +12,7 @@ pub enum TokenArrow {
     Up,
 }
 
-/// The live status of the turn in flight, shown as a codex-style status line in
+/// The live status of the turn in flight, shown as status line in
 /// the strip above the input box (`● {verb}… ({elapsed}s · {arrow} {n} tokens ·
 /// Thinking for {m}s)`). `Some` on `App` from `App::begin_stream` until the
 /// turn ends; see `docs/ui/status-indicator.md`.

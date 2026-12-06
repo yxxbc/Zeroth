@@ -33,7 +33,7 @@
 pub enum Brand {
     /// Anthropic's Claude family.
     Claude,
-    /// OpenAI's GPT family (and the `codex` line).
+    /// OpenAI's GPT family .
     OpenAI,
     /// Google's Gemini and Gemma families.
     Gemini,
@@ -71,7 +71,7 @@ pub enum Brand {
     GitHub,
     /// OpenCode, the coding CLI and its Go subscription gateway.
     OpenCode,
-    /// A coding tool in a link or config (Cursor, Codex).
+    /// A coding tool in a link or config .
     Cursor,
     /// npm and the JavaScript package registries.
     Npm,

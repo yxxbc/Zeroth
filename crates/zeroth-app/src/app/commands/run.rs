@@ -8,7 +8,7 @@ use crate::app::*;
 impl App {
     /// The palette's rows for this session: [`COMMANDS`] with one row per
     /// speed tier the active model lists spliced in **right after `/model`**
-    /// — where codex inserts its tier commands, a tier being a fact about
+    /// — where inserts its tier commands, a tier being a fact about
     /// the model just switched to (`docs/providers/fast-mode.md`). Built from
     /// [`App::speed`] on demand rather than stored, so the rows can never
     /// disagree with the state the footer and the next request read; a
@@ -252,14 +252,14 @@ impl App {
                 Action::OpenContextUsage
             }
             CommandEffect::Init => {
-                // Codex's /init is submit_user_message(INIT_PROMPT): the canned
+                // /init is submit_user_message(INIT_PROMPT): the canned
                 // prompt rides the normal Submit → start_turn path — echoed as
                 // the user ❯ message, recorded, checkpointed — and the model's
                 // tool loop generates AGENTS.md. Trimmed because the file's
                 // final newline would wrap into an empty last line that
                 // message_lines pads into a stray full-width dark row under
-                // the ❯ cell (codex trims the same way at render time). Mid-turn
-                // it is disabled like /compact (codex's available_during_task =
+                // the ❯ cell . Mid-turn
+                // it is disabled like /compact (available_during_task =
                 // false); the ↑ recall history is untouched (the user typed
                 // "/init", not the prompt). See docs/state/init.md.
                 if self.turn_active() {
@@ -269,7 +269,7 @@ impl App {
                 }
             }
             CommandEffect::Compact => {
-                // Codex disables /compact while a task runs (the summarize
+                // disables /compact while a task runs (the summarize
                 // request would race the stream over the same history); the
                 // rejection is a transient toast like /resume's. An empty
                 // derived context has nothing to summarize. See
@@ -283,7 +283,7 @@ impl App {
                 }
             }
             CommandEffect::Resume => {
-                // Codex blocks /resume while a task runs (it swaps the whole
+                // blocks /resume while a task runs (it swaps the whole
                 // conversation, racing the stream); the rejection is a transient
                 // toast. Idle, the *loop* scans the sessions dir and opens the
                 // picker. See docs/state/resume.md / docs/ui/toast.md.

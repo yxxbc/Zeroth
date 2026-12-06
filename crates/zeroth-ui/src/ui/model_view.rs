@@ -59,7 +59,7 @@ pub(super) fn picker_page(
 /// 保留 `header` 的紧凑页——介于完整页面与无页头 [`compact_page`] 之间的
 /// 一档：分隔线、页头及其空隙、`search` 行、两个溢出槽之间
 /// [`COMPACT_LIST_ROWS`] 行列表窗口（[`model_compact_list`]）、`tail`、
-/// 分隔线。描述、预览与计数已经让位；codex 的页头比它们活得久
+/// 分隔线。描述、预览与计数已经让位；的页头比它们活得久
 ///（`docs/ui/view-flow.md`）。无尾部的页面会去掉空白的 `↓` 槽，否则它会
 /// 贴住底部分隔线。
 pub(super) fn compact_page_with_header(
@@ -114,7 +114,7 @@ pub(super) fn model_overflow_row(
     )
 }
 
-/// 紧凑页保留的溢出槽，codex 的箭头行：该方向有 `hidden` 行时画
+/// 紧凑页保留的溢出槽，的箭头行：该方向有 `hidden` 行时画
 /// [`model_overflow_row`]，否则画空行——于是无论选中哪一行页面都同高，
 /// 而空白槽本来就是页面需要的空隙。`/theme` 与 `/skills` 的紧凑页分别把
 /// 一个槽放在搜索行正下方、把另一个放在提示正上方。
@@ -244,7 +244,7 @@ pub(super) fn capitalized(text: &str) -> String {
     })
 }
 
-/// 带预览的选择器预览区上方的说明：codex 的页头，粗体标题压在压暗副标题
+/// 带预览的选择器预览区上方的说明：的页头，粗体标题压在压暗副标题
 /// 上，说明预览展示的是什么。用两行而不是一行 `Title — subtitle`，这样
 /// 在标准终端的预览列里说明能完整阅读。每行仍按 `width` 用 `…` 裁齐而
 /// 非换行，于是无论高亮什么，预览都保持同一形状。
@@ -257,7 +257,7 @@ pub(super) fn caption_lines(title: &str, subtitle: &str, width: usize) -> [Line<
     ]
 }
 
-/// 预览型选择器如何排布高亮项的预览。这是 codex 的主题选择器，由
+/// 预览型选择器如何排布高亮项的预览。这是 的主题选择器，由
 /// `/theme`、`/mascot`、`/spinner` 共用。列表在左；终端宽度容得下列表
 /// 列、间隙与预览最窄列时，预览放在它**旁边**；否则预览**堆叠**在列表
 /// 下方（`docs/ui/theme.md`）。
@@ -382,14 +382,14 @@ const BASE_STEP: Step = Step {
 };
 
 /// 带搜索行的选择器其紧凑页逐级让位的过程：每档比上一档少一行，但溢出
-/// 对的位置除外——codex 的顺序（`selection_picker_layout.rs`：
+/// 对的位置除外——的顺序（`selection_picker_layout.rs`：
 /// *"optional gaps and previews yield first; headers, tabs, search, and at
 /// least one result remain visible"*），并按本项目的边框做了调整：两条
 /// 分隔线都不补空行（`docs/ui/view-flow.md` 的 *The frame hugs its
 /// content*）：
 ///
 /// 1. 紧凑页：分隔线、搜索行、`↑`、三行、`↓`、尾部、分隔线；
-/// 2. 溢出槽——成对去掉：codex 只在三行结果旁保留箭头行；
+/// 2. 溢出槽——成对去掉：只在三行结果旁保留箭头行；
 /// 3. 顶部分隔线——这么矮的页面会占满终端，上方本来就没有内容需要区隔，
 ///    搜索行直接开场；
 /// 4. 列表行，三行减到两行再减到一行——留下高亮行；

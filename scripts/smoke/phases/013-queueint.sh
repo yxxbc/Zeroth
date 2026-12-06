@@ -4,36 +4,33 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# Esc with a queued message interrupts the current turn AND sends
-# the queued one right away (the user's spec; codex's steer-after-interrupt). Submit
-# "hello there", queue "world" mid-stream, then Esc: the red "Conversation
-# interrupted" notice commits for turn 1 with its receipt under it, and "world"
-# is sent immediately as turn 2 ("❯ world" + its summary — the second on
-# screen, turn 1's receipt being the first).
-S10="${S}_queueint"
-launch "$S10" 80 24
-submit "$S10" "hello there"
-wait_for 4 "$S10" -F "Happy" # up to ~4s: wait until turn 1 is visibly streaming
-submit "$S10" "world" # queued while streaming
+# The shortcut under test: a single Esc while text waits in the queue must cut
+# the running turn short and dispatch that queued text immediately. We type a
+# first message, wait for the reply to start visibly streaming, line up a
+# second message, then hit Esc. Afterwards the screen should show three things
+# in this order — the red interruption notice, the first turn's receipt, and
+# the queued message as a new user entry — with exactly two receipts in total.
+queue_sess="${S}_queueint"
+launch "$queue_sess" 80 24
+submit "$queue_sess" "hello there"
+wait_for 4 "$queue_sess" -F "Happy"
+submit "$queue_sess" "world"
 sleep 0.3
-tmux send-keys -t "$S10" Escape # interrupt turn 1 → send "world" right away
-queueint="$(wait_summaries 20.1 "$S10" 2 -S -200)" # up to ~20s: the flushed "world" turn finishes
-echo "==== captured pane (Esc interrupted turn 1 and sent the queued 'world') ===="
-printf '%s\n' "$queueint"
-tmux kill-session -t "$S10" 2>/dev/null
+keys "$queue_sess" Escape
+post_interrupt="$(wait_summaries 20.1 "$queue_sess" 2 -S -200)"
+dump "pane after Esc cut turn 1 and released the queued 'world'" "$post_interrupt"
+tmux kill-session -t "$queue_sess" 2>/dev/null
 
-# Phase 13: Esc with a queued message interrupts the current turn and sends the
-# queued one right away (the user's spec; codex's steer-after-interrupt).
-expect_has "$queueint" -F "Conversation interrupted" "Esc with a queued message did not interrupt the current turn"
-expect_has "$queueint" -F "❯ world" "Esc did not send the queued 'world' right away ('❯ world' missing)"
-# Exactly two: turn 1's receipt and the "world" turn's summary — a third would
-# be a receipt committed twice.
-expect_eq "$(count_summaries "$queueint")" 2 "the queued message sent on interrupt never finished its turn, or a summary was committed twice"
-# Turn 1's receipt closes turn 1: under its notice, before "world" goes out.
-notice_row="$(printf '%s\n' "$queueint" | grep -nF "Conversation interrupted" | head -1 | cut -d: -f1)"
-receipt_row="$(printf '%s\n' "$queueint" | grep -nE "^$SUMMARY_RE" | head -1 | cut -d: -f1)"
-world_row="$(printf '%s\n' "$queueint" | grep -nF "❯ world" | head -1 | cut -d: -f1)"
-if ! [ "${notice_row:-0}" -gt 0 ] || ! [ "${receipt_row:-0}" -gt "${notice_row:-0}" ] ||
-	! [ "${world_row:-0}" -gt "${receipt_row:-0}" ]; then
-	fail "turn 1's receipt is not between its notice and the queued 'world' (notice row=${notice_row:-none} receipt row=${receipt_row:-none} world row=${world_row:-none})"
+expect_has "$post_interrupt" -F "Conversation interrupted" "Esc did not report that the running turn was interrupted"
+expect_has "$post_interrupt" -F "❯ world" "the queued 'world' was not dispatched on the interrupt"
+expect_eq "$(count_summaries "$post_interrupt")" 2 \
+	"expected exactly two turn receipts (turn 1, then 'world'); the dispatched turn did not finish or a receipt was duplicated"
+
+notice_line="$(printf '%s\n' "$post_interrupt" | grep -nF "Conversation interrupted" | head -1 | cut -d: -f1)"
+receipt_line="$(printf '%s\n' "$post_interrupt" | grep -nE "^$SUMMARY_RE" | head -1 | cut -d: -f1)"
+world_line="$(printf '%s\n' "$post_interrupt" | grep -nF "❯ world" | head -1 | cut -d: -f1)"
+if [ "${notice_line:-0}" -le 0 ] ||
+	[ "${receipt_line:-0}" -le "${notice_line:-0}" ] ||
+	[ "${world_line:-0}" -le "${receipt_line:-0}" ]; then
+	fail "wrong vertical order: notice=${notice_line:-none}, receipt=${receipt_line:-none}, 'world'=${world_line:-none} (want notice < receipt < world)"
 fi

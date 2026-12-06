@@ -603,7 +603,7 @@ mod tests {
             roots
                 .iter()
                 .all(|root| !root.to_string_lossy().contains(".claude")),
-            "Claude Code skill roots must not be scanned: {roots:?}"
+            "skill roots must not be scanned: {roots:?}"
         );
     }
 

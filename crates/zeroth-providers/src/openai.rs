@@ -760,7 +760,7 @@ impl ChatRequest<'_> {
 
 impl BodySource for ChatRequest<'static> {
     fn write_to(&self, out: &mut dyn std::io::Write) -> serde_json::Result<()> {
-        serde_json::to_writer(out, self)
+        super::body::write_json_streaming(out, self)
     }
 }
 

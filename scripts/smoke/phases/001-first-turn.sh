@@ -4,255 +4,250 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# ---- drive: Phase 1 ----
-launch "$S" 80 24
-submit "$S" "$USER_MSG"
+turn_sid="${S}_firstturn"
 
-# Poll for the streamed reply rather than sleeping a fixed amount.
-pane="$(wait_pane 5 "$S" -S -60 -- -F "$EXPECT_REPLY")" # up to ~5s
+# ---- turn one: streaming, cursor, status line ----
+launch "$turn_sid" 80 24
+submit "$turn_sid" "$USER_MSG"
 
-# The composer keeps the hardware cursor while the reply streams (codex keeps
-# the box focused mid-turn — it used to be hidden until the turn finished).
-# Probe tmux's live cursor state NOW, while chunks are still flowing. The screen
-# scrolls between two tmux calls as lines commit, so retry the (row, text) pair
-# until it lands on a settled frame.
-cursor_mid_flag="$(tmux display-message -p -t "$S" '#{cursor_flag}')"
-cursor_mid_row=""
-for _ in $(seq 1 10); do
-	cy="$(tmux display-message -p -t "$S" '#{cursor_y}')"
-	cursor_mid_row="$(tmux capture-pane -t "$S" -p | sed -n "$((cy + 1))p")"
-	case "$cursor_mid_row" in "❯"*) break ;; esac
-	sleep 0.1
-done
+# Wait for the streamed reply instead of sleeping a fixed amount.
+stream_frame="$(wait_pane 5 "$turn_sid" -S -60 -- -F "$EXPECT_REPLY")" # up to ~5s
 
-echo "==== captured pane (with scrollback) ===="
-printf '%s\n' "$pane"
+# The composer holds the hardware cursor even mid-turn (codex keeps focus in
+# the box; it used to be hidden until the turn finished). Probe tmux's live
+# cursor state right now, while chunks still flow. Lines commit between two
+# tmux calls, so the pane can scroll underneath us: retry the (row, text)
+# pair until it settles.
+cursor_flag="$(tmux display-message -p -t "$turn_sid" '#{cursor_flag}')"
+cursor_row=""
+cursor_lands_on_prompt() {
+	local cy
+	cy="$(tmux display-message -p -t "$turn_sid" '#{cursor_y}')"
+	cursor_row="$(pane "$turn_sid" | sed -n "$((cy + 1))p")"
+	case "$cursor_row" in "❯"*) return 0 ;; esac
+	return 1
+}
+poll 1 cursor_lands_on_prompt
 
-expect_has "$pane" -F "❯ $USER_MSG" "user message line '❯ $USER_MSG' not echoed to scrollback"
-expect_has "$pane" -F "$EXPECT_REPLY" "streamed reply '$EXPECT_REPLY' not found"
-# While the reply streams, the live status line shows a running token count (the
-# pane was captured mid-stream above, so text — and so tokens — is flowing).
-expect_has "$pane" -F "tokens" "the live status line (token count) was not shown while streaming"
-# The session-context footer ("{model} · {cwd}", docs/ui/footer.md) sits under the
-# box from startup — including mid-stream, when this pane was captured. The cwd
-# half varies by environment, so assert on the model name + separator.
-expect_has "$pane" -E "dummy_model_name · .*manual$" "the session footer ('dummy_model_name · … manual' — the mode flush at the right edge) is not shown under the input box"
-# The cursor stays visible ON THE PROMPT ROW while the reply streams (probed
-# live during Phase 1): the box keeps focus mid-turn so typing/queueing has a
-# blinking cursor, codex-style. Before the fix the cursor was hidden
-# (cursor_flag=0) for the whole turn.
-if [ "$cursor_mid_flag" != "1" ]; then
-	fail "the hardware cursor is hidden while the reply streams (cursor_flag=$cursor_mid_flag)"
+dump "captured pane (with scrollback)" "$stream_frame"
+
+expect_has "$stream_frame" -F "❯ $USER_MSG" "user message line '❯ $USER_MSG' not echoed to scrollback"
+expect_has "$stream_frame" -F "$EXPECT_REPLY" "streamed reply '$EXPECT_REPLY' not found"
+# Mid-stream the status line carries a running token count (text was flowing
+# when the pane above was captured).
+expect_has "$stream_frame" -F "tokens" "the live status line (token count) was not shown while streaming"
+# The footer ("{model} · {cwd}", docs/ui/footer.md) sits under the box from
+# startup, mid-stream included. The cwd half is environment-dependent, so
+# check the model name and separator plus the mode flush at the right edge.
+expect_has "$stream_frame" -E "dummy_model_name · .*manual$" "the session footer ('dummy_model_name · … manual' — the mode flush at the right edge) is not shown under the input box"
+# Cursor stays visible on the prompt row while the reply streams (probed live
+# above), so typing/queueing has a blinking cursor. Before the fix the cursor
+# was hidden (cursor_flag=0) for the whole turn.
+if [ "$cursor_flag" != "1" ]; then
+	fail "the hardware cursor is hidden while the reply streams (cursor_flag=$cursor_flag)"
 fi
-case "$cursor_mid_row" in
+case "$cursor_row" in
 "❯"*) ;;
 *)
-	fail "mid-stream the cursor is not on the input's prompt row: '$cursor_mid_row'"
+	fail "mid-stream the cursor is not on the input's prompt row: '$cursor_row'"
 	;;
 esac
-# …and a blank gap row separates the status line from the box's top rule ("… ("
-# is unique to the status line: verb + ellipsis + the opening metrics paren).
-status_gap=$(printf '%s\n' "$pane" | awk '
-	/… \(/ {
-		ok = "bad"
-		if ((getline gap) > 0 && (getline rule) > 0) {
-			gsub(/[ \t]/, "", gap)
-			if (gap == "" && rule ~ /─/) ok = "ok"
-		}
-		print ok
-		exit
-	}')
-if [ "${status_gap:-missing}" != "ok" ]; then
-	fail "no blank gap row between the live status line and the input box (${status_gap:-status line missing})"
+# A blank gap row separates the status line from the box's top rule. "… ("
+# belongs to the status line alone (verb + ellipsis + opening metrics paren),
+# so it locates the pair to inspect.
+status_gap="$(printf '%s\n' "$stream_frame" | awk '
+	{ row[NR] = $0 }
+	/… \(/ { at = NR }
+	END {
+		if (!at) { print "missing"; exit }
+		gap = row[at + 1]
+		gsub(/[ \t]/, "", gap)
+		if (gap == "" && row[at + 2] ~ /─/) print "ok"
+		else print "bad"
+	}')"
+if [ "$status_gap" != "ok" ]; then
+	fail "no blank gap row between the live status line and the input box ($status_gap)"
 fi
-# Phase 8: Esc mid-stream interrupts the turn, codex-style (docs/input/interrupt.md).
-# The hint rides the live status line — Phase 1's pane was captured mid-stream.
-expect_has "$pane" -F "esc to interrupt" "the live status line does not show the 'esc to interrupt' hint while streaming"
-# ---- drive: Phase 2 ----
-# the input box GROWS for a multi-line draft.
-# Type two lines separated by Alt+Enter; the box must grow to show both, with the
-# prompt on the first line and an indented continuation on the second.
-tmux send-keys -t "$S" -l "AAA"
-tmux send-keys -t "$S" M-Enter
-tmux send-keys -t "$S" -l "BBB"
+# Esc mid-stream interrupts the turn, codex-style (docs/input/interrupt.md);
+# its hint rides the live status line, which Phase 1 captured mid-stream.
+expect_has "$stream_frame" -F "esc to interrupt" "the live status line does not show the 'esc to interrupt' hint while streaming"
+
+# ---- a multi-line draft grows the box ----
+# Two lines joined by Alt+Enter: the box must grow to show both, prompt on the
+# first line and an indented continuation on the second.
+type_text "$turn_sid" "AAA"
+keys "$turn_sid" M-Enter
+type_text "$turn_sid" "BBB"
 sleep 0.3
-grown="$(tmux capture-pane -t "$S" -p)"
-echo "==== captured pane (grown input box) ===="
-printf '%s\n' "$grown"
+grown_frame="$(pane "$turn_sid")"
+dump "captured pane (grown input box)" "$grown_frame"
 
-expect_has "$grown" -F "❯ AAA" "first draft line '❯ AAA' not shown in the input box"
-expect_has "$grown" -F "  BBB" "input box did not grow — indented continuation '  BBB' missing"
-# ---- drive: Phase 3 ----
-# Ctrl+O opens the full-screen tool-output view, Ctrl+O returns.
-# The dummy interleaves tool calls in its reply (a parallel Bash batch, then a
-# lone Read); wait until the Read has FINISHED — its committed inline peek shows
-# `fn main(`, and only then is its full output in history — before opening the
-# view, which must show each tool's FULL output (the Read tool's later lines are
-# hidden in the collapsed inline view but shown here). See docs/tools/parallel-tools.md.
-full="$(wait_pane 12 "$S" -S -80 -- -F "fn main(")"
-tmux send-keys -t "$S" C-o
+expect_has "$grown_frame" -F "❯ AAA" "first draft line '❯ AAA' not shown in the input box"
+expect_has "$grown_frame" -F "  BBB" "input box did not grow — indented continuation '  BBB' missing"
+
+# ---- Ctrl+O: the full-screen tool-output view ----
+# The dummy interleaves tool calls (a parallel Bash batch, then a lone Read);
+# wait until the Read has FINISHED — the committed inline peek shows `fn
+# main(`, and only then is its full output in history. Opening the view after
+# that must show each tool's FULL output (the Read's later lines stay hidden
+# in the collapsed inline cell). See docs/tools/parallel-tools.md.
+full_frame="$(wait_pane 12 "$turn_sid" -S -80 -- -F "fn main(")"
+keys "$turn_sid" C-o
 sleep 0.4
-# The pager opens pinned to the bottom (tail-following the live stream), so the
-# user turn near the top has already scrolled off — jump Home, like Phase 29
-# does, to check it's actually in the transcript. Poll rather than a fixed
-# sleep (this file's own rule): the redraw races the still-streaming reply.
-tmux send-keys -t "$S" Home
-overlay="$(wait_pane 3 "$S" -F "$USER_MSG")" # up to ~3s
-echo "==== captured pane (Ctrl+O tool-output view) ===="
-printf '%s\n' "$overlay"
-# The Read tool's later output lines sit deeper in the transcript than the
-# first window shows (the header banner + conversation above push them down) —
-# page towards them until the expanded output's marker scrolls into view
-# (TOOL_VIEW_PAGE < the body height, so consecutive windows overlap and the
-# walk can't skip rows). The marker is the demo script's `__main__` guard:
-# line 14 of 15, past the inline cell's ten-row peek, so finding it proves the
+# The pager opens tail-following the live stream, so the user turn near the
+# top has scrolled off; jump Home (as Phase 29 does) to find it. Poll instead
+# of sleeping: this redraw races the still-streaming reply.
+keys "$turn_sid" Home
+overlay_frame="$(wait_pane 3 "$turn_sid" -F "$USER_MSG")" # up to ~3s
+dump "captured pane (Ctrl+O tool-output view)" "$overlay_frame"
+# The Read's deeper output sits below the first window (banner + conversation
+# push it down). Page towards it until the expanded marker scrolls into view.
+# TOOL_VIEW_PAGE < body height, so consecutive windows overlap and the walk
+# cannot skip rows. The marker is the demo script's `__main__` guard — line
+# 14 of 15, past the inline cell's ten-row peek — so seeing it proves the
 # transcript expands what the cell collapsed.
-overlay_deep="$overlay"
+overlay_deep="$overlay_frame"
+deep_output_in_view() {
+	overlay_deep="$(pane "$turn_sid")"
+	printf '%s\n' "$overlay_deep" | grep -qF 'if __name__ == "__main__":'
+}
 for _ in $(seq 1 20); do
-	if printf '%s' "$overlay_deep" | grep -qF 'if __name__ == "__main__":'; then
-		break
-	fi
-	tmux send-keys -t "$S" NPage
+	deep_output_in_view && break
+	keys "$turn_sid" NPage
 	sleep 0.2
-	overlay_deep="$(tmux capture-pane -t "$S" -p)"
 done
-echo "==== captured pane (Ctrl+O tool-output view, paged to the Read output) ===="
-printf '%s\n' "$overlay_deep"
-tmux send-keys -t "$S" C-o # back to the conversation
+dump "captured pane (Ctrl+O tool-output view, paged to the Read output)" "$overlay_deep"
+keys "$turn_sid" C-o # back to the conversation
 sleep 0.4
-returned="$(tmux capture-pane -t "$S" -p)"
-echo "==== captured pane (returned to conversation) ===="
-printf '%s\n' "$returned"
-# The return must NOT duplicate the header banner: the screen + scrollback
-# keep the one committed at launch (the return flushes the overlay-queued
-# commits beneath it and never rebuilds — docs/ui/header.md; Phase 81 pins the
-# stronger property, that nothing an overlay-covered turn produced is lost).
-returned_full="$(tmux capture-pane -t "$S" -p -S -80)"
-returned_banner_count=$(printf '%s\n' "$returned_full" | grep -cF "$HEADER_TITLE_MARK")
+returned_frame="$(pane "$turn_sid")"
+dump "captured pane (returned to conversation)" "$returned_frame"
+# The return must NOT duplicate the header banner: screen + scrollback keep
+# the one committed at launch (the return flushes overlay-queued commits
+# beneath it and never rebuilds — docs/ui/header.md; Phase 81 pins the
+# stronger property that no overlay-covered turn loses output).
+returned_full="$(pane "$turn_sid" -S -80)"
+banner_count="$(printf '%s\n' "$returned_full" | grep -cF "$HEADER_TITLE_MARK")"
 
-# "Transcript" is unique to the overlay's pager title row (it never
-# appears in the conversation), so it's a clean marker for "open / closed".
-expect_has "$overlay" -F "Transcript" "Ctrl+O did not open the tool-output view"
-# Idle with a previous user message, Esc begins the backtrack preview — the
-# closing hint must say so instead of promising a quit (docs/input/backtrack.md).
-expect_has "$overlay" -F "esc to edit prev" "the overlay's closing hint does not tell the truth about Esc (expected 'esc to edit prev' while idle with a previous user message)"
-expect_has "$overlay" -F "$USER_MSG" "tool-output view did not include the user/AI conversation"
+# "Transcript" is unique to the overlay's pager title row, so it doubles as an
+# open/closed marker.
+expect_has "$overlay_frame" -F "Transcript" "Ctrl+O did not open the tool-output view"
+# Idle with a previous user message, Esc starts the backtrack preview, so the
+# closing hint must say as much rather than promising a quit
+# (docs/input/backtrack.md).
+expect_has "$overlay_frame" -F "esc to edit prev" "the overlay's closing hint does not tell the truth about Esc (expected 'esc to edit prev' while idle with a previous user message)"
+expect_has "$overlay_frame" -F "$USER_MSG" "tool-output view did not include the user/AI conversation"
 expect_has "$overlay_deep" -F 'if __name__ == "__main__":' "tool-output view did not show the full (expanded) Read output"
-if [ "${returned_banner_count:-0}" -gt 1 ]; then
-	fail "the Ctrl+O return duplicated the header banner over a long conversation — expected at most 1 banner title in screen+scrollback, got ${returned_banner_count:-0}"
+if [ "$banner_count" -gt 1 ]; then
+	fail "the Ctrl+O return duplicated the header banner over a long conversation — expected at most 1 banner title in screen+scrollback, got $banner_count"
 fi
-# Stamps in the tool view: only the USER message shows one — alone on its own
-# right-aligned line, 12-hour hh:mm AM/PM, no seconds, no date.
-expect_has "$overlay" -E '^ +(0[1-9]|1[0-2]):[0-5][0-9] (AM|PM)$' "the user message's right-aligned hh:mm AM/PM stamp line is missing from the tool view"
-expect_lacks "$overlay" -E '[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{2}:[0-9]{2}:[0-9]{2}' "a dated/seconds timestamp is still shown in the tool view (stamps are hh:mm AM/PM, user messages only)"
-expect_lacks "$returned" -F "Transcript" "Ctrl+O did not return to the conversation"
-# ---- drive: Phase 4 ----
-# the slash-command palette. Typing "/" opens the command list below
-# the box, five commands over a `(n/total)` counter (/quit, the registry's
-# last, starts off-window); ↑ wraps the selection to the last row and the
-# window scrolls /quit in; three more ↑ walk the highlight back to the band's
-# middle row, where it stays while the list scrolls under it
-# (centered_window_rows, the /model list's rule), so /quit scrolls back out
-# below; Enter on the first row runs /clear.
-# Clear the leftover "AAA\nBBB" draft from Phase 2 first — the palette only opens
-# when the input *starts* with "/".
+# Stamps in the tool view: the USER message alone carries one, on its own
+# right-aligned line — 12-hour hh:mm AM/PM, no seconds, no date.
+expect_has "$overlay_frame" -E '^ +(0[1-9]|1[0-2]):[0-5][0-9] (AM|PM)$' "the user message's right-aligned hh:mm AM/PM stamp line is missing from the tool view"
+expect_lacks "$overlay_frame" -E '[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{2}:[0-9]{2}:[0-9]{2}' "a dated/seconds timestamp is still shown in the tool view (stamps are hh:mm AM/PM, user messages only)"
+expect_lacks "$returned_frame" -F "Transcript" "Ctrl+O did not return to the conversation"
+
+# ---- the slash-command palette ----
+# "/" opens the command list below the box: five commands above an `(n/total)`
+# counter, with /quit (the registry's last) starting off-window. ↑ wraps the
+# selection to the last row and scrolls /quit in; three more ↑ walk the
+# highlight back up to the band's middle row, where it stays while the list
+# scrolls beneath it (centered_window_rows, the /model list's rule), so /quit
+# scrolls back out below. Enter on the first row then runs /clear.
+# First clear the "AAA\nBBB" draft from above — the palette only opens when
+# the input STARTS with "/".
 for _ in $(seq 1 12); do
-	tmux send-keys -t "$S" BSpace
+	keys "$turn_sid" BSpace
 done
 sleep 0.2
-tmux send-keys -t "$S" -l "/"
+type_text "$turn_sid" "/"
 sleep 0.3
-palette_open="$(tmux capture-pane -t "$S" -p)"
-echo "==== captured pane (slash palette open) ===="
-printf '%s\n' "$palette_open"
+palette_open="$(pane "$turn_sid")"
+dump "captured pane (slash palette open)" "$palette_open"
 
-# ↑ once to the last command: the selection WRAPS at the ends (↑ from the
-# first row lands on the last, ↓ from the last on the first — every menu's
-# grammar now), so a single ↑ from the top row is the count-independent "go
-# to /quit, the registry's last" — no pinned command count for a later
-# feature's new command to break (docs/state/settings.md's /settings, then
-# docs/tools/hooks-menu.md's /hooks, then docs/tools/skills.md's /skills each broke the
-# old counted walk; the over-press-↓-and-clamp idiom that replaced it died
-# with the clamp — 40 ↓ now land at 40 % n). The five-command window follows
-# the selection, so the top rows leave and /quit scrolls in — on the bottom
-# row, the list having run out below it.
-tmux send-keys -t "$S" Up
+# One ↑ reaches the last command: selection WRAPS at the ends (↑ from the
+# first row lands on the last, ↓ from the last on the first — the grammar of
+# every menu now). So a single ↑ is the count-independent way "to /quit, the
+# registry's last", with no pinned command count for a future command to
+# break (docs/state/settings.md's /settings, docs/tools/hooks-menu.md's
+# /hooks and docs/tools/skills.md's /skills each broke the old counted walk;
+# the over-press-↓-and-clamp idiom that replaced it died with the clamp — 40
+# ↓ now land at 40 % n). The five-command window follows the selection, so the
+# top rows leave, /quit scrolls in on the bottom row, and the list has run out
+# below it.
+keys "$turn_sid" Up
 sleep 0.3
-palette_scrolled="$(tmux capture-pane -t "$S" -p)"
-echo "==== captured pane (slash palette scrolled to /quit) ===="
-printf '%s\n' "$palette_scrolled"
+palette_scrolled="$(pane "$turn_sid")"
+dump "captured pane (slash palette scrolled to /quit)" "$palette_scrolled"
 
-# Three more ↑ walk the highlight up to the band's middle row (two to reach
-# it, one to scroll), and from there the window scrolls with it, keeping the
-# commands below it in view — so the tail (/quit) leaves at the bottom. The edge-pinned window this replaced kept
-# the highlight on the bottom row the whole way, scrolling the list up with it
-# and showing nothing below it — /quit leaves under that window too, so only
-# the highlight's row tells the two apart. The highlighted row is the one the
-# `→ ` marker opens (the selection also lights up cyan and bolds its name; the
-# other rows open on the marker's two-space inset), so a plain capture shows
-# it.
+# Three more ↑ lift the highlight to the middle row (two to get there, one to
+# scroll), and from then on the window scrolls with it, keeping the commands
+# below in view — so the tail (/quit) leaves at the bottom. The old
+# edge-pinned window pinned the highlight to the bottom row the whole way,
+# scrolling the list up and showing nothing under it; /quit leaves under that
+# window too, so only the highlight's row distinguishes the two. The
+# highlighted row is the one the `→ ` marker opens (selection also goes cyan
+# and bold; other rows open with the marker's two-space inset), so a plain
+# capture reveals it.
 for _ in 1 2 3; do
-	tmux send-keys -t "$S" Up
+	keys "$turn_sid" Up
 done
 sleep 0.3
-palette_recentered="$(tmux capture-pane -t "$S" -p)"
-echo "==== captured pane (slash palette recentered, three up from /quit) ===="
-printf '%s\n' "$palette_recentered"
+palette_recentered="$(pane "$turn_sid")"
+dump "captured pane (slash palette recentered, three up from /quit)" "$palette_recentered"
 
-# Back to the top the same way — three ↓ return to /quit and one more wraps
-# to row 0 (the window follows the selection up again) so Enter runs /clear,
+# Back down the same way: three ↓ return to /quit, one more wraps to row 0
+# (the window follows the selection up again), so Enter below runs /clear and
 # not /quit.
 for _ in 1 2 3 4; do
-	tmux send-keys -t "$S" Down
+	keys "$turn_sid" Down
 done
 sleep 0.3
-palette_top="$(tmux capture-pane -t "$S" -p)"
-echo "==== captured pane (slash palette wrapped back to the top) ===="
-printf '%s\n' "$palette_top"
-# The whole history, before the wipe: the first message is more than twenty
-# rows into the scrollback by now, past what a `-S -20` capture reaches (the
-# check that read that much passed whether or not anything was wiped), so the
-# wipe check below reads all of it and first proves the message is there.
-clear_before="$(tmux capture-pane -t "$S" -p -S -)"
+palette_top="$(pane "$turn_sid")"
+dump "captured pane (slash palette wrapped back to the top)" "$palette_top"
 
-# Run /clear (highlighted first) → wipes the conversation, scrollback and all.
-tmux send-keys -t "$S" Enter
+# The first message is now more than twenty rows into the scrollback, beyond
+# what `-S -20` reaches (a check reading that little would pass whether or not
+# the wipe happened). So read the FULL history and first prove the message is
+# in it before /clear runs.
+clear_before="$(pane "$turn_sid" -S -)"
+
+# Run /clear (the highlighted first row) — wipes conversation and scrollback.
+keys "$turn_sid" Enter
 sleep 0.3
-clear_ran="$(tmux capture-pane -t "$S" -p -S -)"
-echo "==== captured pane (after running /clear, the whole history) ===="
-printf '%s\n' "$clear_ran"
+clear_ran="$(pane "$turn_sid" -S -)"
+dump "captured pane (after running /clear, the whole history)" "$clear_ran"
 
-# Quit with Ctrl+C (empty composer) — the way out whatever the history holds:
-# with user messages in it, idle Esc arms the Esc-Esc backtrack instead of
+# Quit with Ctrl+C on the empty composer: the way out whatever history holds —
+# with user messages present, idle Esc arms the Esc-Esc backtrack rather than
 # quitting (docs/input/backtrack.md).
-tmux send-keys -t "$S" C-c
+keys "$turn_sid" C-c
 sleep 0.2
 
-# Typing "/" lists the commands above the box (their descriptions are unique to
-# the open palette) — the first five only, MENU_MAX_COMMANDS being the cap;
-# everything past that starts off-window and ↓ scrolls it in. The assertions
-# below name commands by position-independent facts (the registry's first two
-# entries, /quit is its last) rather than by ordinal — and the CAP itself is
-# asserted by COUNTING the rows, not by naming whichever command happens to
-# sit last in the window: this line once pinned "/login, the 8th command", and
-# `/fast` (docs/providers/fast-mode.md) landing before it broke a check about the cap
-# for a reason that had nothing to do with the cap. A palette row opens on
-# the `→ ` marker or its two-space inset, then its slash, its name and two or
-# more spaces before its description ($PALETTE_ENTRY) — a shape nothing else
-# on screen has, where the bare opening also matches the reply's wrapped prose.
+# "/" lists the commands above the box (descriptions are unique to the open
+# palette), first five only — MENU_MAX_COMMANDS is the cap; anything past it
+# starts off-window and ↓ scrolls it in. The assertions name commands by
+# position-independent facts (the registry's first two entries, /quit last),
+# and the CAP itself is checked by COUNTING rows rather than naming whichever
+# command sits last: an earlier version pinned "/login, the 8th command", and
+# `/fast` (docs/providers/fast-mode.md) landing before it broke a check about
+# the cap for unrelated reasons. A palette row opens with the `→ ` marker or
+# its two-space inset, then a slash, a name and two or more spaces before the
+# description ($PALETTE_ENTRY) — a shape nothing else on screen has, while the
+# bare opening also matches the reply's wrapped prose.
 expect_has "$palette_open" -F "Clear the conversation" "typing '/' did not open the command palette (/clear missing)"
 expect_has "$palette_open" -E '^→ /clear +Clear the conversation' "the highlighted /clear row does not open on the → marker"
 expect_has "$palette_open" -F "Copy the last response to the clipboard" "the command palette did not list /copy"
-palette_rows="$(printf '%s\n' "$palette_open" | grep -cE "$PALETTE_ENTRY" || true)"
+palette_rows="$(printf '%s\n' "$palette_open" | grep -cE "$PALETTE_ENTRY")"
 if [ "$palette_rows" -ne 5 ]; then
 	fail "the command palette shows $palette_rows commands, not the 5 MENU_MAX_COMMANDS caps it at"
 fi
 expect_lacks "$palette_open" -F "Exit the app" "the palette shows /quit (the registry's last command) in its first window — the five-command cap is gone"
-# Under the commands, a dim `(n/total)` counter in the names' column: which
-# match the highlight is on, of how many. Read back as "n total" so each
-# capture can be checked against where its highlight is, whatever the
-# registry's length: the first of them all on opening, the last after the
-# wrap, three short of the last after walking back up.
+
+# Under the commands: a dim `(n/total)` counter in the names' column — which
+# match holds the highlight, of how many. Read back as "n total" so each
+# capture can be checked against where its highlight is regardless of the
+# registry's length: 1 on opening, the last after the wrap, three short of the
+# last after walking back up.
 palette_counter() { printf '%s\n' "$1" | sed -nE 's/^  \(([0-9]+)\/([0-9]+)\)$/\1 \2/p' | tail -1; }
 read -r open_n open_total <<<"$(palette_counter "$palette_open")"
 read -r scrolled_n scrolled_total <<<"$(palette_counter "$palette_scrolled")"
@@ -268,22 +263,22 @@ if [ -z "${open_total:-}" ] || [ "${recentered_n:-}" != $((open_total - 3)) ]; t
 fi
 expect_has "$palette_scrolled" -F "Exit the app" "↓ to the last command did not scroll /quit into the palette window"
 expect_lacks "$palette_scrolled" -F "Clear the conversation" "the scrolled palette still shows /clear — the window did not move"
-# Walking back up from /quit recenters: the window still holds its five
-# commands, the highlight rides the middle (3rd) one with commands below it,
-# and /quit — three rows under the highlight — has scrolled out.
-recentered_rows="$(printf '%s\n' "$palette_recentered" | grep -cE "$PALETTE_ENTRY" || true)"
+
+# Walking back up recenters: five commands still, the highlight on the middle
+# (3rd) row with commands below it, and /quit — three rows down — scrolled out.
+recentered_rows="$(printf '%s\n' "$palette_recentered" | grep -cE "$PALETTE_ENTRY")"
 if [ "$recentered_rows" -ne 5 ]; then
 	fail "the recentered command palette shows $recentered_rows commands, not 5"
 fi
-highlight_row="$(printf '%s\n' "$palette_recentered" | grep -E "$PALETTE_ENTRY" | grep -n '^→ ' | cut -d: -f1)"
+highlight_row="$(printf '%s\n' "$palette_recentered" | awk -v entry="$PALETTE_ENTRY" '$0 ~ entry { n++; if ($0 ~ /^→ /) { print n; exit } }')"
 if [ "$highlight_row" != 3 ]; then
 	fail "three ↑ from /quit left the palette highlight on row ${highlight_row:-none} of 5, not the middle (3rd) row with commands below it"
 fi
 expect_lacks "$palette_recentered" -F "Exit the app" "three ↑ from /quit left it in view — the window did not scroll with the highlight once it reached the middle row"
-# The open palette KEEPS the session footer: the band floats above the box.
+# The open palette keeps the session footer: the band floats above the box.
 expect_has "$palette_open" -F "dummy_model_name" "the session footer vanished while the palette is open (the band must not displace it)"
-# ↓ past /quit wrapped the highlight back to /clear, the counter with it — so
-# the Enter below runs /clear and nothing else.
+# ↓ past /quit wrapped the highlight back to /clear, counter and all — so the
+# Enter above ran /clear and nothing else.
 expect_has "$palette_top" -E '^→ /clear +Clear the conversation' "↓ past /quit did not wrap the palette highlight back to /clear"
 read -r top_n top_total <<<"$(palette_counter "$palette_top")"
 if [ "${top_n:-}" != 1 ] || [ "${top_total:-}" != "${open_total:-}" ]; then

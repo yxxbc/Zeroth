@@ -34,7 +34,7 @@ impl App {
         if self.nav.view == View::Conversation && self.menus.config_review.is_some() {
             return self.on_key_config_review(key);
         }
-        // An open Ctrl+R search owns *every* key (codex consumes them all in
+        // An open Ctrl+R search owns *every* key (consumes them all in
         // handle_history_search_key) — including the global Ctrl+C/Ctrl+O
         // below, which it redefines: Ctrl+C cancels the search instead of
         // clearing the draft or quitting, and Ctrl+O cancels before the
@@ -134,11 +134,11 @@ impl App {
             return action;
         }
         // Ctrl+C: in the conversation, a first press with text in the input
-        // clears the draft instead of quitting (codex's composer-clear step —
+        // clears the draft instead of quitting (composer-clear step —
         // see docs/design.md); otherwise it quits, from either screen. The
         // overlay never shows the input box, so there is nothing to clear there.
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            // The /resume picker closes on Ctrl+C — codex's from-a-session
+            // The /resume picker closes on Ctrl+C — from-a-session
             // picker "exit" leaves the picker, never the app (only its
             // startup picker quits). See docs/state/resume.md.
             if self.nav.view == View::ResumePicker {
@@ -146,11 +146,11 @@ impl App {
                 return Action::CloseResumePicker;
             }
             if self.nav.view == View::Conversation && !self.editor.input.is_empty() {
-                // Record the cleared draft so ↑ can bring it back (codex's
+                // Record the cleared draft so ↑ can bring it back (
                 // clear_for_ctrl_c does the same). A shell-mode draft re-gains
                 // its `!` so the recall re-enters the mode. Recorded
                 // *ephemerally*: a cleared, abandoned draft recalls this session
-                // but is not persisted (codex keeps cleared drafts in
+                // but is not persisted (keeps cleared drafts in
                 // local_history only — docs/input/history-persistence.md). A stored
                 // secret's value in it is masked like a sent draft's, but the
                 // draft is never sent, so no toast says it was hidden
@@ -193,7 +193,7 @@ impl App {
     /// (which filters the palette). With no palette open every key behaves as it
     /// always has.
     fn on_key_conversation(&mut self, key: KeyEvent) -> Action {
-        // Any non-Esc key disarms a primed backtrack — codex resets its
+        // Any non-Esc key disarms a primed backtrack — resets its
         // priming on any other keypress, no timeout (docs/input/backtrack.md). The
         // key still does its normal job below.
         if self.composer.backtrack.primed && key.code != KeyCode::Esc {
@@ -202,7 +202,7 @@ impl App {
         // The `?` shortcuts band (docs/ui/shortcuts.md): `?` from an *empty*
         // composer toggles it (SHIFT allowed — terminals differ in reporting
         // Shift+/; with a draft `?` falls through and types). Any other key
-        // closes an open band first and then acts normally (codex's
+        // closes an open band first and then acts normally (
         // reset-after-activity) — except Esc, which only dismisses, since our
         // idle Esc would otherwise quit (the palette's Esc rule).
         let shortcuts_toggle = key.code == KeyCode::Char('?')
@@ -237,9 +237,9 @@ impl App {
         // sigil.
         let skill_open = self.skill_band_active();
         match key.code {
-            // Esc dismisses the palette when it's open (codex's "popup wins"
+            // Esc dismisses the palette when it's open ("popup wins"
             // rule — even mid-turn); else it interrupts an in-flight turn
-            // (codex-style, see docs/input/interrupt.md); else it quits as before.
+            // ; else it quits as before.
             KeyCode::Esc if menu_open => {
                 self.command_menu = None;
                 Action::None
@@ -256,7 +256,7 @@ impl App {
                 self.overlays.skill_picker = None;
                 Action::None
             }
-            // Esc on an empty shell-mode composer exits the mode (codex's
+            // Esc on an empty shell-mode composer exits the mode (
             // bash-mode escape) — before the interrupt/quit fallbacks, like the
             // palette dismissal. With a draft, Esc keeps its normal meaning.
             KeyCode::Esc if self.shell_mode && self.editor.input.is_empty() => {
@@ -265,7 +265,7 @@ impl App {
             }
             // Esc in an agent session view returns to the main conversation
             // (with an empty composer — a typed draft keeps Esc a no-op, the
-            // codex composer rule). Before the interrupt arm: leaving the
+            // composer rule). Before the interrupt arm: leaving the
             // view never interrupts the main turn. See docs/agents/agent-tool.md.
             KeyCode::Esc if self.overlays.agent_view.is_some() && self.editor.input.is_empty() => {
                 self.close_agent_view();
@@ -287,7 +287,7 @@ impl App {
                 self.composer.backtrack.primed = true;
                 Action::None
             }
-            // Esc with a typed draft is a no-op, like codex (its composer
+            // Esc with a typed draft is a no-op, like (its composer
             // only acts on Esc when empty): never a quit that throws typed
             // work away — Ctrl+C is the composer-clear, Ctrl+C/`/quit` the
             // exits. Quit below needs an *empty* composer with no target.
@@ -322,7 +322,7 @@ impl App {
                 Action::ScrollBottom
             }
             // Shift+Tab cycles the permission mode (docs/state/permissions.md) —
-            // Claude Code's key for it, freeing Ctrl+A for the terminal's
+            // key for it, freeing Ctrl+A for the terminal's
             // line-start. Legacy terminals report it as BackTab (`ESC[Z`), the
             // kitty protocol can report Tab+SHIFT — both bind (the Shift+Enter
             // pattern), and the Tab+SHIFT arm sits before every plain-Tab arm
@@ -345,13 +345,13 @@ impl App {
             }
             KeyCode::Tab if menu_open => self.run_selected_command(),
             // Tab/Enter accept the highlighted file when the picker is open and
-            // a match is selected (codex's accept) — replacing the `@token` with
+            // a match is selected — replacing the `@token` with
             // the path. With no matches they fall through to the normal Tab/Enter
             // (queue / submit), so an unmatched `@query` is still sendable text.
             KeyCode::Tab if file_open && self.highlighted_file().is_some() => {
                 self.accept_file_selection()
             }
-            // Tab/Enter likewise accept the highlighted skill (codex inserts
+            // Tab/Enter likewise accept the highlighted skill (inserts
             // on both) — with no match they fall through, so an unmatched
             // `$query` is still sendable text.
             KeyCode::Tab if skill_open && self.highlighted_skill_match().is_some() => {
@@ -374,7 +374,7 @@ impl App {
             }
             // Tab while a turn streams queues the draft as a *new* follow-up
             // batch — a separate turn that runs after the batches already queued,
-            // instead of merging into the current one like Enter (codex's
+            // instead of merging into the current one like Enter (
             // Tab-to-queue). Empty/idle Tab falls through to a no-op — and so
             // does Tab in an agent view whose agent has settled, which the
             // arm above deliberately lets through rather than queueing here.
@@ -448,7 +448,7 @@ impl App {
             KeyCode::Enter => {
                 if self.shell_mode && self.editor.input.text().trim().is_empty() {
                     // A bare `!` runs nothing — post the help notice and stay
-                    // in the mode (codex's empty-bang help).
+                    // in the mode .
                     return Action::Notice(SHELL_EMPTY_NOTICE.to_string());
                 }
                 if self.editor.input.text().trim().is_empty() {
@@ -472,7 +472,7 @@ impl App {
                     Action::AgentChat { id, text }
                 } else if self.turn_steerable() {
                     // A model turn is in flight — hand the draft to *that
-                    // turn* (codex's steering): it reaches the model at the
+                    // turn* : it reaches the model at the
                     // next round boundary, right after the round's tool
                     // results, instead of waiting for the turn to finish.
                     // Tab is the other intent — a separate follow-up turn
@@ -491,7 +491,7 @@ impl App {
                     Action::None
                 } else if self.shell_mode {
                     // Shell mode: run the draft locally (docs/input/shell-command.md).
-                    // Record the full `!command` for ↑ recall (codex records the
+                    // Record the full `!command` for ↑ recall (records the
                     // whole text — recall re-absorbs the bang).
                     let raw = self.take_input();
                     self.shell_mode = false;
@@ -515,13 +515,13 @@ impl App {
             // Ctrl+J is the *universal* newline key: in raw mode every terminal
             // delivers it as Char('j')+CONTROL (no keyboard enhancement needed), so
             // it inserts a newline like Alt/Shift+Enter even where the terminal
-            // can't report a modified Enter (codex binds Ctrl+J the same way; see
+            // can't report a modified Enter (binds Ctrl+J the same way; see
             // docs/input/shift-enter.md).
             KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.editor.input.insert_newline();
                 Action::None
             }
-            // Ctrl+V (and Ctrl+Alt+V — the WSL-friendly alias codex also binds)
+            // Ctrl+V
             // pastes an image from the system clipboard. The decision is pure; the
             // loop performs the clipboard I/O (`zeroth_media::clipboard`) and calls
             // `attach_image` on success. See docs/input/image-paste.md.
@@ -624,7 +624,7 @@ impl App {
             }
             // Alt+Up pulls the *last* queued batch back into an *empty* composer
             // as one newline-joined draft (its own messages oldest first) to
-            // edit, extend, or drop — codex's edit_queued_message pops the most
+            // edit, extend, or drop — edit_queued_message pops the most
             // recent entry, leaving the earlier batches queued. Guarded on an
             // empty composer so it never clobbers a draft (the composer is empty
             // in the normal flow — Enter/Tab emptied it on queue).
@@ -648,7 +648,7 @@ impl App {
                 Action::ReclaimSteered
             }
             // ↑/↓ (and their terminal twins Ctrl+P/Ctrl+N): the open band's
-            // selection first (codex's "popups win"), then shell-style history
+            // selection first , then shell-style history
             // recall — only from an empty composer or an unedited recall
             // (docs/input/input-history.md) — then cursor movement. Only the real ↓
             // walks the footer (the shell indicator / agent roster) — Ctrl+N
@@ -774,7 +774,7 @@ impl App {
             // Plain (and Shift-modified) characters insert at the cursor; ALT/CONTROL
             // combos are not text, so they are ignored here. An insert that
             // leaves the text starting with `!` is absorbed into shell mode
-            // (sync_shell_mode — codex's bash-mode sync after every edit).
+            // .
             // SUPER is excluded for the same reason: whatever a terminal
             // forwards of Cmd+X is a command chord, never a character to type.
             KeyCode::Char(c)
@@ -796,7 +796,7 @@ impl App {
         }
     }
 
-    /// ↑ / Ctrl+P: the open band's selection first (codex's "popups win"),
+    /// ↑ / Ctrl+P: the open band's selection first ,
     /// then shell-style history recall (docs/input/input-history.md), then the
     /// textarea cursor.
     fn nav_up(&mut self) -> Action {

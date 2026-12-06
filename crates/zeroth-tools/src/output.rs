@@ -1,10 +1,10 @@
 //! 工具输出框定与截断。
 
 /// 一次工具输出保留并回传给模型的字节数。约束长命令的 token 成本（和内存）；
-/// 被丢弃的尾部会标记截断提示。与 codex 按字节封顶的 exec 输出一致。
+/// 被丢弃的尾部会标记截断提示。与 按字节封顶的 exec 输出一致。
 pub const TOOL_OUTPUT_MAX_BYTES: usize = 64 * 1024;
 
-/// 按 codex 的方式为模型框定 `bash` 命令的捕获输出：先一行 `Exit code: N`，
+/// 按 的方式为模型框定 `bash` 命令的捕获输出：先一行 `Exit code: N`，
 /// 再是（已截断的）输出。退出码为零且输出为空时报告 `(no output)`。
 #[must_use]
 pub fn format_exec_output(exit_code: Option<i32>, output: &str) -> String {

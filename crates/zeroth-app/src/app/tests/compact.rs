@@ -6,7 +6,7 @@ use super::*;
 
 #[test]
 fn the_palette_lists_compact_with_a_concise_description() {
-    // Codex's verbatim description was the palette's longest row (59 columns
+    // verbatim description was the palette's longest row (59 columns
     // — the first to wrap at the default width); the concise rewording says
     // the same thing inside the standard 80-column description room.
     let cmd = COMMANDS
@@ -110,7 +110,7 @@ fn finish_compact_appends_the_marker_and_ends_the_turn_without_a_summary() {
 
 #[test]
 fn a_compact_turn_with_no_streamed_text_still_appends_an_empty_marker() {
-    // The derivation substitutes codex's "(no summary available)" for the
+    // The derivation substitutes "(no summary available)" for the
     // empty summary — the marker still lands so the state is visible.
     let mut app = App::new();
     app.record_user_message("hello");
@@ -121,7 +121,7 @@ fn a_compact_turn_with_no_streamed_text_still_appends_an_empty_marker() {
 
 #[test]
 fn esc_mid_compact_keeps_the_old_history_and_records_the_interrupt_notice() {
-    // The swap lives only at StreamDone (codex: replace-at-the-very-end) —
+    // The swap lives only at StreamDone —
     // an interrupt drops the half summary and leaves the context as it was.
     // The tail being a user message must NOT trigger the interrupt-undo
     // (that would pull an unrelated old message into the composer).
@@ -324,7 +324,7 @@ fn set_context_window_ignores_a_zero() {
 
 #[test]
 fn auto_compact_triggers_past_ninety_percent_of_the_window() {
-    // Codex's threshold: (window * 9) / 10.
+    // threshold: (window * 9) / 10.
     let mut app = App::new();
     app.record_user_message("hello");
     app.set_context_window(Some(1_000));
@@ -376,7 +376,7 @@ fn auto_compact_never_fires_mid_turn() {
 
 #[test]
 fn auto_compact_is_blocked_after_a_compaction_until_the_next_turn() {
-    // One attempt per user turn (codex's per-turn semantics): a compaction
+    // One attempt per user turn : a compaction
     // that leaves the gauge high must not immediately re-trigger — the
     // next completed turn re-arms it.
     let mut app = App::new();

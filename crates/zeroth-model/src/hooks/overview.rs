@@ -11,7 +11,7 @@
 use super::config::{HandlerKind, HookHandler, HooksFile, MatcherGroup};
 use super::event::HookEvent;
 
-/// 匹配一切的分组（`matcher` 缺省或为空）在菜单里的标签，沿用 Claude Code
+/// 匹配一切的分组（`matcher` 缺省或为空）在菜单里的标签，沿用
 /// 的 `(all)`。
 pub const MATCHER_ALL_LABEL: &str = "(all)";
 

@@ -39,7 +39,7 @@ pub enum Block {
 /// 一段每行缩进 ≥4 个空格（或前导制表符）的行是 CommonMark 的**缩进代码块**
 /// （`lang: None`），但仅当它*不*打断段落时 —— 它前面必须是空行或文本开头
 /// （`prev_blank`）。该段内部的空行仍属于它；第一个非空、非缩进的行结束它。
-/// 这与 codex 的 `CodeBlockKind::Indented` 一致（后者去掉 4 空格标记后再加回
+/// 这与 的 `CodeBlockKind::Indented` 一致（后者去掉 4 空格标记后再加回
 /// 4 空格前缀 —— 净效果即源缩进，我们逐字保留）。
 #[must_use]
 pub fn parse_blocks(text: &str) -> Vec<Block> {
@@ -261,7 +261,7 @@ pub fn is_indented_code_line(line: &str) -> bool {
 /// 之后，是 `-`、`*`、`_` 中*同一种*标记的 ≥3 个连续出现，其间可选地以空格/
 /// 制表符分隔，且没有其他内容 —— 返回该标记字符。标记对调用方很重要：`-`
 /// 规则与 setext `H2` 下划线有歧义，因此渲染器只在空行之后才承认它，而
-/// `*`/`_` 则无歧义。Codex 把其中任何一种渲染为 `———` 破折号规则
+/// `*`/`_` 则无歧义。把其中任何一种渲染为 `———` 破折号规则
 /// （`markdown_render.rs` 的 `Event::Rule`）。
 #[must_use]
 pub fn thematic_break(line: &str) -> Option<char> {
@@ -580,7 +580,7 @@ pub fn table_delimiter(line: &str) -> Option<Vec<Alignment>> {
 // `![alt](url)`、`<url>` 自动链接、反斜杠转义和 HTML 实体都会解析成
 // 一棵带样式的 span 树；`ui` 把每个节点映射为一个 `Style`。
 // 强调遵循 CommonMark 的**分隔符连续段算法** —— 侧翼规则、三的规则、
-// 一个闭合 `***` 在它所闭合的两个开始符之间拆分 —— 即 codex 的
+// 一个闭合 `***` 在它所闭合的两个开始符之间拆分 —— 即 的
 // pulldown-cmark pass 所做的解析，并对 CJK 文本做一处放宽
 // （[`DelimRun::new`]）。它是**行内局部**的：未闭合的标记保持字面，因此
 // *完整*源文本行的样式是最终的（其冻结的行永不重新样式化）。带有未确定
@@ -1176,7 +1176,7 @@ fn image_at(text: &str, i: usize, brackets: &Brackets) -> Option<(Inline, usize)
 }
 
 /// 链接圆括号内的目标：一个 `<…>` 包裹的目标，否则直到第一个空格为止的一切
-/// —— 其后的可选 `"title"` 被丢弃，如同 codex 的解析器丢弃它 —— 并解析
+/// —— 其后的可选 `"title"` 被丢弃，如同 的解析器丢弃它 —— 并解析
 /// 转义。
 fn link_destination(paren: &str) -> String {
     let paren = paren.trim();
@@ -1524,7 +1524,7 @@ pub fn is_partial_list_marker(line: &str) -> bool {
 }
 
 /// `line` 中**块前缀**（容器据此读取的缩进、引用标记和列表标记）内的制表符
-/// 按 CommonMark 的四列制表位展开为空格，codex 的解析器也这样读取：
+/// 按 CommonMark 的四列制表位展开为空格，的解析器也这样读取：
 /// `- parent` 下的 `\t- child` 会像 `    - child` 一样嵌套，而不是保持为会
 /// 显示其 `-` 的文本。前缀之后的制表符是内容，保留（代码会展开自己的）。
 /// 前缀中没有制表符时借用原行。
@@ -1619,7 +1619,7 @@ pub fn has_unsettled_block_prefix(line: &str) -> bool {
 
 /// 从列表项的内容中拆出一个 GFM 任务框：`[ ]`、`[x]` 或 `[X]` 后跟空白
 /// —— 返回是否已勾选以及其后的文本。裸 `[x]` 后面什么都没有则不是任务框
-/// （codex 保持其为字面）。任务框之后的内容是该项的段落文本，绝不是另一个
+/// 。任务框之后的内容是该项的段落文本，绝不是另一个
 /// 块标记。
 #[must_use]
 pub fn task_box(content: &str) -> (Option<bool>, &str) {

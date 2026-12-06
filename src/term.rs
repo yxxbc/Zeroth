@@ -5,10 +5,10 @@
 //! 与 `main.rs` 一样，这是一条由 `scripts/smoke.sh` 验证的 I/O 边界，而不是由单元测试验证。*策略*几何——live region 有多高、盒子增长时如何重新固定、光标落在哪里——来自纯粹的、有测试的 `ui` 辅助函数（[`ui::live_height`]、[`ui::repin`]、[`ui::cursor_position`]、[`ui::restore_cursor_row`]）；viewport 的*簿记*（`init` 的锚定计算、`write_above` 的多屏滚动计划、`resized` 的重新钳制）属于本模块自身，和边界的其余部分一样由 smoke 测试覆盖。
 //!
 //! 两种操作：
-//! - [`InlineViewport::insert_before`] 把已完成的行**排入队列**，等待写入 viewport 上方的 scrollback（codex 的 `pending_history_lines`）；实际写入——直接移植 ratatui 可移植的（不使用 `scrolling-regions`）insert-before 滚动计算，包括其 tmux 安全的“先绘制再清除”顺序——发生在下一帧 [`draw`]/[`reflow`] 内部（私有的 `write_above`）。
+//! - [`InlineViewport::insert_before`] 把已完成的行**排入队列**，等待写入 viewport 上方的 scrollback；实际写入——直接移植 ratatui 可移植的（不使用 `scrolling-regions`）insert-before 滚动计算，包括其 tmux 安全的“先绘制再清除”顺序——发生在下一帧 [`draw`]/[`reflow`] 内部（私有的 `write_above`）。
 //! - [`InlineViewport::draw`] 刷新排队的行，把 viewport 重新固定到新的 `height`，保持其**顶部锚定**（它原地向下增长，只有在会溢出底部时才向上滚动屏幕，并清空收缩后腾出的行），重绘 live region，并放置硬件光标——全部在**一次同步更新**中完成，因此 scrollback 的增长和盒子的重绘作为一个原子帧落地（绝不会有已刷新的状态缺少盒子——即流式闪烁；见 `docs/ui/flicker.md`）。
 //!
-//! 硬件光标在**每一帧的整个主体期间都被隐藏**，只在最终提示位置重新显示（[`draw`]/[`reflow`] 各自在打开同步更新后立即排队一个 `Hide`；`paint_frame` 在定位后排队匹配的 `Show`）。codex 的规则是——光标只在它最终停下的地方*显示*，绝不在重绘滚动或移动它时保持可见。这样，当 reflow 在 resize / `/clear` 时把光标归位到顶部，或 scrollback 提交在流式过程中把它猛地拉上再拉回时，终端的 cursor-trail 动画（kitty）就不会在屏幕上拖出长痕。**不显示**光标的帧（[`ui::cursor_visible`]——权限提示的选项列表是菜单，不是文本输入框）会直接跳过那个 `Show`，因此帧开始时的 `Hide` 保持生效，只要选项还在，光标就保持隐藏（`docs/state/permissions.md`）。
+//! 硬件光标在**每一帧的整个主体期间都被隐藏**，只在最终提示位置重新显示（[`draw`]/[`reflow`] 各自在打开同步更新后立即排队一个 `Hide`；`paint_frame` 在定位后排队匹配的 `Show`）。的规则是——光标只在它最终停下的地方*显示*，绝不在重绘滚动或移动它时保持可见。这样，当 reflow 在 resize / `/clear` 时把光标归位到顶部，或 scrollback 提交在流式过程中把它猛地拉上再拉回时，终端的 cursor-trail 动画（kitty）就不会在屏幕上拖出长痕。**不显示**光标的帧（[`ui::cursor_visible`]——权限提示的选项列表是菜单，不是文本输入框）会直接跳过那个 `Show`，因此帧开始时的 `Hide` 保持生效，只要选项还在，光标就保持隐藏（`docs/state/permissions.md`）。
 //!
 //! [`draw`]: InlineViewport::draw
 //! [`reflow`]: InlineViewport::reflow
@@ -81,7 +81,7 @@ pub struct InlineViewport {
     /// [`draw`]: InlineViewport::draw
     /// [`reflow`]: InlineViewport::reflow
     overlay_pending_leave: bool,
-    /// 由 [`insert_before`] 排队、等待下一帧的行（codex 的 `pending_history_lines`）：[`draw`] 会在与 live-region 重绘相同的同步更新中把它们写到 viewport 上方，因此 scrollback 的增长和盒子原子地落地——绝不会出现缺少盒子的已刷新帧（`docs/ui/flicker.md`）。只有 [`draw`]/[`reflow`]/[`restore`] 会刷新它——[`draw_overlay`] 永远不会——因此当 Ctrl+O / Ctrl+D / `/resume` overlay 覆盖内联视图时提交的内容会**在这里等待**，overlay 返回时通过一次普通的 [`draw`] 把整个积压内容刷新到 live region 上方（不变量 4：被 overlay 覆盖的回合所产生的内容不会从终端中丢失，也不会写进 alternate screen）。[`reflow`]（resize / `/clear` / 历史回退）则会*丢弃*队列：其清除重建的尾部会从历史中重新生成所有待处理内容。
+    /// 由 [`insert_before`] 排队、等待下一帧的行：[`draw`] 会在与 live-region 重绘相同的同步更新中把它们写到 viewport 上方，因此 scrollback 的增长和盒子原子地落地——绝不会出现缺少盒子的已刷新帧（`docs/ui/flicker.md`）。只有 [`draw`]/[`reflow`]/[`restore`] 会刷新它——[`draw_overlay`] 永远不会——因此当 Ctrl+O / Ctrl+D / `/resume` overlay 覆盖内联视图时提交的内容会**在这里等待**，overlay 返回时通过一次普通的 [`draw`] 把整个积压内容刷新到 live region 上方（不变量 4：被 overlay 覆盖的回合所产生的内容不会从终端中丢失，也不会写进 alternate screen）。[`reflow`]（resize / `/clear` / 历史回退）则会*丢弃*队列：其清除重建的尾部会从历史中重新生成所有待处理内容。
     ///
     /// [`insert_before`]: InlineViewport::insert_before
     /// [`draw`]: InlineViewport::draw
@@ -529,9 +529,9 @@ impl InlineViewport {
         std::mem::replace(&mut self.modal_scrolled, false)
     }
 
-    /// 在新的 `height` 下重绘 live region，保持其**以内容为锚**（顶部固定——向下增长，而不是从底部向上增长），并把硬件光标放在输入的提示行上（通过 [`ui::cursor_position`] 推导，该函数会考虑流式条带、队列、band 和 footer）。即使回复正在流式传输，composer 也保留其光标——codex 风格，回合中键入仍然保持焦点；只有在 Ctrl+O alternate screen 上才隐藏光标（[`enter_overlay`]）。
+    /// 在新的 `height` 下重绘 live region，保持其**以内容为锚**（顶部固定——向下增长，而不是从底部向上增长），并把硬件光标放在输入的提示行上（通过 [`ui::cursor_position`] 推导，该函数会考虑流式条带、队列、band 和 footer）。即使回复正在流式传输，composer 也保留其光标——风格，回合中键入仍然保持焦点；只有在 Ctrl+O alternate screen 上才隐藏光标（[`enter_overlay`]）。
     ///
-    /// 由 [`insert_before`] 排队的任何行都会先写到 viewport 上方，**在同一帧内**——scrollback 的增长和盒子的重绘作为一次原子更新落地（codex 的 pending-history 模式；流式闪烁修复，`docs/ui/flicker.md`）。
+    /// 由 [`insert_before`] 排队的任何行都会先写到 viewport 上方，**在同一帧内**——scrollback 的增长和盒子的重绘作为一次原子更新落地。
     ///
     /// 盒子原地增长，直到抵达屏幕底部，此时它把聊天内容向上滚入 scrollback；收缩则清空它腾出的行。工具权限提示（[`ui::region_is_modal`]）以相同方式增长——它的滚动让会话在询问期间仍可在真正的 scrollback 中访问——但单向移动会被记录下来（`modal_scrolled`），因此提示关闭时可以执行清除重建，而不是收缩到它无法重新填充的行上方（`docs/state/permissions.md`）。
     ///
@@ -551,9 +551,9 @@ impl InlineViewport {
         if self.pending.is_empty() {
             return self.draw_still(height, render, app);
         }
-        // 排队的 scrollback 提交：在同步更新（BSU/ESU，DEC mode 2026）内发出整帧——终端会缓冲标记之间的所有内容，并以一个原子步骤替换，因此无论是快速连发的按键还是 scrollback 提交，都不会显示出半绘制的帧、缺失的盒子或飞行中的光标。这就是 codex 包裹其绘制的手法。不支持 2026 的终端会忽略这些标记。`EndSynchronizedUpdate` 总是会被*排队*（在下面 `painted?` 短路之前），以便干净的帧能关闭更新；如果帧中途写入失败，ESU 可能未被刷新且光标仍处于隐藏状态，但该错误会展开循环，`restore()` 会在几微秒后刷新并显示光标，因此终端绝不会被留在那种状态。
+        // 排队的 scrollback 提交：在同步更新（BSU/ESU，DEC mode 2026）内发出整帧——终端会缓冲标记之间的所有内容，并以一个原子步骤替换，因此无论是快速连发的按键还是 scrollback 提交，都不会显示出半绘制的帧、缺失的盒子或飞行中的光标。这就是 包裹其绘制的手法。不支持 2026 的终端会忽略这些标记。`EndSynchronizedUpdate` 总是会被*排队*（在下面 `painted?` 短路之前），以便干净的帧能关闭更新；如果帧中途写入失败，ESU 可能未被刷新且光标仍处于隐藏状态，但该错误会展开循环，`restore()` 会在几微秒后刷新并显示光标，因此终端绝不会被留在那种状态。
         self.begin_frame()?;
-        // 在帧的持续时间内隐藏硬件光标，早于任何滚动（`flush_pending` 的 `write_above`）或单元格 blit 移动它——帧末尾的 `paint_frame` 会把它重新安置到提示行并再次显示。codex 的规则是：光标只在最终停留位置*显示*，绝不在屏幕重绘时保持可见。在带 cursor-trail 动画的终端（kitty）上，若光标一直可见，重绘拖动它时就会在屏幕上拉出长痕（最糟的是 scrollback 提交，它会先被猛地拉上再拉回）。在普通终端上隐藏没有代价——它落在同一个同步更新中，因此光标只是在提示处重新出现，没有可见闪烁。
+        // 在帧的持续时间内隐藏硬件光标，早于任何滚动（`flush_pending` 的 `write_above`）或单元格 blit 移动它——帧末尾的 `paint_frame` 会把它重新安置到提示行并再次显示。的规则是：光标只在最终停留位置*显示*，绝不在屏幕重绘时保持可见。在带 cursor-trail 动画的终端（kitty）上，若光标一直可见，重绘拖动它时就会在屏幕上拉出长痕（最糟的是 scrollback 提交，它会先被猛地拉上再拉回）。在普通终端上隐藏没有代价——它落在同一个同步更新中，因此光标只是在提示处重新出现，没有可见闪烁。
         queue!(self.backend, Hide)?;
         let painted = self.paint_live(height, render, app);
         let ended = queue!(self.backend, EndSynchronizedUpdate);
@@ -700,7 +700,7 @@ impl InlineViewport {
         Ok(())
     }
 
-    /// 把 `lines` 排入队列，等待写入 viewport 正上方的 scrollback。这里不发生任何终端 I/O（codex 的 `pending_history_lines`）：下一次 [`draw`] 或 [`reflow`] 会在与 live-region 重绘相同的同步更新中写入它们，因此提交和盒子作为一个原子帧落地（`docs/ui/flicker.md`）。调用方已会在每次状态变化后调度一帧；如果应用先退出，[`restore`] 会刷新任何剩余内容。
+    /// 把 `lines` 排入队列，等待写入 viewport 正上方的 scrollback。这里不发生任何终端 I/O：下一次 [`draw`] 或 [`reflow`] 会在与 live-region 重绘相同的同步更新中写入它们，因此提交和盒子作为一个原子帧落地（`docs/ui/flicker.md`）。调用方已会在每次状态变化后调度一帧；如果应用先退出，[`restore`] 会刷新任何剩余内容。
     ///
     /// [`draw`]: InlineViewport::draw
     /// [`reflow`]: InlineViewport::reflow
@@ -794,7 +794,7 @@ impl InlineViewport {
         self.view.height = height.clamp(1, self.screen.height.max(1));
     }
 
-    /// 用单个 ANSI 序列清除终端 scrollback 并清空整个可见屏幕——移植自 codex 的 `clear_scrollback_and_visible_screen_ansi`。重置滚动区域 + SGR 状态（`ESC [ r`、`ESC [ 0 m`），光标归位（`ESC [ H`），清屏（`ESC [ 2 J`，ED2），清除 scrollback（`ESC [ 3 J`，ED3），然后再次归位。作为一次写入发出，因为某些终端（Terminal.app、Warp）在清除和清除 scrollback 是分开的 backend 命令时无法可靠地丢弃 scrollback。使 `prev` 失效，以便下一次绘制完整重绘。由 [`reflow`] 在其同步更新内调用，因此清除和重建作为一个原子帧落地。
+    /// 用单个 ANSI 序列清除终端 scrollback 并清空整个可见屏幕——移植自 的 `clear_scrollback_and_visible_screen_ansi`。重置滚动区域 + SGR 状态（`ESC [ r`、`ESC [ 0 m`），光标归位（`ESC [ H`），清屏（`ESC [ 2 J`，ED2），清除 scrollback（`ESC [ 3 J`，ED3），然后再次归位。作为一次写入发出，因为某些终端（Terminal.app、Warp）在清除和清除 scrollback 是分开的 backend 命令时无法可靠地丢弃 scrollback。使 `prev` 失效，以便下一次绘制完整重绘。由 [`reflow`] 在其同步更新内调用，因此清除和重建作为一个原子帧落地。
     ///
     /// [`reflow`]: InlineViewport::reflow
     fn clear_scrollback_and_screen(&mut self) -> io::Result<()> {
@@ -807,7 +807,7 @@ impl InlineViewport {
         Ok(())
     }
 
-    /// 记录新的终端尺寸。返回尺寸是否真的发生了变化——任何变化都会强制重绘会话（见 [`reflow`]）：宽度变化会使每一条换行后的行过时，高度变化会把屏幕内容从跟踪的 viewport 行下方移走（模拟器会滚动或裁剪以适应新高度），因此从历史重绘是重新安置盒子的唯一方法。这里还会把跟踪的 viewport 拉回新屏幕内（codex 以相同方式重新钳制其插入区域），这样即使某次绘制发生在该重绘之前，也不会追逐屏幕外的行并把整屏过时行滚入 scrollback。
+    /// 记录新的终端尺寸。返回尺寸是否真的发生了变化——任何变化都会强制重绘会话（见 [`reflow`]）：宽度变化会使每一条换行后的行过时，高度变化会把屏幕内容从跟踪的 viewport 行下方移走（模拟器会滚动或裁剪以适应新高度），因此从历史重绘是重新安置盒子的唯一方法。这里还会把跟踪的 viewport 拉回新屏幕内，这样即使某次绘制发生在该重绘之前，也不会追逐屏幕外的行并把整屏过时行滚入 scrollback。
     ///
     /// [`reflow`]: InlineViewport::reflow
     pub fn resized(&mut self, width: u16, height: u16) -> bool {
@@ -826,7 +826,7 @@ impl InlineViewport {
         changed
     }
 
-    /// 在一个同步帧中，用重新按当前宽度换行的会话 `tail`（resize、`/clear`、历史回退）**以及** live region 重建整个屏幕：清除终端 scrollback 并清屏（codex 的 `clear_scrollback_and_visible_screen_ansi`——不会留下任何过时或重复的内容，模拟器自己重排的旧行副本也随之消失），把 viewport 安置在顶部，写入尾部使其填满屏幕并把溢出滚入现在为空的 scrollback，然后在最终位置绘制盒子——原子地完成，因此重建后的屏幕绝不会出现没有盒子的闪烁（`docs/ui/flicker.md`）。调用方把**完整**历史作为尾部传入，因为清除丢弃了一切。
+    /// 在一个同步帧中，用重新按当前宽度换行的会话 `tail`（resize、`/clear`、历史回退）**以及** live region 重建整个屏幕：清除终端 scrollback 并清屏，把 viewport 安置在顶部，写入尾部使其填满屏幕并把溢出滚入现在为空的 scrollback，然后在最终位置绘制盒子——原子地完成，因此重建后的屏幕绝不会出现没有盒子的闪烁（`docs/ui/flicker.md`）。调用方把**完整**历史作为尾部传入，因为清除丢弃了一切。
     ///
     /// 仍由 [`insert_before`] 排队的行会被**丢弃**，而不是刷新：尾部会从历史重新生成所有待处理内容（调用方重置其 `committed` 计数），因此再刷新它们会造成重复。（普通的 overlay 返回绝不会走到这里——它通过 [`draw`] *刷新*其队列，保留终端自己的 scrollback。）
     ///
@@ -882,7 +882,7 @@ impl InlineViewport {
         render: impl FnOnce(Rect, &mut Buffer),
         app: &App,
     ) -> io::Result<Buffer> {
-        // 预先清除 scrollback 并清空整个屏幕（codex 的 clear_scrollback_and_visible_screen_ansi）。随后 `write_above` 把完整尾部重建到刚清空的屏幕中，把任何溢出滚入现在为空的 scrollback——不会留下重复或过时的行。
+        // 预先清除 scrollback 并清空整个屏幕。随后 `write_above` 把完整尾部重建到刚清空的屏幕中，把任何溢出滚入现在为空的 scrollback——不会留下重复或过时的行。
         self.clear_scrollback_and_screen()?;
         self.backend.set_cursor_position(Position::new(0, 0))?;
         self.prev = None; // 屏幕正在 `prev` 下方被重建
@@ -1383,7 +1383,7 @@ fn install_panic_hook(keyboard_enhanced: bool) {
     }));
 }
 
-/// 环境逃生开关：在 kitty 协议行为异常的终端上，把此变量设为真值以保持键盘增强**关闭**（codex 的 `CODEX_TUI_DISABLE_KEYBOARD_ENHANCEMENT`）。见 `docs/input/shift-enter.md`。
+/// 环境逃生开关：在 kitty 协议行为异常的终端上，把此变量设为真值以保持键盘增强**关闭**。见 `docs/input/shift-enter.md`。
 const DISABLE_KEYBOARD_ENHANCEMENT_ENV: &str = "ZEROTH_DISABLE_KEYBOARD_ENHANCEMENT";
 
 /// 当没有任何东西请求 viewport 时，一次运行采用的 viewport（`docs/ui/full-screen.md` *Default decision*）：拥有屏幕的模式。

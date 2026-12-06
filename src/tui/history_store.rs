@@ -1,4 +1,4 @@
-//! Persisting the composer's input history across sessions — codex's
+//! Persisting the composer's input history across sessions —
 //! `history.jsonl`, sized down to this loop (`docs/input/history-persistence.md`).
 //!
 //! The ↑/↓ recall and the Ctrl+R search read `App::input_history`, which this
@@ -31,7 +31,7 @@ use super::host::{session_id, unix_secs};
 const HISTORY_MAX_ENTRIES: usize = 10_000;
 
 /// Compact the file only once it exceeds this many entries (hard cap), trimming
-/// back to [`HISTORY_MAX_ENTRIES`] (soft cap) — codex's hard-/soft-cap idea, so
+/// back to [`HISTORY_MAX_ENTRIES`] (soft cap) — hard-/soft-cap idea, so
 /// we don't rewrite on every startup while hovering at the cap.
 const HISTORY_COMPACT_AT: usize = HISTORY_MAX_ENTRIES + HISTORY_MAX_ENTRIES / 4;
 
@@ -40,11 +40,11 @@ const HISTORY_COMPACT_AT: usize = HISTORY_MAX_ENTRIES + HISTORY_MAX_ENTRIES / 4;
 /// full text would otherwise be written — and the entry-*count* cap alone
 /// wouldn't bound the file's byte size. A giant blob isn't a useful
 /// reverse-search target anyway; it still recalls **this** session (it lives in
-/// `InputHistory::entries`), it just isn't written to disk. codex bounds its
+/// `InputHistory::entries`), it just isn't written to disk. bounds its
 /// file by `max_bytes` for the same reason. See `docs/input/history-persistence.md`.
 const HISTORY_MAX_ENTRY_BYTES: usize = 100 * 1024;
 
-/// Persists the composer's input history across sessions (codex's
+/// Persists the composer's input history across sessions (
 /// `history.jsonl`, sized down to this loop — see `docs/input/history-persistence.md`).
 ///
 /// The pure format lives in [`history`]; this owns the impurities: the path
@@ -150,7 +150,7 @@ impl InputHistoryStore {
 }
 
 /// Append `bytes` to the history file in one `O_APPEND` write, creating a
-/// `0o600` file (the input may hold whatever the user typed — codex writes
+/// `0o600` file (the input may hold whatever the user typed — writes
 /// `history.jsonl` owner-only too).
 fn append_history_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;

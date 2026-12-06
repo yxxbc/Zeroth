@@ -4,275 +4,308 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# herdr support (docs/architecture/herdr.md). Run inside a herdr pane — HERDR_ENV=1, a
-# pane id, a socket path — the app tells herdr's socket what the agent is
-# doing: one `pane.report_agent` request per change, `idle` at launch,
-# `working` for a turn, `blocked` while a permission prompt waits on the user
-# — and after a turn that failed, until the user moves past it — `idle`
-# again when the turn ends, each carrying the command that resumes the
-# session (`zeroth` alone until the conversation has a file, and again
-# after a `/clear`), and a `pane.release_agent` as the last request of a
-# quit. A `!` command runs without the pane's id, so nothing the session
-# starts can claim the pane. A Python stub stands in for herdr's socket: one
-# request per connection, each line logged, answered `{"type":"ok"}` the way
-# herdr answers. The fixture unsets every HERDR_* variable, so only these
-# launches ever report.
-S132="${S}_herdr"
-HD_SOCK="$SMOKE_TMP/herdr.sock"
-HD_LOG="$SMOKE_TMP/herdr-requests.jsonl"
-python3 - "$HD_SOCK" "$HD_LOG" <<'PY' &
+# herdr integration (docs/architecture/herdr.md). When a launch sees
+# HERDR_ENV=1, a pane id and a socket path, it reports the agent's progress to
+# that socket: a single pane.report_agent request whenever the state changes —
+# idle at startup, working during a turn, blocked while a permission prompt
+# holds the user, and (after a failed turn) blocked until the user clears it —
+# then idle at the end. Each request carries the command that resumes the
+# session: bare `zeroth` while no conversation file exists, `zeroth --resume
+# <id>` afterwards, and bare `zeroth` again once /clear starts fresh. Quitting
+# sends pane.release_agent as the final request. A `!` command deliberately
+# runs without the pane id, so anything it spawns cannot take the pane over.
+# A small Python server plays herdr: one request per connection, every line
+# appended to a log, every line answered {"type":"ok"}. The fixture clears all
+# HERDR_* variables, so only these launches ever report.
+H_SESSION="${S}_herdr"
+H_SOCKET="$SMOKE_TMP/herdr.sock"
+H_REQLOG="$SMOKE_TMP/herdr-requests.jsonl"
+python3 - "$H_SOCKET" "$H_REQLOG" <<'PY' &
 import json, socket, sys
 
-path, log = sys.argv[1], sys.argv[2]
-srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-srv.bind(path)
-srv.listen(16)
+def one_request(conn):
+    buf = b""
+    while not buf.endswith(b"\n"):
+        try:
+            piece = conn.recv(4096)
+        except OSError:
+            return None
+        if not piece:
+            return None
+        buf += piece
+    return buf.decode().rstrip("\n")
+
+sock_path, log_path = sys.argv[1], sys.argv[2]
+listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+listener.bind(sock_path)
+listener.listen(16)
 while True:
-    conn, _ = srv.accept()
+    conn, _ = listener.accept()
     with conn:
         conn.settimeout(5)
-        data = b""
-        try:
-            while not data.endswith(b"\n"):
-                chunk = conn.recv(4096)
-                if not chunk:
-                    break
-                data += chunk
-        except OSError:
+        line = one_request(conn)
+        if line is None:  # a request that never finished its line is dropped
             continue
-        if not data.endswith(b"\n"):
-            continue  # herdr drops a request that never ends its line
-        line = data.decode().rstrip("\n")
-        with open(log, "a") as f:
-            f.write(line + "\n")
+        with open(log_path, "a") as out:
+            out.write(line + "\n")
         try:
-            rid = json.loads(line).get("id", "")
+            request_id = json.loads(line).get("id", "")
         except ValueError:
-            rid = ""
-        conn.sendall((json.dumps({"id": rid, "result": {"type": "ok"}}) + "\n").encode())
+            request_id = ""
+        answer = json.dumps({"id": request_id, "result": {"type": "ok"}}) + "\n"
+        conn.sendall(answer.encode())
 PY
-HD_SERVER=$!
-smoke_on_exit kill "$HD_SERVER"
-poll 5 test -S "$HD_SOCK" || fail "the herdr stub never bound its socket"
-# `zeroth` on PATH: the resume command's first word is the name herdr will
-# type into the pane's shell, so the app only offers one it can find there.
+H_STUB_PID=$!
+smoke_on_exit kill "$H_STUB_PID"
+poll 5 test -S "$H_SOCKET" || fail "the herdr stub never bound its socket"
+# The first word of the resume command is what herdr types into the pane's
+# shell, so `zeroth` must be findable on PATH. A symlink into the fixture's
+# own bin directory provides it.
 mkdir -p "$SMOKE_TMP/bin"
 ln -s "$BIN_ABS" "$SMOKE_TMP/bin/zeroth"
 # PATH is quoted for tmux's shell: a developer's PATH can hold a space
 # (`~/Library/Application Support/…`), and an unquoted `env PATH=…` splits
 # there and the app never starts. `$SMOKE_TMP` never contains one.
-HD_PANE="HERDR_ENV=1 HERDR_PANE_ID=w1:p3 HERDR_SOCKET_PATH=$HD_SOCK PATH=\"$SMOKE_TMP/bin:$PATH\""
-HD_APP="env $CFG_ENV_NOHIST $HD_PANE ZEROTH_STARTUP_DELAY_MS=1500 $BIN"
+H_PANE_VARS="HERDR_ENV=1 HERDR_PANE_ID=w1:p3 HERDR_SOCKET_PATH=$H_SOCKET PATH=\"$SMOKE_TMP/bin:$PATH\""
+H_LAUNCH="env $CFG_ENV_NOHIST $H_PANE_VARS ZEROTH_STARTUP_DELAY_MS=1500 $BIN"
 
-hd_count() {
-	if [ -f "$HD_LOG" ]; then wc -l <"$HD_LOG" | tr -d ' '; else echo 0; fi
+# --- reading the request log ------------------------------------------------
+# request_total — how many requests have been logged.
+request_total() {
+	if [ -f "$H_REQLOG" ]; then wc -l <"$H_REQLOG" | tr -d ' '; else echo 0; fi
 }
-# The log's requests from line FROM (1-based) on, one per line, as
+# request_rows [FROM] — requests from line FROM (1-based) on, each printed as
 # `{method} {state|-} {seq} {message|-} {resume argv joined by +|-}`.
-hd_rows() {
-	python3 - "$HD_LOG" "${1:-1}" <<'PY'
+request_rows() {
+	python3 - "$H_REQLOG" "${1:-1}" <<'PY'
 import json, sys
 log, start = sys.argv[1], int(sys.argv[2])
 try:
-    lines = open(log).read().splitlines()
+    raw = open(log).read().splitlines()
 except FileNotFoundError:
-    lines = []
-for line in lines[start - 1:]:
-    r = json.loads(line)
-    p = r["params"]
-    print(
-        r["method"],
-        p.get("state", "-"),
-        p.get("seq", "-"),
-        (p.get("message") or "-").replace(" ", "_"),
-        "+".join(p.get("resume_argv") or []) or "-",
-    )
+    raw = []
+for line in raw[start - 1:]:
+    req = json.loads(line)
+    params = req["params"]
+    message = params.get("message") or "-"
+    argv = params.get("resume_argv") or []
+    fields = [req["method"], str(params.get("state", "-")),
+              str(params.get("seq", "-")), message.replace(" ", "_"),
+              "+".join(argv) if argv else "-"]
+    print(" ".join(fields))
 PY
 }
-# The states reported from line FROM on, consecutive repeats collapsed (a
-# 30 s keepalive resends the current state unchanged), the release as `release`.
-hd_states() {
-	hd_rows "${1:-1}" | awk '{ s = ($1 == "pane.release_agent") ? "release" : $2; if (s != last) { printf "%s%s", sep, s; sep = " " } last = s }'
+# state_chain [FROM] — the states from line FROM on with consecutive repeats
+# collapsed (the 30 s keepalive repeats the current state), the release shown
+# as `release`.
+state_chain() {
+	request_rows "${1:-1}" | awk '{
+		now = ($1 == "pane.release_agent") ? "release" : $2
+		if (now != was) printf "%s%s", (shown++ ? " " : ""), now
+		was = now
+	}'
 }
-hd_last_state() { hd_states "${1:-1}" | awk '{ print $NF }'; }
-# Predicates `poll` re-runs, so each re-reads the log.
-hd_has_state() { hd_states "${1:-1}" | grep -qw "$2"; }
-hd_count_ge() { [ "$(hd_count)" -ge "$1" ]; }
-hd_count_gt() { [ "$(hd_count)" -gt "$1" ]; }
-hd_last_is() { [ "$(hd_last_state)" = "$1" ]; }
+final_state() { state_chain "${1:-1}" | awk '{ print $NF }'; }
+# Predicates for `poll`; each call rereads the log.
+was_reported() { state_chain "${1:-1}" | grep -qw "$2"; }
+total_at_least() { [ "$(request_total)" -ge "$1" ]; }
+total_above() { [ "$(request_total)" -gt "$1" ]; }
+ends_in() { [ "$(final_state "$1")" = "$2" ]; }
+# seqs_rise [FROM] — every seq after the first is strictly larger.
+seqs_rise() {
+	request_rows "${1:-1}" | awk 'NR > 1 && $3 <= while_ago { bad = 1 } { while_ago = $3 } END { exit bad ? 1 : 0 }'
+}
 
-# (a) The launch claims the pane: one `idle` report, the pane id verbatim,
-# `zeroth` as source and agent, a microsecond seq that is also the
-# request's id — and `zeroth` alone as the resume command, since nothing
-# is recorded yet: a herdr restart brings back the fresh session it was.
-launch "$S132" 100 44 "$HD_APP"
-poll 10 hd_count_ge 1 || fail "no report reached the herdr socket after launch"
+# (a) The launch claims the pane: one idle report, the pane id verbatim,
+# `zeroth` as both source and agent, a microsecond seq that doubles as the
+# request id, and a bare `zeroth` resume command because nothing has been
+# recorded yet — a herdr restart would bring back the same fresh session.
+launch "$H_SESSION" 100 44 "$H_LAUNCH"
+poll 10 total_at_least 1 || fail "no report reached the herdr socket after launch"
 note "the launch's report"
-cat "$HD_LOG" 2>/dev/null
-if ! python3 - "$HD_LOG" <<'PY'; then
+cat "$H_REQLOG" 2>/dev/null
+if ! python3 - "$H_REQLOG" <<'PY'; then
 import json, sys
-r = json.loads(open(sys.argv[1]).readline())
-p = r["params"]
-assert r["method"] == "pane.report_agent", r
-assert p["pane_id"] == "w1:p3", p
-assert p["source"] == "zeroth" and p["agent"] == "zeroth", p
-assert p["state"] == "idle", p
-assert isinstance(p["seq"], int) and p["seq"] > 10**15, p  # microseconds
-assert r["id"] == "zeroth:%d" % p["seq"], r
-assert p["resume_argv"] == ["zeroth"], p
-for key in ("message", "agent_session_id"):
-    assert key not in p, (key, p)
+
+def need(condition, what):
+    if not condition:
+        raise AssertionError(what)
+
+report = json.loads(open(sys.argv[1]).readline())
+params = report["params"]
+need(report["method"] == "pane.report_agent", report)
+need(params["pane_id"] == "w1:p3", params)
+need(params["source"] == "zeroth" and params["agent"] == "zeroth", params)
+need(params["state"] == "idle", params)
+need(isinstance(params["seq"], int) and params["seq"] > 10**15, params)
+need(report["id"] == "zeroth:%d" % params["seq"], report)
+need(params["resume_argv"] == ["zeroth"], params)
+for absent in ("message", "agent_session_id"):
+    need(absent not in params, (absent, params))
 PY
 	fail "the launch's report is not idle for pane w1:p3 from zeroth with a microsecond seq and a bare resume command"
 fi
 
-# (b) A turn whose write waits on a permission prompt: `working`, then
-# `blocked` naming what the prompt asks, then — answered — `working`, and
-# `idle` when it ends. From the first message on, every report carries the
-# command that resumes the recorded session.
-submit "$S132" "permission demo please"
-poll 15 hd_has_state 1 blocked || fail "the permission prompt never reported blocked"
-hd_prompt="$(wait_pane 10 "$S132" -F "Do you want to create hello.py?")"
+# (b) A turn whose write waits for a permission prompt: working, then blocked
+# naming the question, then working again once answered, then idle at the
+# end. From the first message onward every report resumes the recorded
+# session.
+submit "$H_SESSION" "permission demo please"
+poll 15 was_reported 1 blocked || fail "the permission prompt never reported blocked"
+prompt_capture="$(wait_pane 10 "$H_SESSION" -F "Do you want to create hello.py?")"
 note "the permission prompt"
-printf '%s\n' "$hd_prompt"
-tmux send-keys -t "$S132" 1
-poll 15 hd_last_is idle || fail "the turn's end never reported idle"
-hd_summary="$(wait_summaries 10 "$S132" 1)"
+printf '%s\n' "$prompt_capture"
+tmux send-keys -t "$H_SESSION" 1
+poll 15 ends_in 1 idle || fail "the turn's end never reported idle"
+settled="$(wait_summaries 10 "$H_SESSION" 1)"
 note "the settled turn + every request so far"
-printf '%s\n' "$hd_summary"
-hd_rows
-expect_eq "$(hd_states)" "idle working blocked working idle" "the states one turn with a permission prompt reports"
-hd_blocked="$(hd_rows | awk '$2 == "blocked" { print $4; exit }')"
-expect_eq "$hd_blocked" "Create_file:_hello.py" "the blocked report's message (spaces shown as _)"
-HD_ID="$(find "$SMOKE_SESSIONS" -name 'rollout-*.jsonl' 2>/dev/null | head -1 | sed -E 's/.*rollout-[0-9-]{10}T[0-9-]{8}-(.*)\.jsonl/\1/')"
-[ -n "$HD_ID" ] || fail "the turn recorded no rollout file"
-hd_named="$(hd_rows 2 | awk -v id="$HD_ID" '$5 == "zeroth+--resume+" id' | wc -l | tr -d ' ')"
-expect_eq "$hd_named" "$(($(hd_count) - 1))" "every report after the first message resumes session $HD_ID with zeroth --resume $HD_ID"
-if ! hd_rows | awk '{ if (NR > 1 && $3 <= last) exit 1; last = $3 }'; then
-	fail "the seqs do not strictly increase — herdr drops a report that does not outrank the last"
+printf '%s\n' "$settled"
+request_rows
+expect_eq "$(state_chain)" "idle working blocked working idle" "the states one turn with a permission prompt reports"
+blocked_message="$(request_rows | awk '$2 == "blocked" { print $4; exit }')"
+expect_eq "$blocked_message" "Create_file:_hello.py" "the blocked report's message (spaces shown as _)"
+rollout="$(find "$SMOKE_SESSIONS" -name 'rollout-*.jsonl' -print -quit 2>/dev/null)"
+SESSION_ID=""
+if [ -n "$rollout" ]; then
+	SESSION_ID="$(basename "$rollout" | sed -E 's/^rollout-[0-9-]{10}T[0-9-]{8}-(.*)\.jsonl$/\1/')"
 fi
+[ -n "$SESSION_ID" ] || fail "the turn recorded no rollout file"
+resume_word="zeroth+--resume+$SESSION_ID"
+resumed_rows="$(request_rows 2 | awk -v want="$resume_word" '$5 == want' | wc -l | tr -d ' ')"
+expect_eq "$resumed_rows" "$(( $(request_total) - 1 ))" "every report after the first message resumes session $SESSION_ID with zeroth --resume $SESSION_ID"
+seqs_rise || fail "the seqs do not strictly increase — herdr drops a report that does not outrank the last"
 
-# A `!` command runs without the pane's id — a nested agent's herdr hook
-# would claim the pane, and herdr drops every report zeroth sends after
-# that — while herdr's marker and socket stay, so its CLI still works.
-submit "$S132" '!printf "pane=%s env=%s sock=%s\n" "${HERDR_PANE_ID-unset}" "${HERDR_ENV-unset}" "${HERDR_SOCKET_PATH:+set}"'
-hd_env="$(wait_pane 10 "$S132" -F "pane=unset env=1 sock=set")" ||
+# A `!` command runs without the pane's id: a nested agent's herdr hook must
+# not claim the pane (herdr would then drop every later report), while the
+# marker and socket stay visible so herdr's own CLI still works.
+submit "$H_SESSION" '!printf "pane=%s env=%s sock=%s\n" "${HERDR_PANE_ID-unset}" "${HERDR_ENV-unset}" "${HERDR_SOCKET_PATH:+set}"'
+env_capture="$(wait_pane 10 "$H_SESSION" -F "pane=unset env=1 sock=set")" ||
 	fail "a ! command inherited the herdr pane id (or lost herdr's marker or socket)"
 note "a ! command's view of the herdr variables"
-printf '%s\n' "$hd_env" | grep -F "pane=" | tail -1
-poll 10 hd_last_is idle || fail "the ! command's end never reported idle"
+printf '%s\n' "$env_capture" | grep -F "pane=" | tail -1
+poll 10 ends_in 1 idle || fail "the ! command's end never reported idle"
 
-# (c) The quit hands the pane back: a release, last, outranking every report.
-HD_BEFORE_QUIT="$(hd_count)"
-submit "$S132" "/quit"
-wait_gone 5 "$S132" || fail "the app did not exit on /quit"
-poll 5 hd_count_gt "$HD_BEFORE_QUIT" || fail "the quit sent nothing to herdr"
+# (c) Quitting returns the pane: a release, last, outranking everything
+# before it.
+quit_mark="$(request_total)"
+submit "$H_SESSION" "/quit"
+wait_gone 5 "$H_SESSION" || fail "the app did not exit on /quit"
+poll 5 total_above "$quit_mark" || fail "the quit sent nothing to herdr"
 note "the quit's requests"
-hd_rows "$((HD_BEFORE_QUIT + 1))"
-expect_eq "$(hd_states "$((HD_BEFORE_QUIT + 1))")" "release" "the quit's one request is the release"
-if ! hd_rows | awk '{ if (NR > 1 && $3 <= last) exit 1; last = $3 }'; then
-	fail "the release does not outrank the reports before it"
-fi
-HD_RELEASE_SEQ="$(hd_rows | awk 'END { print $3 }')"
+request_rows "$((quit_mark + 1))"
+expect_eq "$(state_chain "$((quit_mark + 1))")" "release" "the quit's one request is the release"
+seqs_rise || fail "the release does not outrank the reports before it"
+RELEASE_SEQ="$(request_rows | awk 'END { print $3 }')"
 
-# (d) A relaunch resuming that session claims the pane with the resume
-# command on its very first report — and outranks the process before it, or
-# herdr would drop every report of the new one.
-HD_BEFORE_RESUME="$(hd_count)"
-launch "$S132" 100 44 "env $CFG_ENV_NOHIST $HD_PANE ZEROTH_STARTUP_DELAY_MS=200 $BIN --resume $HD_ID"
-poll 10 hd_count_gt "$HD_BEFORE_RESUME" || fail "the resumed session reported nothing"
-hd_first="$(hd_rows "$((HD_BEFORE_RESUME + 1))" | head -1)"
+# (d) Resuming that session: the first report already carries the resume
+# command, and its seq must outrank the previous process's release or herdr
+# drops every report from the new one.
+resume_mark="$(request_total)"
+launch "$H_SESSION" 100 44 "env $CFG_ENV_NOHIST $H_PANE_VARS ZEROTH_STARTUP_DELAY_MS=200 $BIN --resume $SESSION_ID"
+poll 10 total_above "$resume_mark" || fail "the resumed session reported nothing"
+first_report="$(request_rows "$((resume_mark + 1))" | head -1)"
 note "the resumed launch's first report"
-printf '%s\n' "$hd_first"
-expect_eq "$(printf '%s' "$hd_first" | awk '{ print $2, $5 }')" "idle zeroth+--resume+$HD_ID" "the resumed launch's first report: idle, with its resume command"
-if [ "$(printf '%s' "$hd_first" | awk '{ print $3 }')" -le "$HD_RELEASE_SEQ" ]; then
+printf '%s\n' "$first_report"
+expect_eq "$(printf '%s' "$first_report" | awk '{ print $2, $5 }')" "idle $resume_word" "the resumed launch's first report: idle, with its resume command"
+if [ "$(printf '%s' "$first_report" | awk '{ print $3 }')" -le "$RELEASE_SEQ" ]; then
 	fail "the relaunch's seq does not outrank the previous process's release"
 fi
-submit "$S132" "/quit"
-wait_gone 5 "$S132" || fail "the resumed app did not exit on /quit"
+submit "$H_SESSION" "/quit"
+wait_gone 5 "$H_SESSION" || fail "the resumed app did not exit on /quit"
 
-# (e) ZEROTH_HERDR=0 turns it off for a run: a whole turn and a quit
-# inside the pane, and nothing reaches the socket.
-HD_BEFORE_OFF="$(hd_count)"
-launch "$S132" 100 30 "env $CFG_ENV_NOHIST $HD_PANE ZEROTH_HERDR=0 ZEROTH_STARTUP_DELAY_MS=200 $BIN"
-submit "$S132" "hello there"
-wait_summaries 15 "$S132" 1 >/dev/null || fail "the turn with herdr support off never settled"
-submit "$S132" "/quit"
-wait_gone 5 "$S132" || fail "the app with herdr support off did not exit"
-expect_eq "$(hd_count)" "$HD_BEFORE_OFF" "requests sent with ZEROTH_HERDR=0"
+# (e) ZEROTH_HERDR=0 silences reporting for one run: a full turn and a quit
+# inside the pane, and the socket hears nothing.
+off_mark="$(request_total)"
+launch "$H_SESSION" 100 30 "env $CFG_ENV_NOHIST $H_PANE_VARS ZEROTH_HERDR=0 ZEROTH_STARTUP_DELAY_MS=200 $BIN"
+submit "$H_SESSION" "hello there"
+wait_summaries 15 "$H_SESSION" 1 >/dev/null || fail "the turn with herdr support off never settled"
+submit "$H_SESSION" "/quit"
+wait_gone 5 "$H_SESSION" || fail "the app with herdr support off did not exit"
+expect_eq "$(request_total)" "$off_mark" "requests sent with ZEROTH_HERDR=0"
 
-# (f) A herdr that is not there costs nothing: against a socket nobody
-# listens on, the turn runs and the quit is prompt.
-launch "$S132" 100 30 "env $CFG_ENV_NOHIST HERDR_ENV=1 HERDR_PANE_ID=w1:p3 HERDR_SOCKET_PATH=$SMOKE_TMP/absent.sock ZEROTH_STARTUP_DELAY_MS=200 $BIN"
-submit "$S132" "hello there"
-hd_dead="$(wait_summaries 15 "$S132" 1)" || fail "the turn against a dead herdr socket never settled"
+# (f) A herdr socket nobody listens on costs nothing: the turn completes and
+# the quit is prompt.
+launch "$H_SESSION" 100 30 "env $CFG_ENV_NOHIST HERDR_ENV=1 HERDR_PANE_ID=w1:p3 HERDR_SOCKET_PATH=$SMOKE_TMP/absent.sock ZEROTH_STARTUP_DELAY_MS=200 $BIN"
+submit "$H_SESSION" "hello there"
+dead_capture="$(wait_summaries 15 "$H_SESSION" 1)" || fail "the turn against a dead herdr socket never settled"
 note "a turn against a dead herdr socket"
-printf '%s\n' "$hd_dead"
-submit "$S132" "/quit"
-wait_gone 3 "$S132" || fail "the quit hung on a dead herdr socket"
+printf '%s\n' "$dead_capture"
+submit "$H_SESSION" "/quit"
+wait_gone 3 "$H_SESSION" || fail "the quit hung on a dead herdr socket"
 
-# (g) A turn that fails on a backend error holds the pane blocked, naming the
-# failure — idle would have herdr announce the work finished — until the user
-# moves past it: a `/clear` replaces the conversation, and its report names a
-# fresh launch again rather than the session just cleared. The real backend,
-# against a stub provider that refuses every request with a 400 (never
-# retried).
-HD_PROVIDER_PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
-python3 - "$HD_PROVIDER_PORT" <<'PY' &
+# (g) A turn that fails on a backend error keeps the pane blocked, naming the
+# failure (idle would tell herdr the work finished), until the user moves
+# past it. A /clear replaces the conversation, and its report looks like a
+# fresh launch again rather than the session just cleared. The real backend
+# runs here against a stub provider that rejects every request with a 400 and
+# is never retried.
+H_PROVIDER_PORT="$(python3 - <<'PY'
+import socket
+with socket.socket() as probe:  # bound only long enough to learn a free port
+    probe.bind(("127.0.0.1", 0))
+    print(probe.getsockname()[1])
+PY
+)"
+python3 - "$H_PROVIDER_PORT" <<'PY' &
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-class Stub(BaseHTTPRequestHandler):
+class Refusing(BaseHTTPRequestHandler):
+    def answer(self, status, payload):
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
     def do_GET(self):
-        self.send(200, b'{"object":"list","data":[{"id":"stub-model"}]}')
+        self.answer(200, b'{"object":"list","data":[{"id":"stub-model"}]}')
 
     def do_POST(self):
         self.rfile.read(int(self.headers.get("content-length") or 0))
-        self.send(400, b'{"error":{"message":"smoke132 refused"}}')
-
-    def send(self, status, data):
-        self.send_response(status)
-        self.send_header("content-type", "application/json")
-        self.send_header("content-length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        self.answer(400, b'{"error":{"message":"smoke132 refused"}}')
 
     def log_message(self, *_args):
         pass
 
-HTTPServer(("127.0.0.1", int(sys.argv[1])), Stub).serve_forever()
+HTTPServer(("127.0.0.1", int(sys.argv[1])), Refusing).serve_forever()
 PY
-HD_PROVIDER=$!
-smoke_on_exit kill "$HD_PROVIDER"
-HD_PROVIDERS="$SMOKE_TMP/providers132.toml"
-printf '[providers.stub]\nname = "Stub"\n\n[providers.stub.kwargs]\napi_base = "http://127.0.0.1:%s/v1"\n' "$HD_PROVIDER_PORT" >"$HD_PROVIDERS"
-HD_BEFORE_FAIL="$(hd_count)"
-launch "$S132" 100 30 "env NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 $CFG_ENV_NOHIST $HD_PANE ZEROTH_PROVIDERS_FILE=$HD_PROVIDERS ZEROTH_PROVIDER=stub ZEROTH_MODEL=stub-model STUB_API_KEY=stand-in $BIN_ABS"
-poll 10 hd_count_gt "$HD_BEFORE_FAIL" || fail "the real-backend launch reported nothing"
-submit "$S132" "smoke132 fail"
-hd_failed="$(wait_pane 15 "$S132" -F "smoke132 refused")" || fail "the refused turn never showed its error"
+H_PROVIDER_PID=$!
+smoke_on_exit kill "$H_PROVIDER_PID"
+H_PROVIDER_TOML="$SMOKE_TMP/providers132.toml"
+{
+	printf '[providers.stub]\n'
+	printf 'name = "Stub"\n\n'
+	printf '[providers.stub.kwargs]\n'
+	printf 'api_base = "http://127.0.0.1:%s/v1"\n' "$H_PROVIDER_PORT"
+} >"$H_PROVIDER_TOML"
+FAILED_MARK="$(request_total)"
+launch "$H_SESSION" 100 30 "env NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 $CFG_ENV_NOHIST $H_PANE_VARS ZEROTH_PROVIDERS_FILE=$H_PROVIDER_TOML ZEROTH_PROVIDER=stub ZEROTH_MODEL=stub-model STUB_API_KEY=stand-in $BIN_ABS"
+poll 10 total_above "$FAILED_MARK" || fail "the real-backend launch reported nothing"
+submit "$H_SESSION" "smoke132 fail"
+failure_capture="$(wait_pane 15 "$H_SESSION" -F "smoke132 refused")" || fail "the refused turn never showed its error"
 note "the failed turn"
-printf '%s\n' "$hd_failed"
-poll 10 hd_last_is blocked || fail "the failed turn did not report blocked"
-hd_rows "$((HD_BEFORE_FAIL + 1))"
-expect_eq "$(hd_states "$((HD_BEFORE_FAIL + 1))")" "idle working blocked" "the states a launch and one failed turn report"
-hd_failure="$(hd_rows "$((HD_BEFORE_FAIL + 1))" | awk '$2 == "blocked" { print $4; exit }')"
-case "$hd_failure" in
+printf '%s\n' "$failure_capture"
+poll 10 ends_in "$((FAILED_MARK + 1))" blocked || fail "the failed turn did not report blocked"
+request_rows "$((FAILED_MARK + 1))"
+expect_eq "$(state_chain "$((FAILED_MARK + 1))")" "idle working blocked" "the states a launch and one failed turn report"
+failure_message="$(request_rows "$((FAILED_MARK + 1))" | awk '$2 == "blocked" { print $4; exit }')"
+case "$failure_message" in
 Turn_failed:*smoke132*) ;;
-*) fail "the failed turn's blocked message does not name the failure (got '$hd_failure')" ;;
+*) fail "the failed turn's blocked message does not name the failure (got '$failure_message')" ;;
 esac
-# The hold outlives the turn: the loop keeps running, and nothing reports idle
-# behind the user's back.
-hd_held="$(hd_count)"
-wait_settled 5 "$S132" -F "smoke132 refused" >/dev/null || true
-expect_eq "$(hd_last_state "$((HD_BEFORE_FAIL + 1))")" "blocked" "the state once the failed turn settled"
-expect_eq "$(hd_count)" "$hd_held" "reports sent while the failure stood"
-submit "$S132" "/clear"
-poll 10 hd_last_is idle || fail "/clear never released the failed turn's hold"
-hd_cleared="$(hd_rows | tail -1)"
+# The hold lasts past the turn: the loop keeps running and nothing quietly
+# reports idle behind the user's back.
+held_total="$(request_total)"
+wait_settled 5 "$H_SESSION" -F "smoke132 refused" >/dev/null
+expect_eq "$(final_state "$((FAILED_MARK + 1))")" "blocked" "the state once the failed turn settled"
+expect_eq "$(request_total)" "$held_total" "reports sent while the failure stood"
+submit "$H_SESSION" "/clear"
+poll 10 ends_in 1 idle || fail "/clear never released the failed turn's hold"
+cleared_row="$(request_rows | tail -1)"
 note "the report after /clear"
-printf '%s\n' "$hd_cleared"
-expect_eq "$(printf '%s' "$hd_cleared" | awk '{ print $2, $5 }')" "idle zeroth" "the report after /clear: idle, resuming as a fresh launch"
-submit "$S132" "/quit"
-wait_gone 5 "$S132" || fail "the real-backend app did not exit on /quit"
-poll 5 hd_last_is release || fail "the real-backend quit did not release the pane"
+printf '%s\n' "$cleared_row"
+expect_eq "$(printf '%s' "$cleared_row" | awk '{ print $2, $5 }')" "idle zeroth" "the report after /clear: idle, resuming as a fresh launch"
+submit "$H_SESSION" "/quit"
+wait_gone 5 "$H_SESSION" || fail "the real-backend app did not exit on /quit"
+poll 5 ends_in 1 release || fail "the real-backend quit did not release the pane"

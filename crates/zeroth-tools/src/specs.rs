@@ -14,7 +14,7 @@ use zeroth_model::tool_names::{
 
 /// 发给模型的一组工具定义，形式为 Chat Completions
 /// `{"type":"function","function":{name,description,parameters}}` 条目。
-/// 描述文字是提示工程（移植/改编自 codex 与 Claude Code），参数 Schema 是
+/// 描述文字是提示工程，参数 Schema 是
 /// 所有兼容 OpenAI 的提供方都接受的 Structured Outputs JSON Schema 子集。
 #[must_use]
 pub fn tool_specs() -> Vec<Value> {
@@ -325,7 +325,7 @@ pub(crate) fn glob_spec() -> Value {
 /// `AskUserQuestion` 工具定义（`docs/tools/ask.md`）——只在挂载了
 /// `ask::AskGate` 时提供（`LlmBackend::with_ask`）：没有它，没人能回答，
 /// 工具就没有存在的必要。子 agent 永远拿不到它（它们无法与用户对话）。描述与
-/// Schema 沿用 Claude Code 中同用途的工具。
+/// Schema 沿用 中同用途的工具。
 #[must_use]
 pub fn ask_spec() -> Value {
     function_spec(

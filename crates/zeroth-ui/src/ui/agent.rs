@@ -99,7 +99,7 @@ fn agent_status_color(status: zeroth_model::types::AgentStatus) -> Color {
 }
 
 /// One agent's two tree rows: the connector + description + dim counters,
-/// then the rail + `⎿  {status}`. Rows truncate at the width (Claude Code's
+/// then the rail + `⎿ {status}`. Rows truncate at the width (
 /// truncate-end), so the tree never wraps.
 fn agent_tree_rows(
     is_last: bool,

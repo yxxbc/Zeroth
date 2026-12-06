@@ -12,7 +12,7 @@ use super::*;
 pub const SHELL_VERB: &str = "Running";
 
 /// The notice committed when the user interrupts a turn (Esc mid-generation) —
-/// codex's wording, minus its `/feedback` plug. Recorded as a [`Role::Error`]
+/// wording, minus its `/feedback` plug. Recorded as a [`Role::Error`]
 /// message: like a backend failure, the notice is the turn's terminal state,
 /// with the turn's receipt (`Worked for 8s · ≈24.3k tokens`) committed under
 /// it. See `docs/input/interrupt.md`.
@@ -123,7 +123,7 @@ impl App {
     ///
     /// - the command itself is recorded **up front** as a [`Role::Shell`]
     ///   header message (`! pwd` on the dark user-style line) — the top of the
-    ///   codex-style exec cell, in history so a mid-run resize repaints it;
+    ///   exec cell, in history so a mid-run resize repaints it;
     /// - an **empty** streaming buffer (a shell turn has no assistant text) — so
     ///   [`is_streaming`] is true (the strip shows, a mid-run Enter queues) but
     ///   [`finish_stream`] records no phantom message;
@@ -456,7 +456,7 @@ impl App {
     ///   non-empty queue opts out: the user wants their follow-ups sent, so the
     ///   keep path runs instead.
     /// - **Something streamed** — keep any non-empty partial reply as an
-    ///   assistant message (codex never retracts streamed text), resolve every
+    ///   assistant message, resolve every
     ///   live tool call as [`ToolStatus::Failed`] with
     ///   [`INTERRUPT_TOOL_OUTPUT`] — the running one **and** each parallel
     ///   batch sibling still `Waiting` behind it, since a call that never
@@ -490,7 +490,7 @@ impl App {
             return None;
         }
         // A /compact turn: drop the half-streamed summary — the swap happens
-        // only at StreamDone (codex replaces history at the very end), so an
+        // only at StreamDone , so an
         // interrupt leaves the old context standing. Taking the buffer also
         // keeps the undo branch below from firing: the history tail may be an
         // unrelated user message (the marker was never appended), and pulling
@@ -635,7 +635,7 @@ impl App {
 
     /// Remove and return the turn's just-submitted user message(s) — the
     /// maximal run of trailing [`Role::User`] messages in [`history`] — joined
-    /// with newlines (a batch flushed as one turn records several; codex's
+    /// with newlines (a batch flushed as one turn records several;
     /// Alt+Up joins them the same way), plus their image attachments rebuilt
     /// as `(placeholder, path)` pairs: each message's paths are recorded in
     /// its text's placeholder-occurrence order (`paste::distribute_images`),
@@ -680,7 +680,7 @@ impl App {
 impl App {
     /// A `UserPromptSubmit` hook refused the prompt before the first request
     /// (`docs/tools/hooks.md`): end the turn and roll the submission back —
-    /// Claude Code's "erased from context". The just-recorded user
+    /// "erased from context". The just-recorded user
     /// message(s) leave history (the recorder's shrink-rewrite erases them
     /// from the rollout too), the text returns to the composer exactly like
     /// the interrupt-undo (so nothing typed is lost, and nothing the hook
@@ -757,7 +757,7 @@ pub struct StreamError {
 /// What interrupting a turn leaves behind ([`App::interrupt_turn`]), handed to
 /// the event loop to decide how to settle the screen.
 ///
-/// Two outcomes, mirroring codex's "keep what streamed" versus this codebase's
+/// Two outcomes, mirroring "keep what streamed" versus this codebase's
 /// "nothing streamed yet, so undo it" divergence (see `docs/input/interrupt.md`):
 #[derive(Debug, Clone, PartialEq, Eq)]
 // `Kept` is far larger than the empty `Undone`, by design: it carries the
@@ -777,7 +777,7 @@ pub enum InterruptedTurn {
     /// textarea" case.
     Undone,
     /// Some output had streamed — a partial reply and/or tool calls — so it
-    /// is **kept** in the transcript (codex never retracts what streamed).
+    /// is **kept** in the transcript .
     /// All of it but the receipt is also recorded in [`App::conversation`] so a
     /// later resize repaints it; the boundary records the receipt itself.
     Kept {

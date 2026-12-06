@@ -4,32 +4,32 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# the dummy AI PAUSES before streaming so the status indicator is
-# visible first (docs/ui/status-indicator.md), and the just-sent user message is
-# counted into the tally with the ↑ arrow. Launch with a longer startup delay
-# (overriding the smoke-wide short one), submit, then capture MID-PAUSE: the
-# status line must show with `↑ N tokens` and NO reply text yet — then the
-# reply must still stream once the pause elapses.
-S17="${S}_delay"
-DELAY_MSG="count my input tokens"
-# 21 chars → responses[0], which opens with this phrase.
-DELAY_REPLY="Sure thing"
-launch "$S17" 80 24 "env $CFG_ENV ZEROTH_STARTUP_DELAY_MS=2000 $BIN"
-submit "$S17" "$DELAY_MSG"
-sleep 0.9 # mid-pause: the 2s startup delay is still running
-delay_pause="$(tmux capture-pane -t "$S17" -p)"
-echo "==== captured visible screen (mid pre-stream pause — status shows, no reply yet) ===="
-printf '%s\n' "$delay_pause"
-# The reply must still arrive once the pause elapses (the pause is not a hang).
-delay_reply="$(wait_pane 6 "$S17" -S -40 -- -F "$DELAY_REPLY")" # up to ~6s
-echo "==== captured pane (after the pause — reply streaming, arrow flipped down) ===="
-printf '%s\n' "$delay_reply"
-tmux kill-session -t "$S17" 2>/dev/null
+# The demo backend deliberately waits before its first token so the status
+# indicator can be read while nothing has streamed yet
+# (docs/ui/status-indicator.md). During that wait the strip must already show
+# `esc to interrupt` and count the just-sent message as `↑ N tokens`, and no
+# reply text may be on screen. The reply must then still arrive — the pause is a
+# delay, not a hang — and the arrow must flip to `↓` once streaming starts.
+#
+# The 2s startup delay is the knob: sample at 0.9s, comfortably inside it.
+S20="${S}_delay"
+msg="count my input tokens" # 21 chars → responses[0]
+reply="Sure thing"         # the phrase responses[0] opens with
 
-# Phase 20: the pre-stream pause shows the status indicator with the input
-# counted as ↑ tokens, before any reply text.
-expect_has "$delay_pause" -F "esc to interrupt" "the status indicator is not visible during the pre-stream pause"
-expect_has "$delay_pause" -E "↑ [0-9]+ tokens" "the just-sent user message is not counted as '↑ N tokens' during the pause"
-expect_lacks "$delay_pause" -F "$DELAY_REPLY" "the reply streamed during the pause (the startup delay did not hold)"
-expect_has "$delay_reply" -F "$DELAY_REPLY" "the reply never streamed after the pause (a hang, not a delay)"
-expect_has "$delay_reply" -E "↓ [0-9]+ tokens" "the arrow did not flip to ↓ once the reply started streaming"
+launch "$S20" 80 24 "env $CFG_ENV ZEROTH_STARTUP_DELAY_MS=2000 $BIN"
+submit "$S20" "$msg"
+sleep 0.9
+
+during="$(tmux capture-pane -t "$S20" -p)"
+dump "visible screen mid pre-stream pause — status shows, no reply yet" "$during"
+
+after="$(wait_pane 6 "$S20" -S -40 -- -F "$reply")"
+dump "after the pause — reply streaming, arrow flipped down" "$after"
+
+tmux kill-session -t "$S20" 2>/dev/null
+
+expect_has "$during" -F "esc to interrupt" "the status indicator is not visible during the pre-stream pause"
+expect_has "$during" -E "↑ [0-9]+ tokens" "the just-sent user message is not counted as '↑ N tokens' during the pause"
+expect_lacks "$during" -F "$reply" "the reply streamed during the pause (the startup delay did not hold)"
+expect_has "$after" -F "$reply" "the reply never streamed after the pause (a hang, not a delay)"
+expect_has "$after" -E "↓ [0-9]+ tokens" "the arrow did not flip to ↓ once the reply started streaming"

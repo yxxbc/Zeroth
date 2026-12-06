@@ -12,7 +12,7 @@ pub const CHECKPOINT_RESTORED_NOTICE: &str = "Restored files to this session's c
 /// directory to the rewound-to message's checkpoint (`docs/state/checkpoint.md`).
 pub const CHECKPOINT_REWOUND_NOTICE: &str = "Reset files to the checkpoint for that message";
 
-/// The Esc-Esc backtrack gesture's state — codex's `BacktrackState`
+/// The Esc-Esc backtrack gesture's state — `BacktrackState`
 /// (`tui/src/app_backtrack.rs`): Esc from an idle, empty composer *primes* the
 /// gesture, a second Esc previews previous user messages highlighted in the
 /// transcript overlay, Esc/← / → step the highlight, and Enter rewinds the
@@ -20,26 +20,26 @@ pub const CHECKPOINT_REWOUND_NOTICE: &str = "Reset files to the checkpoint for t
 /// composer to edit. See `docs/input/backtrack.md`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Backtrack {
-    /// The first Esc armed the gesture (codex's `primed` — no timeout); any
+    /// The first Esc armed the gesture ; any
     /// non-Esc key disarms it. While armed the footer slot shows the
     /// `esc again to edit previous message` hint.
     pub primed: bool,
     /// `Some(i)` while the overlay preview is active: the highlighted user
     /// message, as an index into the conversation's user messages (oldest =
-    /// 0 — codex's `nth_user_message`). `None` when not previewing.
+    /// 0 — `nth_user_message`). `None` when not previewing.
     pub selected: Option<usize>,
     /// Set when the preview opens or the highlight moves; the next overlay
     /// draw scrolls the highlight into view and consumes it
-    /// ([`App::take_backtrack_scroll`] — codex's `scroll_chunk_into_view`),
+    /// ,
     /// so it never fights the user's own scrolling afterwards.
     pub scroll_pending: bool,
 }
 
 impl App {
     /// The history indices of the conversation's user messages ([`Role::User`]
-    /// prompts, oldest first) — the backtrack gesture's target list (codex's
+    /// prompts, oldest first) — the backtrack gesture's target list (
     /// `user_positions_iter`). A `!` shell header is user-*typed* but not a
-    /// user *prompt*, so it is never a target (codex only walks user cells).
+    /// user *prompt*, so it is never a target .
     fn user_message_positions(&self) -> Vec<usize> {
         self.conversation
             .history
@@ -51,7 +51,7 @@ impl App {
     }
 
     /// Is there a previous user message for Esc-Esc to edit? Gates priming
-    /// (codex's `has_backtrack_target`) — with no target, idle Esc keeps its
+    /// — with no target, idle Esc keeps its
     /// historical meaning here: quit. See `docs/input/backtrack.md`.
     #[must_use]
     pub fn has_backtrack_target(&self) -> bool {
@@ -64,7 +64,7 @@ impl App {
     /// Would Esc in the Ctrl+O transcript overlay **begin** the backtrack
     /// preview instead of closing the overlay? True exactly when idle (no
     /// running turn), with no inline modal open, outside an agent session
-    /// view, and with a previous user message to edit — codex's Ctrl+T → Esc
+    /// view, and with a previous user message to edit — Ctrl+T → Esc
     /// path. The one predicate the overlay's Esc key arm
     /// (`on_key_tool_view`) and its closing hint row (`ui::render_tool_view` —
     /// `q/ctrl+o to quit   esc to edit prev` vs `q/esc/ctrl+o to quit`) share,
@@ -106,7 +106,7 @@ impl App {
     }
 
     /// The primed second Esc: open the transcript overlay as a backtrack
-    /// preview (codex's `open_backtrack_preview`). The caller returns
+    /// preview . The caller returns
     /// [`Action::ToggleToolView`] so the loop enters the overlay screen.
     pub(super) fn open_backtrack_preview(&mut self) {
         self.nav.view = View::ToolOutput;
@@ -115,7 +115,7 @@ impl App {
     }
 
     /// Step the preview highlight (`-1` older, `+1` newer), clamped at both
-    /// ends (codex saturates the same way). A move requests a scroll-into-view.
+    /// ends . A move requests a scroll-into-view.
     pub(super) fn step_backtrack(&mut self, delta: isize) {
         let count = self.user_message_positions().len();
         if let Some(selected) = self.composer.backtrack.selected
@@ -132,7 +132,7 @@ impl App {
     /// Confirm the preview (Enter): drop the highlighted user message and
     /// everything after it from the history, reset the gesture, return to the
     /// conversation view, and put the message's text back in the composer to
-    /// edit — codex's rollback + `set_composer_text`, except there is no
+    /// edit — rollback + `set_composer_text`, except there is no
     /// backend session to fork: one prompt per turn means truncating
     /// [`history`] *is* the whole rewind. The loop's return-from-overlay
     /// repaint rebuilds the inline view from the truncated history. The
@@ -202,7 +202,7 @@ impl App {
     /// Take the pending scroll-into-view request, if any. The overlay draw
     /// calls this once per frame and, when it returns true, applies
     /// `ui::backtrack_scroll`'s decision via [`apply_backtrack_scroll`] —
-    /// consumed so it runs once per selection change, like codex's
+    /// consumed so it runs once per selection change, like
     /// `scroll_chunk_into_view`, never fighting manual scrolling.
     ///
     /// [`apply_backtrack_scroll`]: App::apply_backtrack_scroll

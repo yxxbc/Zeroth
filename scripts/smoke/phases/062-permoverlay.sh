@@ -4,101 +4,85 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# a permission request that arrives UNDER the Ctrl+O overlay,
-# answered after the return (docs/state/permissions.md). The overlay return's reflow
-# rebuilds the screen with the prompt already open — a one-way reseat whose
-# plain collapse used to strand the box above a band of blank rows (the
-# "newlines at the bottom after answering, but only when Ctrl+O was opened
-# first" bug — the resize twin Phase 60 guards, reached through the overlay
-# instead). Any rebuild under an open prompt notes itself (term's
-# modal-scrolled flag) and the close purge-rebuilds: box flush at the bottom,
-# each message committed exactly once. The startup delay is stretched so
-# Ctrl+O reliably lands in the pre-stream pause, BEFORE the request fires.
-S62="${S}_permoverlay"
-PERMOVERLAY_APP="env $CFG_ENV_NOHIST ZEROTH_STARTUP_DELAY_MS=1200 $BIN"
-launch "$S62" 80 44 "$PERMOVERLAY_APP"
-# Fill the screen so the composer sits flush at the bottom (the bug needs the
-# stranded band to be visible under a full screen).
-for permoverlay_msg in "hello there" "tell me more about it" "and a little more"; do
-	submit "$S62" "$permoverlay_msg"
-	# Wait for the turn to START before waiting for it to end: the settle loop
-	# below breaks on the ABSENCE of the status line, so on a loaded machine —
-	# eight workers on four cores — it can sample before the first frame paints,
-	# break at once and race the turn it was meant to wait out. Phase 62 failed
-	# exactly that way in a full parallel run while passing alone.
-	wait_for 20 "$S62" -F "esc to interrupt"
+# A permission request can land while the Ctrl+O transcript overlay is up, and
+# gets answered only after the user comes back (docs/state/permissions.md).
+# The return has to reflow the screen with the prompt already open — a
+# one-way reseat. Simply collapsing used to leave the box hovering above a
+# stretch of blank rows: the "newlines at the bottom after answering, but only
+# when Ctrl+O was opened first" report, the overlay twin of the resize bug
+# Phase 60 covers. A rebuild under an open prompt now marks the terminal
+# (modal-scrolled), so closing the prompt purges and rebuilds for real: box
+# flush against the bottom and every message committed exactly once.
+# The startup delay is lengthened so Ctrl+O reliably lands in the pre-stream
+# pause, before the permission request fires.
+PO="${S}_permoverlay"
+OVERLAY_APP="env $CFG_ENV_NOHIST ZEROTH_STARTUP_DELAY_MS=1200 $BIN"
+launch "$PO" 80 44 "$OVERLAY_APP"
+
+# Where the composer/footer ended up: the last footer row in a capture.
+footer_row() { printf '%s\n' "$1" | grep -nF 'dummy_model_name ·' | tail -1 | cut -d: -f1; }
+# Once the turn is running the status line is up; absent again means settled.
+settled() { ! pane_has "$PO" -F "esc to interrupt"; }
+
+# Stack a few turns so the composer is pressed against the bottom — the bug
+# only shows when the stranded band would be visible under a full screen.
+for msg in "hello there" "tell me more about it" "and a little more"; do
+	submit "$PO" "$msg"
+	# Wait for the turn to start before waiting for it to finish: the settle
+	# check below fires on the status line's ABSENCE, so on a busy machine it
+	# can sample before the first frame and return immediately, racing the
+	# turn it was supposed to outlast. That exact race bit Phase 62 in a full
+	# parallel run while it passed on its own.
+	wait_for 20 "$PO" -F "esc to interrupt"
 	sleep 0.6
-	for _ in $(seq 1 300); do
-		cap="$(tmux capture-pane -t "$S62" -p)"
-		if ! printf '%s' "$cap" | grep -qF "esc to interrupt"; then
-			break
-		fi
-		sleep 0.1
-	done
+	poll 30 settled
 	sleep 0.3
 done
-permoverlay_before="$(tmux capture-pane -t "$S62" -p)"
-permoverlay_before_row=$(printf '%s\n' "$permoverlay_before" | grep -nF 'dummy_model_name ·' | tail -1 | cut -d: -f1)
-submit "$S62" "permission demo please"
+
+before_frame="$(pane "$PO")"
+before_row="$(footer_row "$before_frame")"
+submit "$PO" "permission demo please"
 sleep 0.2
-# Into the transcript overlay while the dummy still pauses — the permission
-# request then lands with the alternate screen up.
-tmux send-keys -t "$S62" C-o
-permoverlay_overlay=""
-for _ in $(seq 1 200); do
-	cap="$(tmux capture-pane -t "$S62" -p)"
-	if printf '%s' "$cap" | grep -qF "Write(hello.py)"; then
-		permoverlay_overlay="$cap"
-		break
-	fi
-	sleep 0.05
-done
+# Duck into the transcript overlay while the dummy is still pausing; the
+# request arrives with the alternate screen already up.
+keys "$PO" C-o
+overlay_frame="$(wait_pane 10 "$PO" -F "Write(hello.py)")" || overlay_frame=""
 sleep 0.3
-echo "==== Phase 62: overlay up with the request pending underneath ===="
-printf '%s\n' "$permoverlay_overlay" | tail -8
-# Back to the inline view: the return repaint must show the waiting prompt.
-tmux send-keys -t "$S62" C-o
-permoverlay_prompt=""
-for _ in $(seq 1 100); do
-	cap="$(tmux capture-pane -t "$S62" -p)"
-	if printf '%s' "$cap" | grep -qF "Do you want to create hello.py?"; then
-		permoverlay_prompt="$cap"
-		break
-	fi
-	sleep 0.05
-done
-echo "==== Phase 62: the prompt after the overlay return ===="
-printf '%s\n' "$permoverlay_prompt"
-tmux send-keys -t "$S62" -l "1"
-for _ in $(seq 1 300); do
-	cap="$(tmux capture-pane -t "$S62" -p)"
-	if printf '%s' "$cap" | grep -qF "the file is written" &&
-		! printf '%s' "$cap" | grep -qF "esc to interrupt"; then
-		break
-	fi
-	sleep 0.05
-done
+note "overlay up with the request pending underneath"
+printf '%s\n' "$overlay_frame" | tail -8
+
+# Back to the inline view: the return's repaint must carry the waiting prompt.
+keys "$PO" C-o
+prompt_frame="$(wait_pane 5 "$PO" -F "Do you want to create hello.py?")" || prompt_frame=""
+dump "the prompt after the overlay return" "$prompt_frame"
+
+keys "$PO" -l "1"
+finished_demo() {
+	pane_has "$PO" -F "the file is written" && ! pane_has "$PO" -F "esc to interrupt"
+}
+poll 15 finished_demo
 sleep 0.6
-permoverlay_final="$(tmux capture-pane -t "$S62" -p)"
-echo "==== Phase 62: final pane (the box must be back flush at the bottom) ===="
-printf '%s\n' "$permoverlay_final"
-permoverlay_footer=$(printf '%s\n' "$permoverlay_final" | grep -nF 'dummy_model_name ·' | tail -1 | cut -d: -f1)
-permoverlay_hist="$(tmux capture-pane -t "$S62" -p -S -200)"
-permoverlay_dupes=$(printf '%s\n' "$permoverlay_hist" | grep -cF '❯ permission demo please')
-tmux kill-session -t "$S62" 2>/dev/null
-echo "==== Phase 62: a prompt raised under the overlay still closes flush ===="
-if [ "${permoverlay_before_row:-0}" != "44" ]; then
-	fail "the box was not flush at the bottom before the turn (footer on row ${permoverlay_before_row:-none} of 44), so the check proves nothing"
+
+final_frame="$(pane "$PO")"
+dump "final pane (the box must be back flush at the bottom)" "$final_frame"
+final_row="$(footer_row "$final_frame")"
+history="$(pane "$PO" -S -200)"
+echoed="$(printf '%s\n' "$history" | grep -cF '❯ permission demo please')"
+tmux kill-session -t "$PO" 2>/dev/null
+note "a prompt raised under the overlay still closes flush"
+
+if [ "${before_row:-0}" != "44" ]; then
+	fail "the box was not flush at the bottom before the turn (footer on row ${before_row:-none} of 44), so the check proves nothing"
 fi
-if [ -z "$permoverlay_overlay" ]; then
+if [ -z "$overlay_frame" ]; then
 	fail "the pending Write call never showed inside the overlay (the request did not land under it)"
 fi
-if [ -z "$permoverlay_prompt" ]; then
+if [ -z "$prompt_frame" ]; then
 	fail "the permission prompt never showed after the overlay return"
 fi
-if [ "${permoverlay_footer:-0}" != "44" ]; then
-	fail "after answering, the footer sits on row ${permoverlay_footer:-none} of the 44-row pane: the box is floating above the blank band the collapsed prompt left (the Ctrl+O-first newlines bug)"
+if [ "${final_row:-0}" != "44" ]; then
+	fail "after answering, the footer sits on row ${final_row:-none} of the 44-row pane: the box is floating above the blank band the collapsed prompt left (the Ctrl+O-first newlines bug)"
 fi
-if [ "${permoverlay_dupes:-0}" != "1" ]; then
-	fail "'❯ permission demo please' appears $permoverlay_dupes times in scrollback+screen (the close rebuild lost or duplicated rows)"
+if [ "$echoed" != "1" ]; then
+	fail "'❯ permission demo please' appears $echoed times in scrollback+screen (the close rebuild lost or duplicated rows)"
 fi

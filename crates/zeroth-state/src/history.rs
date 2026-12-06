@@ -4,7 +4,7 @@
 //! The composer's ↑/↓ recall and Ctrl+R reverse search read
 //! `InputHistory::entries`; to make them span sessions we persist every
 //! submitted input to an append-only JSONL file and seed `entries` from it at
-//! startup. This module owns *only* the on-disk format — one codex-shaped JSON
+//! startup. This module owns *only* the on-disk format — one builtin-shaped JSON
 //! object per line:
 //!
 //! ```text
@@ -20,8 +20,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// One history line on disk — codex's `HistoryEntry` schema. `session_id`/`ts`
-/// are recorded for the file's self-description and codex interop; the app never
+/// One history line on disk — `HistoryEntry` schema. `session_id`/`ts`
+/// are recorded for the file's self-description and interop; the app never
 /// reads them back (only `text` seeds `entries`). Unknown extra fields are
 /// ignored on parse (serde's default), so a file a future build wrote still
 /// loads — the forward-compatibility contract, like `session`'s reader.
@@ -53,7 +53,7 @@ pub fn history_line(session_id: &str, ts: u64, text: &str) -> String {
 /// order `InputHistory::seed` wants). Blank lines, lines that don't parse as a
 /// `HistoryRecord`, and records whose `text` is empty are skipped — a torn
 /// last line, a future-version line, or a hand-edited empty entry never breaks
-/// the load or seeds a blank recall entry (codex's forward-compatible reader;
+/// the load or seeds a blank recall entry (forward-compatible reader;
 /// `record` never writes an empty text, but a hand-edited/future file could).
 ///
 #[must_use]

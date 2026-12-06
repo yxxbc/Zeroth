@@ -26,7 +26,7 @@ fn enter_with_blank_input_does_nothing() {
 #[test]
 fn enter_while_streaming_does_not_submit() {
     // A turn is in flight: Enter never produces Submit — it steers the
-    // message into that turn (codex's submit_user_message) and consumes the
+    // message into that turn and consumes the
     // composer. See docs/input/queue.md.
     let mut app = App::new();
     app.editor.input = TextArea::from_text("hello");
@@ -71,7 +71,7 @@ fn ctrl_j_inserts_a_newline_too() {
     // Ctrl+J is the *universal* newline key: in raw mode the byte 0x0A parses
     // to Char('j')+CONTROL on every terminal (no keyboard enhancement needed),
     // so it's the reliable fallback when a terminal can't report Shift+Enter
-    // (codex binds Ctrl+J the same way). See docs/input/shift-enter.md.
+    // . See docs/input/shift-enter.md.
     let mut app = App::new();
     app.editor.input = TextArea::from_text("a");
     let ctrl_j = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL);
@@ -124,7 +124,7 @@ fn ctrl_c_quits() {
     assert_eq!(app.on_key(ctrl_c), Action::Quit);
 }
 
-// --- Ctrl+C clears a non-empty input before it quits (codex-style) ---
+// --- Ctrl+C clears a non-empty input before it quits ---
 
 #[test]
 fn ctrl_c_with_text_in_the_input_clears_it_instead_of_quitting() {
@@ -206,7 +206,7 @@ fn down_steps_forward_and_clears_past_the_newest() {
     assert_eq!(
         app.editor.input.text(),
         "",
-        "past the newest the composer clears (codex's exit-browsing)"
+        "past the newest the composer clears"
     );
     app.on_key(key(KeyCode::Down));
     assert_eq!(app.editor.input.text(), "", "a further down is a no-op");
@@ -290,7 +290,7 @@ fn a_sent_message_duplicating_a_cleared_draft_is_still_persisted() {
     );
 }
 
-// ===== `?` shortcuts band (codex's footer shortcut overlay — docs/ui/shortcuts.md) =====
+// ===== `?` shortcuts band =====
 
 #[test]
 fn question_mark_with_an_empty_composer_toggles_the_shortcuts_band() {
@@ -306,7 +306,7 @@ fn question_mark_with_an_empty_composer_toggles_the_shortcuts_band() {
 
 #[test]
 fn shift_question_mark_also_toggles_the_band() {
-    // Terminals differ in whether Shift+/ reports SHIFT — codex binds both.
+    // Terminals differ in whether Shift+/ reports SHIFT — binds both.
     let mut app = App::new();
     let shift_q = KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT);
     app.on_key(shift_q);
@@ -324,7 +324,7 @@ fn question_mark_types_into_a_non_empty_draft() {
 
 #[test]
 fn any_other_key_closes_the_band_but_still_acts() {
-    // codex's reset_mode_after_activity: the overlay is display-only, never
+    // reset_mode_after_activity: the overlay is display-only, never
     // modal — the key that dismisses it still does its normal job.
     let mut app = App::new();
     app.on_key(key(KeyCode::Char('?')));
@@ -355,7 +355,7 @@ fn esc_only_dismisses_the_shortcuts_band_when_idle() {
     );
 }
 
-// --- cursor editing (the codex-style textarea, dispatched from on_key) ---
+// --- cursor editing ---
 
 #[test]
 fn left_and_right_arrows_move_the_input_cursor() {
@@ -609,7 +609,7 @@ fn enter_runs_the_clear_command_emptying_history() {
 
 #[test]
 fn enter_runs_the_quit_command() {
-    // `/quit` exits the app, like codex's `/quit` ("exit Codex").
+    // `/quit` exits the app, like `/quit` .
     let mut app = App::new();
     type_str(&mut app, "/quit");
     assert_eq!(app.on_key(key(KeyCode::Enter)), Action::Quit);
@@ -728,7 +728,7 @@ fn search_is_case_insensitive() {
 fn search_skips_older_duplicates_of_the_same_text() {
     let history = history_of(&["dup", "other dup", "dup"]);
     // "dup" was recorded at 0 and again at 2 (not adjacent, so both kept);
-    // the search keeps only the newest occurrence — codex's seen_texts.
+    // the search keeps only the newest occurrence — seen_texts.
     assert_eq!(history.search("dup"), vec![2, 1]);
 }
 
@@ -817,7 +817,7 @@ fn accepting_seats_arrow_browsing_at_the_match() {
     type_query(&mut app, "two");
     app.on_key(key(KeyCode::Enter));
     assert_eq!(app.editor.input.text(), "beta two");
-    // ↑ continues *older* from the accepted entry, codex-style.
+    // ↑ continues *older* from the accepted entry, .
     app.on_key(key(KeyCode::Up));
     assert_eq!(app.editor.input.text(), "alpha one");
 }
@@ -859,7 +859,7 @@ fn ctrl_c_cancels_the_search_instead_of_clearing_or_quitting() {
 
 #[test]
 fn an_edit_that_creates_a_leading_bang_absorbs_it() {
-    // codex syncs the mode from the text after every edit, so inserting a
+    // syncs the mode from the text after every edit, so inserting a
     // `!` in front of an existing draft enters shell mode too.
     let mut app = App::new();
     type_query(&mut app, "ls");
@@ -975,7 +975,7 @@ fn submitting_an_unmatched_at_query_closes_the_picker() {
 
 #[test]
 fn any_other_key_unprimes() {
-    // Codex resets priming on any non-Esc key — no timeout, no sticky arm.
+    // resets priming on any non-Esc key — no timeout, no sticky arm.
     let mut app = App::new();
     exchange(&mut app, "hello", "hi");
     app.on_key(key(KeyCode::Esc));
@@ -1033,7 +1033,7 @@ fn esc_and_left_step_the_preview_older_saturating() {
     assert_eq!(
         app.composer.backtrack.selected,
         Some(0),
-        "stepping stops at the oldest (codex saturates)"
+        "stepping stops at the oldest"
     );
 }
 
@@ -1136,7 +1136,7 @@ fn q_cancels_the_preview_without_truncating() {
 
 #[test]
 fn esc_in_the_overlay_begins_the_preview_when_idle_with_a_target() {
-    // Codex's Ctrl+T → Esc path: Esc inside an already-open transcript
+    // Ctrl+T → Esc path: Esc inside an already-open transcript
     // view starts backtracking in place instead of closing the view.
     let mut app = App::new();
     exchange(&mut app, "hello", "hi");
@@ -1262,7 +1262,7 @@ fn enter_on_an_empty_picker_does_nothing() {
 
 #[test]
 fn ctrl_c_closes_the_picker_not_the_app() {
-    // Codex's from-a-session picker: Ctrl+C leaves the picker, never the
+    // from-a-session picker: Ctrl+C leaves the picker, never the
     // app (the startup picker's quit has no equivalent here).
     let mut app = picker_app(&[("a", "hello")]);
     assert_eq!(app.on_key(ctrl('c')), Action::CloseResumePicker);

@@ -4,68 +4,64 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# the input history PERSISTS across sessions (docs/input/history-persistence.md).
-# Submit a distinctive message in one process — written to an isolated
-# ZEROTH_HISTORY_FILE — then launch a SECOND process against the same file:
-# ↑ recalls the previous session's message and Ctrl+R finds it. Proves both the
-# ↑/↓ recall and the Ctrl+R search span sessions (the seed loads the file into
-# InputHistory::entries, which both read).
-HISTFILE="$(mktemp -u "$SMOKE_TMP/hist.XXXXXX").jsonl"
-HAPP="env $CFG_ENV ZEROTH_HISTORY_FILE=$HISTFILE ZEROTH_STARTUP_DELAY_MS=$SMOKE_STARTUP_MS $BIN"
-PMSG="persist_across_sessions_42"
-S37="${S}_persist"
-launch "$S37" 80 24 "$HAPP"
-submit "$S37" "$PMSG"
-# The submit is flushed to the history file at the next loop tick — poll the
-# file (this file's own rule: poll, don't fixed-sleep) rather than guessing.
-persist_written=""
-for _ in $(seq 1 40); do # up to ~4s
-	if [ -f "$HISTFILE" ] && grep -qF "$PMSG" "$HISTFILE"; then
-		persist_written="yes"
-		break
-	fi
-	sleep 0.1
-done
-persist_file_contents="$(cat "$HISTFILE" 2>/dev/null)"
-echo "==== Phase 37: history file after session A ===="
-printf '%s\n' "$persist_file_contents"
-tmux send-keys -t "$S37" C-c # empty composer → quit session A
-sleep 0.3
-tmux kill-session -t "$S37" 2>/dev/null
+# History survives a restart (docs/input/history-persistence.md). One process
+# submits a unique line; because ZEROTH_HISTORY_FILE points into the fixture,
+# that line lands in a JSONL file we control. A second process is started
+# against the same file and must find the line both via ↑ recall and via Ctrl+R
+# search — both read the same seeded InputHistory::entries list.
+history_file="$(mktemp -u "$SMOKE_TMP/history.XXXXXX").jsonl"
+history_app="env $CFG_ENV ZEROTH_HISTORY_FILE=$history_file ZEROTH_STARTUP_DELAY_MS=$SMOKE_STARTUP_MS $BIN"
+marker="persist_across_sessions_42"
 
-# Corrupt the file's tail with an invalid-UTF-8 line (a torn/interleaved append
-# leaves such bytes): the lossy load must skip ONLY this line, not discard the
-# whole history — so session B's recall below still works. With the old
-# read_to_string load this single bad byte wiped all persisted history.
-printf '\377\376 torn-not-valid-utf8\n' >>"$HISTFILE"
+first_sess="${S}_persist"
+launch "$first_sess" 80 24 "$history_app"
+submit "$first_sess" "$marker"
 
-# Session B: a fresh process against the SAME history file.
-S37B="${S}_persist_b"
-launch "$S37B" 80 24 "$HAPP"
-tmux send-keys -t "$S37B" Up # recall from the persisted (cross-session) history
-sleep 0.3
-persist_recall="$(tmux capture-pane -t "$S37B" -p)"
-echo "==== Phase 37: session B — Up recalls the persisted message ===="
-printf '%s\n' "$persist_recall"
-tmux send-keys -t "$S37B" C-c # clears the recalled draft (non-empty composer)
-sleep 0.2
-tmux send-keys -t "$S37B" C-r # open reverse-i-search
-sleep 0.2
-tmux send-keys -t "$S37B" -l "persist_across"
-sleep 0.3
-persist_search="$(tmux capture-pane -t "$S37B" -p)"
-echo "==== Phase 37: session B — Ctrl+R finds the persisted message ===="
-printf '%s\n' "$persist_search"
-tmux send-keys -t "$S37B" Escape
-sleep 0.2
-tmux kill-session -t "$S37B" 2>/dev/null
-rm -f "$HISTFILE"
-
-# Phase 37: the input history persists across sessions (docs/input/history-persistence.md).
-if [ "$persist_written" != "yes" ]; then
-	fail "the submitted message was never written to the history file (append broken)"
+# The write happens on the next event-loop tick, so wait for the file to gain
+# the record instead of assuming a fixed delay.
+if ! wait_file 4 "$history_file" -F "$marker"; then
+	fail "the submitted message never reached the history file (append is broken)"
 fi
-expect_has "$persist_file_contents" -F "\"text\":\"$PMSG\"" "the history file lacks the JSONL record for the submitted message"
-expect_has "$persist_recall" -F "$PMSG" "Up in a FRESH session did not recall the previous session's message (seed/persistence broken)"
-expect_has "$persist_search" -F "reverse-i-search:" "Ctrl+R did not open the reverse-i-search line in the fresh session"
-expect_has "$persist_search" -F "$PMSG" "Ctrl+R search did not find the persisted message in the fresh session"
+recorded="$(cat "$history_file" 2>/dev/null)"
+dump "history file after session A" "$recorded"
+
+keys "$first_sess" C-c # composer is empty → this quits session A
+sleep 0.3
+tmux kill-session -t "$first_sess" 2>/dev/null
+
+# Simulate a torn append: a line of invalid UTF-8. Loading must be lossy and
+# skip only that record, keeping the rest — under the old read_to_string path
+# this one byte would erase the entire history and session B below would fail.
+printf '\377\376 torn-not-valid-utf8\n' >>"$history_file"
+
+second_sess="${S}_persist_b"
+launch "$second_sess" 80 24 "$history_app"
+
+keys "$second_sess" Up
+sleep 0.3
+recalled="$(pane "$second_sess")"
+dump "session B — Up recalls the persisted message" "$recalled"
+
+keys "$second_sess" C-c # drop the recalled draft so Ctrl+R starts clean
+sleep 0.2
+keys "$second_sess" C-r
+sleep 0.2
+type_text "$second_sess" "persist_across"
+sleep 0.3
+searched="$(pane "$second_sess")"
+dump "session B — Ctrl+R finds the persisted message" "$searched"
+
+keys "$second_sess" Escape
+sleep 0.2
+tmux kill-session -t "$second_sess" 2>/dev/null
+rm -f "$history_file"
+
+note "the input history persists across sessions (docs/input/history-persistence.md)"
+expect_has "$recorded" -F "\"text\":\"$marker\"" \
+	"the history file has no JSONL record for the submitted message"
+expect_has "$recalled" -F "$marker" \
+	"a fresh session's Up did not recall the earlier session's message (seed/persistence broken)"
+expect_has "$searched" -F "reverse-i-search:" \
+	"Ctrl+R did not show its reverse-i-search line in the fresh session"
+expect_has "$searched" -F "$marker" \
+	"the Ctrl+R search missed the persisted message in the fresh session"

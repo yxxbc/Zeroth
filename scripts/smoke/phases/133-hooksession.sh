@@ -4,229 +4,253 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# The session events (docs/tools/hooks.md) need a real backend, so the app runs
-# against a stub provider that refuses every request with a 400 — the turn
-# fails, never retried. Every hooked event appends its payload (one JSON line)
-# to a log. What it proves, in Claude Code's terms:
-#   - SessionStart is held while the startup review asks about the hooks
-#     (docs/state/config-review.md), then fires as the session opens, before any
-#     prompt, in the background: a handler that sleeps does not hold up the
-#     first frame,
-#     and a turn sent while it runs waits for it — its UserPromptSubmit
-#     lands after it, and its context reaches the request the provider got;
-#   - session_id is the conversation's own id, the one `--resume` takes: the
-#     rollout file is named by it, the first prompt's payload already names
-#     the transcript, and a /clear moves it on (SessionEnd names the old one,
-#     SessionStart the new one);
-#   - a turn that ends on an error fires StopFailure, typed by the error;
-#   - a quit fires SessionEnd last, and the offline demo fires neither end;
-#   - a bare --resume fires nothing while its picker is up: dismissed, the
-#     fresh conversation begins (`startup`); picked, the resumed one does
-#     (`resume`, under its own id) and the fresh one, never begun, gets no
-#     SessionEnd.
-HS_PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
-HS_BODIES="$SMOKE_TMP/bodies133.jsonl"
-python3 - "$HS_PORT" "$HS_BODIES" <<'PY' &
+# Lifecycle events (docs/tools/hooks.md) need a real backend, so the app here
+# talks to a stub provider that rejects every request with a 400: the turn
+# fails once, never retried. Each hooked event appends one JSON payload line
+# to a log. What is proven, in Claude Code's vocabulary:
+#   - SessionStart is held back while the startup review asks about the hooks
+#     (docs/state/config-review.md), then fires as the session opens, before
+#     any prompt, in the background (a sleeping handler does not delay the
+#     first frame). A turn sent while it runs waits for it: that turn's
+#     UserPromptSubmit comes after, and the SessionStart context reaches the
+#     request the provider receives.
+#   - session_id is the conversation's own id, the one `--resume` accepts:
+#     the rollout file is named after it, the first prompt's payload already
+#     names that transcript, and /clear moves on (SessionEnd names the old id,
+#     SessionStart the new one).
+#   - a turn that ends in an error fires StopFailure, carrying the error kind.
+#   - quitting fires SessionEnd last; the offline demo fires neither end.
+#   - a bare --resume fires nothing while its picker is up. Dismissed, the
+#     fresh conversation begins (`startup`); picked, the resumed conversation
+#     begins (`resume`, with its own id) and the fresh one, never begun, gets
+#     no SessionEnd.
+sess_port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+sess_bodies="$SMOKE_TMP/bodies133.jsonl"
+
+python3 - "$sess_port" "$sess_bodies" <<'PY' &
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-bodies = sys.argv[2]
+BODY_LOG = sys.argv[2]
+
 
 class Stub(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send(200, b'{"object":"list","data":[{"id":"stub-model"}]}')
-
-    def do_POST(self):
-        body = self.rfile.read(int(self.headers.get("content-length") or 0))
-        with open(bodies, "ab") as out:
-            out.write(body.replace(b"\n", b" ") + b"\n")
-        self.send(400, b'{"error":{"message":"smoke133 refused"}}')
-
-    def send(self, status, data):
+    def reply(self, status, payload):
         self.send_response(status)
         self.send_header("content-type", "application/json")
-        self.send_header("content-length", str(len(data)))
+        self.send_header("content-length", str(len(payload)))
         self.end_headers()
-        self.wfile.write(data)
+        self.wfile.write(payload)
+
+    def do_GET(self):
+        self.reply(200, b'{"object":"list","data":[{"id":"stub-model"}]}')
+
+    def do_POST(self):
+        request = self.rfile.read(int(self.headers.get("content-length") or 0))
+        # One request per line: the newlines inside the JSON are flattened so
+        # the body log stays line-addressable for grep.
+        with open(BODY_LOG, "ab") as sink:
+            sink.write(request.replace(b"\n", b" ") + b"\n")
+        self.reply(400, b'{"error":{"message":"smoke133 refused"}}')
 
     def log_message(self, *_args):
         pass
 
+
 HTTPServer(("127.0.0.1", int(sys.argv[1])), Stub).serve_forever()
 PY
-HS_STUB=$!
-smoke_on_exit kill "$HS_STUB"
-HS_PROVIDERS="$SMOKE_TMP/providers133.toml"
-printf '[providers.stub]\nname = "Stub"\n\n[providers.stub.kwargs]\napi_base = "http://127.0.0.1:%s/v1"\n' "$HS_PORT" >"$HS_PROVIDERS"
+sess_stub=$!
+smoke_on_exit kill "$sess_stub"
 
-HS_LOG="$SMOKE_TMP/events133.jsonl"
-HS_HOOKS="$SMOKE_TMP/hooks133.json"
-hs_record="cat >> $HS_LOG; echo >> $HS_LOG"
-cat >"$HS_HOOKS" <<HOOKS
+sess_providers="$SMOKE_TMP/providers133.toml"
+printf '[providers.stub]\nname = "Stub"\n\n[providers.stub.kwargs]\napi_base = "http://127.0.0.1:%s/v1"\n' "$sess_port" >"$sess_providers"
+
+sess_log="$SMOKE_TMP/events133.jsonl"
+sess_hooks="$SMOKE_TMP/hooks133.json"
+sess_record="cat >> $sess_log; echo >> $sess_log"
+cat >"$sess_hooks" <<HOOKS
 {"hooks": {
   "SessionStart": [{"hooks": [{"type": "command",
-    "command": "sleep 2; $hs_record; echo smoke133-session-context"}]}],
-  "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "$hs_record"}]}],
-  "StopFailure": [{"hooks": [{"type": "command", "command": "$hs_record"}]}],
-  "SessionEnd": [{"hooks": [{"type": "command", "command": "$hs_record"}]}]
+    "command": "sleep 2; $sess_record; echo smoke133-session-context"}]}],
+  "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "$sess_record"}]}],
+  "StopFailure": [{"hooks": [{"type": "command", "command": "$sess_record"}]}],
+  "SessionEnd": [{"hooks": [{"type": "command", "command": "$sess_record"}]}]
 }}
 HOOKS
-HS_ENV="$CFG_ENV_NOHIST ZEROTH_HOOKS=1 ZEROTH_HOOKS_FILE=$HS_HOOKS"
-HS_REAL="env NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 $HS_ENV ZEROTH_PROVIDERS_FILE=$HS_PROVIDERS ZEROTH_PROVIDER=stub ZEROTH_MODEL=stub-model STUB_API_KEY=stand-in $BIN_ABS"
 
-# hs_events — the logged events, one `Event:qualifier:session_id` per line.
-hs_events() {
-	[ -f "$HS_LOG" ] || return 0
-	python3 - "$HS_LOG" <<'PY'
-import json, sys
-for line in open(sys.argv[1], encoding="utf-8"):
-    line = line.strip()
-    if not line:
+sess_env="$CFG_ENV_NOHIST ZEROTH_HOOKS=1 ZEROTH_HOOKS_FILE=$sess_hooks"
+sess_real="env NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 $sess_env ZEROTH_PROVIDERS_FILE=$sess_providers ZEROTH_PROVIDER=stub ZEROTH_MODEL=stub-model STUB_API_KEY=stand-in $BIN_ABS"
+
+# event_lines — one `Event:qualifier:session_id` per logged event, in order.
+event_lines() {
+	[ -f "$sess_log" ] || return 0
+	python3 - "$sess_log" <<'PY'
+import json
+import sys
+
+for raw in open(sys.argv[1], encoding="utf-8"):
+    raw = raw.strip()
+    if not raw:
         continue
-    event = json.loads(line)
-    name = event["hook_event_name"]
-    qualifier = event.get("source") or event.get("reason") or event.get("error") or ""
-    print(f"{name}:{qualifier}:{event['session_id']}")
+    event = json.loads(raw)
+    qualifier = (event.get("source") or event.get("reason")
+                 or event.get("error") or "")
+    print("{}:{}:{}".format(event["hook_event_name"], qualifier,
+                            event["session_id"]))
 PY
 }
-# hs_field N FIELD — FIELD of the Nth logged payload (1-based), "null" when null.
-hs_field() {
-	python3 - "$HS_LOG" "$1" "$2" <<'PY'
-import json, sys
-rows = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
+
+# event_field N FIELD — FIELD of the Nth payload (1-based); "null" for null.
+event_field() {
+	python3 - "$sess_log" "$1" "$2" <<'PY'
+import json
+import sys
+
+rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8")
+        if line.strip()]
 value = rows[int(sys.argv[2]) - 1].get(sys.argv[3])
 print("null" if value is None else value)
 PY
 }
-# Check every recorded event before each scenario clears its event log.
-hs_no_scratchpad() {
-	if ! python3 - "$HS_LOG" <<'PY_CHECK'
-import json, sys
-rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+
+# no_scratchpad — none of the logged payloads may advertise the retired agent
+# scratchpad. Checked before each scenario wipes the log.
+no_scratchpad() {
+	if ! python3 - "$sess_log" <<'PY_CHECK'
+import json
+import sys
+
+rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8")
+        if line.strip()]
 sys.exit(0 if rows and all("scratchpad_dir" not in row for row in rows) else 1)
 PY_CHECK
 	then
 		fail "a lifecycle-hook payload still carries the retired scratchpad_dir"
 	fi
 }
-hs_has() { hs_events | grep -q "^$1"; }
-# hs_at_least EVENT N — N or more EVENTs logged; a function, so a poll counts
-# afresh each try (an inline "$(…)" would be expanded once, before it).
-hs_at_least() { [ "$(hs_events | grep -c "^$1")" -ge "$2" ]; }
 
-S133="${S}_hooksession"
-hs_launch_started="$(smoke_now_ms)"
+has_event() { event_lines | grep -q "^$1"; }
+# count_event PREFIX N — at least N events starting with PREFIX; a function so
+# a poll recounts each try.
+count_event() { [ "$(event_lines | grep -c "^$1")" -ge "$2" ]; }
+
+sess_first="${S}_hooksession"
+first_frame_start="$(smoke_now_ms)"
 # The first frame is the startup review asking about these hooks
 # (docs/state/config-review.md).
-launch -w "Esc to continue without trusting" "$S133" 100 30 "$HS_REAL"
-hs_first_frame_ms=$(( $(smoke_now_ms) - hs_launch_started ))
-note "first frame after ${hs_first_frame_ms} ms (SessionStart sleeps 2 s)"
-if [ "$hs_first_frame_ms" -ge 1900 ]; then
-	fail "the first frame waited on the SessionStart hook (${hs_first_frame_ms} ms)"
+launch -w "Esc to continue without trusting" "$sess_first" 100 30 "$sess_real"
+first_frame_ms=$(( $(smoke_now_ms) - first_frame_start ))
+note "first frame after ${first_frame_ms} ms (SessionStart sleeps 2 s)"
+if [ "$first_frame_ms" -ge 1900 ]; then
+	fail "the first frame waited on the SessionStart hook (${first_frame_ms} ms)"
 fi
-# Nothing runs while the review asks: SessionStart is held — longer than its
-# handler's own 2 s sleep — and fires once the hooks are trusted.
+
+# Nothing may run while the review asks: SessionStart stays held — well past
+# its handler's own 2 s sleep — until the hooks are trusted.
 sleep 2.5
-if hs_has "SessionStart"; then
+if has_event "SessionStart"; then
 	fail "SessionStart fired while the startup review was still asking"
 fi
-trust_hooks "$S133"
-# SessionStart fires as the session opens — no prompt sent yet.
-poll 8 hs_has "SessionStart:startup" || fail "SessionStart never fired once the hooks were trusted (no prompt was sent)"
-hs_startup="$(hs_events | sed -n 1p)"
-hs_first_id="${hs_startup##*:}"
-# Retired agent scratchpads must not be advertised to lifecycle hooks.
-hs_no_scratchpad
-submit "$S133" "smoke133 hello"
-wait_pane 20 "$S133" -F "smoke133 refused" >/dev/null || fail "the refused turn never showed its error"
-poll 10 hs_has "StopFailure" || fail "the failed turn fired no StopFailure"
+trust_hooks "$sess_first"
+
+# SessionStart fires as the session opens — before any prompt is sent.
+poll 8 has_event "SessionStart:startup" || fail "SessionStart never fired once the hooks were trusted (no prompt was sent)"
+startup_line="$(event_lines | sed -n 1p)"
+first_id="${startup_line##*:}"
+# Retired scratchpads must not be advertised to lifecycle hooks.
+no_scratchpad
+
+submit "$sess_first" "smoke133 hello"
+wait_pane 20 "$sess_first" -F "smoke133 refused" >/dev/null || fail "the refused turn never showed its error"
+poll 10 has_event "StopFailure" || fail "the failed turn fired no StopFailure"
 note "events after the failed turn"
-hs_events
-expect_eq "$(hs_events | sed -n 2p)" "UserPromptSubmit::$hs_first_id" "the first turn's prompt event: on the conversation SessionStart announced"
-expect_eq "$(hs_events | sed -n 3p)" "StopFailure:invalid_request:$hs_first_id" "the failed turn's StopFailure, typed by the 400"
-hs_transcript="$(hs_field 2 transcript_path)"
-case "$hs_transcript" in
-*"$hs_first_id"*.jsonl) ;;
-*) fail "the first prompt's payload does not name its transcript, by its id (got '$hs_transcript')" ;;
+event_lines
+expect_eq "$(event_lines | sed -n 2p)" "UserPromptSubmit::$first_id" "the first turn's prompt event: on the conversation SessionStart announced"
+expect_eq "$(event_lines | sed -n 3p)" "StopFailure:invalid_request:$first_id" "the failed turn's StopFailure, typed by the 400"
+first_transcript="$(event_field 2 transcript_path)"
+case "$first_transcript" in
+*"$first_id"*.jsonl) ;;
+*) fail "the first prompt's payload does not name its transcript, by its id (got '$first_transcript')" ;;
 esac
-[ -f "$hs_transcript" ] || fail "the transcript the first prompt names does not exist: $hs_transcript"
-expect_file_has "$HS_BODIES" -F "smoke133-session-context" "the SessionStart context never reached the first request"
+[ -f "$first_transcript" ] || fail "the transcript the first prompt names does not exist: $first_transcript"
+expect_file_has "$sess_bodies" -F "smoke133-session-context" "the SessionStart context never reached the first request"
 
-# /clear ends the conversation and begins another, with an id of its own —
-# and a prompt sent while its SessionStart still sleeps waits for it.
-: >"$HS_BODIES"
-submit "$S133" "/clear"
+# /clear ends this conversation and starts another with a new id — and a
+# prompt sent while its SessionStart still sleeps must wait for it.
+: >"$sess_bodies"
+submit "$sess_first" "/clear"
 sleep 0.3
-submit "$S133" "smoke133 again"
-wait_pane 20 "$S133" -F "smoke133 refused" >/dev/null || fail "the second refused turn never showed its error"
-poll 10 hs_at_least StopFailure 2 || fail "the second failed turn fired no StopFailure"
+submit "$sess_first" "smoke133 again"
+wait_pane 20 "$sess_first" -F "smoke133 refused" >/dev/null || fail "the second refused turn never showed its error"
+poll 10 count_event StopFailure 2 || fail "the second failed turn fired no StopFailure"
 note "events after /clear and a second turn"
-hs_events
-expect_eq "$(hs_events | sed -n 4p)" "SessionEnd:clear:$hs_first_id" "/clear's SessionEnd names the conversation that ended"
-hs_clear="$(hs_events | sed -n 5p)"
-hs_second_id="${hs_clear##*:}"
-case "$hs_clear" in
+event_lines
+expect_eq "$(event_lines | sed -n 4p)" "SessionEnd:clear:$first_id" "/clear's SessionEnd names the conversation that ended"
+clear_line="$(event_lines | sed -n 5p)"
+second_id="${clear_line##*:}"
+case "$clear_line" in
 SessionStart:clear:*) ;;
-*) fail "the event after /clear's SessionEnd is not SessionStart(clear) (got '$hs_clear')" ;;
+*) fail "the event after /clear's SessionEnd is not SessionStart(clear) (got '$clear_line')" ;;
 esac
-expect_ne "$hs_second_id" "$hs_first_id" "the conversation /clear began kept the old id"
-expect_eq "$(hs_events | sed -n 6p)" "UserPromptSubmit::$hs_second_id" "the prompt sent during SessionStart(clear) waited for it"
-expect_file_has "$HS_BODIES" -F "smoke133-session-context" "SessionStart(clear)'s context never reached the turn that waited for it"
+expect_ne "$second_id" "$first_id" "the conversation /clear began kept the old id"
+expect_eq "$(event_lines | sed -n 6p)" "UserPromptSubmit::$second_id" "the prompt sent during SessionStart(clear) waited for it"
+expect_file_has "$sess_bodies" -F "smoke133-session-context" "SessionStart(clear)'s context never reached the turn that waited for it"
 
-submit "$S133" "/quit"
-wait_gone 5 "$S133" || fail "the app did not exit on /quit"
+submit "$sess_first" "/quit"
+wait_gone 5 "$sess_first" || fail "the app did not exit on /quit"
 note "events after the quit"
-hs_events
-expect_eq "$(hs_events | tail -1)" "SessionEnd:prompt_input_exit:$hs_second_id" "the quit's SessionEnd, last, on the cleared-to conversation"
-expect_eq "$(hs_events | wc -l | tr -d ' ')" "8" "events in the real-backend session"
+event_lines
+expect_eq "$(event_lines | tail -1)" "SessionEnd:prompt_input_exit:$second_id" "the quit's SessionEnd, last, on the cleared-to conversation"
+expect_eq "$(event_lines | wc -l | tr -d ' ')" "8" "events in the real-backend session"
 
-# A bare --resume boots into its picker, and the pick is the conversation that
-# begins — so nothing fires while the picker is up. Dismissed, the fresh
-# conversation it lands in begins then.
-hs_no_scratchpad
-rm -f "$HS_LOG"
-S133P="${S}_hooksession_picker"
-launch -w "R E S U M E" "$S133P" 100 30 "$HS_REAL --resume"
+# --resume with no pick boots into its picker, and it is the pick that begins
+# a conversation, so nothing fires while the picker is up. Dismiss it and the
+# fresh conversation it lands in begins at that moment.
+no_scratchpad
+rm -f "$sess_log"
+sess_picker="${S}_hooksession_picker"
+launch -w "R E S U M E" "$sess_picker" 100 30 "$sess_real --resume"
 sleep 2.5
-expect_eq "$(hs_events | wc -l | tr -d ' ')" "0" "session events while a bare --resume's picker was still up"
-keys "$S133P" Escape
-poll 8 hs_has "SessionStart:startup" || fail "dismissing a bare --resume's picker fired no SessionStart(startup)"
-hs_fresh_id="$(hs_events | sed -n 1p)"
-hs_fresh_id="${hs_fresh_id##*:}"
-submit "$S133P" "/quit"
-wait_gone 5 "$S133P" || fail "the app did not exit on /quit after the dismissed picker"
+expect_eq "$(event_lines | wc -l | tr -d ' ')" "0" "session events while a bare --resume's picker was still up"
+keys "$sess_picker" Escape
+poll 8 has_event "SessionStart:startup" || fail "dismissing a bare --resume's picker fired no SessionStart(startup)"
+fresh_line="$(event_lines | sed -n 1p)"
+fresh_id="${fresh_line##*:}"
+submit "$sess_picker" "/quit"
+wait_gone 5 "$sess_picker" || fail "the app did not exit on /quit after the dismissed picker"
 note "events after a dismissed picker and a quit"
-hs_events
-expect_eq "$(hs_events | tr '\n' ' ')" "SessionStart:startup:$hs_fresh_id SessionEnd:prompt_input_exit:$hs_fresh_id " "a dismissed picker's conversation: begun, then ended at the quit"
+event_lines
+expect_eq "$(event_lines | tr '\n' ' ')" "SessionStart:startup:$fresh_id SessionEnd:prompt_input_exit:$fresh_id " "a dismissed picker's conversation: begun, then ended at the quit"
 
-# Picked, the resumed conversation begins under the id `--resume` takes, and
-# the fresh one the boot held never started, so no SessionEnd announces it.
-hs_no_scratchpad
-rm -f "$HS_LOG"
-S133R="${S}_hooksession_pick"
-launch -w "R E S U M E" "$S133R" 100 30 "$HS_REAL --resume"
-wait_pane 5 "$S133R" -F "smoke133 again" >/dev/null || fail "the picker never listed the recorded conversations"
-keys "$S133R" Enter
-poll 8 hs_has "SessionStart:resume" || fail "picking a conversation fired no SessionStart(resume)"
-hs_picked="$(hs_events | sed -n 1p)"
-hs_picked_id="${hs_picked##*:}"
-case "$hs_picked_id" in
-"$hs_first_id" | "$hs_second_id") ;;
-*) fail "SessionStart(resume) names '$hs_picked_id', neither recorded conversation ($hs_first_id, $hs_second_id)" ;;
+# Picked instead, the resumed conversation begins under the id `--resume`
+# accepts, and the fresh conversation the boot held never started — so no
+# SessionEnd announces it.
+no_scratchpad
+rm -f "$sess_log"
+sess_pick="${S}_hooksession_pick"
+launch -w "R E S U M E" "$sess_pick" 100 30 "$sess_real --resume"
+wait_pane 5 "$sess_pick" -F "smoke133 again" >/dev/null || fail "the picker never listed the recorded conversations"
+keys "$sess_pick" Enter
+poll 8 has_event "SessionStart:resume" || fail "picking a conversation fired no SessionStart(resume)"
+picked_line="$(event_lines | sed -n 1p)"
+picked_id="${picked_line##*:}"
+case "$picked_id" in
+"$first_id" | "$second_id") ;;
+*) fail "SessionStart(resume) names '$picked_id', neither recorded conversation ($first_id, $second_id)" ;;
 esac
-submit "$S133R" "/quit"
-wait_gone 5 "$S133R" || fail "the app did not exit on /quit after the pick"
+submit "$sess_pick" "/quit"
+wait_gone 5 "$sess_pick" || fail "the app did not exit on /quit after the pick"
 note "events after a pick and a quit"
-hs_events
-expect_eq "$(hs_events | tr '\n' ' ')" "SessionStart:resume:$hs_picked_id SessionEnd:prompt_input_exit:$hs_picked_id " "a picked conversation: resumed under its own id, ended at the quit, no end for the fresh one"
+event_lines
+expect_eq "$(event_lines | tr '\n' ' ')" "SessionStart:resume:$picked_id SessionEnd:prompt_input_exit:$picked_id " "a picked conversation: resumed under its own id, ended at the quit, no end for the fresh one"
 
-# The offline demo runs no hooks, so neither session event fires — an end
+# The offline demo runs no hooks, so neither session event fires. An end
 # without its start was the old bug.
-hs_no_scratchpad
-rm -f "$HS_LOG"
-S133D="${S}_hooksession_dummy"
-launch "$S133D" 100 30 "env $HS_ENV $BIN_ABS"
+no_scratchpad
+rm -f "$sess_log"
+sess_offline="${S}_hooksession_dummy"
+launch "$sess_offline" 100 30 "env $sess_env $BIN_ABS"
 sleep 3
-submit "$S133D" "/quit"
-wait_gone 5 "$S133D" || fail "the offline app did not exit on /quit"
-expect_eq "$(hs_events | wc -l | tr -d ' ')" "0" "session events the offline demo fired"
+submit "$sess_offline" "/quit"
+wait_gone 5 "$sess_offline" || fail "the offline app did not exit on /quit"
+expect_eq "$(event_lines | wc -l | tr -d ' ')" "0" "session events the offline demo fired"

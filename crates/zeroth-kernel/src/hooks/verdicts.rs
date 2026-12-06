@@ -45,7 +45,7 @@ impl PostToolVerdict {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PromptVerdict {
     /// 拒绝该提示词：本轮永远不会到达模型，提交会回滚，原因就是那条红色提示。
-    /// （`continue: false` 也会映射到这里 —— codex 的解读；该提示词永远不会被记录。）
+    ///
     pub blocked: Option<String>,
     /// `additionalContext` 条目，按 handler 顺序 —— **即使被阻止也会注入**，
     /// 这是两个参考实现的规则。
@@ -85,7 +85,7 @@ pub enum HookPermissionVerdict {
     Deny { display: String, result: String },
 }
 
-/// `StopFailure` 的 `error` —— Claude Code 的错误类型，取自后端所报告的内容
+/// `StopFailure` 的 `error` —— 的错误类型，取自后端所报告的内容
 /// （`docs/tools/hooks.md`）。它也是该事件的 matcher，因此 hook 可以只选择
 /// `rate_limit`。本应用不再进一步归类的失败是 `unknown`，即参考实现自己的
 /// 兜底值。

@@ -128,7 +128,7 @@ impl AttachmentCache {
     /// what the next request sends.
     pub fn insert(&mut self, path: PathBuf, stamp: AttachmentStamp, url: AttachmentUrl) {
         self.remove(&path);
-        self.bytes = self.bytes.saturating_add(url.len());
+        self.bytes = self.bytes.saturating_add(url.resident_bytes());
         self.entries.insert(path.clone(), Entry { stamp, url });
         self.order.push(path.clone());
         while self.bytes > self.cap && self.order.len() > 1 {
@@ -167,7 +167,7 @@ impl AttachmentCache {
 
     fn remove(&mut self, path: &Path) {
         if let Some(entry) = self.entries.remove(path) {
-            self.bytes = self.bytes.saturating_sub(entry.url.len());
+            self.bytes = self.bytes.saturating_sub(entry.url.resident_bytes());
         }
         self.order.retain(|other| other != path);
     }
@@ -285,6 +285,9 @@ fn encode_attachment(path: &Path) -> Option<AttachmentUrl> {
             let bytes = std::fs::read(path).ok()?;
             if let Some(small) = downscale_for_model_at(path, &bytes, format) {
                 drop(bytes);
+                if let Some((sidecar, small_format)) = cached_payload_file(path, format) {
+                    return stream_file(&sidecar, payload_mime(small_format));
+                }
                 return Some(encode_bytes(&small.bytes, payload_mime(small.format)));
             }
             // Declined — the picture didn't decode, or came out no smaller —
@@ -314,15 +317,12 @@ fn encode_bytes(payload: &[u8], mime: &str) -> AttachmentUrl {
     AttachmentUrl::from(url)
 }
 
-/// The `data:` URL for the file at `path`, its bytes streamed through a
-/// small buffer into the one string — the file is never held whole.
+/// 返回指向磁盘图片文件的轻量流式附件句柄：不在内存里整张读取或构造 `data:` URL，
+/// 发送请求时由 `zeroth_providers::body` 按 48 KiB 分块边读边编 base64。
 fn stream_file(path: &Path, mime: &str) -> Option<AttachmentUrl> {
     let file = std::fs::File::open(path).ok()?;
-    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
-    let mut url = String::with_capacity(url_capacity(mime, len));
-    url.push_str(&prefix(mime));
-    base64_encode_reader(io::BufReader::new(file), len, &mut url).ok()?;
-    Some(AttachmentUrl::from(url))
+    let len = file.metadata().ok()?.len();
+    Some(AttachmentUrl::from_file(mime, path.to_path_buf(), len))
 }
 
 fn prefix(mime: &str) -> String {

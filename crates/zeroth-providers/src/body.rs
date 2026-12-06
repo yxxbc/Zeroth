@@ -15,8 +15,14 @@
 //!
 //! 纯逻辑，单测覆盖；真正的 HTTP 在 [`super::openai`]。
 
-use std::io::{self, Read, Write};
+use std::cell::RefCell;
+use std::fs::File;
+use std::io::{self, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+
+use zeroth_model::types::{AttachmentStreamHook, base64_encode_into, swap_attachment_stream_hook};
 
 use super::{LlmError, Result};
 
@@ -42,6 +48,175 @@ impl BodySource for serde_json::Value {
 ///
 /// # Errors
 /// 有值序列化不了时。
+/// 序列化写盘流式附件的 48 KiB 读缓冲（3 的倍数，保证每块精确编成整组 base64）。
+const FILE_STREAM_CHUNK: usize = 48 * 1024;
+const STREAM_TOKEN_PREFIX: &str = "__ZEROTH_B64_";
+const STREAM_TOKEN_SUFFIX: &str = "__";
+
+static STREAM_NONCE: AtomicU64 = AtomicU64::new(1);
+
+struct StreamEntry {
+    prefix: String,
+    path: PathBuf,
+    bytes_len: u64,
+}
+
+struct StreamState {
+    nonce: u64,
+    count_only: bool,
+    entries: Vec<StreamEntry>,
+}
+
+thread_local! {
+    static ACTIVE_STREAM: RefCell<Option<StreamState>> = const { RefCell::new(None) };
+}
+
+fn register_stream_entry(
+    mime: &str,
+    path: &Path,
+    bytes_len: u64,
+    with_prefix: bool,
+) -> Option<String> {
+    ACTIVE_STREAM.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let state = guard.as_mut()?;
+        let idx = state.entries.len();
+        let prefix = if with_prefix {
+            format!("data:{mime};base64,")
+        } else {
+            String::new()
+        };
+        state.entries.push(StreamEntry {
+            prefix,
+            path: path.to_path_buf(),
+            bytes_len,
+        });
+        Some(format!(
+            "{STREAM_TOKEN_PREFIX}{}_{idx}{STREAM_TOKEN_SUFFIX}",
+            state.nonce
+        ))
+    })
+}
+
+struct StreamGuard {
+    prev_hook: Option<AttachmentStreamHook>,
+}
+
+impl StreamGuard {
+    fn enter(count_only: bool) -> Self {
+        let nonce = STREAM_NONCE.fetch_add(1, Ordering::Relaxed);
+        ACTIVE_STREAM.with(|slot| {
+            *slot.borrow_mut() = Some(StreamState {
+                nonce,
+                count_only,
+                entries: Vec::new(),
+            });
+        });
+        let prev_hook = swap_attachment_stream_hook(Some(register_stream_entry));
+        Self { prev_hook }
+    }
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        swap_attachment_stream_hook(self.prev_hook);
+        ACTIVE_STREAM.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+struct StreamingFormatter {
+    inner: serde_json::ser::CompactFormatter,
+}
+
+impl serde_json::ser::Formatter for StreamingFormatter {
+    fn write_string_fragment<W>(&mut self, writer: &mut W, fragment: &str) -> io::Result<()>
+    where
+        W: ?Sized + Write,
+    {
+        if let Some(rest) = fragment.strip_prefix(STREAM_TOKEN_PREFIX)
+            && let Some(inner) = rest.strip_suffix(STREAM_TOKEN_SUFFIX)
+            && let Some((nonce_str, idx_str)) = inner.split_once('_')
+            && let Ok(nonce) = nonce_str.parse::<u64>()
+            && let Ok(idx) = idx_str.parse::<usize>()
+        {
+            let matched = ACTIVE_STREAM.with(|slot| {
+                let guard = slot.borrow();
+                let state = guard.as_ref()?;
+                if state.nonce != nonce {
+                    return None;
+                }
+                let entry = state.entries.get(idx)?;
+                Some((
+                    state.count_only,
+                    entry.prefix.clone(),
+                    entry.path.clone(),
+                    entry.bytes_len,
+                ))
+            });
+            if let Some((count_only, prefix, path, bytes_len)) = matched {
+                if count_only {
+                    let encoded = usize::try_from(bytes_len.div_ceil(3).saturating_mul(4))
+                        .unwrap_or(usize::MAX);
+                    let total = prefix.len().saturating_add(encoded);
+                    let zeros = [0u8; 4096];
+                    let mut left = total;
+                    while left > 0 {
+                        let n = left.min(zeros.len());
+                        writer.write_all(&zeros[..n])?;
+                        left -= n;
+                    }
+                    return Ok(());
+                }
+                writer.write_all(prefix.as_bytes())?;
+                let file = File::open(&path)?;
+                let mut reader = BufReader::new(file);
+                let mut raw = vec![0u8; FILE_STREAM_CHUNK];
+                let mut encoded = String::with_capacity((FILE_STREAM_CHUNK / 3) * 4);
+                loop {
+                    let mut filled = 0;
+                    while filled < raw.len() {
+                        match reader.read(&mut raw[filled..])? {
+                            0 => break,
+                            n => filled += n,
+                        }
+                    }
+                    if filled > 0 {
+                        encoded.clear();
+                        base64_encode_into(&raw[..filled], &mut encoded);
+                        writer.write_all(encoded.as_bytes())?;
+                    }
+                    if filled < raw.len() {
+                        break;
+                    }
+                }
+                return Ok(());
+            }
+        }
+        self.inner.write_string_fragment(writer, fragment)
+    }
+}
+
+/// 在已激活流式附件作用域时通过 [`StreamingFormatter`] 写出 JSON（按 48 KiB
+/// 磁盘分块直出 base64），否则退回普通 `serde_json::to_writer`。
+pub fn write_json_streaming<T: serde::Serialize + ?Sized>(
+    out: &mut dyn Write,
+    value: &T,
+) -> serde_json::Result<()> {
+    let active = ACTIVE_STREAM.with(|slot| slot.borrow().is_some());
+    if !active {
+        return serde_json::to_writer(out, value);
+    }
+    let mut ser = serde_json::Serializer::with_formatter(
+        out,
+        StreamingFormatter {
+            inner: serde_json::ser::CompactFormatter,
+        },
+    );
+    value.serialize(&mut ser)
+}
+
 pub fn serialized_len(source: &impl BodySource) -> Result<usize> {
     /// 只记账、不存字节的写入器。
     struct Counter(usize);
@@ -54,6 +229,7 @@ pub fn serialized_len(source: &impl BodySource) -> Result<usize> {
             Ok(())
         }
     }
+    let _guard = StreamGuard::enter(true);
     let mut counter = Counter(0);
     source
         .write_to(&mut counter)
@@ -81,6 +257,7 @@ pub fn streamed_request(source: impl BodySource) -> Result<(BodyReader, u64)> {
     let len = serialized_len(&source)?;
     let (tx, rx) = sync_channel(BODY_PIPE_DEPTH);
     std::thread::spawn(move || {
+        let _guard = StreamGuard::enter(false);
         let mut writer = PipeWriter {
             tx,
             buf: Vec::with_capacity(BODY_CHUNK_BYTES),
@@ -250,5 +427,32 @@ mod tests {
         }
         assert!(serialized_len(&Broken).is_err());
         assert!(streamed_request(Broken).is_err());
+    }
+
+    #[test]
+    fn file_attachment_streams_exact_base64_in_48kib_chunks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("shot.png");
+        // 超过 48 KiB 读缓冲边界，覆盖多块拼接与非 3 整除尾块。
+        let payload: Vec<u8> = (0..(48 * 1024 + 17)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &payload).expect("write");
+        let url =
+            zeroth_model::types::AttachmentUrl::from_file("image/png", path, payload.len() as u64);
+
+        #[derive(serde::Serialize)]
+        struct Req {
+            url: zeroth_model::types::AttachmentUrl,
+        }
+        impl BodySource for Req {
+            fn write_to(&self, out: &mut dyn Write) -> serde_json::Result<()> {
+                write_json_streaming(out, self)
+            }
+        }
+
+        let expected = serde_json::to_vec(&Req { url: url.clone() }).expect("fallback json");
+        let (body, len) = streamed_request(Req { url }).expect("stream");
+        let got = drain(body);
+        assert_eq!(len as usize, expected.len());
+        assert_eq!(got, expected);
     }
 }

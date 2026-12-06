@@ -29,12 +29,16 @@ sleep 0.5
 keys "$SESSION" Home
 CONTEXT="$(wait_pane 5 "$SESSION" -F "launched as a")"
 # 第二份报告的标记在 agent 说过的话和它的调用之后，超出单元的三行窥视
-# 范围；模型读到的那份报告完整携带它，在下面一两页处。
-for _ in 1 2; do
+# 范围；模型读到的那份报告完整携带它，在下面几页处。翻到它为止——固定翻
+# 两页会在报告变长时停在第 5 条消息上（Home 从顶部起翻，标记在第 9 条）。
+for _ in 1 2 3 4 5 6 7 8; do
 	keys "$SESSION" PageDown
 	sleep 0.3
 	CONTEXT="$CONTEXT
 $(pane "$SESSION")"
+	if [[ "$CONTEXT" == *"— message received —"* ]]; then
+		break
+	fi
 done
 dump "Ctrl+D — the reports the model read" "$CONTEXT"
 keys "$SESSION" C-d

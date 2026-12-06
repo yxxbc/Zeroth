@@ -36,7 +36,7 @@ pub const MARKDOWN_TOUR: &str = concat!(
     "    - And one level deeper still.\n",
     "8. An ordered item, its list numbered from eight.\n",
     "8. A second one, with *emphasis*: the source repeats 8, the list says 9.\n",
-    "8. A two-digit ordinal, renumbered to 10 the way codex counts.\n",
+    "8. A two-digit ordinal, renumbered to 10 the way counts.\n",
     "- [x] A finished task.\n",
     "- [ ] An open task.\n\n",
     "> A blockquote spanning\n",

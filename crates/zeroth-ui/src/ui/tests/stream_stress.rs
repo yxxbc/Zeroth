@@ -112,7 +112,7 @@ const FRAGMENTS: &[&str] = &[
     "||||",            // pipes only
     "|---|",           // a bare delimiter row with no header
     "text\u{200D}zwj", // a lone ZWJ
-    // --- codex 块布局的容器与 CommonMark 行内形式 ---
+    // --- 块布局的容器与 CommonMark 行内形式 ---
     "- [ ] task",
     "- [x]",
     "1. [x] done",
@@ -274,7 +274,7 @@ fn fuzz_stream_render_agrees_with_batch_on_hostile_soup() {
     // 点名具体文档。（一次性更深的扫描随语料与断言增强持续通过：旧后缀
     // 检查下两个种子 2000 份 × 8 宽度；改为整条回复等值后 1500 × 8；加入
     // setext/转义/自动链接/引用链接/嵌套引用/ZWJ/叠置标记类后 2500 × 9；
-    // 两个种子加入 codex 块布局容器——引用里套列表、任务框、惰性与续行——
+    // 两个种子加入 块布局容器——引用里套列表、任务框、惰性与续行
     // 及 CommonMark 行内形式后 2500 × 9；三个种子加入缩进不足项文本的块、
     // 制表符缩进项与围栏后 2500 × 9。当前提交的规模让套件保持快速。）
     let mut rng = Rng(0x5EED_CAFE_F00D_0001);

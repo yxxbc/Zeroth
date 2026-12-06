@@ -156,7 +156,9 @@ fn main() {
                     .iter()
                     .map(|p| match p {
                         zeroth::llm::ContentPart::Text { text, .. } => text.len(),
-                        zeroth::llm::ContentPart::ImageUrl { image_url } => image_url.url.len(),
+                        zeroth::llm::ContentPart::ImageUrl { image_url } => {
+                            image_url.url.resident_bytes()
+                        }
                     })
                     .sum(),
             };

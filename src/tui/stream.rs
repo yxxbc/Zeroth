@@ -434,7 +434,7 @@ impl Session<'_> {
                 // A UserPromptSubmit hook refused the prompt before the first
                 // request (docs/tools/hooks.md): the turn is over. Tear it down and
                 // roll the submission back out of history with a red notice —
-                // Claude Code's "erased from context, shown to the user".
+                // "erased from context, shown to the user".
                 self.prompt_blocked(&reason);
                 true
             }
@@ -912,7 +912,7 @@ impl Session<'_> {
             // completion the agent never heard about (its note untaken on the
             // board) dispatches the automatic follow-up turn instead
             // (docs/tools/background.md). This runs under the Ctrl+O overlay too
-            // (codex's queue drains at turn end regardless of its Ctrl+T view,
+            // (queue drains at turn end regardless of its Ctrl+T view,
             // the transcript following along): dispatching records history and
             // *queues* the user bubbles — `term` never flushes pending lines
             // into the alternate screen; the return's draw flushes them — so

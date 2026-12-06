@@ -1,5 +1,5 @@
 //! The collapsed read/search group's two looks (`docs/ui/tool-groups.md`) —
-//! Claude Code's non-verbose tool view.
+//! non-verbose tool view.
 //!
 //! **Live**, in the strip while the group is open — its bullet blinking for
 //! as long as the group stays open, between calls too, because the next call

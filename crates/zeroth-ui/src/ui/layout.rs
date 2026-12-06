@@ -24,7 +24,7 @@ use super::*;
 ///   shell 命令预览一行 `⎿ Running… (Ns)` —— 见 [`preview_rows`]）。
 ///
 /// 于是正常的流式轮次是 预览 + 间隔 + 状态 + 间隔；流式开始前的停顿只有
-/// 状态 + 间隔（没有空预览行，与 codex 一致）；shell 运行只有一行预览 +
+/// 状态 + 间隔；shell 运行只有一行预览 +
 /// 间隔（无状态）；空闲时整体坍缩为零。**挂起行**（`hang_rows` ——
 /// [`hang_rows`]：任务清单，`docs/tools/task-tools.md`，否则 spinner 提示，
 /// `docs/ui/tips.md`）位于状态槽内、状态行正下方、其尾部间隔之上，于是它们
@@ -53,7 +53,7 @@ pub(super) const fn strip_rows(has_status: bool, preview_rows: u16, hang_rows: u
 
 /// 流式条内容在 `width` 下对 `app` *想要*的 **preview** 内容行数（流式前
 /// 停顿或空闲时为 0，流式条于是丢掉预览槽及其间隔，而不是留下多余空白 ——
-/// codex 的行为）。运行中的后端工具预览它*整枚*折叠单元格（折行的头 +
+/// 的行为）。运行中的后端工具预览它*整枚*折叠单元格（折行的头 +
 /// `⎿ Running…`），长命令因此不会在实时预览中被裁且运行状态可见；运行中的
 /// `!` shell 命令与流式回复只预览一行。
 ///
@@ -338,7 +338,7 @@ fn field_width(width: u16) -> u16 {
 /// 绘制进 `cells` 列的字段的文本宽度：少一列，留给光标
 /// （[`CURSOR_COLUMN`]）。textarea 允许一行填满分给它的每一列，而满行末尾的光
 /// 标会落在它之后一格 —— 所以最后一格被占用，那个座位确实存在，本该落进去的
-/// 词改为折到下一行（Claude Code 的规则）。另一种做法是文本紧贴终端边缘、光标
+/// 词改为折到下一行。另一种做法是文本紧贴终端边缘、光标
 /// 掉到下面的空行，读起来像用户从未输入的换行（`docs/input/textarea.md`）。
 /// 每个渲染 textarea 的字段都经由这里定尺寸 —— 输入框、ask 模态的输入项、Tab
 /// 的修订字段 —— 三者因此不会分歧。
@@ -621,7 +621,7 @@ pub fn key_onboarding_height(app: &App, width: u16, term_height: u16) -> Option<
 }
 
 /// 实时区域在两次绘制之间高度变化时如何重新钉住，保持**内容锚定** —— 顶部
-/// 固定，像 Claude Code / codex 那样。输入框就地*向下*生长；只有它会越过底部
+/// 固定，像 / 那样。输入框就地*向下*生长；只有它会越过底部
 /// （即已经到达底部）时屏幕才向上滚动，而收缩会在其正下方腾出空行。这是
 /// `term::InlineViewport::draw` 背后的纯决策。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -868,7 +868,7 @@ pub(super) fn input_box(
 }
 
 /// 让光标留在屏幕上的第一条可见输入行：行放得下时为 0，否则窗口下移刚好足够
-/// 让 `cursor_row` 可见（codex 的 `effective_scroll`，每次绘制从光标重算而非
+/// 让 `cursor_row` 可见（的 `effective_scroll`，每次绘制从光标重算而非
 /// 持久化）。夹紧到最后一个窗口与末尾齐平。
 fn input_scroll(total: usize, cursor_row: usize, height: usize) -> usize {
     if height == 0 || total <= height {
@@ -880,7 +880,7 @@ fn input_scroll(total: usize, cursor_row: usize, height: usize) -> usize {
 
 /// 这一帧到底显不显示硬件光标。
 ///
-/// 几乎总是显示 —— 输入框、各选择器和带都接受输入，codex 甚至轮次中途也把光标
+/// 几乎总是显示 —— 输入框、各选择器和带都接受输入，甚至轮次中途也把光标
 /// 留在提示行。例外是权限提示的**选项列表**：它是菜单不是文本字段，光标没有
 /// 可指向的东西，而终端光标是屏幕上唯一会自行移动的东西 —— 带光标拖尾动画的
 /// 终端（kitty）会画出它每一次跳跃，于是打开提示、逐项选择就变成满屏飞舞的
@@ -1248,7 +1248,7 @@ pub fn cursor_position(area: Rect, app: &App) -> (u16, u16) {
         return (x, view_cursor_y(area, body, row));
     }
     // 与 render_live 的输入框布局完全一致 —— 上方是流式条与排队行，下方是带
-    // 与页脚 —— 于是轮次中途光标也停在提示行（codex 在任务运行时仍让输入框
+    // 与页脚 —— 于是轮次中途光标也停在提示行（在任务运行时仍让输入框
     // 保持焦点：输入编辑草稿，回车把它排队）。
     let band = band_rows(app, area.width);
     let footer = footer_rows(app, band);
@@ -1259,7 +1259,7 @@ pub fn cursor_position(area: Rect, app: &App) -> (u16, u16) {
     let toast = toast_rows(app);
     let hang = hang_rows(app, area.width);
     // Ctrl+R 搜索打开期间，硬件光标跟随*页脚查询词*末尾，而不是 textarea
-    // 预览 —— shell 的反向搜索手感（codex 的 history_search_cursor_pos），
+    // 预览 —— shell 的反向搜索手感，
     // 钳制在该行内。
     let agent_rows = agent_list_rows(app);
     if let Some(search) = &app.overlays.history_search {

@@ -391,6 +391,17 @@ impl Session<'_> {
             // Read by the `read` executor per call — nothing to redraw, since
             // this row is about the request and not the screen.
             SettingKey::AutoResizeImages => self.sync_image_policy(),
+            // 界面语言切换后立刻生效并重建已渲染历史/提示。
+            SettingKey::Language => {
+                let lang = match settings.language {
+                    zeroth::settings::LanguageSetting::Auto => zeroth::i18n::detect(),
+                    zeroth::settings::LanguageSetting::En => zeroth::i18n::Lang::En,
+                    zeroth::settings::LanguageSetting::Zh => zeroth::i18n::Lang::Zh,
+                };
+                zeroth::i18n::set_lang(lang);
+                self.conversation.app.invalidate_rendered_history();
+                rebuild = true;
+            }
             // Every committed read and search changes shape — one collapsed
             // line, or a cell per call — so the conversation is rebuilt from
             // history at once, the Show images rule (docs/ui/tool-groups.md).

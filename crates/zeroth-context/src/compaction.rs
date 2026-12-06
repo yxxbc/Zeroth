@@ -1,6 +1,6 @@
 //! `/compact` 的预算规则：摘要桥，以及压缩后仍要重放的那几条用户消息。
 //!
-//! 全是 codex 的既有约定（`docs/architecture/compact.md`）：字节除以四近似
+//! 全是 的既有约定（`docs/architecture/compact.md`）：字节除以四近似
 //! token；超预算的文本掐头去尾、中间留一个计数标记；用户消息从新到旧挑，
 //! 挑满为止。纯函数，只在派生时调用。
 
@@ -8,12 +8,12 @@ use zeroth_model::types::{HistoryItem, Role};
 
 use crate::SUMMARY_PREFIX;
 
-/// 压缩后重放近期用户消息的近似 token 预算（codex 的
+/// 压缩后重放近期用户消息的近似 token 预算（的
 /// `COMPACT_USER_MESSAGE_MAX_TOKENS`）。
 pub(crate) const COMPACT_USER_MESSAGE_MAX_TOKENS: usize = 20_000;
 
-/// 字节↔token 的近似系数（codex 的 `APPROX_BYTES_PER_TOKEN`）。不用 app 自己的
-/// 估算：这趟走查每回合开始都要跑，必须 O(len)，codex 也用同一个近似。
+/// 字节↔token 的近似系数。不用 app 自己的
+/// 估算：这趟走查每回合开始都要跑，必须 O(len)，也用同一个近似。
 const APPROX_BYTES_PER_TOKEN: usize = 4;
 
 pub(crate) const fn approx_token_count(text: &str) -> usize {
@@ -121,7 +121,7 @@ mod tests {
 
     #[test]
     fn approx_token_count_is_bytes_over_four_rounded_up() {
-        // Codex's `approx_token_count` (bytes/4, ceiling) — the budget's unit.
+        // `approx_token_count` (bytes/4, ceiling) — the budget's unit.
         assert_eq!(approx_token_count(""), 0);
         assert_eq!(approx_token_count("abc"), 1);
         assert_eq!(approx_token_count("abcd"), 1);
@@ -131,7 +131,7 @@ mod tests {
     #[test]
     fn only_typed_user_messages_enter_the_budget_walk() {
         // Shell transcripts, notices, tool records, and summaries all drop —
-        // codex collects only real user messages.
+        // collects only real user messages.
         let items = vec![
             message(Role::User, "keep me"),
             message(Role::Assistant, "reply"),
@@ -170,7 +170,7 @@ mod tests {
     #[test]
     fn the_user_message_budget_keeps_the_newest_messages_within_the_cap() {
         // Newest→oldest walk keeping whole messages, re-reversed to
-        // chronological order — codex's `build_compacted_history` selection.
+        // chronological order — `build_compacted_history` selection.
         let items = vec![
             message(Role::User, "oldest message dropped"), // over budget
             message(Role::Assistant, "reply"),
@@ -182,7 +182,7 @@ mod tests {
 
     #[test]
     fn truncating_to_a_token_budget_keeps_head_and_tail_with_a_marker() {
-        // Codex's `truncate_middle_with_token_budget`: half the byte budget from
+        // `truncate_middle_with_token_budget`: half the byte budget from
         // the head, half from the tail, an `…N tokens truncated…` marker between.
         let text = "aaaaaaaaaa..bbbbbbbbbb"; // 22 bytes
         let out = truncate_middle_to_tokens(text, 5); // 20-byte budget

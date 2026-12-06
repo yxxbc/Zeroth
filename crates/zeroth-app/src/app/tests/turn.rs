@@ -218,7 +218,7 @@ fn fail_stream_without_a_tool_carries_none() {
     assert!(failure.tools.is_empty());
 }
 
-// --- Esc 中断进行中的回合，codex 风格（docs/input/interrupt.md） ---
+// --- Esc 中断进行中的回合，风格（docs/input/interrupt.md） ---
 
 /// 回合进行中按 Esc 触发中断。
 #[test]
@@ -231,7 +231,7 @@ fn esc_interrupts_while_a_turn_is_active() {
 /// 命令面板开着时 Esc 只关面板，哪怕回合在跑。
 #[test]
 fn esc_with_the_palette_open_only_dismisses_it_even_mid_turn() {
-    // codex 的“浮层优先”规则：关掉面板优先于
+    // 的“浮层优先”规则：关掉面板优先于
     // 中断，回合继续跑。
     let mut app = App::new();
     app.begin_stream();
@@ -428,7 +428,7 @@ fn interrupt_turn_undo_discards_a_mid_turn_drafts_attachments() {
 #[test]
 fn interrupt_turn_undo_rejoins_a_batch_with_newlines() {
     // 排队批次把多条用户消息作为一个回合发出；撤销时
-    // 按换行重新拼回（codex 的 Alt+Up 形状）。
+    // 按换行重新拼回。
     let mut app = App::new();
     app.record_user_message("first");
     app.record_user_message("second");
@@ -1017,7 +1017,7 @@ fn init_mid_turn_tab_cycles_instead_of_queueing_literal() {
 /// 回合进行中 /init 被拒绝并给出提示。
 #[test]
 fn init_mid_turn_is_rejected_with_a_toast() {
-    // codex 里 /init 的 available_during_task 为 false——提交会
+    // 里 /init 的 available_during_task 为 false——提交会
     // 与运行中的流赛跑出第二个回合。我们按
     // /compact 的提示模式拒绝；运行中的回合不受影响。
     let mut app = App::new();
@@ -1144,7 +1144,7 @@ fn copy_with_no_assistant_message_is_a_toast() {
 /// 回合中 /copy 直接派发，而不是排队。
 #[test]
 fn copy_dispatches_mid_turn_instead_of_queuing() {
-    // `/copy` 在任务中可用（codex）：面板回车优先于
+    // `/copy` 在任务中可用：面板回车优先于
     // 回合中队列，复制最后一条*已完成*的回答（不是
     // 流式缓冲）。
     let mut app = App::new();

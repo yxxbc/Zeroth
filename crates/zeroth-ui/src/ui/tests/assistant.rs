@@ -300,8 +300,8 @@ mod block_layout {
     use super::*;
 
     #[test]
-    fn bullet_and_ordered_lists_use_codex_markers() {
-        // 任何源标记都渲染成 codex 的 `•`，有序项渲染成 `N.`；另一种类型的
+    fn bullet_and_ordered_lists_use_expected_markers() {
+        // 任何源标记都渲染成 的 `•`，有序项渲染成 `N.`；另一种类型的
         // 列表另起一列，中间隔一空行（旧渲染器照抄 `- ` 并保留源缩进）。
         assert_eq!(
             reply_rows("- first\n- second\n  - nested\n\n1. one\n2. two", 40),
@@ -323,7 +323,7 @@ mod block_layout {
 
     #[test]
     fn a_deep_list_keeps_every_nesting_level() {
-        // codex 的几何：无论源缩进多少，每层四列，第三层（4+ 空格）因此仍比
+        // 的几何：无论源缩进多少，每层四列，第三层（4+ 空格）因此仍比
         // 父层更深。
         let expected = vec!["● • a", "      • b", "          • c", "              • d"];
         assert_eq!(reply_rows("- a\n  - b\n    - c\n      - d", 60), expected);
@@ -337,7 +337,7 @@ mod block_layout {
     #[test]
     fn a_nested_item_after_a_blank_stays_a_list_not_indented_code() {
         // 松散列表（父项与子项之间有空行）按四空格嵌套——缩进代码规则绝不能
-        // 吞掉它，嵌套列表贴着父项（无空行），与 codex 一致。有序标记保留自己
+        // 吞掉它，嵌套列表贴着父项（无空行），与 一致。有序标记保留自己
         // 的强调色。
         let lines = message_lines(Role::Assistant, "- a\n\n    1. b", 60);
         let rendered: Vec<String> = lines.iter().map(plain).collect();
@@ -355,7 +355,7 @@ mod block_layout {
     #[test]
     fn a_sub_list_short_of_its_parents_text_column_still_nests() {
         // 模型会把子项目缩进在 `1. ` 下两格（`10. ` 下两三格）：短于项的正文
-        // 列，于是 CommonMark——以及 codex——把它们拍平成另一个列表、打断编号。
+        // 列，于是 CommonMark——以及 builtin——把它们拍平成另一个列表、打断编号。
         // 超过父标记两列正是模型的意图：嵌套它。
         assert_eq!(
             reply_rows(
@@ -450,7 +450,7 @@ mod block_layout {
     }
 
     #[test]
-    fn ordered_lists_renumber_from_their_start_like_codex() {
+    fn ordered_lists_renumber_from_their_start() {
         assert_eq!(
             reply_rows("1. a\n1. b\n1. c", 40),
             vec!["● 1. a", "  2. b", "  3. c"]
@@ -458,7 +458,7 @@ mod block_layout {
         assert_eq!(reply_rows("3. a\n4. b", 40), vec!["● 3. a", "  4. b"]);
         assert_eq!(reply_rows("1) a\n2) b", 40), vec!["● 1. a", "  2. b"]);
         // 圆点下嵌套的列表坐在第四列，编号在那里右对齐；父项横跨三行，于是
-        // 空行把它与下一个兄弟隔开（codex 的 AfterMultiline 间距）。
+        // 空行把它与下一个兄弟隔开。
         assert_eq!(
             reply_rows("- a\n  1. x\n  2. y\n- b", 40),
             vec!["● • a", "      1. x", "      2. y", "  ", "  • b"]
@@ -466,7 +466,7 @@ mod block_layout {
     }
 
     #[test]
-    fn task_items_render_codex_checkboxes() {
+    fn task_items_render_checkboxes() {
         assert_eq!(
             reply_rows("- [ ] todo\n- [x] done\n- [X] caps\n- plain", 40),
             vec!["● ☐ todo", "  ☑ done", "  ☑ caps", "  • plain"]
@@ -475,7 +475,7 @@ mod block_layout {
         assert_eq!(
             reply_rows("- [x]", 40),
             vec!["● • [x]"],
-            "a box with nothing after it is literal, as codex leaves it"
+            "a box with nothing after it is literal, as leaves it"
         );
         // 方框之后是项的正文，绝不是另一个块标记。
         assert_eq!(reply_rows("- [x] 10)", 40), vec!["● ☑ 10)"]);
@@ -487,7 +487,7 @@ mod block_layout {
 
     #[test]
     fn a_wrapped_item_is_set_apart_from_its_next_sibling() {
-        // codex 的 AfterMultiline 间距：渲染超过一行的项，与下一个兄弟之间隔一
+        // 的 AfterMultiline 间距：渲染超过一行的项，与下一个兄弟之间隔一
         // 空行；单行项保持紧贴，项之间源文件里的空行被丢掉（松散列表会被压
         // 紧）。
         assert_eq!(
@@ -511,7 +511,7 @@ mod block_layout {
 
     #[test]
     fn blocks_are_separated_by_exactly_one_blank_line() {
-        // codex 在块之间放恰好一空行，无论源文件有多少：标题后的下一块、段落
+        // 在块之间放恰好一空行，无论源文件有多少：标题后的下一块、段落
         // 后的列表、散文后的围栏——连续空行压成一条。软换行仍是换行。
         assert_eq!(
             reply_rows("## Title\nText", 40),
@@ -548,7 +548,7 @@ mod block_layout {
     #[test]
     fn text_under_a_list_item_hangs_under_its_text() {
         // 延续行——缩进的，或懒续的（不缩进、前面没空行）——属于该项，吊在它
-        // 的正文下，像 codex 的软换行。
+        // 的正文下，像 的软换行。
         assert_eq!(
             reply_rows("- item\n  more text", 40),
             vec!["● • item", "    more text"]
@@ -660,7 +660,7 @@ mod block_layout {
 
     #[test]
     fn tabs_in_a_block_prefix_count_to_four_column_stops() {
-        // tab 缩进的子列表像空格缩进的孪生兄弟一样嵌套——codex 按 CommonMark
+        // tab 缩进的子列表像空格缩进的孪生兄弟一样嵌套——按 CommonMark
         // 的四列制表位读 tab——而不是把 `-` 显示成文字。
         assert_eq!(
             reply_rows("- parent\n\t- tab child\n- next", 40),
@@ -692,8 +692,8 @@ mod block_layout {
     }
 
     #[test]
-    fn a_blockquote_wears_codex_green() {
-        // codex 把引用——它的 `>` 列与正文——穿成绿色；其中的内联代码保留
+    fn a_blockquote_wears_accent_green() {
+        // 把引用——它的 `>` 列与正文——穿成绿色；其中的内联代码保留
         // 自己的颜色。
         let green = crate::ui::theme::tool_ok_color();
         let lines = message_lines(Role::Assistant, "> quoted `code` text\n> more", 40);
@@ -719,8 +719,8 @@ mod block_layout {
 
     #[test]
     fn a_tight_item_keeps_a_quote_heading_or_table_against_its_text() {
-        // codex 在段落*结束*时才隔开块，而紧凑列表项的正文从不结束段落——
-        // 紧贴它的引用、标题或表格因此贴着（codex 的
+        // 在段落*结束*时才隔开块，而紧凑列表项的正文从不结束段落
+        // 紧贴它的引用、标题或表格因此贴着（的
         // `blockquote_list_then_nested_blockquote`），代码与横线仍隔一空行。
         // 中间空一行会让项变松散，间隙就回来了。
         assert_eq!(
@@ -859,7 +859,7 @@ mod code_blocks {
     #[test]
     fn a_code_block_expands_tabs_so_indentation_survives() {
         // 老 bug：Go 等语言用 tab 缩进；tab 的显示宽度为零，原样渲染会
-        // 塌掉。显示时必须换成固定数量的空格（与 codex 一致——固定
+        // 塌掉。显示时必须换成固定数量的空格（与 一致——固定
         // CODE_TAB_WIDTH 替换，不是制表位对齐）。
         let src = "```go\nfunc main() {\n\tfmt.Println(\"hi\")\n\t\tnested()\n}\n```";
         let lines = message_lines(Role::Assistant, src, 80);
@@ -885,10 +885,10 @@ mod code_blocks {
     }
 
     #[test]
-    fn headings_keep_the_hashes_and_their_per_level_style_like_codex() {
-        // codex 保留可见的 `#` 标记，并只按文字*修饰符*装扮整行标题（不覆盖
+    fn headings_keep_the_hashes_and_their_per_level_style() {
+        // 保留可见的 `#` 标记，并只按文字*修饰符*装扮整行标题（不覆盖
         // 前景色）：h1 粗体+下划线，h2 粗体，h3 粗体+斜体，h4–6 斜体。见
-        // docs/ui/markdown.md 与 codex-rs/.../markdown_render.rs::start_heading。
+        // docs/ui/markdown.md 与 builtin-rs/.../markdown_render.rs::start_heading。
         let h2 = message_lines(Role::Assistant, "## The Code", 80);
         assert_eq!(plain(&h2[0]), "● ## The Code", "hashes kept, not stripped");
 
@@ -945,7 +945,7 @@ mod code_blocks {
 
     #[test]
     fn a_headings_inline_markdown_drops_its_markers() {
-        // 模型会把整个标题包进强调（`## **Title**`）。codex 把标题正文当内联
+        // 模型会把整个标题包进强调（`## **Title**`）。把标题正文当内联
         // markdown 解析，`**` 被吃掉、只剩 `#`——显示成
         // `## **Top 10…**` 正是上报的 bug。本级的装扮仍与内联样式叠加。
         let h2 = message_lines(Role::Assistant, "## **Top 10 PHP Frameworks in 2026**", 80);
@@ -985,8 +985,8 @@ mod code_blocks {
     }
 
     #[test]
-    fn a_thematic_break_renders_an_em_dash_rule_like_codex() {
-        // 空行之后的 `---`/`***`/`___` 渲染成 codex 的 `———`（Event::Rule），
+    fn a_thematic_break_renders_an_em_dash_rule() {
+        // 空行之后的 `---`/`***`/`___` 渲染成 的 `———`（Event::Rule），
         // 原始标记消失。
         for src in [
             "intro\n\n---\nmore",
@@ -1011,7 +1011,7 @@ mod code_blocks {
     }
 
     #[test]
-    fn indented_code_renders_verbatim_like_codex() {
+    fn indented_code_renders_verbatim() {
         // 空行之后四空格缩进的一段是缩进代码块：缩进逐字保留（散文反之会压掉
         // 前导空白）。
         let joined: Vec<String> = message_lines(
@@ -1034,7 +1034,7 @@ mod code_blocks {
 
     #[test]
     fn code_is_syntax_highlighted() {
-        // 断言真实的多色高亮，但不钉主题的具体 RGB（codex 自己的测试风格）：
+        // 断言真实的多色高亮，但不钉主题的具体 RGB：
         // 每类 token 都有着色，且彼此不同、也与普通散文不同。
         let lines = message_lines(
             Role::Assistant,

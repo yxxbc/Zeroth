@@ -551,7 +551,7 @@ mod short_page {
 
     #[test]
     fn the_header_stays_while_it_fits_and_yields_after_the_list_shrinks() {
-        // codex 的顺序：列表先缩成窗口，然后页头（标题与说明）才让位。
+        // 的顺序：列表先缩成窗口，然后页头（标题与说明）才让位。
         let app = open_many(8);
         let whole = page_at(&app, 90, TALL);
         let headed = page_at(&app, 90, short_of(&whole));

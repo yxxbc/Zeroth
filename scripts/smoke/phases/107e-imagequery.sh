@@ -4,35 +4,32 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# A terminal the environment cannot name is ASKED (docs/ui/images.md,
-# *Detecting the terminal*). herdr's panes say `TERM=xterm-256color` and
-# `TERM_PROGRAM=herdr` — nothing that names a graphics protocol — while its
-# emulator speaks kitty's, so detection by environment alone drew every
-# picture in half-blocks there. Where the environment leaves that fallback,
-# `InlineViewport::init` now asks: the kitty graphics query and XTVERSION
-# ride ahead of the cursor query in the one startup read (invariant 1), and
-# a terminal answers in order, so the cursor report still ends the read.
+# When neither TERM nor TERM_PROGRAM identifies a graphics-capable terminal,
+# startup must ASK instead of guessing (docs/ui/images.md, "Detecting the
+# terminal"). herdr reports TERM=xterm-256color and TERM_PROGRAM=herdr even
+# though its emulator speaks kitty, so environment-only detection used to draw
+# images as half blocks there. `InlineViewport::init` now sends the kitty
+# graphics query and XTVERSION ahead of the cursor-position query in the same
+# startup read; a terminal answers in order, ending with the cursor report.
 #
-# tmux cannot play that terminal — it answers no kitty query, and a
-# multiplexer is never asked anyway — so this phase plays it itself: a pty
-# whose master end answers the way the terminal under test would and records
-# every byte the app writes. Each run resumes a rollout holding an image read
-# and counts kitty transmits (`ESC _ G … a=T`) against half-block cells in
-# the raw stream:
+# tmux cannot be that terminal (it ignores the kitty query, and a multiplexer
+# is never asked), so this phase emulates it on a pty: the master side answers
+# like the terminal under test and records every byte the app emits. Each run
+# resumes the same rollout (which holds an image read) and counts kitty image
+# transmissions (`ESC _ G … a=T`) versus half-block glyphs in the byte log:
 #
-# 1. herdr 0.9.3's own answer (recorded from a real pane: `OK`, then
-#    `libghostty`, then the cursor) → the picture goes out as kitty graphics,
-#    and the query sits inside a pushed and popped title (tmux files an
-#    unknown APC string as the pane's title);
-# 2. a terminal that says nothing → half-blocks, as before;
-# 3. WezTerm, which answers `OK` but draws no unicode placeholders, naming
-#    itself → half-blocks;
-# 4. a session under tmux → never asked at all;
-# 5. keys typed while the read waits → replayed into the composer;
-# 6. no cursor report at all → the old two-second failure, the tty restored.
-EQ_TERM="$SMOKE_TMP/terminal.py"
-cat >"$EQ_TERM" <<'PY'
-"""Play the app's terminal on a pty: answer its startup questions, record its bytes."""
+#   1. herdr's real answer (OK, libghostty, cursor) → kitty graphics, with the
+#      query wrapped in a pushed/popped title (tmux would file an unknown APC
+#      as the pane title);
+#   2. total silence → half blocks;
+#   3. WezTerm, naming itself after OK but drawing no placeholders → half
+#      blocks;
+#   4. a tmux session → not asked at all;
+#   5. keys typed during the read → land in the composer;
+#   6. no cursor report → the two-second startup failure, tty restored.
+PLAYER="$SMOKE_TMP/terminal.py"
+cat >"$PLAYER" <<'PY'
+"""Emulate the terminal under test: answer startup queries, record all output."""
 import argparse
 import fcntl
 import os
@@ -42,103 +39,117 @@ import subprocess
 import termios
 import time
 
-ap = argparse.ArgumentParser()
-ap.add_argument("--kitty", choices=["ok", "silent"], default="silent")
-ap.add_argument("--version")
-ap.add_argument("--typeahead")
-ap.add_argument("--no-cursor", action="store_true")
-ap.add_argument("--seconds", type=float, default=3.0)
-ap.add_argument("--log", required=True)
-ap.add_argument("--report", required=True)
-ap.add_argument("cmd", nargs=argparse.REMAINDER)
-a = ap.parse_args()
-cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
+parser = argparse.ArgumentParser()
+parser.add_argument("--graphics", choices=("ok", "quiet"), default="quiet")
+parser.add_argument("--xtversion", default="")
+parser.add_argument("--type-ahead", default="")
+parser.add_argument("--mute-cursor", action="store_true")
+parser.add_argument("--lifetime", type=float, default=3.0)
+parser.add_argument("--transcript", required=True)
+parser.add_argument("--verdict", required=True)
+parser.add_argument("rest", nargs=argparse.REMAINDER)
+opts = parser.parse_args()
+argv = opts.rest[1:] if opts.rest[:1] == ["--"] else opts.rest
 
-master, slave = os.openpty()
-fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 1000, 600))
+MASTER, SLAVE = os.openpty()
+fcntl.ioctl(SLAVE, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 1000, 600))
 
 
-def controlling_tty():
+def become_session_leader():
     os.setsid()
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
 
-proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave,
-                        preexec_fn=controlling_tty, close_fds=True)
-start = time.time()
-out, pos, asked, typed = b"", 0, [], False
+child = subprocess.Popen(argv, stdin=SLAVE, stdout=SLAVE, stderr=SLAVE,
+                         preexec_fn=become_session_leader, close_fds=True)
+
+TOKENS = ((b"\x1b[6n", "cursor"), (b"\x1b_G", "kitty"), (b"\x1b[>q", "version"))
 
 
-def answer():
-    """Answer each complete question past `pos`, in the order it was asked."""
-    global pos, typed
-    while True:
-        hits = [(out.find(p, pos), p) for p in (b"\x1b[6n", b"\x1b_G", b"\x1b[>q")]
-        hits = [hit for hit in hits if hit[0] >= 0]
-        if not hits:
-            return
-        at, pat = min(hits)
-        if pat == b"\x1b_G":
-            end = out.find(b"\x1b\\", at)
-            if end < 0:
+class Terminal:
+    """Consume app output and answer each complete startup query in order."""
+
+    def __init__(self, opts):
+        self.opts = opts
+        self.seen = b""
+        self.scan = 0
+        self.asked = []
+        self.typed = False
+
+    def absorb(self, chunk):
+        self.seen += chunk
+        self._answer_ready()
+
+    def _answer_ready(self):
+        while True:
+            pending = []
+            for token, tag in TOKENS:
+                at = self.seen.find(token, self.scan)
+                if at >= 0:
+                    pending.append((at, tag))
+            if not pending:
                 return
-            pos = end + 2
-            if b"a=q" not in out[at:end]:
-                continue  # a picture going out, not a question
-            asked.append("kitty")
-            reply = b"\x1b_Gi=31;OK\x1b\\" if a.kitty == "ok" else b""
-        elif pat == b"\x1b[>q":
-            pos = at + len(pat)
-            asked.append("version")
-            reply = b"\x1bP>|" + a.version.encode() + b"\x1b\\" if a.version else b""
-        else:
-            pos = at + len(pat)
-            asked.append("cursor")
-            reply = b"" if a.no_cursor else b"\x1b[1;1R"
-        if a.typeahead and not typed:
-            # Typed while the app waits on its answer: raw mode is on (the
-            # question came after it), so nothing echoes these back.
-            typed = True
-            os.write(master, a.typeahead.encode())
-            time.sleep(0.2)
-        os.write(master, reply)
+            at, tag = min(pending)
+            if tag == "kitty":
+                stop = self.seen.find(b"\x1b\\", at)
+                if stop < 0:
+                    return  # wait for the rest of the APC string
+                self.scan = stop + 2
+                if b"a=q" not in self.seen[at:stop]:
+                    continue  # an image going out, not a query
+                self.asked.append("kitty")
+                reply = b"\x1b_Gi=31;OK\x1b\\" if self.opts.graphics == "ok" else b""
+            elif tag == "version":
+                self.scan = at + len(b"\x1b[>q")
+                self.asked.append("version")
+                reply = b"\x1bP>|" + self.opts.xtversion.encode() + b"\x1b\\" if self.opts.xtversion else b""
+            else:
+                self.scan = at + len(b"\x1b[6n")
+                self.asked.append("cursor")
+                reply = b"" if self.opts.mute_cursor else b"\x1b[1;1R"
+            if self.opts.type_ahead and not self.typed:
+                # The question arrives after raw mode is on, so these bytes
+                # reach the app's input reader instead of being echoed.
+                self.typed = True
+                os.write(MASTER, self.opts.type_ahead.encode())
+                time.sleep(0.2)
+            os.write(MASTER, reply)
 
 
-exited_after = None
-with open(a.log, "wb") as log:
-    while time.time() - start < a.seconds:
-        if exited_after is None and proc.poll() is not None:
-            exited_after = time.time() - start
-        ready, _, _ = select.select([master], [], [], 0.05)
+terminal = Terminal(opts)
+started = time.time()
+left_at = None
+with open(opts.transcript, "wb") as transcript:
+    while time.time() - started < opts.lifetime:
+        if left_at is None and child.poll() is not None:
+            left_at = time.time() - started
+        ready, _, _ = select.select([MASTER], [], [], 0.05)
         if ready:
-            data = os.read(master, 65536)
-            out += data
-            log.write(data)
-            answer()
-        elif exited_after is not None:
+            data = os.read(MASTER, 65536)
+            transcript.write(data)
+            terminal.absorb(data)
+        elif left_at is not None:
             break
-if proc.poll() is None:
-    proc.terminate()
-    proc.wait()
-# The tty's state after the run, read off the MASTER: once the app — its
-# session leader, and the holder of the controlling terminal — exits, macOS
-# tears the pty down and `tcgetattr(slave)` fails with ENOTTY (25), while
-# Linux still answers there. Both fds address one termios, so ask the slave
-# first and fall back to the master rather than failing the whole phase.
+if child.poll() is None:
+    child.terminate()
+    child.wait()
+
+# Read the final termios off the MASTER: on macOS the app's exit tears down
+# the pty, so tcgetattr(slave) fails with ENOTTY while Linux still answers.
+# Both descriptors share one termios; try the slave, fall back to the master.
 try:
-    attrs = termios.tcgetattr(slave)
+    tty_attrs = termios.tcgetattr(SLAVE)
 except termios.error:
-    attrs = termios.tcgetattr(master)
-with open(a.report, "w") as report:
-    report.write("asked=%s\n" % ",".join(asked))
-    report.write("exit=%s\n" % (proc.returncode if exited_after is not None else "running"))
-    report.write("exited_after=%s\n" % ("%.1f" % exited_after if exited_after is not None else "-"))
-    report.write("canonical=%d\n" % int(bool(attrs[3] & termios.ICANON) and bool(attrs[3] & termios.ECHO)))
+    tty_attrs = termios.tcgetattr(MASTER)
+with open(opts.verdict, "w") as verdict:
+    verdict.write("asked=%s\n" % ",".join(terminal.asked))
+    verdict.write("exit=%s\n" % (child.returncode if left_at is not None else "running"))
+    verdict.write("exited_after=%s\n" % ("%.1f" % left_at if left_at is not None else "-"))
+    verdict.write("canonical=%d\n" % int(bool(tty_attrs[3] & termios.ICANON) and bool(tty_attrs[3] & termios.ECHO)))
 PY
 
-# The fixture: Phase 107's PNG, and a rollout whose image read draws it.
-EQ_DIR="$(mktemp -d "$SMOKE_TMP/eq.XXXXXX")"
-base64 -d >"$EQ_DIR/shot.png" <<'PNG64'
+PLAY_DIR="$(mktemp -d "$SMOKE_TMP/terminal.XXXXXX")"
+base64 -d >"$PLAY_DIR/shot.png" <<'PNG64'
 iVBORw0KGgoAAAANSUhEUgAAAGQAAAA8CAIAAAAfXYiZAAADYUlEQVR4Ae3AA6AkWZbG8f937o3I
 zKdyS2Oubdu2bdu2bdu2bWmMnpZKr54yMyLu+Xa3anqmhztr1a/aLvqjQguy0IIstCALLchCK7Qg
 Cy3IQguy0IIstEILstCCLLQgCy3IQguy0AotyEILstCCLLQgC63Qgiy0IAstyEILstCCLLRCC7LQ
@@ -157,79 +168,78 @@ yr8aAJXKVf8yACqV/88e9Sg/5YniXwRApeP/syc+TaXjXwZApXLVvwyASuWqZ7nhBt97l3heAFQq
 Vz3LXfepVJ4PACodV/3LAKhUrnpBtrd9uC8AACqVq16Q/aWiAgBApXLVvwyAfwRqc6dvjMnyQgAA
 AABJRU5ErkJggg==
 PNG64
-eq_day="$SMOKE_SESSIONS/2026/07/23"
-mkdir -p "$eq_day"
+session_day="$SMOKE_SESSIONS/2026/07/23"
+mkdir -p "$session_day"
 {
-	printf '{"timestamp":"2026-07-23T10:00:00.000Z","type":"session_meta","payload":{"id":"smoke-107e","timestamp":"2026-07-23T10:00:00.000Z","cwd":"%s","model":"dummy_model_name","originator":"zeroth","version":"0.1.0"}}\n' "$EQ_DIR"
+	printf '{"timestamp":"2026-07-23T10:00:00.000Z","type":"session_meta","payload":{"id":"smoke-107e","timestamp":"2026-07-23T10:00:00.000Z","cwd":"%s","model":"dummy_model_name","originator":"zeroth","version":"0.1.0"}}\n' "$PLAY_DIR"
 	printf '{"timestamp":"2026-07-23T10:00:01.000Z","type":"message","payload":{"role":"user","text":"look at shot.png","timestamp":"10:00 AM"}}\n'
-	printf '{"timestamp":"2026-07-23T10:00:02.000Z","type":"tool","payload":{"name":"Read","args":"%s/shot.png","ok":true,"output":"Read image (PNG, 100x60, 2 KB)","timestamp":"10:00 AM","shell":false,"truncated":false,"arguments":"{\\"path\\":\\"%s/shot.png\\"}"}}\n' "$EQ_DIR" "$EQ_DIR"
+	printf '{"timestamp":"2026-07-23T10:00:02.000Z","type":"tool","payload":{"name":"Read","args":"%s/shot.png","ok":true,"output":"Read image (PNG, 100x60, 2 KB)","timestamp":"10:00 AM","shell":false,"truncated":false,"arguments":"{\\"path\\":\\"%s/shot.png\\"}"}}\n' "$PLAY_DIR" "$PLAY_DIR"
 	printf '{"timestamp":"2026-07-23T10:00:03.000Z","type":"message","payload":{"role":"assistant","text":"A colour gradient with a white diagonal.","timestamp":"10:00 AM"}}\n'
-} >"$eq_day/rollout-2026-07-23T10-00-00-10710715.jsonl"
+} >"$session_day/rollout-2026-07-23T10-00-00-10710715.jsonl"
 
-# eq_run NAME [terminal options…] [-- VAR=VALUE…] — one session under the
-# played terminal, in an environment that names nothing: no inherited
-# terminal identity at all (`env -i`), herdr's two variables, the suite's
-# hermetic config. Its raw bytes land in NAME.raw, the verdict in NAME.report.
-eq_run() {
+# play NAME [harness opts…] [-- VAR=VALUE…] — one app session under the emulated
+# terminal. The environment starts empty (`env -i`), then gets only herdr's two
+# identity variables and the suite's hermetic config, so nothing else can hint
+# at a graphics protocol. Bytes land in NAME.bytes; the verdict in NAME.verdict.
+play() {
 	local name="$1"
 	shift
-	local args=() extra=()
+	local harness=() overrides=()
 	while [ $# -gt 0 ] && [ "$1" != "--" ]; do
-		args+=("$1")
+		harness+=("$1")
 		shift
 	done
 	[ $# -gt 0 ] && shift
-	extra=("$@")
-	# shellcheck disable=SC2086 # CFG_ENV_NOHIST is a list of assignments
-	(cd "$EQ_DIR" && env -i HOME="$HOME" PATH="$PATH" TERM=xterm-256color TERM_PROGRAM=herdr \
-		$CFG_ENV_NOHIST ZEROTH_IMAGE_CELL_SIZE=5x10 ${extra[@]+"${extra[@]}"} \
-		python3 -I "$EQ_TERM" --log "$SMOKE_TMP/$name.raw" --report "$SMOKE_TMP/$name.report" \
-		${args[@]+"${args[@]}"} -- "$BIN_ABS" --resume 10710715)
+	overrides=("$@")
+	# shellcheck disable=SC2086 # CFG_ENV_NOHIST expands to a list of assignments
+	(cd "$PLAY_DIR" && env -i HOME="$HOME" PATH="$PATH" TERM=xterm-256color TERM_PROGRAM=herdr \
+		$CFG_ENV_NOHIST ZEROTH_IMAGE_CELL_SIZE=5x10 ${overrides[@]+"${overrides[@]}"} \
+		python3 -I "$PLAYER" --transcript "$SMOKE_TMP/$name.bytes" --verdict "$SMOKE_TMP/$name.verdict" \
+		${harness[@]+"${harness[@]}"} -- "$BIN_ABS" --resume 10710715)
 }
-eq_run herdr --kitty ok --version libghostty &
-eq_run silent &
-eq_run wezterm --kitty ok --version "WezTerm 20240203-110809-5046fc22" &
-eq_run tmux --kitty ok --version libghostty -- TMUX=/tmp/tmux-0/default,1,0 &
-eq_run typed --kitty ok --version libghostty --typeahead "hello from before" &
-eq_run mute --kitty ok --version libghostty --no-cursor --seconds 4 &
+play herdr --graphics ok --xtversion libghostty &
+play silent &
+play wezterm --graphics ok --xtversion "WezTerm 20240203-110809-5046fc22" &
+play tmux --graphics ok --xtversion libghostty -- TMUX=/tmp/tmux-0/default,1,0 &
+play typed --graphics ok --xtversion libghostty --type-ahead "hello from before" &
+play mute --graphics ok --xtversion libghostty --mute-cursor --lifetime 4 &
 wait
 
-eq_field() { sed -n "s/^$2=//p" "$SMOKE_TMP/$1.report" 2>/dev/null; }
-# BSD `wc -l` pads its count (`"       0"`); GNU's does not. The whitespace is
-# stripped so an assertion compares a number on either platform.
-eq_count() { grep -ao -- "$2" "$SMOKE_TMP/$1.raw" 2>/dev/null | wc -l | tr -d '[:space:]'; }
-eq_tx() { eq_count "$1" "$(printf '\033')_G[^;]*a=T"; }
-# Whole glyphs: under the C locale a bracket expression would match the bytes
-# of every UTF-8 box-drawing character too.
-eq_blocks() { eq_count "$1" '▀\|▄'; }
-EQ_QUERY="$(printf '\033[22;0t\033_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\033\\\033[23;0t\033[>q\033[6n')"
+field_of() { sed -n "s/^$2=//p" "$SMOKE_TMP/$1.verdict" 2>/dev/null; }
+# BSD wc pads its count; strip whitespace so numbers compare on either OS.
+occurrences() { grep -ao -- "$2" "$SMOKE_TMP/$1.bytes" 2>/dev/null | wc -l | tr -d '[:space:]'; }
+kitty_transmits() { occurrences "$1" "$(printf '\033')_G[^;]*a=T"; }
+# Match whole glyphs: under the C locale a bracket expression would also hit
+# UTF-8 continuation bytes of box-drawing characters.
+half_blocks() { occurrences "$1" '▀\|▄'; }
+QUERY_BYTES="$(printf '\033[22;0t\033_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\033\\\033[23;0t\033[>q\033[6n')"
 
-# 1. herdr: asked, believed, drawn with kitty graphics.
-expect_eq "$(eq_field herdr asked)" "kitty,version,cursor" "the herdr-like terminal was not asked in order"
-expect_eq "$(grep -acF -- "$EQ_QUERY" "$SMOKE_TMP/herdr.raw")" "1" \
-	"the startup query is not the titled kitty query, XTVERSION, then the cursor"
-[ "$(eq_tx herdr)" -ge 1 ] || fail "herdr's OK did not make the picture kitty graphics (no ESC _ G … a=T)"
-# 2. silence: half-blocks, as before — the picture's cells are what the
-#    herdr run did NOT draw (both share the banner mascot's).
-expect_eq "$(eq_field silent asked)" "kitty,version,cursor" "the silent terminal was not asked"
-expect_eq "$(eq_tx silent)" "0" "a terminal that said nothing got kitty graphics"
-[ "$(eq_blocks silent)" -gt "$(eq_blocks herdr)" ] ||
-	fail "the silent terminal's picture is not half-blocks ($(eq_blocks silent) vs herdr's $(eq_blocks herdr))"
-# 3. WezTerm's OK, with its own name on it, is not believed.
-expect_eq "$(eq_tx wezterm)" "0" "WezTerm's OK was believed (it draws no unicode placeholders)"
-# 4. Under tmux nothing is asked: the cursor query alone.
-expect_eq "$(eq_field tmux asked)" "cursor" "a session under tmux asked about graphics"
-expect_eq "$(eq_tx tmux)" "0" "a session under tmux drew kitty graphics"
-# 5. Keys typed while the read waited reach the composer.
-[ "$(eq_count typed 'hello from before')" -ge 1 ] ||
+# 1. herdr's answer is believed and drawn with kitty graphics.
+expect_eq "$(field_of herdr asked)" "kitty,version,cursor" "the herdr-like terminal was not questioned in order"
+expect_eq "$(grep -acF -- "$QUERY_BYTES" "$SMOKE_TMP/herdr.bytes")" "1" \
+	"startup did not send the titled kitty query, XTVERSION, then the cursor query"
+[ "$(kitty_transmits herdr)" -ge 1 ] || fail "herdr's OK did not switch the picture to kitty graphics (no ESC _ G … a=T)"
+# 2. silence keeps half blocks (the mascot is shared, so compare counts).
+expect_eq "$(field_of silent asked)" "kitty,version,cursor" "the silent terminal was not questioned"
+expect_eq "$(kitty_transmits silent)" "0" "a terminal that answered nothing got kitty graphics"
+[ "$(half_blocks silent)" -gt "$(half_blocks herdr)" ] ||
+	fail "the silent terminal's picture is not half blocks ($(half_blocks silent) vs herdr $(half_blocks herdr))"
+# 3. WezTerm answers OK but names itself; it draws no placeholders.
+expect_eq "$(kitty_transmits wezterm)" "0" "WezTerm's OK was trusted despite its name"
+# 4. tmux is never asked about graphics; only the cursor query goes out.
+expect_eq "$(field_of tmux asked)" "cursor" "the app questioned tmux about graphics"
+expect_eq "$(kitty_transmits tmux)" "0" "the app drew kitty graphics under tmux"
+# 5. Keys typed during the startup read reach the composer, and the answers
+# afterwards still work.
+[ "$(occurrences typed 'hello from before')" -ge 1 ] ||
 	fail "keys typed during the startup read never reached the composer"
-[ "$(eq_tx typed)" -ge 1 ] || fail "type-ahead between the answers broke the kitty answer"
-# 6. No cursor report: the old two-second failure, raw mode undone.
-expect_eq "$(eq_field mute exit)" "1" "a terminal that never reports the cursor did not fail startup"
-case "$(eq_field mute exited_after)" in
+[ "$(kitty_transmits typed)" -ge 1 ] || fail "type-ahead between answers broke the kitty handshake"
+# 6. No cursor report: the old two-second failure, with the tty restored.
+expect_eq "$(field_of mute exit)" "1" "a terminal that never reported its cursor did not abort startup"
+case "$(field_of mute exited_after)" in
 1.9 | 2.* | 3.0) ;;
-*) fail "startup gave up after $(eq_field mute exited_after)s, not ~2s" ;;
+*) fail "startup gave up after $(field_of mute exited_after)s instead of about 2s" ;;
 esac
-expect_eq "$(eq_field mute canonical)" "1" "a failed startup left the terminal out of canonical mode"
-[ "$(eq_count mute 'could not be read')" -ge 1 ] ||
-	fail "a failed startup did not say the cursor position could not be read"
+expect_eq "$(field_of mute canonical)" "1" "a failed startup left the tty out of canonical mode"
+[ "$(occurrences mute 'could not be read')" -ge 1 ] ||
+	fail "a failed startup did not report that the cursor position was unreadable"

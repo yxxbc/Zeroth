@@ -63,7 +63,7 @@ impl ToolOutcome {
     }
 
     /// 失败（红色）结果——消息就是模型看到的内容，好让它自行恢复
-    /// （codex 的 `RespondToModel`）。
+    /// 。
     #[must_use]
     pub fn error(output: impl Into<String>) -> Self {
         Self {

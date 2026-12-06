@@ -4,25 +4,30 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# a UserPromptSubmit hook BLOCKS the prompt (docs/tools/hooks.md). The
-# dummy's prompt-block scenario scripts the single PromptBlocked event; the
-# loop's arm rolls the submission back out of history AND scrollback (the pop +
-# purge repaint — the recorder's shrink-rewrite erases it from the rollout
-# too), returns the text to the composer, and commits the red reason-only
-# notice. The one remaining "❯ hook demo…" line on screen must be the
-# composer's own — exactly one occurrence, not two.
+# A UserPromptSubmit hook may refuse a prompt outright (docs/tools/hooks.md).
+# The dummy backend scripts exactly one PromptBlocked event for the text below;
+# the loop then unwinds the submission — the sent echo is popped out of history
+# and repainted away, the draft returns to the composer, and the notice is
+# committed as the single red line. So the prompt text must survive in exactly
+# one place on screen: the composer. Two copies mean the sent echo came back.
 S73="${S}_promptblock"
+blocked="hook demo: block my prompt"
 launch "$S73" 100 30
-submit "$S73" "hook demo: block my prompt"
-block_pane="$(wait_pane 10 "$S73" -S -200 -- -F "Prompt blocked by")" # up to ~10s
-echo "==== Phase 73: captured pane (prompt blocked by hook) ===="
-printf '%s\n' "$block_pane"
-# One line: which event's hook refused, then its reason.
-expect_has "$block_pane" -F "Prompt blocked by UserPromptSubmit hook: no prompts about hooks" "the block notice never rendered, or lost the hook's reason"
-block_echoes="$(printf '%s\n' "$block_pane" | grep -cF "hook demo: block my prompt" || true)"
-if [ "$block_echoes" -ne 1 ]; then
-	fail "expected exactly the composer's copy of the blocked text, saw $block_echoes (the sent-message echo must be rolled back, the composer must get the draft back)"
+submit "$S73" "$blocked"
+
+frame="$(wait_pane 10 "$S73" -S -200 -- -F "Prompt blocked by")"
+dump "captured pane (prompt blocked by hook)" "$frame"
+
+expect_has "$frame" -F "Prompt blocked by UserPromptSubmit hook: no prompts about hooks" \
+	"the block notice is missing, or it lost the hook's name or reason"
+
+# Count the prompt's owner: 1 = the composer got its draft back, 0 = the draft
+# was swallowed, 2+ = the rolled-back echo is still on screen.
+copies="$(printf '%s\n' "$frame" | awk -v t="$blocked" 'index($0, t) { n++ } END { print n + 0 }')"
+if [ "$copies" -ne 1 ]; then
+	fail "the blocked prompt appears $copies time(s); expected only the composer's copy (sent echo popped, draft restored)"
 fi
-tmux send-keys -t "$S73" C-c C-c
+
+keys "$S73" C-c C-c
 sleep 0.3
 tmux kill-session -t "$S73" 2>/dev/null || true

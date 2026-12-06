@@ -7,16 +7,13 @@ fn esc_with_a_previous_user_message_primes_instead_of_quitting() {
     let mut app = App::new();
     exchange(&mut app, "hello", "hi");
     assert_eq!(app.on_key(key(KeyCode::Esc)), Action::None);
-    assert!(
-        app.composer.backtrack.primed,
-        "first Esc arms the gesture (codex)"
-    );
+    assert!(app.composer.backtrack.primed, "first Esc arms the gesture");
 }
 
 #[test]
 fn esc_with_a_draft_neither_primes_nor_quits() {
-    // Priming requires an empty composer (codex's composer_is_empty
-    // guard) — and idle Esc with a draft is a no-op like codex's, never
+    // Priming requires an empty composer (composer_is_empty
+    // guard) — and idle Esc with a draft is a no-op's, never
     // a quit that throws typed work away (Ctrl+C is the composer-clear).
     let mut app = App::new();
     exchange(&mut app, "hello", "hi");
@@ -29,7 +26,7 @@ fn esc_with_a_draft_neither_primes_nor_quits() {
 #[test]
 fn esc_with_a_draft_and_no_history_does_not_quit_either() {
     // The no-op holds regardless of whether a backtrack target exists:
-    // quitting on Esc requires an *empty* composer (codex never quits on
+    // quitting on Esc requires an *empty* composer (never quits on
     // Esc at all; ours only does with nothing typed and nothing to edit).
     let mut app = App::new();
     app.editor.input = TextArea::from_text("draft");
@@ -39,7 +36,7 @@ fn esc_with_a_draft_and_no_history_does_not_quit_either() {
 
 #[test]
 fn shell_headers_are_not_backtrack_targets() {
-    // A `!` command is user-typed but not a user *prompt* (codex only
+    // A `!` command is user-typed but not a user *prompt* (only
     // targets user messages); with nothing else in history Esc still quits.
     let mut app = App::new();
     app.begin_shell("pwd");

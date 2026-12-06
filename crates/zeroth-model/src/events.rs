@@ -130,7 +130,7 @@ pub struct TokenUsage {
 
 /// Why a tool call that did not succeed failed — the rollout's `error_kind`
 /// (`docs/state/rollout-records.md`). Never set on a call that succeeded. The
-/// spellings are codex's where codex has one (`tool_error`, `timed_out`,
+/// spellings are where has one (`tool_error`, `timed_out`,
 /// `interrupted`, `rejected`); the rest name what only this app has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolErrorKind {
@@ -160,7 +160,7 @@ pub enum ToolErrorKind {
 }
 
 /// How a tool call ran — the facts its rollout line keeps beside the output
-/// (`docs/state/rollout-records.md`): codex's command record, sized to every tool.
+/// (`docs/state/rollout-records.md`): command record, sized to every tool.
 /// Carried by each event that resolves a call, so a resolution path has to
 /// state them, and kept on the recorded `app::ToolCall::run`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -289,7 +289,7 @@ pub enum StreamEvent {
     /// `detail` is the call's **human-readable description** when the model
     /// supplied one (a `bash` call's `description` argument) — `None`
     /// otherwise. The main tool cells ignore it (their headers show the
-    /// command, Claude-Code style); the agent roster's tree rows prefer it
+    /// command, builtin style); the agent roster's tree rows prefer it
     /// for their sticky `{Name}: {detail}` activity line
     /// (`docs/agents/agent-tool.md`).
     ToolStart {
@@ -422,7 +422,7 @@ pub enum StreamEvent {
     /// order), between the call's [`StreamEvent::ToolStart`] and its
     /// [`StreamEvent::ToolEnd`]. The loop appends it to the front running call
     /// (`app::App::push_tool_output`) so the live cell **tails** it —
-    /// Claude-Code's running-command look (see `docs/ui/tool-streaming.md`). The
+    /// running-command look (see `docs/ui/tool-streaming.md`). The
     /// authoritative full output still arrives in `ToolEnd`, which overwrites
     /// the tailed partial, so a dropped chunk never corrupts the final cell.
     /// The append-only form — the offline dummy's scripted commands stream
@@ -502,7 +502,7 @@ pub enum StreamEvent {
     },
     /// A message the user queued **while this turn was already running** has
     /// been folded into its context, at the round boundary the agent loop
-    /// reached (right after the previous round's tool results) — codex's
+    /// reached (right after the previous round's tool results) —
     /// steering, and the whole point of the mid-turn queue
     /// (`docs/input/queue.md`). `text` is verbatim what the model now reads as a
     /// user-role message.
@@ -534,7 +534,7 @@ pub enum StreamEvent {
     /// A `UserPromptSubmit` hook **blocked the prompt** (`docs/tools/hooks.md`):
     /// the turn is over before the first request. The loop rolls the
     /// just-recorded user message back out of history (the recorder's
-    /// shrink-rewrite erases it from the rollout — Claude Code's "erased
+    /// shrink-rewrite erases it from the rollout — "erased
     /// from context"), returns the text to the composer, purge-repaints, and
     /// commits the red one-line `Prompt blocked by UserPromptSubmit hook:
     /// {reason}` notice. Sent **instead of** [`StreamEvent::StreamDone`] —

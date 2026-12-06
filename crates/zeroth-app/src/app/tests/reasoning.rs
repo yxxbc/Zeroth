@@ -255,7 +255,7 @@ fn a_later_rounds_usage_leaves_an_earlier_thought_alone() {
 #[test]
 fn an_interrupt_after_thinking_keeps_the_thought() {
     // The boundary settles the open phase first, so the recorded cell is what
-    // makes this a Kept interrupt: real work streamed, and codex never
+    // makes this a Kept interrupt: real work streamed, and never
     // retracts what streamed (docs/input/interrupt.md).
     let mut app = App::new();
     app.record_user_message("hello");

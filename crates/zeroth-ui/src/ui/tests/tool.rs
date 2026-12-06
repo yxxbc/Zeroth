@@ -262,7 +262,7 @@ fn a_running_bullet_is_the_permission_prompts_grey_never_blue() {
 #[test]
 fn a_running_bullet_blinks_by_presence_not_colour() {
     // 实时区域里运行中的项目符号会**闪烁**：半个周期显示，下一个半周期按
-    // 自身宽度以同样式留白 —— 即 Claude Code 的运行圆点；它展示的每一帧用的
+    // 自身宽度以同样式留白 —— 即 的运行圆点；它展示的每一帧用的
     // 都是那个静息灰色（`docs/ui/tool-pulse.md`，冒烟第 57 阶段）。它绝不暗成
     // 第二种色调：这里防的正是“两种灰之间的旧呼吸”这个 bug。
     let call = tool("Bash", "cargo test", ToolStatus::Running, "");
@@ -354,7 +354,7 @@ fn a_committed_cell_never_carries_a_pulse_frame() {
 #[test]
 fn tool_lines_collapses_a_command_output_to_a_multiline_peek_plus_hint() {
     // 已完成的命令式后端工具（bash）显示输出的前 TOOL_FOLD_ROWS 行 ——
-    // Claude Code 风格的开头 —— 然后是一行
+    // 风格的开头 —— 然后是一行
     // `… +N lines (ctrl+o to expand)` 提示（docs/ui/tool-streaming.md）；只有
     // `!` shell 单元格会完整显示输出。（这是 mock 的完成态。）
     let out = "l1\nl2\nl3\nl4\nl5\nl6";
@@ -535,7 +535,7 @@ fn a_shell_cell_shows_its_whole_output_inline() {
     // 为了读它的输出，所以每条显示行都内联呈现 —— 与 Ctrl+O 视图绘制的行相同，
     // 包括命令打印的前导空行 —— 且没有
     // `… +N lines (ctrl+o to expand)` 提示。只有后端 `bash` 单元格保留
-    // Claude Code 的折叠。
+    // 的折叠。
     let mut t = tool(
         "printf '\\n\\nout\\n'",
         "",
@@ -710,7 +710,7 @@ fn a_diff_peek_continuation_row_keeps_the_source_line_colour() {
 #[test]
 fn a_non_command_tool_with_raw_multiline_output_shares_the_folded_peek() {
     // 输出不是编号文件单元格格式的通用后端工具（例如 dummy 的固定 `Read`
-    // 或未知工具）显示与 exec 单元格相同的折叠预览 —— Claude Code 统一的工具
+    // 或未知工具）显示与 exec 单元格相同的折叠预览 —— 统一的工具
     // 结果界面：TOOL_FOLD_ROWS 行，然后提示（docs/ui/tool-streaming.md）。
     let lines = tool_lines(
         &tool("Read", "f", ToolStatus::Ok, "one\ntwo\nthree\nfour\nfive"),
@@ -1062,7 +1062,7 @@ fn tool_lines_running_shows_a_running_peek() {
 #[test]
 fn tool_lines_running_backend_peek_reads_running_capitalized() {
     // The running `⎿` row reads `Running…` (capital, like the shell cell) so
-    // the live preview under the header matches Claude-Code's look.
+    // the live preview under the header matches look.
     let lines = tool_lines(
         &tool("Bash", "sleep 1", ToolStatus::Running, ""),
         80,
@@ -1202,7 +1202,7 @@ fn tool_full_lines_keeps_the_whole_header_untruncated() {
 
 #[test]
 fn edit_tool_inline_peek_colours_the_diff_rows() {
-    // An `edit` cell shows its diff inline (codex's trick): a `+` row is
+    // An `edit` cell shows its diff inline : a `+` row is
     // green, a `-` row is red, the summary/context dim.
     let output = "Updated a.rs (+1 -1)\n keep\n-old\n+new";
     let lines = tool_lines(
@@ -1327,7 +1327,7 @@ fn write_tool_full_view_colours_the_diff() {
 #[test]
 fn write_cell_shows_numbered_syntax_highlighted_rows() {
     // `Created …` 头部 —— 改名之前、旧 rollout 仍携带的拼写 —— 仍会按编号
-    // 主体解析（llm::tools::render_numbered_content），并渲染成 Claude Code 的
+    // 主体解析（llm::tools::render_numbered_content），并渲染成 的
     // Write 预览：暗色右对齐行号，内容按路径扩展名做语法高亮。
     let output = "Created hello.py (2 lines)\n1 def main():\n2     x = \"hi\"";
     let lines = tool_lines(
@@ -1523,8 +1523,8 @@ fn a_generic_cell_still_hints_the_lines_behind_the_wrapped_peek() {
 
 #[test]
 fn file_cell_uses_claude_code_gutter_spacing() {
-    // Claude Code 的文件变更观感：`⎿` 拐角宽两个空格（`  ⎿  Created…`，
-    // 内容在第 5 列），编号主体再向内一列，边栏读起来就像 Claude Code ——
+    // 的文件变更观感：`⎿` 拐角宽两个空格（` ⎿ Created…`，
+    // 内容在第 5 列），编号主体再向内一列，边栏读起来就像
     // 对两位数的文件行，`1` 落在拐角词的第三个字母下，内容落在第五个下
     // （号码在第 7 列，内容在第 9 列）。`… +N lines` 提示保持拐角内容列
     // （第 5 列）。
@@ -1631,7 +1631,7 @@ fn read_cell_placeholder_output_falls_back_to_a_plain_peek() {
 #[test]
 fn edit_cell_shows_numbered_hunks_with_diff_tints() {
     // An `Updated …` body (llm::tools::render_numbered_diff) renders as
-    // codex's diff cell: numbered rows, `+` rows on the dark-green tint,
+    // diff cell: numbered rows, `+` rows on the dark-green tint,
     // `-` rows dimmed on the dark-red tint, context syntax-highlighted.
     let output = "Updated a.rs (+1 -1)\n 9  before()\n10 -let x = 1;\n10 +let x = 2;\n11  after()";
     let lines = tool_lines(
@@ -1858,7 +1858,7 @@ fn tool_full_lines_colours_the_header_by_status() {
 #[test]
 fn a_backend_tools_full_output_hangs_under_the_gutter_verbatim() {
     // 展开（Ctrl+O）视图用与内联预览（以及 shell 单元格）相同的 `⎿` 边栏
-    // 开启后端工具输出，续行对齐在拐角下 —— Claude Code 的 exec 单元格风格
+    // 开启后端工具输出，续行对齐在拐角下 —— 的 exec 单元格风格
     // —— 并保留输出自带的连续空格（`ls -l` 的列必须幸存）。
     let lines: Vec<String> = tool_full_lines(
         &tool(
@@ -1942,7 +1942,7 @@ fn a_running_shell_tool_peeks_running() {
 #[test]
 fn a_short_shell_output_shows_every_line_aligned_under_the_corner() {
     // Up to TOOL_PEEK_LINES lines all show, the continuation lines indented
-    // to align under the first (Claude-Code exec style), no truncation hint.
+    // to align under the first , no truncation hint.
     let mut t = tool(
         "ls",
         "",
@@ -2130,7 +2130,7 @@ fn a_finished_peek_hint_counts_rows_hidden_inside_a_long_line() {
 
 #[test]
 fn the_fold_spends_its_rows_on_a_blob_and_counts_the_lines_after_it() {
-    // A blob first: the fold's three rows are all blob (Claude Code shows the
+    // A blob first: the fold's three rows are all blob (shows the
     // first three rows of whatever the output is), and the hint counts the
     // blob's remaining rows plus every line under it.
     let out = format!("{}\nbee\nsea", "x".repeat(600));
@@ -2722,7 +2722,7 @@ fn an_edited_line_lifts_only_the_changed_characters_onto_the_bright_tint() {
 #[test]
 fn the_changed_run_is_bold_and_the_removed_one_escapes_the_row_dim() {
     // A dimmed highlight would defeat its own purpose: the removed row dims
-    // its *unchanged* text (codex's look) and leaves the changed run bright.
+    // its *unchanged* text and leaves the changed run bright.
     let output = "Updated hello.txt (+1 -1)\n1 -Bruce Rivera\n1 +Bruce Rivero";
     let lines = tool_lines(
         &tool("Edit", "hello.txt", ToolStatus::Ok, output),
@@ -2765,7 +2765,7 @@ fn the_changed_run_is_bold_and_the_removed_one_escapes_the_row_dim() {
     assert_eq!(unchanged.style.bg, Some(tool_diff_del_bg()));
     assert!(
         unchanged.style.add_modifier.contains(Modifier::DIM),
-        "the removed row's unchanged text keeps codex's dim"
+        "the removed row's unchanged text keeps dim"
     );
 }
 
@@ -3364,7 +3364,7 @@ fn the_transcript_reads_the_apps_policy() {
     );
 }
 
-// --- the header wraps and cuts like Claude Code's `Bash(…)` (docs/tools/tools.md) ---
+// --- the header wraps and cuts like `Bash(…)` (docs/tools/tools.md) ---
 
 /// The command from the report, byte for byte.
 const WIKI_CURL: &str = "curl -s --max-time 15 \"https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro&explaintext&format=json&titles=World%20Chess%20Championship%202026\" | head -c 2000";
@@ -3538,7 +3538,7 @@ fn the_collapsed_header_keeps_only_the_first_line_of_a_multiline_command() {
 #[test]
 fn the_header_collapses_a_heredoc_commit_message_like_claude_code() {
     // `git commit -m "$(cat <<'EOF' … EOF)"` 是传递带正文提交信息的方式；
-    // Claude Code 的头部直接显示引用后的消息本身 —— `git commit -m "Add the
+    // 的头部直接显示引用后的消息本身 —— `git commit -m "Add the
     // fold…)` —— 因为 `cat` 脚手架说明不了命令在做什么。
     let cmd = "git commit -m \"$(cat <<'EOF'\nAdd the fold\n\nCo-Authored-By: X <x@y>\nEOF\n)\"";
     let lines = tool_lines(
@@ -3576,14 +3576,14 @@ fn a_heredoc_that_is_not_the_commit_idiom_stays_verbatim_in_the_transcript() {
     assert_eq!(header_lines(&lines), vec!["● Bash(cat > f <<'EOF')"]);
 }
 
-// --- the output folds like Claude Code's tool result (docs/ui/long-lines.md) ---
+// --- the output folds like tool result (docs/ui/long-lines.md) ---
 
 /// The report's JSON body — one compact line, as `curl` prints it.
 const WIKI_JSON: &str = r#"{"batchcomplete":"","query":{"pages":{"75936044":{"pageid":75936044,"ns":0,"title":"World Chess Championship 2026"}}}}"#;
 
 #[test]
 fn an_exec_cell_pretty_prints_a_json_line_like_claude_code() {
-    // 上报的另一半：Claude Code 当时显示的是
+    // 上报的另一半：当时显示的是
     //
     //   ⎿  {
     //        "batchcomplete": "",
@@ -3679,7 +3679,7 @@ fn only_a_line_that_round_trips_as_json_is_reshaped() {
 
 #[test]
 fn output_past_the_prettify_cap_is_shown_as_it_came() {
-    // Claude Code's guard: past 10 000 characters no line is reshaped, even
+    // guard: past 10 000 characters no line is reshaped, even
     // a JSON one — the bound on what a render may parse.
     let out = format!("{{\"a\":1}}\n{}", "x".repeat(TOOL_JSON_PRETTY_MAX_BYTES));
     let lines: Vec<String> = tool_lines(
@@ -3718,7 +3718,7 @@ fn the_running_tail_never_reshapes_what_is_still_streaming() {
 
 #[test]
 fn a_four_row_output_shows_whole_instead_of_hiding_one_row() {
-    // Claude Code's fold: three rows above it — but an output of exactly four
+    // fold: three rows above it — but an output of exactly four
     // shows all four, since a hint hiding one row costs the row it hides.
     let four: Vec<String> = tool_lines(
         &tool("Bash", "seq 4", ToolStatus::Ok, "a\nb\nc\nd"),

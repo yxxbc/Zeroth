@@ -293,7 +293,7 @@ mod lifecycle {
             .run_update(r#"{"taskId":"2","status":"in_progress"}"#)
             .unwrap();
         // 三个数字把清单正好分完——正在跑的那个算作进行中，而不再同时算作
-        // 未开始（Claude Code 那里印的是 `pendingCount`，1+1+2 会在三个任务
+        // 未开始（那里印的是 `pendingCount`，1+1+2 会在三个任务
         // 的清单上声称有四个任务的工作量）。
         assert_eq!(
             plain(&idle_task_lines(&store, 60)[0]),

@@ -410,7 +410,11 @@ fn frame_history(app: &App, view: &mut ConversationView, width: u16) {
     }
     lines = ui::banner_tail(banner, lines);
     let trimmed = if view.full_top.is_none() {
-        trim_full_tail_to_cap(&mut lines, &mut prompts, &mut items)
+        let n = trim_full_tail_to_cap(&mut lines, &mut prompts, &mut items);
+        if n > 0 {
+            lines.shrink_to_fit();
+        }
+        n
     } else {
         0
     };
@@ -430,10 +434,10 @@ fn frame_history(app: &App, view: &mut ConversationView, width: u16) {
     });
 }
 
-/// 回合进行中时 live 状态多久重新布置下一次动画帧（约 30 fps——codex 的 status-widget 节奏）：驱动动词的 shimmer 扫动，并在无事件的暂停期间保持计时器前进。
+/// 回合进行中时 live 状态多久重新布置下一次动画帧：驱动动词的 shimmer 扫动，并在无事件的暂停期间保持计时器前进。
 pub(crate) const STATUS_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(80);
 
-/// 清除重建（`/clear`、resize、历史回退）重新渲染到 scrollback 的行数上限。清除会丢弃终端自己的 scrollback，因此整个会话都从历史重建——这里设上限，使病态长的会话不会让一次 resize 变成无界写入。codex 以相同方式限制其 resize reflow（每终端 1k–10k 行）；对于任何真实会话，10k 实际上就是“全部”。
+/// 清除重建（`/clear`、resize、历史回退）重新渲染到 scrollback 的行数上限。清除会丢弃终端自己的 scrollback，因此整个会话都从历史重建——这里设上限，使病态长的会话不会让一次 resize 变成无界写入。以相同方式限制其 resize reflow（每终端 1k–10k 行）；对于任何真实会话，10k 实际上就是“全部”。
 pub(crate) const RESIZE_REFLOW_MAX_ROWS: usize = 10_000;
 
 impl Session<'_> {
@@ -528,7 +532,7 @@ impl Session<'_> {
         preview
     }
 
-    /// 以当前增长后的高度渲染 live region 并放置光标。即使回复正在流式传输，composer 也保留其光标（codex 风格——回合中键入会编辑草稿，Enter 将其排队）；只有 overlay 会隐藏它（`enter_overlay`）。
+    /// 以当前增长后的高度渲染 live region 并放置光标。即使回复正在流式传输，composer 也保留其光标；只有 overlay 会隐藏它（`enter_overlay`）。
     ///
     /// 权限提示不需要自己的分支：其高度是 `ui::permission_height`，`render_live` 会在 composer 的位置绘制它，因此区域就像任何其他视图一样增长到提示——它上方的聊天内容滚入真正的 scrollback（`InlineViewport` 会为关闭时的清除重建记录这次单向移动；`docs/state/permissions.md`）。
     pub(crate) fn draw_conversation(&mut self) -> io::Result<()> {
@@ -1316,7 +1320,7 @@ impl Session<'_> {
 }
 
 impl Session<'_> {
-    /// 一次合并的绘制 tick：刷新注入的时间、使 toast 过期、清扫 agent roster、绘制——然后，在回合进行中时**重新布置**下一次动画帧（codex 的 status-widget 模式），这样即使没有回复事件到达（工具运行、思考暂停），动词的 shimmer 仍会扫动，计时器仍会前进。链条从 Submit 按键播种，并在回合结束后的第一次绘制时自行停止。
+    /// 一次合并的绘制 tick：刷新注入的时间、使 toast 过期、清扫 agent roster、绘制——然后，在回合进行中时**重新布置**下一次动画帧，这样即使没有回复事件到达（工具运行、思考暂停），动词的 shimmer 仍会扫动，计时器仍会前进。链条从 Submit 按键播种，并在回合结束后的第一次绘制时自行停止。
     pub(crate) fn on_draw_tick(&mut self) -> io::Result<()> {
         self.conversation.update_status_times();
         // 注入每个后台 shell 的运行时（边界拥有已启动的时钟——docs/tools/background.md），使管理器的详情视图持续更新。

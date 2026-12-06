@@ -115,7 +115,7 @@ fn each_permission_mode_warms_with_what_it_runs_unasked() {
     // the warmer its label — manual (asks before everything) dim with the
     // rest of the row, edit (file changes unasked) the theme's link blue,
     // auto (the classifier approves commands) the caution amber, master
-    // (asks nothing) the error red, Claude Code's bypass-permissions dress.
+    // (asks nothing) the error red, bypass-permissions dress.
     use zeroth_model::permission::PermissionMode;
     let mut app = App::new();
     app.set_session_info("kimi-k3", "~/x");
@@ -621,7 +621,7 @@ fn queued_rows_count_wrapped_lines() {
 
 #[test]
 fn queued_rows_are_uncapped_every_message_counts() {
-    // No display cap (codex shows the whole backlog): ten queued messages
+    // No display cap : ten queued messages
     // are eleven rows with their label.
     let mut app = App::new();
     app.composer.queued.push_back(QueuedTurn::Messages {
@@ -925,7 +925,7 @@ fn the_search_line_shows_accept_hints_on_a_match() {
     let text = plain(&line);
     assert_eq!(text, "  reverse-i-search: git  enter accept · esc cancel");
     // The query is cyan and the hint keys are cyan+bold, the rest dim
-    // (codex's history_search_footer_line styling).
+    // .
     let query = &line.spans[2];
     assert_eq!(query.content.as_ref(), "git");
     assert_eq!(query.style.fg, Some(search_query_color()));
@@ -1162,7 +1162,7 @@ fn the_roster_selection_marks_rows_and_swaps_the_footer_hint() {
 // --- the `!` shell mode + its exec cell (docs/input/shell-command.md) ---
 
 /// An app in shell mode with `command` typed (the bang absorbed into the
-/// mode flag, codex-style — the textarea holds just the command).
+/// mode flag, — the textarea holds just the command).
 fn shelling(command: &str) -> App {
     let mut app = App::new();
     app.shell_mode = true;

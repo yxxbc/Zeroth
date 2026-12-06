@@ -371,7 +371,7 @@ pub fn approve_call_in(
     if !force_ask && gate.allows(&request) {
         return Approval::Allow;
     }
-    // 能证明只读的命令不经过自动模式的分类器——Claude Code 的只读快路径
+    // 能证明只读的命令不经过自动模式的分类器——的只读快路径
     // （docs/state/permissions.md）：不往返、不花 token、也不加提示，和 `read`
     // 工具自己的姿态一致。它和长期规则站在同一层，回答的是同一个问题“这个能不
     // 问就跑吗”，只是不用模型；强制发问仍然发问，会问的模式继续问——被跳过的只是
@@ -393,7 +393,7 @@ pub fn approve_call_in(
         }
         None => {}
     }
-    // ……然后是分类器：`ask` 意味着*由人决定*（Claude Code 的 ask 连
+    // ……然后是分类器：`ask` 意味着*由人决定*（的 ask 连
     // bypassPermissions 都能压过），所以自动模式的机器审查器连同白名单一起跳过，
     // 调用直接去提示。上面的 PermissionRequest hook 仍然先作答——用户配置的裁决者
     // 压过强制发问，和参考实现里的权限对话框一致。
@@ -1074,7 +1074,7 @@ mod tests {
 
     #[test]
     fn a_shown_prompt_notifies_and_a_decided_call_does_not() {
-        // Claude Code 的 Notification(permission_prompt) 意味着真正有人在被问：
+        // 的 Notification(permission_prompt) 意味着真正有人在被问：
         // 它在提示上屏之后才触发——此时 PermissionRequest 已经表过态——
         // 而 hook 或白名单决定的调用没有人被问，
         // 因此绝不触发（`docs/tools/hooks.md`）。
@@ -1466,7 +1466,7 @@ mod tests {
 
     #[test]
     fn auto_mode_runs_a_read_only_command_without_the_classifier() {
-        // Claude Code 的只读快路径（docs/state/permissions.md）：
+        // 的只读快路径（docs/state/permissions.md）：
         // 能证明只读的命令不需要机器审查器——不往返、不花 token——
         // 也不加提示，与 `read` 工具自己的姿态一致。
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1610,7 +1610,7 @@ mod tests {
     fn a_git_read_in_a_directory_laid_out_as_a_bare_repository_is_no_fast_path() {
         // 裸仓库自己的 `config` 能打开任何 git 命令都会运行的程序
         // （`core.fsmonitor`），所以在这种目录里，一次 `git` 读取
-        // 并不能证明只读——这是移植过来的 Claude Code 防护。
+        // 并不能证明只读——这是移植过来的 防护。
         let bare = tempfile::tempdir().unwrap();
         std::fs::write(bare.path().join("HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::create_dir(bare.path().join("objects")).unwrap();
@@ -1808,7 +1808,7 @@ mod tests {
     #[test]
     fn force_ask_goes_to_the_user_never_to_the_classifier() {
         // PreToolUse hook 的 `permissionDecision: "ask"` 意思是*由人决定*——
-        // Claude Code 的 ask 连 bypassPermissions 都能压过。若改由
+        // 的 ask 连 bypassPermissions 都能压过。若改由
         // 自动模式的分类器作答，就等于用另一台自动化机器
         // 回应了 hook 要人判断的要求。
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

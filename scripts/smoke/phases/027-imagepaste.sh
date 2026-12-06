@@ -4,43 +4,42 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# Ctrl+V image paste (docs/input/image-paste.md). The happy path needs a
-# real clipboard server (covered by the attach_image unit tests, which call it
-# with a path directly — codex tests it the same way). Here — headless, with no
-# clipboard, which the suite's `unset DISPLAY WAYLAND_DISPLAY XAUTHORITY` makes
-# true on a desktop too — Ctrl+V must fail GRACEFULLY: a red "Failed to paste
-# image" notice commits to scrollback, and the composer stays responsive
-# afterwards (no hang, no crash). This exercises the key binding + the boundary
-# error path. It is also every container and SSH session, so
-# the notice has to say WHY — no display is named — and what works instead.
-S24="${S}_imagepaste"
-launch "$S24" 80 24
-tmux send-keys -t "$S24" C-v
-imgpaste="$(wait_pane 4 "$S24" -S -20 -- -F "read its path")" # refused before any clipboard is probed; the wait is for the notice's LAST words, so the capture holds it whole
-echo "==== captured pane (Ctrl+V with no clipboard → graceful notice) ===="
-printf '%s\n' "$imgpaste"
-# Still responsive after the failed paste: typing into the composer still works.
-tmux send-keys -t "$S24" -l "still alive"
-sleep 0.3
-imgalive="$(tmux capture-pane -t "$S24" -p)"
-echo "==== captured pane (composer responsive after the failed paste) ===="
-printf '%s\n' "$imgalive"
-tmux kill-session -t "$S24" 2>/dev/null
+# Ctrl+V pulls an image off the desktop clipboard
+# (docs/input/image-paste.md). The happy path needs a real clipboard server and
+# is covered by the attach_image unit tests, which hand the reader a path
+# directly. Here the suite has unset DISPLAY, WAYLAND_DISPLAY and XAUTHORITY, so
+# even a desktop session behaves like a container or an SSH shell and the paste
+# must refuse GRACEFULLY: a red "Failed to paste image" notice lands in
+# scrollback, the refusal names what is missing on THIS platform (a macOS
+# session is not a GUI login; elsewhere DISPLAY/WAYLAND_DISPLAY is the knob) and
+# what works instead (read the image by path), and the composer keeps taking
+# keys afterwards — no hang, no crash.
+S27="${S}_imagepaste"
+launch "$S27" 80 24
 
-# Phase 27: Ctrl+V with no clipboard fails gracefully — a red "Failed to paste
-# image" notice — and the composer stays responsive afterwards (docs/input/image-paste.md).
-expect_has "$imgpaste" -F "Failed to paste image" "Ctrl+V with no clipboard did not show a 'Failed to paste image' notice"
-# The notice wraps at 80 columns, so each assertion is a phrase short enough
-# to sit on one row wherever the wrap falls.
-expect_has "$imgpaste" -F "no desktop clipboard" "a paste with no display must say there is no desktop clipboard, not report a failed X11 probe"
-# The variable it names is the platform's own: a Linux session is told to
-# forward DISPLAY/WAYLAND_DISPLAY, a macOS one that it is not a GUI login
-# (`clipboard::NO_DISPLAY_REASON` vs `clipboard::macos`). Both refusals must be
-# actionable, so the assertion follows the platform rather than pinning one.
+tmux send-keys -t "$S27" C-v
+# Wait on the notice's last words so the capture holds the whole thing: the row
+# wraps at 80 columns.
+notice="$(wait_pane 4 "$S27" -S -20 -- -F "read its path")"
+dump "Ctrl+V with no clipboard — graceful notice" "$notice"
+
+tmux send-keys -t "$S27" -l "still alive"
+sleep 0.3
+after="$(tmux capture-pane -t "$S27" -p)"
+dump "composer responsive after the failed paste" "$after"
+
+tmux kill-session -t "$S27" 2>/dev/null
+
+expect_has "$notice" -F "Failed to paste image" "Ctrl+V with no clipboard did not show a 'Failed to paste image' notice"
+expect_has "$notice" -F "no desktop clipboard" "a paste with no display must say there is no desktop clipboard, not report a failed X11 probe"
+
+# Name the knob the user actually has on this OS (clipboard::NO_DISPLAY_REASON
+# on Unix, clipboard::macos on Darwin). Phrase-level assertions, because the
+# notice wraps.
 case "$(uname -s)" in
-Darwin) want_hint="GUI" ;;
-*) want_hint="WAYLAND_DISPLAY" ;;
+Darwin) missing="GUI" ;;
+*) missing="WAYLAND_DISPLAY" ;;
 esac
-expect_has "$imgpaste" -F "$want_hint" "the refusal must name what is missing, since fixing that is the fix (docs/input/image-paste.md)"
-expect_has "$imgpaste" -F "read its path" "the refusal must say what works instead: read the image by path"
-expect_has "$imgalive" -F "still alive" "the composer was unresponsive after a failed image paste (Ctrl+V hung or crashed the app)"
+expect_has "$notice" -F "$missing" "the refusal must name what is missing, since fixing that is the fix (docs/input/image-paste.md)"
+expect_has "$notice" -F "read its path" "the refusal must say what works instead: read the image by path"
+expect_has "$after" -F "still alive" "the composer was unresponsive after a failed image paste (Ctrl+V hung or crashed the app)"

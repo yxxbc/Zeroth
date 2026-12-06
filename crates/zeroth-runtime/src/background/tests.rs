@@ -61,7 +61,7 @@ fn a_pty_setup_failure_is_fatal_and_reaps_the_started_child() {
 
 #[test]
 fn task_id_is_a_deterministic_b_plus_eight_base36() {
-    // Claude Code 的 id 形态（`bvyo7tkbe`）：`b` 前缀 + 8 个小写
+    // 的 id 形态（`bvyo7tkbe`）：`b` 前缀 + 8 个小写
     // base36 字符。对种子是纯函数——注册表在每次启动时向其
     // 注入新熵（docs/tools/background.md）。
     assert_eq!(task_id(42), task_id(42), "pure in the seed");

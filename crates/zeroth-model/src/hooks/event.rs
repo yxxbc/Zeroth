@@ -1,12 +1,12 @@
 //! hook 可以挂接的十四个生命周期事件，以及它们在配置里的线上名称。
 //!
-//! 这些名称沿用 Claude Code `HOOK_EVENTS` 的拼写，同时也是 `hooks.json`
+//! 这些名称沿用 `HOOK_EVENTS` 的拼写，同时也是 `hooks.json`
 //! `"hooks"` 对象的键。因此它们必须原样写成 `PascalCase` 字符串，不能由
 //! 枚举名推导：一旦改名，真实配置会悄悄匹配不上，所以这里逐一列出。
 
 /// 一次生命周期中的挂接点（`docs/tools/hooks.md`）。
 ///
-/// 拼写全部取自 Claude Code：它是其事件集合的子集，并且每个变体都会真正触发
+/// 拼写全部取自 builtin：它是其事件集合的子集，并且每个变体都会真正触发
 /// （`docs/tools/hooks.md`）。配置里写了我们未建模的事件也能正常加载，只是
 /// 永远不会触发。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -81,7 +81,7 @@ impl HookEvent {
 
     /// 把 `hooks.json` 的键解析成事件；不认识的名字返回 `None`。
     ///
-    /// Claude Code 有三十多个事件，配置里出现 `FileChanged` 之类必须能正常
+    /// 有三十多个事件，配置里出现 `FileChanged` 之类必须能正常
     /// 加载，只是永远不触发。
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
@@ -90,7 +90,7 @@ impl HookEvent {
 
     /// 该事件的匹配串是不是**工具名**。
     ///
-    /// 只有这些事件的 matcher 才需要额外识别我们工具的 Claude Code 拼写
+    /// 只有这些事件的 matcher 才需要额外识别我们工具的 拼写
     /// （见 `hooks::matcher::claude_code_alias`）；其余事件匹配的是代理类型、
     /// 来源、触发方式之类，没有可借用的别名。
     #[must_use]
@@ -164,7 +164,7 @@ mod tests {
 
     #[test]
     fn claude_codes_failure_and_notification_events_are_modelled() {
-        // 为 Claude Code 写的配置会提到这几个；它们过去能加载但从不触发
+        // 为 写的配置会提到这几个；它们过去能加载但从不触发
         // （`docs/tools/hooks.md` 的 *Known gaps*）。
         for name in ["PostToolUseFailure", "StopFailure", "Notification"] {
             assert!(HookEvent::from_name(name).is_some(), "{name} 未建模");

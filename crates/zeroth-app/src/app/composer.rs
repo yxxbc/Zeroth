@@ -5,7 +5,7 @@
 use super::*;
 use crate::app::IMAGE_INPUT_TOKENS;
 
-/// The notice shown when Enter is pressed on a bare `!` (no command) — codex's
+/// The notice shown when Enter is pressed on a bare `!` (no command) —
 /// `Prefix a command with ! to run it locally`.
 pub const SHELL_EMPTY_NOTICE: &str = "Type a command after ! to run it locally (e.g. !ls)";
 
@@ -14,7 +14,7 @@ pub const SHELL_EMPTY_NOTICE: &str = "Type a command after ! to run it locally (
 /// [`command_query`], a shell command obviously contains whitespace). `Some("")`
 /// for a lone `!`. This is what flips the composer into "shell mode" (the red
 /// footer hint) and, on Enter from an idle composer, runs the rest locally. A
-/// port of codex's `is_bash_shell_command`; see `docs/input/shell-command.md`.
+/// port of `is_bash_shell_command`; see `docs/input/shell-command.md`.
 #[must_use]
 pub fn shell_query(input: &str) -> Option<&str> {
     input.strip_prefix('!')
@@ -285,7 +285,7 @@ impl App {
     }
 
     /// Attach a Ctrl+V-pasted image: insert an `[Image #N]` placeholder at the
-    /// cursor and remember its temp-PNG `path` in [`images`] (codex's
+    /// cursor and remember its temp-PNG `path` in [`images`] (
     /// `attach_image`). The placeholder stays in the message text on send; the
     /// path is delivered separately (see [`take_submission_images`]). The loop
     /// calls this at the I/O boundary after `zeroth_media::clipboard` reads the
@@ -310,7 +310,7 @@ impl App {
         self.refresh_skill_picker(had_mention);
     }
 
-    /// Take the image attachments staged by the last idle submit (codex's
+    /// Take the image attachments staged by the last idle submit (
     /// `take_recent_submission_images`), as `(placeholder, path)` pairs: the
     /// loop threads them into `start_turn`, which records each path onto the
     /// message carrying its placeholder and hands the bare paths to
@@ -347,7 +347,7 @@ impl App {
         }
     }
 
-    /// Absorb a leading `!` out of the textarea into [`shell_mode`] — codex's
+    /// Absorb a leading `!` out of the textarea into [`shell_mode`] —
     /// `sync_bash_mode_from_text`, run after every edit that could produce one:
     /// the bang lives in the flag (rendered as the `! ` prompt), never in the
     /// text. Only ever *enters* the mode; leaving it is an explicit gesture

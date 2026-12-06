@@ -419,10 +419,10 @@ impl App {
     }
 
     /// 底栏 shell 指示器点亮时的按键——这是 ↓ 在管理条打开*之前*的一步
-    /// （Claude-Code 风格，`docs/tools/background.md`）。`Enter` 打开指示器
+    /// 。`Enter` 打开指示器
     /// 指向的管理器；`Esc`、`↑`、`Ctrl+C` 取消高亮；再按一次 `↓` 保持高亮
     /// （只有这一个指示器）。其它按键返回 `None`——高亮先清掉，按键继续干它
-    /// 本来的事（codex 的“活动后复位”，`?` 条的规矩）。
+    /// 本来的事。
     pub(super) fn on_key_background_focus(&mut self, key: KeyEvent) -> Option<Action> {
         if is_ctrl_char(&key, 'c') {
             self.background_focus = false;

@@ -481,7 +481,7 @@ mod instructions {
         assert!(body.ends_with("</system-reminder>"), "{texts:?}");
         assert!(
             !texts.iter().any(|t| t.contains("<INSTRUCTIONS>")),
-            "the codex markers are gone: {texts:?}"
+            "the markers are gone: {texts:?}"
         );
     }
 

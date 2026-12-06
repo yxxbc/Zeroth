@@ -409,7 +409,7 @@ fn waiting_summary_row(hidden: usize) -> Line<'static> {
 /// *about something on screen*, so the strip's context survives the modal even
 /// though the rest of the live region (the status line, the composer, the
 /// bands, the footer) gives way to it. Every queued call renders its ordinary
-/// collapsed cell — Claude Code's look: the one under the prompt shows the
+/// collapsed cell — look: the one under the prompt shows the
 /// same dim `⎿ Waiting…` its batch siblings do (it genuinely *is* waiting —
 /// the approve seam runs before its `ToolStart`, so nothing has started), and
 /// a call that is truly executing (the main turn's, under a subagent's

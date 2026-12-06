@@ -11,7 +11,7 @@ const INPUT_HISTORY_MAX_ENTRIES: usize = 10_000;
 /// 单条记录的内存上限（与磁盘历史存储的上限保持一致）。
 const INPUT_HISTORY_ENTRY_CAP_BYTES: usize = 100 * 1024;
 
-/// shell 风格的 ↑/↓ 历史召回——对标 codex 的 `ChatComposerHistory`（用它的
+/// shell 风格的 ↑/↓ 历史召回——对标 的 `ChatComposerHistory`（用它的
 /// 会话内 `local_history`；不做跨会话持久化，也没有 Ctrl+R 搜索——后者见
 /// [`HistorySearch`]）。行为说明在 `docs/input/input-history.md`。
 #[derive(Debug, Default)]
@@ -52,7 +52,7 @@ impl InputHistory {
     }
 
     /// 记录一次提交的输入、退出浏览，并**排队写进**持久化历史文件。空白文本
-    /// 忽略；与最新一条完全相同的记录在内存里合并（codex 的
+    /// 忽略；与最新一条完全相同的记录在内存里合并（的
     /// `record_local_submission`）。落盘去重比较的是 `last_persisted`，**不是**
     /// `entries`——因此从不落盘的 [`record_ephemeral`] 草稿不会挡住真正的写入
     /// （文件自己仍会合并相邻重复）。见
@@ -71,7 +71,7 @@ impl InputHistory {
     }
 
     /// 记录一条只能在**本会话**召回、**绝不落盘**的输入——比如 Ctrl+C 清掉
-    /// 的草稿。codex 把清空的草稿只放在会话内 `local_history`，被放弃的草稿
+    /// 的草稿。把清空的草稿只放在会话内 `local_history`，被放弃的草稿
     /// 因此不会污染跨会话历史文件；这条路径也不推进 `last_persisted`
     /// （`docs/input/history-persistence.md`）。
     pub fn record_ephemeral(&mut self, text: &str) {
@@ -132,7 +132,7 @@ impl InputHistory {
 
     /// ↑/↓ 该浏览历史，还是移动光标？输入区为空时浏览；非空时只有文本恰好
     /// 等于上次召回的内容（未被编辑）且光标在任一端才浏览——打了一半的草稿
-    /// 绝不会被覆盖，编辑过的召回里方向键也照常移光标（codex 的
+    /// 绝不会被覆盖，编辑过的召回里方向键也照常移光标（的
     /// `should_handle_navigation`）。
     #[must_use]
     pub fn should_navigate(&self, text: &str, cursor: usize) -> bool {
@@ -147,7 +147,7 @@ impl InputHistory {
     }
 
     /// 移动到更旧的一条（↑）；从最新一条进入浏览。已在最旧一条时返回
-    /// `None`，交给调用方退回光标移动（与 codex 一致）。
+    /// `None`，交给调用方退回光标移动。
     pub fn up(&mut self) -> Option<String> {
         let next = match self.cursor {
             None => self.entries.len().checked_sub(1)?,
@@ -158,7 +158,7 @@ impl InputHistory {
     }
 
     /// 移动到更新的一条（↓）。越过最新一条返回空串——“清空输入区并结束
-    /// 浏览”（codex 的 `navigate_down`）；根本没在浏览时返回 `None`。
+    /// 浏览”；根本没在浏览时返回 `None`。
     pub fn down(&mut self) -> Option<String> {
         let current = self.cursor?;
         if current + 1 >= self.entries.len() {
@@ -178,7 +178,7 @@ impl InputHistory {
     }
 
     /// 文本包含 `query`（不区分大小写）的条目下标，最新的在前；重复文本只
-    /// 保留**最新**一次出现——codex 的 Ctrl+R 遍历
+    /// 保留**最新**一次出现——的 Ctrl+R 遍历
     /// （`chat_composer_history.rs::search`：小写化后的子串匹配，`seen_texts`
     /// 去重）。空查询匹配所有条目，不过搜索会话会把它当作 Idle。见
     /// `docs/input/history-search.md`。
@@ -207,7 +207,7 @@ impl InputHistory {
     }
 
     /// 把 ↑/↓ 浏览定位到 `index`，就像刚召回那条一样：下一次 ↑ 会走到比它更旧
-    /// 的一条。接受 Ctrl+R 匹配时落在这里——codex 的搜索也共用这套导航光标
+    /// 的一条。接受 Ctrl+R 匹配时落在这里——的搜索也共用这套导航光标
     /// （`search_match` 设置 `history_cursor` + `last_history_text`）。
     pub fn resume_at(&mut self, index: usize) {
         if self.entries.get(index).is_some() {
@@ -216,7 +216,7 @@ impl InputHistory {
     }
 }
 
-/// 一次打开的 Ctrl+R 反向历史搜索——codex 的 `HistorySearchSession`
+/// 一次打开的 Ctrl+R 反向历史搜索——的 `HistorySearchSession`
 /// （`chat_composer/history_search.rs`）。它是 [`App`] 上的 `Some` 时独占所有
 /// 按键：字符编辑 [`query`]，Ctrl+R/↑ 与 Ctrl+S/↓ 在匹配间移动，Enter 把预览
 /// 的匹配接受为可编辑草稿，Esc/Ctrl+C 恢复 `snapshot`。底栏槽位把它画成
@@ -227,7 +227,7 @@ impl InputHistory {
 #[derive(Debug)]
 pub struct HistorySearch {
     /// 搜索打开前的草稿（文本**和**光标），取消时逐字恢复——查询无匹配时也
-    /// 会重新显示它（codex 的 `original_draft`）。
+    /// 会重新显示它。
     snapshot: TextArea,
     /// 搜索打开时输入区是否处于 `!` shell 模式。搜索期间该模式挂起（预览显示
     /// 原始条目），取消时随快照恢复；接受时则根据接受的文本重新推导。见
@@ -239,7 +239,7 @@ pub struct HistorySearch {
     pub state: SearchState,
 }
 
-/// `text` 中 `query` 不区分大小写匹配的字节区间——对标 codex 的
+/// `text` 中 `query` 不区分大小写匹配的字节区间——对标 的
 /// `case_insensitive_match_ranges`：两边都用 `char::to_lowercase` 折叠，再用
 /// 一张区间映射把折叠后命中的位置对回原文字节，即使折叠改变了长度（如 `İ`
 /// 会小写成两个字符）。区间互不重叠，从左到右。
@@ -276,7 +276,7 @@ fn case_insensitive_match_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
     ranges
 }
 
-/// 打开的 [`HistorySearch`] 所处的阶段（codex 的 `HistorySearchStatus`，
+/// 打开的 [`HistorySearch`] 所处的阶段（的 `HistorySearchStatus`，
 /// 去掉 `Searching`——我们没有异步的持久化历史可等）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchState {
@@ -319,10 +319,10 @@ impl App {
             .should_navigate(text, self.editor.input.cursor())
     }
 
-    /// 用召回到的历史条目替换草稿。`set_text` 把光标放到末尾（codex 的召回
+    /// 用召回到的历史条目替换草稿。`set_text` 把光标放到末尾（的召回
     /// 位置），并重新推导命令面板，这样召回一个裸 `/token` 会像刚输入时一样
     /// 重新打开它。shell 模式从头推导——召回的 `!command` 会重新进入该模式
-    /// （codex 会重新吸收 bang），普通条目则离开它。
+    /// ，普通条目则离开它。
     pub(super) fn recall_input(&mut self, text: &str) {
         self.shell_mode = false;
         // 召回不是打字：既不会弹出 `@` 选择器，也不会弹出 `$` 选择器——把
@@ -350,7 +350,7 @@ impl App {
         }
     }
 
-    /// 打开 Ctrl+R 反向历史搜索：快照草稿——文本与光标（codex 的
+    /// 打开 Ctrl+R 反向历史搜索：快照草稿——文本与光标（的
     /// `snapshot_draft`）——关掉命令面板（从此按键归搜索），并以空查询进入
     /// Idle：什么都没输入之前不预览任何东西。见
     /// `docs/input/history-search.md`。
@@ -369,7 +369,7 @@ impl App {
         self.shell_mode = false;
     }
 
-    /// 搜索打开时的所有按键——codex 的 `handle_history_search_key`：全部在
+    /// 搜索打开时的所有按键——的 `handle_history_search_key`：全部在
     /// 此消费，普通输入区处理（以及全局 Ctrl+C/Ctrl+O 分支）都不会在搜索中途
     /// 看到按键。
     pub(super) fn on_key_search(&mut self, key: KeyEvent) -> Action {
@@ -426,12 +426,12 @@ impl App {
             {
                 self.edit_search_query(|query| query.push(c))
             }
-            // 其余按键一律吞掉（codex 对未知按键也照吞不误）。
+            // 其余按键一律吞掉。
             _ => Action::None,
         }
     }
 
-    /// 对查询应用 `edit`，再从最新条目重新搜索（codex 的
+    /// 对查询应用 `edit`，再从最新条目重新搜索（的
     /// `update_history_search_query`——每次查询编辑都重新开始）。
     pub(super) fn edit_search_query(&mut self, edit: impl FnOnce(&mut String)) -> Action {
         if let Some(search) = self.overlays.history_search.as_mut() {
@@ -458,7 +458,7 @@ impl App {
         self.show_search_match(&matches, 0);
     }
 
-    /// 把预览的匹配向更旧/更新挪一步，两端都夹住，保留当前匹配（codex 的
+    /// 把预览的匹配向更旧/更新挪一步，两端都夹住，保留当前匹配（的
     /// `AtBoundary`——列表到头时绝不闪现“无匹配”）。空查询下按键保持 Idle：
     /// 按 Ctrl+R 本身不会预览最新的条目。
     fn step_history_search(&mut self, older: bool) {
@@ -483,7 +483,7 @@ impl App {
 
     /// 在输入区预览 `matches`（条目下标，最新在前）中的第 `selected` 个——
     /// 没有可预览的则显示 NoMatch：原草稿回来，但搜索仍开着以便继续输入
-    /// （codex 的 `apply_history_search_result`）。
+    /// 。
     fn show_search_match(&mut self, matches: &[usize], selected: usize) {
         let hit = matches
             .get(selected)
@@ -491,7 +491,7 @@ impl App {
             .map(str::to_string);
         match hit {
             Some(text) => {
-                // 光标放在末尾——codex 的召回位置。
+                // 光标放在末尾——的召回位置。
                 self.editor.input.set_text(&text);
                 if let Some(search) = self.overlays.history_search.as_mut() {
                     search.state = SearchState::Match { selected };
@@ -506,7 +506,7 @@ impl App {
         }
     }
 
-    /// 取消搜索，把打开前的草稿——文本**与**光标——原样恢复（codex 的
+    /// 取消搜索，把打开前的草稿——文本**与**光标——原样恢复（的
     /// `cancel_history_search` → `restore_draft`）。
     fn cancel_history_search(&mut self) {
         if let Some(search) = self.overlays.history_search.take() {
@@ -518,7 +518,7 @@ impl App {
 
     /// 接受预览的匹配（Enter）：搜索关闭，文本留作普通可编辑草稿（光标已在
     /// 末尾），↑/↓ 浏览定位到被接受的条目——下一次 ↑ 从它继续往*更旧*走，
-    /// codex 的共享历史光标——命令面板像 ↑ 召回那样重新推导，于是接受裸
+    /// 的共享历史光标——命令面板像 ↑ 召回那样重新推导，于是接受裸
     /// `/token` 会重新打开它。Idle/NoMatch 上的 Enter 被吞掉：只有真实匹配才
     /// 能接受。
     fn accept_history_search(&mut self) {
@@ -559,7 +559,7 @@ impl App {
     }
 
     /// 查询在输入区文本中出现的字节区间，**只在预览着匹配时**给出——搜索一
-    /// 关闭，接受的文本就是普通草稿，这里便什么也不返回（codex 的
+    /// 关闭，接受的文本就是普通草稿，这里便什么也不返回（的
     /// `history_search_highlight_ranges`）。`ui::render_live` 会用反显+加粗
     /// 画出这些区间。
     #[must_use]

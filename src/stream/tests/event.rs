@@ -76,7 +76,7 @@ fn only_what_a_streaming_request_emits_is_attempt_output() {
 
 #[test]
 fn every_error_kind_reads_back_from_its_rollout_name() {
-    // 每种原因只有一个拼写；codex 有的沿用 codex 的写法；写出去的名字
+    // 每种原因只有一个拼写；有的沿用 的写法；写出去的名字
     // 必须能读回同一种原因。
     let spelled: Vec<&str> = ToolErrorKind::ALL.iter().map(|kind| kind.wire()).collect();
     let expected = [

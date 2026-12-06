@@ -45,6 +45,9 @@ pub struct StreamRender {
     /// 上一次完整 [`commit`](Self::commit) 求值时的 `(line_start, 尾长)` ——
     /// 巨长单行摊还器背后的状态（见 [`commit`](Self::commit)）。
     amortize_mark: (usize, usize),
+    /// 缓存最近一次 `commit` 算出的 `(line_start, tail_len, pending_rows, in_code_after)`，
+    /// 供紧随其后的 `preview` 直接复用，避免同一文本重复解析与换行。
+    last_pending: Option<(usize, usize, Vec<Line<'static>>, bool)>,
     /// 上一次 [`preview`](Self::preview) 的备忘：计算时用的 [`MemoKey`] 与
     /// 其行。流式条每个动画帧都重绘，而大多数帧没有新 chunk —— 备忘让这些
     /// 帧变成 O(1)，而不必重新渲染尾行（对巨长行来说，约 30 fps 的 O(line)
@@ -94,6 +97,7 @@ impl StreamRender {
             committed: 0,
             scan_pos: 0,
             amortize_mark: (0, 0),
+            last_pending: None,
             memo: None,
             min_rows: 0,
             file_paths: None,
@@ -135,6 +139,7 @@ impl StreamRender {
             self.committed = 0;
             self.scan_pos = 0;
             self.amortize_mark = (0, 0);
+            self.last_pending = None;
             self.memo = None;
             self.min_rows = 0;
         }
@@ -267,7 +272,14 @@ impl StreamRender {
             let stable = self.drop_blank_tail(&[], stable);
             self.drain_to(&[], stable)
         } else {
-            let tail = self.pending_rows(text);
+            let tail_src = &text[self.line_start..];
+            let mut clone = self.core.clone();
+            let tail = if tail_src.is_empty() && clone.in_table() {
+                Vec::new()
+            } else {
+                clone.feed_line(tail_src)
+            };
+            let in_code_after = clone.in_code();
             let total = self.settled.len() + tail.len();
             // 扣住**最后一条非空行**（以及其后的空行）：它正是流式条预览的
             // 那一行，所以在其行以换行结束时立刻提交会让它出现两次 —— 一次在
@@ -276,7 +288,11 @@ impl StreamRender {
             // 时提交。流式进行中最后一行就是仍在生长的尾行，因此这与旧的
             // “扣住最后一行”一致。
             let stable = self.keep_preview_row(&tail, total);
-            self.drain_to(&tail, stable)
+            let out = self.drain_to(&tail, stable);
+            if !self.core.in_table() && !clone.in_table() {
+                self.last_pending = Some((self.line_start, tail_len, tail, in_code_after));
+            }
+            out
         }
     }
 
@@ -441,15 +457,28 @@ impl StreamRender {
         // *尾行之后*的围栏状态决定裁剪，这也正是 `finish`/`assistant_lines`
         // 在整段前缀渲染完之后看到的状态（尾随的 `` ``` `` 会打开围栏，所以
         // 它之前的空行要保留而非裁掉）。
-        let mut clone = self.core.clone();
-        // 空的尾行（chunk 边界恰好落在换行之后）*不*喂入：喂它会提前在克隆上
-        // 关闭打开的表格 —— 下面的冲刷无论如何都会渲染缓冲的块
-        // （`pending_rows` 带同样的守卫，因此提交与预览对前沿的判断一致）。
         let tail_src = &text[self.line_start..];
-        let mut tail = if tail_src.is_empty() && clone.in_table() {
-            Vec::new()
+        let mut clone = self.core.clone();
+        let (mut tail, in_code_after) = if !self.core.in_table()
+            && let Some((ls, tl, cached, in_code)) = &self.last_pending
+            && *ls == self.line_start
+            && *tl == tail_src.len()
+        {
+            (cached.clone(), *in_code)
+        } else if tail_src.is_empty() && clone.in_table() {
+            (Vec::new(), clone.in_code())
+        } else if !self.core.in_code()
+            && !self.core.in_table()
+            && let Some(window_start) = preview_tail_window(tail_src, self.width, max_rows)
+        {
+            // 超长纯文本单行在预览里只需最后 `max_rows` 行：跳过前缀后，
+            // 首行项目符号早已滚出顶部窗口，只渲染尾部安全窗口即可把 O(N) 降为 O(1)。
+            clone.mark_emitted();
+            let rows = clone.feed_line(&tail_src[window_start..]);
+            (rows, clone.in_code())
         } else {
-            clone.feed_line(tail_src)
+            let rows = clone.feed_line(tail_src);
+            (rows, clone.in_code())
         };
         // 表格是打开的 —— 进入尾行之前（`self.core`），或由尾行打开/保持打开
         // （`clone`）：从克隆上冲刷缓冲的块，让成形的网格整体渲染。它一点都
@@ -466,7 +495,7 @@ impl StreamRender {
         );
         // 尾部空行也是 `commit` 会扣留的段落分隔 —— 流式条没有理由显示它们。
         // 围栏内的空行是内容，在那里保留。
-        if !clone.in_code() {
+        if !in_code_after {
             while rows.last().is_some_and(row_is_blank) {
                 rows.pop();
             }
@@ -500,4 +529,38 @@ impl StreamRender {
         self.min_rows = rows.len();
         rows
     }
+}
+
+/// 当未换行尾行超长且前缀为纯散文时，返回尾部安全切片起点，避免每次预览重排整行。
+fn preview_tail_window(tail_src: &str, width: u16, max_rows: usize) -> Option<usize> {
+    let want = max_rows
+        .max(1)
+        .saturating_mul(usize::from(width.max(40)))
+        .saturating_mul(4)
+        .max(AMORTIZE_TAIL);
+    if want >= tail_src.len() / 2 {
+        return None;
+    }
+    let min_cut = tail_src.len() - want;
+    // 确保起点落在 UTF-8 字符边界之后、且位于某个空格之后，避免劈开单词。
+    let mut idx = min_cut;
+    while idx < tail_src.len() && !tail_src.is_char_boundary(idx) {
+        idx += 1;
+    }
+    let rel_space = tail_src[idx..].find(' ')?;
+    let cut = idx + rel_space + 1;
+    if cut >= tail_src.len() {
+        return None;
+    }
+    // 前缀若不含任何行内标记、转义或路径/链接敏感字符，就不会改变尾部窗口的样式或容器状态。
+    let prefix = &tail_src[..cut];
+    if prefix.bytes().any(|b| {
+        matches!(
+            b,
+            b'*' | b'_' | b'~' | b'[' | b']' | b'`' | b'\\' | b'<' | b'&' | b'\r' | b'\t'
+        )
+    }) {
+        return None;
+    }
+    Some(cut)
 }

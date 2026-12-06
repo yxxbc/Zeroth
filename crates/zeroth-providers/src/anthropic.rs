@@ -123,7 +123,7 @@ impl RequestSource {
 
 impl super::body::BodySource for RequestSource {
     fn write_to(&self, out: &mut dyn std::io::Write) -> serde_json::Result<()> {
-        serde_json::to_writer(out, &request(&self.cfg, &self.tools, &self.messages))
+        super::body::write_json_streaming(out, &request(&self.cfg, &self.tools, &self.messages))
     }
 }
 
@@ -235,11 +235,49 @@ impl Block<'_> {
 
 /// An `image` block's `source`: a `data:` URL split into media type and
 /// payload (both slices of the shared encoding), or a plain http(s) URL.
+enum Base64Data<'a> {
+    Str(&'a str),
+    Attachment(zeroth_model::types::AttachmentBase64<'a>),
+}
+
+impl Base64Data<'_> {
+    #[cfg(test)]
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s),
+            Self::Attachment(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Debug for Base64Data<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Str(s) => f.debug_tuple("Str").field(s).finish(),
+            Self::Attachment(att) => f.debug_tuple("Attachment").field(&att.0).finish(),
+        }
+    }
+}
+
+impl serde::Serialize for Base64Data<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Str(s) => serializer.serialize_str(s),
+            Self::Attachment(att) => att.serialize(serializer),
+        }
+    }
+}
+
 #[derive(Debug, serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Source<'a> {
-    Base64 { media_type: &'a str, data: &'a str },
-    Url { url: &'a str },
+    Base64 {
+        media_type: &'a str,
+        data: Base64Data<'a>,
+    },
+    Url {
+        url: &'a str,
+    },
 }
 
 /// One `messages` entry.
@@ -388,7 +426,7 @@ fn user_blocks(content: &MessageContent) -> Vec<Block<'_>> {
             .filter_map(|part| match part {
                 ContentPart::Text { text, .. } => one_text(text),
                 ContentPart::ImageUrl { image_url } => {
-                    image_source(&image_url.url).map(|source| Block::Image {
+                    image_source_attachment(&image_url.url).map(|source| Block::Image {
                         source,
                         cache_control: None,
                     })
@@ -421,11 +459,23 @@ pub fn image_block(url: &str) -> Option<Value> {
 /// media type and payload split apart (both borrow from the URL), and an
 /// http(s) URL becomes `url`. Anything else — a relative path, a malformed
 /// data URL — yields `None`.
+fn image_source_attachment(url: &zeroth_model::types::AttachmentUrl) -> Option<Source<'_>> {
+    if let Some((mime, _, _)) = url.file_parts() {
+        return Some(Source::Base64 {
+            media_type: mime,
+            data: Base64Data::Attachment(zeroth_model::types::AttachmentBase64(url)),
+        });
+    }
+    image_source(url.inline_str()?)
+}
+
 fn image_source(url: &str) -> Option<Source<'_>> {
     if let Some(rest) = url.strip_prefix("data:") {
         let (media_type, data) = rest.split_once(";base64,")?;
-        return (!media_type.is_empty() && !data.is_empty())
-            .then_some(Source::Base64 { media_type, data });
+        return (!media_type.is_empty() && !data.is_empty()).then_some(Source::Base64 {
+            media_type,
+            data: Base64Data::Str(data),
+        });
     }
     (url.starts_with("https://") || url.starts_with("http://")).then_some(Source::Url { url })
 }
@@ -974,7 +1024,7 @@ mod tests {
 
     #[test]
     fn no_client_identity_is_ever_injected_into_the_system_prompt() {
-        // The Claude Code subscription endpoint mandates an identity line;
+        // The subscription endpoint mandates an identity line;
         // this app does not sign in to that endpoint and must not claim to
         // be that client. What goes on the wire is the user's own prompt.
         // See `docs/providers/claude.md`.
@@ -1635,7 +1685,8 @@ mod tests {
         else {
             panic!("an image block: {:?}", messages[0].content);
         };
-        let payload = &url["data:image/png;base64,".len()..];
+        let payload = &url.inline_str().unwrap()["data:image/png;base64,".len()..];
+        let data = data.as_str().expect("inline str");
         assert!(
             std::ptr::eq(data.as_ptr(), payload.as_ptr()) && data.len() == payload.len(),
             "the block points into the shared encoding"

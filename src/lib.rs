@@ -40,8 +40,8 @@
 //!   store that encodes it for whatever the terminal can draw
 //!   (see `docs/ui/images.md`).
 //! - [`highlight`]   — grammar-accurate syntax highlighting for code blocks:
-//!   syntect + two_face (~250 TextMate grammars, Catppuccin Mocha theme — codex
-//!   parity), driven incrementally per line so it stays prefix-stable.
+//!   syntect + two_face (~250 TextMate grammars, Catppuccin Mocha theme),
+//!   driven incrementally per line so it stays prefix-stable.
 //! - [`links`]       — clickable links: bare-URL detection, the URL interner,
 //!   the per-cell link carrier, and the OSC 8 escape framing that lets a
 //!   wrapped URL open whole (see `docs/ui/links.md`).
@@ -72,7 +72,7 @@
 //! - [`permission`]  — tool permission requests: the pure prompt vocabulary
 //!   (titles, options, command scopes, session rules) and the gate the backend
 //!   thread blocks on while the user decides (see `docs/state/permissions.md`).
-//! - [`project_doc`] — AGENTS.md discovery: codex's project doc collected
+//! - [`project_doc`] — AGENTS.md discovery: project doc collected
 //!   root→cwd under a 32 KiB cap and rendered, one `Contents of {path}`
 //!   block per file, as the `<system-reminder>`'s instructions section (see
 //!   `docs/state/project-doc.md`).

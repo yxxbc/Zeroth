@@ -183,7 +183,7 @@ impl Unfinished {
     }
 
     /// 续写用尽后 `StopFailure` 的错误类型：对于反复触顶的回复是
-    /// Claude Code 的 `max_output_tokens`，对于从未到来的回复则是
+    /// 的 `max_output_tokens`，对于从未到来的回复则是
     /// 它的兜底类型（`docs/tools/hooks.md`）。
     const fn stop_failure_kind(self) -> &'static str {
         match self {
@@ -620,7 +620,7 @@ fn run_agent_inner(
                 unfinished_rounds = 0;
                 // `Stop` / `SubagentStop`（docs/tools/hooks.md），在“模型
                 // 完成回答”这一原生位置触发——而且*只*在这里：
-                // 绝不在取消时（Claude Code 在 abort 时会在 stop 钩子之前返回）、
+                // 绝不在取消时、
                 // 错误时（它的参考实现触发 StopFailure，我们未建模）、
                 // `/compact` 回合时（该后端携带 NoHooks）或 `!` shell 时
                 // （没有 agent 循环）。block 是续写反馈：到目前为止的回复变成
@@ -775,7 +775,7 @@ fn run_agent_inner(
                 ));
                 let mut results: Vec<(String, String)> = Vec::with_capacity(calls.len());
                 if !agent_calls.is_empty() {
-                    // `PreToolUse` 也会门控 subagent 的启动——Claude Code
+                    // `PreToolUse` 也会门控 subagent 的启动
                     // 为其 Task 工具触发它，而 `Task` 在匹配器中别名到我们的
                     // `agent`（docs/tools/hooks.md）。block 会以普通的红色
                     // cell 拒绝启动；`updatedInput` 会重写它。门控侧的
@@ -1040,7 +1040,7 @@ fn run_agent_inner(
                             };
                             let _ = tx.send(event);
                         };
-                        // 仅围绕执行器计时，正如 codex 对 spawn 和等待计时：
+                        // 仅围绕执行器计时，正如 对 spawn 和等待计时：
                         // 权限提示和钩子不属于调用的运行时长
                         // （docs/state/rollout-records.md）。
                         let started = std::time::Instant::now();
@@ -1052,8 +1052,8 @@ fn run_agent_inner(
                         // 这样 cell 继续显示工具自己的输出，而 `context_output`
                         // 携带模型实际读到的内容（并且 `/resume` 会重放它）。
                         // 它**只对成功的调用**触发——两个参考实现都是如此
-                        // （Claude Code 将失败路由到其单独的 `PostToolUseFailure`
-                        // 事件，codex 根本不构建 payload），因此为两者编写的
+                        // （将失败路由到其单独的 `PostToolUseFailure`
+                        // 事件，根本不构建 payload），因此为两者编写的
                         // write 后格式化钩子，在写入失败后绝不会在这里运行。
                         // 后台化的调用尚未产生输出，因此也同样不触发。
                         // 运行了但失败的调用走参考实现单独的

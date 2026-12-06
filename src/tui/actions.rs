@@ -184,7 +184,7 @@ impl Session<'_> {
             }
             Action::Interrupt => self.interrupt_turn()?,
             Action::Compact => {
-                // /compact（docs/architecture/compact.md）：运行 codex 的摘要回合——
+                // /compact（docs/architecture/compact.md）：运行 的摘要回合
                 // 整个当前上下文加上固定的交接 prompt——回复被转入
                 // compact buffer（绝不渲染）；`finish_compact` 在 StreamDone 时附加
                 // 标记，推导逻辑从此以后压缩 model 的上下文。该回合
@@ -424,7 +424,7 @@ impl Session<'_> {
         self.frame.schedule_frame();
     }
 
-    /// 生成中途按 Esc（codex 风格）：停止后端，但绝不在
+    /// 生成中途按 Esc：停止后端，但绝不在
     /// 循环上 join 它。真实后端可能停驻在阻塞式网络读取中（首个 token
     /// 之前的停顿）长达一个 op-timeout，之后才会观察到
     /// 取消；在那里 join() 会把整个 UI——spinner、计时器、composer——
@@ -462,7 +462,7 @@ impl Session<'_> {
         // 中途被捕获的 thinking 阶段会先落定，这样其
         // `Thought for …` 单元格位于中断保留的所有内容之前。
         // 记录它也正是本次成为 *Kept* 中断的原因：真实工作已经
-        // 流式输出，而 codex 从不收回已流式输出的内容。若没有
+        // 流式输出，而 从不收回已流式输出的内容。若没有
         // thinking（或显示关闭）则为 no-op，撤销路径
         // 不受影响。它也会在 `abandon_inflight` 之前运行，后者
         // 会连同其他时钟一起停止 thinking 时钟：若在其后落定，该单元格会读作
@@ -533,7 +533,7 @@ impl Session<'_> {
                     self.commit_turn_summary(summary);
                 }
                 // 用户中断是为了立即发送排队的后续消息
-                // （他们的规格；codex 的 submit-pending-steers-after-interrupt）。
+                // 。
                 // 队首条目——第一个队列——现在发出（发送给 model 的文本批次，
                 // 或在本地运行的 `!` 命令）；之后的批次会在接下来的
                 // 回合结束时迭代。暂存的 background 完成项会先落定，
@@ -606,13 +606,13 @@ impl Session<'_> {
         // 共享 registry 随后跟进，使 model 下一次 `tasklist`
         // 保持一致（docs/tools/task-tools.md）。
         self.conversation.sync_task_registry();
-        // hooks 的会话边界（docs/tools/hooks.md），Claude Code
+        // hooks 的会话边界（docs/tools/hooks.md），
         // 对其 /clear 的配对：现在触发 SessionEnd(clear)——在 recorder
         // 继续之前，以便命名结束的对话，且有界，因此
         // /clear 不会挂起——并在新对话获得 id 后于后台触发
         // SessionStart(clear)。
         self.conversation.models.end_conversation("clear");
-        // 被清除的对话会启动全新的会话文件（codex 的 /new）；
+        // 被清除的对话会启动全新的会话文件；
         // 旧文件保留其原有内容（docs/state/resume.md）。用当前树的
         // 原始快照重新播种 checkpoint 链，以便新会话中的 backtrack
         // 能恢复其起点（docs/state/checkpoint.md）。
@@ -625,7 +625,7 @@ impl Session<'_> {
                 .recorder
                 .record_checkpoint(checkpoint::Checkpoint { after: 0, commit });
         }
-        // 首先清除 scrollback 并清屏（codex 的 /clear），而不只是空白化
+        // 首先清除 scrollback 并清屏，而不只是空白化
         // 可见屏幕——旧对话也必须从 scrollback 中消失，
         // 这样向上滚动时什么也看不到。
         self.repaint_conversation()
@@ -748,11 +748,11 @@ impl Session<'_> {
         }
     }
 
-    /// 终端 resize。任何尺寸变化都从历史重绘（codex
+    /// 终端 resize。任何尺寸变化都从历史重绘（
     /// 每次 resize 都从源头重绘）：宽度变化会让折行过期，
     /// 而高度变化会让屏幕内容离开被跟踪的
     /// viewport 行——在过期的行上重绘会留下幻影输入框。
-    /// 先清除 scrollback 并清屏（codex 的 resize 重放），
+    /// 先清除 scrollback 并清屏，
     /// 从历史重建整个对话——否则原地覆盖会把模拟器自身
     /// 重排后的旧内容副本留在
     /// 屏幕上，重复 TUI 文本。只有内联视图会重排；overlay
@@ -784,7 +784,7 @@ impl Session<'_> {
     /// 过滤器也接受（model id 从 provider 仪表板复制远比
     /// 手动输入常见），所以两者都路由到各自的处理器，粘贴
     /// 绝不会到达下面的 composer 草稿。`/resume` picker 的
-    /// 输入即搜索也接受粘贴（codex 会把它们规范化为查询）；
+    /// 输入即搜索也接受粘贴；
     /// 只有 overlay 会忽略它们，就像在那里打字一样。
     fn on_paste(&mut self, pasted: &str) {
         match self.conversation.app.nav.view {

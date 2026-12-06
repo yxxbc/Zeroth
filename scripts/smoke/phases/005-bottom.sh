@@ -4,44 +4,47 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# after a reply finishes, the input box stays flush at the BOTTOM —
-# no blank rows creep in below it when the streaming strip (preview + gap, drawn
-# *above* the box) clears. A short 40x12 terminal makes one exchange overflow the
-# screen so the box is pushed to the bottom while streaming; the bug let the box
-# rise by the strip's height once the reply finished, leaving blank rows beneath.
-S2="${S}_bottom"
-TMP5="$(mktemp)"
-launch "$S2" 40 12
-submit "$S2" "hello there"
-# Wait until the reply has fully finished (its closing hand-off paragraph is
-# committed) AND the screen has stopped changing — so we measure the *settled*
-# layout, not a mid-stream frame (where the box legitimately sits at the bottom).
-settled_prev=""
-for _ in $(seq 1 60); do # up to ~12s
-	tmux capture-pane -t "$S2" -p >"$TMP5"
-	settled_cur="$(cat "$TMP5")"
-	if printf '%s' "$settled_cur" | grep -qF "$SETTLED_REPLY" &&
-		[ "$settled_cur" = "$settled_prev" ]; then
-		break
-	fi
-	settled_prev="$settled_cur"
-	sleep 0.2
-done
-echo "==== captured pane (box settled at the bottom after the reply) ===="
-cat "$TMP5"
-# Count blank rows below the box: walk up from the last pane row while it is blank
-# (strip only ASCII space/tab so the multibyte box rule still counts as content).
-trailing_blanks=$(awk '{a[NR]=$0} END{c=0; for(i=NR;i>=1;i--){t=a[i]; gsub(/[ \t]/,"",t); if(t==""){c++}else break} print c}' "$TMP5")
-tmux kill-session -t "$S2" 2>/dev/null
-rm -f "$TMP5"
+# The composer must remain pinned to the last row once a reply completes. While
+# a reply streams, the strip above the box (the preview and its gap) can push
+# that box down to the edge of a small terminal; when the strip disappears the
+# box has to stay where it was instead of floating up and leaving empty rows
+# underneath. A 40x12 pane makes a single exchange taller than the screen,
+# which is the only way to observe the regression.
+SESS5="${S}_bottom"
+launch "$SESS5" 40 12
+submit "$SESS5" "hello there"
 
-if ! printf '%s' "$settled_cur" | grep -qF "$SETTLED_REPLY"; then
+# Settle: wait for the closing paragraph to be committed, and for two
+# consecutive captures to agree, so the bottom rows are measured in the final
+# layout rather than mid-stream.
+pane5="$(wait_settled 12 "$SESS5" -F "$SETTLED_REPLY")"
+echo "==== captured pane (box settled at the bottom after the reply) ===="
+printf '%s\n' "$pane5"
+
+# Number of empty rows at the foot of the pane: walk upwards from the last row
+# and stop at the first one that still holds a visible character. Only ASCII
+# blanks and tabs count as empty; the box's multibyte rule is content.
+blanks5="$(printf '%s\n' "$pane5" | awk '
+	{ row[NR] = $0 }
+	END {
+		n = 0
+		for (i = NR; i >= 1; i--) {
+			line = row[i]
+			gsub(/[ \t]/, "", line)
+			if (line != "") break
+			n++
+		}
+		print n
+	}')"
+tmux kill-session -t "$SESS5" 2>/dev/null
+
+if ! has "$pane5" -F "$SETTLED_REPLY"; then
 	fail "the reply never finished on the short terminal (Phase 5 could not settle)"
 else
-	# When the turn ends the live status line is replaced by a committed
-	# summary: the past tense of the verb the line wore ("Worked for Ns").
-	expect_has "$settled_cur" -E "^$SUMMARY_RE" "the committed turn summary ('Worked for Ns') was not shown after the reply finished"
-	if [ "${trailing_blanks:-99}" -ne 0 ]; then
-		fail "$trailing_blanks blank row(s) left below the input box after the reply settled — the box should stay flush at the bottom"
+	# A finished turn swaps the live status line for its committed summary,
+	# so the past-tense receipt has to be present.
+	expect_has "$pane5" -E "^$SUMMARY_RE" "the committed turn summary ('Worked for Ns') was not shown after the reply finished"
+	if [ "${blanks5:-99}" -ne 0 ]; then
+		fail "$blanks5 blank row(s) left below the input box after the reply settled — the box should stay flush at the bottom"
 	fi
 fi

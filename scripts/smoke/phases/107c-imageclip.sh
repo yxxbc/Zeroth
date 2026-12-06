@@ -4,19 +4,20 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# a picture TALLER THAN THE PAGER still draws its visible part
-# (docs/ui/images.md). Ctrl+O opens pinned to the bottom, so a tall picture starts
-# *above* the window and its first visible row carries a non-zero row index —
-# which the first version had no way to draw from, leaving a screenful of
-# reserved-but-empty rows on the most ordinary open there is. A 100x600 PNG at
-# a 5x10 cell on a 40-column terminal is 19 rows against an 11-row pager body,
-# and the seeded session ENDS on the image, so the bottom-pinned open lands in
-# the middle of it.
+# A picture taller than the Ctrl+O pager still has to draw the part inside the
+# window (docs/ui/images.md). The pager opens pinned to the bottom, so a tall
+# picture begins above the viewport and its first visible row has a non-zero
+# index. The earliest version had no way to paint from that index and left the
+# whole pager body reserved but blank — on the most ordinary open there is.
+# Fixture: a 100x600 PNG at a 5x10 cell on a 40-column terminal is 19 rows
+# against an 11-row pager body, and the seeded session ends on the image, so
+# the bottom-pinned open lands in its middle.
 S107C="${S}_imageclip"
-IMG_DIR3="$(mktemp -d "$SMOKE_TMP/imageclip.XXXXXX")"
-IMG_SESS3="$(mktemp -d "$SMOKE_TMP/imgclipsess.XXXXXX")"
-mkdir -p "$IMG_SESS3/2026/07/23"
-base64 -d >"$IMG_DIR3/tall.png" <<'PNG64'
+PIC_DIR="$(mktemp -d "$SMOKE_TMP/imageclip.XXXXXX")"
+SEED_DIR="$(mktemp -d "$SMOKE_TMP/imgclipsess.XXXXXX")"
+mkdir -p "$SEED_DIR/2026/07/23"
+
+base64 -d >"$PIC_DIR/tall.png" <<'PNG64'
 iVBORw0KGgoAAAANSUhEUgAAAGQAAAJYCAIAAAAbp9T8AAAcfUlEQVR4Ae3AA6AkWZbG8f937o3I
 zKdyS2Oubdu2bdu2bdu2bWmMnpZKr54yMyLu+Xa3anqmhztr1a/aLvqjQguy0IIstCALLchCK7Qg
 Cy3IQguy0IIstEILstCCLLQgCy3IQguy0AotyEILstCCLLQgC63Qgiy0IAstyEILstCCLLRCC7LQ
@@ -147,45 +148,86 @@ qM1NAwBQEVe9EIdHKgIAgqteFABUxFX/MgCCq14UAARXvSgAqIirXrj53MNKQHDVv2S1EgBUxFX/
 MgCCq14UAFTEVf8yAIKrXhQABFe9CPreQEVc9S8aRhURXPWiAKAirvqXARBc9aIAoCKu+pcBULnq
 RQGluHLViwJaU0Vc9S8DILjqRQFARVz1LwMguOpFAcA/Ao9HoT6C64xuAAAAAElFTkSuQmCC
 PNG64
-img_file3="$IMG_SESS3/2026/07/23/rollout-2026-07-23T10-00-00-10710712.jsonl"
-{
-	printf '{"timestamp":"2026-07-23T10:00:00.000Z","type":"session_meta","payload":{"id":"smoke-107c","timestamp":"2026-07-23T10:00:00.000Z","cwd":"%s","model":"dummy_model_name","originator":"zeroth","version":"0.1.0"}}\n' "$IMG_DIR3"
-	printf '{"timestamp":"2026-07-23T10:00:01.000Z","type":"message","payload":{"role":"user","text":"look at tall.png","timestamp":"10:00 AM"}}\n'
-	printf '{"timestamp":"2026-07-23T10:00:02.000Z","type":"tool","payload":{"name":"Read","args":"%s/tall.png","ok":true,"output":"Read image (PNG, 100x600, 9 KB)","timestamp":"10:00 AM","shell":false,"truncated":false,"arguments":"{\\"path\\":\\"%s/tall.png\\"}"}}\n' "$IMG_DIR3" "$IMG_DIR3"
-} >"$img_file3"
-IMG_ENV3="$CFG_ENV_NOHIST ZEROTH_SESSIONS_DIR=$IMG_SESS3 ZEROTH_IMAGE_PROTOCOL=halfblocks ZEROTH_IMAGE_CELL_SIZE=5x10 ZEROTH_STARTUP_DELAY_MS=$SMOKE_STARTUP_MS"
-launch -c "$IMG_DIR3" "$S107C" 40 16 "env $IMG_ENV3 $BIN_ABS"
-tmux send-keys -t "$S107C" -l "/resume"
+
+seed_file="$SEED_DIR/2026/07/23/rollout-2026-07-23T10-00-00-10710712.jsonl"
+python3 - "$PIC_DIR" "$seed_file" <<'PY'
+import json
+import sys
+
+pic_dir, out_path = sys.argv[1], sys.argv[2]
+
+
+def event(ts, kind, payload):
+    return {"timestamp": ts, "type": kind, "payload": payload}
+
+
+rows = [
+    event("2026-07-23T10:00:00.000Z", "session_meta", {
+        "id": "smoke-107c",
+        "timestamp": "2026-07-23T10:00:00.000Z",
+        "cwd": pic_dir,
+        "model": "dummy_model_name",
+        "originator": "zeroth",
+        "version": "0.1.0",
+    }),
+    event("2026-07-23T10:00:01.000Z", "message", {
+        "role": "user", "text": "look at tall.png", "timestamp": "10:00 AM",
+    }),
+    event("2026-07-23T10:00:02.000Z", "tool", {
+        "name": "Read",
+        "args": "%s/tall.png" % pic_dir,
+        "ok": True,
+        "output": "Read image (PNG, 100x600, 9 KB)",
+        "timestamp": "10:00 AM",
+        "shell": False,
+        "truncated": False,
+        "arguments": json.dumps({"path": "%s/tall.png" % pic_dir}),
+    }),
+]
+with open(out_path, "w") as sink:
+    for row in rows:
+        sink.write(json.dumps(row) + "\n")
+PY
+
+SEED_ENV="$CFG_ENV_NOHIST ZEROTH_SESSIONS_DIR=$SEED_DIR ZEROTH_IMAGE_PROTOCOL=halfblocks ZEROTH_IMAGE_CELL_SIZE=5x10 ZEROTH_STARTUP_DELAY_MS=$SMOKE_STARTUP_MS"
+launch -c "$PIC_DIR" "$S107C" 40 16 "env $SEED_ENV $BIN_ABS"
+
+# /resume, pick the only seeded session, load it.
+keys "$S107C" -l "/resume"
 sleep 0.3
-tmux send-keys -t "$S107C" Enter
+keys "$S107C" Enter
 sleep 1.2
-tmux send-keys -t "$S107C" Enter # load it
-img_clip_loaded=0
-for _ in $(seq 1 60); do
-	if tmux capture-pane -t "$S107C" -p -S -60 | grep -qF "Read image (PNG, 100x600"; then
-		img_clip_loaded=1
-		break
-	fi
-	sleep 0.1
-done
+keys "$S107C" Enter
+
+loaded=0
+if wait_for 6 "$S107C" -S -60 -- -F "Read image (PNG, 100x600"; then
+	loaded=1
+fi
 sleep 0.6
-# A picture row is a non-blank line carrying none of the chrome's letters,
-# digits or percent sign — the half-block glyphs are multibyte, which the C
-# locale's character classes never match.
-img_clip_inline="$(tmux capture-pane -t "$S107C" -p -S -60 | grep -v '[A-Za-z0-9%]' | grep -cve '^[[:space:]]*$')"
-tmux send-keys -t "$S107C" C-o
+
+# A picture row is any non-blank line with none of the chrome's letters,
+# digits or percent signs. Half-block glyphs are multibyte and the C locale's
+# character classes never match them.
+picture_rows() {
+	pane "$1" "${@:2}" | grep -v '[A-Za-z0-9%]' | grep -cve '^[[:space:]]*$'
+}
+inline_rows="$(picture_rows "$S107C" -S -60)"
+
+keys "$S107C" C-o
 sleep 1.5
-img_clip_overlay="$(tmux capture-pane -t "$S107C" -p | grep -v '[A-Za-z0-9%]' | grep -cve '^[[:space:]]*$')"
-echo "==== Phase 107c: tall picture — inline_rows=$img_clip_inline pager_rows=$img_clip_overlay ===="
-tmux capture-pane -t "$S107C" -p | tail -4
+pager_rows="$(picture_rows "$S107C")"
+
+note "tall picture — inline_rows=$inline_rows pager_rows=$pager_rows"
+pane "$S107C" | tail -4
 tmux kill-session -t "$S107C" 2>/dev/null
-rm -rf "$IMG_DIR3" "$IMG_SESS3"
-if [ "$img_clip_loaded" != 1 ]; then
+rm -rf "$PIC_DIR" "$SEED_DIR"
+
+if [ "$loaded" != 1 ]; then
 	fail "precondition — the seeded tall-image session never loaded"
 fi
-if [ "$img_clip_inline" -lt 15 ]; then
-	fail "precondition — the fixture is not taller than the pager (inline drew only $img_clip_inline rows)"
+if [ "$inline_rows" -lt 15 ]; then
+	fail "precondition — the fixture is not taller than the pager (inline drew only $inline_rows rows)"
 fi
-if [ "$img_clip_overlay" -lt 8 ]; then
-	fail "the bottom-pinned Ctrl+O pager drew $img_clip_overlay rows of a picture whose head is above the window; a cut block must still draw its visible part"
+if [ "$pager_rows" -lt 8 ]; then
+	fail "the bottom-pinned Ctrl+O pager drew $pager_rows rows of a picture whose head is above the window; a cut block must still draw its visible part"
 fi

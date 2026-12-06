@@ -759,7 +759,7 @@ mod compact {
     fn a_short_terminal_keeps_the_choices_on_screen() {
         // 这里整页 17 行。在 15 行上，底部锚定曾把搜索行与高亮行推进回滚
         // 缓冲，只剩说明与选中行以下的内容——屏幕上什么都看不出 Enter 会
-        // 切换谁。按 codex 的短面板规则，先让说明让位：搜索行、三行技能与
+        // 切换谁。按 的短面板规则，先让说明让位：搜索行、三行技能与
         // 提示因此仍在屏上。
         let app = eight_skill_app();
         assert_eq!(page_rows_at(&app, 78, TALL).len(), 17, "the whole page");
@@ -798,7 +798,7 @@ mod compact {
 
     #[test]
     fn the_compact_page_keeps_the_header_while_it_fits() {
-        // codex 在放得下时保留选择器页头：横线、标题盖着计数、间隔、搜索行
+        // 在放得下时保留选择器页头：横线、标题盖着计数、间隔、搜索行
         // 与其正下方的 `↑` 槽、三行、紧贴提示上方的 `↓` 槽、横线——两条横线
         // 旁都没有空行。两个槽始终在（那侧没藏东西时为空），页面因此在每个
         // 选中上都同高，而空槽正是页面本该留的间隔。

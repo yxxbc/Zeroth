@@ -139,7 +139,7 @@ pub fn diff_summary(added: usize, removed: usize) -> String {
     format!("(+{added} -{removed})")
 }
 
-/// 编号 diff 正文在每个变化段两侧显示多少行未变上下文（git 与 codex 的默认
+/// 编号 diff 正文在每个变化段两侧显示多少行未变上下文（git 与 的默认
 /// 值）；上下文范围相接时，变化段会合并进同一个 hunk。
 pub const DIFF_CONTEXT_LINES: usize = 3;
 
@@ -147,7 +147,7 @@ pub const DIFF_CONTEXT_LINES: usize = 3;
 /// ——每个行号按显示范围内最宽的数字右对齐，最多显示 [`DIFF_MAX_LINES`] 行，
 /// 超出时追加 `… N more lines`。这是 [`render_numbered_content`]
 /// （`{n:>W} {text}`）与 [`render_numbered_diff`]（`{n:>W} {sign}{text}`）共用
-/// 的正文格式：模型读回的内容**也是** TUI 重新着色成 codex 风格单元格的内容
+/// 的正文格式：模型读回的内容**也是** TUI 重新着色成 风格单元格的内容
 /// （`ui::tool_lines`）。
 fn render_gutter_rows(rows: &[(Option<usize>, String)]) -> String {
     let shown = &rows[..rows.len().min(DIFF_MAX_LINES)];
@@ -178,7 +178,7 @@ fn render_gutter_rows(rows: &[(Option<usize>, String)]) -> String {
     out
 }
 
-/// 把全新文件的内容渲染为带行号的文本（`{n:>W} {text}`，Claude Code 的
+/// 把全新文件的内容渲染为带行号的文本（`{n:>W} {text}`，的
 /// `Write` 预览）——`Wrote …` 标题下的正文。与 diff 正文一样有行数上限；
 /// 空内容渲染为空字符串。
 #[must_use]
@@ -191,7 +191,7 @@ pub fn render_numbered_content(content: &str) -> String {
     render_gutter_rows(&rows)
 }
 
-/// 把 diff 渲染为带编号的 hunks（codex 的 `diff_render` 正文）：只显示变化段
+/// 把 diff 渲染为带编号的 hunks：只显示变化段
 /// 以及两侧各 [`DIFF_CONTEXT_LINES`] 行上下文，相接的变化段合并，相距较远的
 /// hunk 之间用 `⋮` 间隔行分开。每行是 `{n:>W} {sign}{text}`——符号为
 /// `+`/`-`/空格——上下文与新增行按**新**文件编号，删除行按**旧**文件编号。
@@ -244,7 +244,7 @@ pub fn render_numbered_diff(diff: &Diff) -> String {
     render_gutter_rows(&rows)
 }
 
-/// `write` 工具为全新内容生成的报告——Claude Code 的 `Wrote {N} lines to
+/// `write` 工具为全新内容生成的报告——的 `Wrote {N} lines to
 /// {path}` 标题加编号内容（[`render_numbered_content`]）。`path` 是调用方
 /// 选择的显示形式（执行器传入相对 cwd 的 [`crate::file::display_path`]）；
 /// 标题同时充当面向模型的结果，也就是单元格显示的内容。离线 dummy 也共用它，

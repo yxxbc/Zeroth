@@ -137,7 +137,7 @@ fn inline_conversation_never_shows_the_timestamp() {
 
 #[test]
 fn a_hook_note_is_invisible_inline_and_expanded_in_the_transcript() {
-    // Claude Code 在普通视图里也不显示这些（docs/tools/hooks.md）：内联重绘
+    // 在普通视图里也不显示这些（docs/tools/hooks.md）：内联重绘
     // 整项跳过，Ctrl+O transcript 则在原始文字上画出标签。
     let note = HistoryItem::HookNote(zeroth_model::types::HookNote {
         label: "Stop hook".to_string(),
@@ -479,7 +479,7 @@ fn message_lines_renders_a_system_notice_with_a_cyan_bullet() {
 
 #[test]
 fn compaction_lines_render_the_cyan_marker_cell() {
-    // 内联单元是 codex 的 "Context compacted" 信息行，穿着本项目的系统
+    // 内联单元是 的 "Context compacted" 信息行，穿着本项目的系统
     // 通知装扮（青色 ●）。没有 token 信息 → 只给通知。
     let lines = compaction_lines(&bare_compaction("s"), 80);
     assert_eq!(lines.len(), 1);

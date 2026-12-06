@@ -1,4 +1,4 @@
-//! Collapsed read/search groups (`docs/ui/tool-groups.md`): Claude Code's
+//! Collapsed read/search groups (`docs/ui/tool-groups.md`):
 //! non-verbose tool view, where a run of reads, searches and listings shows
 //! as one cell — `● Reading 2 files, listing 1 directory…` while it runs,
 //! `Read 2 files, listed 1 directory (ctrl+o to expand)` once it is over —

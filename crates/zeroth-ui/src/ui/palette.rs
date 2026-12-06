@@ -65,7 +65,7 @@ pub(super) struct Palette {
     /// 的 `edit` 模式 —— 以及渐变的远端。
     pub link: Color,
     /// 成功：完成的工具项目符号、diff 的 `+`、活动模型的 ✓、完成的任务、
-    /// 顺利的后台通知、页脚与横幅里的路径 —— 以及回复的引用块、codex 的
+    /// 顺利的后台通知、页脚与横幅里的路径 —— 以及回复的引用块、的
     /// 绿色。
     pub success: Color,
     /// 失败：错误项目符号、失败的工具、diff 的 `-`、`!` shell 模式的红色、
@@ -203,8 +203,8 @@ const LATTE: Palette = Palette {
 
 /// One Dark —— TUI 的**原始**外观，逐值保留：白色回复正文、`#8A8A8A`
 /// 暗色、横幅渐变两端的 `#56B6C2` 青强调色与 `#61AFEF` 链接蓝、GitHub 的
-/// `#3FB950` 成功绿、One Dark 的红/琥珀/紫、codex 的 diff 淡色，以及
-/// codex 的 `#888888` 微光灰。只有代码主题变了：换用 Atom 的 One Dark，
+/// `#3FB950` 成功绿、One Dark 的红/琥珀/紫、的 diff 淡色，以及
+/// 的 `#888888` 微光灰。只有代码主题变了：换用 Atom 的 One Dark，
 /// 而不再让代码块在这套外观下穿 Catppuccin Mocha。
 const ONE_DARK: Palette = Palette {
     text: rgb(0xFF, 0xFF, 0xFF),
@@ -369,7 +369,7 @@ const MONOKAI: Palette = Palette {
 };
 
 /// 终端自带的十六色 —— 不含任何 RGB，于是 TUI 穿上终端配置成什么样就是
-/// 什么样，即 Claude Code 的“仅 ANSI 颜色”模式。十六色调色板表达不了的
+/// 什么样，即 的“仅 ANSI 颜色”模式。十六色调色板表达不了的
 /// 就宁可不表达：diff 行保留终端底色（只有标记着色，都落在亮黑上，让一行的
 /// 正负号说明它是哪种），渐变与微光在其两端之间取步进而非混合
 /// （[`super::wrap::lerp_color`]），`pulse` spinner 保持静止，因为它的呼吸

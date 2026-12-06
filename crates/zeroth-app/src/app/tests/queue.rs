@@ -46,7 +46,7 @@ fn record_ephemeral_records_but_never_queues_for_disk() {
     );
     assert!(
         history.take_unpersisted().is_empty(),
-        "but it is never queued for the persistent file (codex parity)"
+        "but it is never queued for the persistent file"
     );
 }
 
@@ -197,7 +197,7 @@ fn tab_when_idle_does_not_queue() {
 
 #[test]
 fn alt_up_pulls_only_the_last_batch_into_the_composer_for_editing() {
-    // Alt+Up edits the *last* turn-batch (codex's edit_queued_message
+    // Alt+Up edits the *last* turn-batch (edit_queued_message
     // pop_back), not the whole backlog: with a reclaimed batch then a Tab
     // batch, Alt+Up yanks back only the Tab batch — the earlier one stays
     // queued, untouched.
@@ -287,7 +287,7 @@ fn clear_mid_turn_drops_the_queued_backlog() {
 
 #[test]
 fn a_bang_command_mid_turn_queues_as_a_standalone_shell_entry() {
-    // codex parity (submit_queued_shell_prompt): a !command typed while a
+    // parity (submit_queued_shell_prompt): a !command typed while a
     // turn streams queues as its own Shell entry — run locally when its turn
     // comes — NOT concatenated into a text batch and sent to the backend as
     // literal text (the old v1 limitation). The full `!command` is recorded
@@ -313,7 +313,7 @@ fn a_bang_command_mid_turn_queues_as_a_standalone_shell_entry() {
 fn a_queued_shell_entry_is_never_merged_with_text() {
     // A Shell entry stands alone: a Tab-text after it opens a *fresh*
     // Messages batch (the back is a Shell, not a Messages), so the command
-    // never gets concatenated into a text turn — codex's per-completion
+    // never gets concatenated into a text turn — per-completion
     // shell dispatch ("cannot be added to").
     let mut app = App::new();
     app.begin_stream();

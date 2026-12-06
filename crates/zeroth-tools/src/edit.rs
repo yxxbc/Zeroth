@@ -44,7 +44,7 @@ impl std::fmt::Display for EditError {
 }
 
 /// 对 `content` 应用精确子串编辑：把 `old` 替换为 `new`，除非 `replace_all`，
-/// 否则要求唯一匹配。`edit` 工具的纯核心（Claude Code 的约定）。
+/// 否则要求唯一匹配。`edit` 工具的纯核心。
 ///
 /// # 错误
 /// `old` 为空、等于 `new`、不存在或不唯一时返回 [`EditError`]。

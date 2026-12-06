@@ -25,7 +25,7 @@ pub struct HooksMenu {
     /// 本会话是否真的运行这些 hook —— `false` 时在页眉下显示禁用提示
     /// （`/settings` 关闭，或 `ZEROTH_HOOKS=0`）。
     pub enabled: bool,
-    /// 浏览位置 —— Claude Code 的四层状态机。
+    /// 浏览位置 —— 的四层状态机。
     pub level: HooksLevel,
 }
 
@@ -104,7 +104,7 @@ impl HooksMenu {
     }
 
     /// Enter：从高亮行向下钻一层。dispatch 不依赖任何匹配的事件跳过 matcher
-    /// 层（Claude Code 的规则）；没有行的层（空状态、详情页）什么都不做。
+    /// 层；没有行的层（空状态、详情页）什么都不做。
     fn activate(&mut self) {
         match self.level {
             HooksLevel::Events { selected } => {
@@ -295,7 +295,7 @@ impl App {
                 }
                 menu.activate();
             }
-            // 数字键跳到绝对行并激活（询问弹窗的规则 —— Claude Code 的数字
+            // 数字键跳到绝对行并激活（询问弹窗的规则 —— 的数字
             // 选择）。超出行的数字不代表任何目标，直接忽略。
             KeyCode::Char(c @ '1'..='9')
                 if !key

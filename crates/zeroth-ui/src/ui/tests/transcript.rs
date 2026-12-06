@@ -433,8 +433,8 @@ fn render_tool_view_shows_the_title_messages_and_full_output() {
 }
 
 #[test]
-fn render_tool_view_paints_the_codex_pager_chrome() {
-    // The overlay is codex's Ctrl+T transcript pager: a slash-tiled dim
+fn render_tool_view_paints_the_pager_chrome() {
+    // The overlay is Ctrl+T transcript pager: a slash-tiled dim
     // title row, the scrolling body, a `─` separator carrying the scroll
     // percentage right-aligned one dash in from the edge, two dim key-hint
     // rows, and a final blank row.
@@ -470,7 +470,7 @@ fn render_tool_view_paints_the_codex_pager_chrome() {
 
 #[test]
 fn render_tool_view_fills_rows_below_the_content_with_tildes() {
-    // Body rows past the transcript's end read `~` (codex's pager, vi-style).
+    // Body rows past the transcript's end read `~` .
     let mut app = App::new();
     app.record_user_message("hi");
     let mut buf = buffer(40, 24);
@@ -492,7 +492,7 @@ fn render_tool_view_fills_rows_below_the_content_with_tildes() {
 
 #[test]
 fn render_tool_view_separator_tracks_the_scroll_position() {
-    // 0% at the top, 100% at the bottom — codex's pager percentage.
+    // 0% at the top, 100% at the bottom — pager percentage.
     let mut app = App::new();
     app.start_tool("Read", "f", None);
     let output = (0..20)

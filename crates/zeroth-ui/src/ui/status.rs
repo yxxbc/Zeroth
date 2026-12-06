@@ -8,11 +8,11 @@ use super::*;
 
 use zeroth_app::app::Spinner;
 
-/// 把 `text` 的每个字符变成一个粗体 span，做 codex 式流光：一条升余弦
+/// 把 `text` 的每个字符变成一个粗体 span，做 式流光：一条升余弦
 /// 亮带（半宽 [`SHIMMER_BAND_HALF_WIDTH`]，两侧再加 [`SHIMMER_PADDING`]
 /// 个字符的入/出场余量）每个 [`SHIMMER_SWEEP`] 扫过文本一次，每个字符按
 /// 自己到波峰的距离，从波形的**静息**颜色 `base` 混向高亮
-/// [`shimmer_highlight`]。这是 openai/codex
+/// [`shimmer_highlight`]。这是 openai/
 /// `tui/src/shimmer.rs::shimmer_spans` 的忠实移植，只是改为纯函数：相位
 /// 由边界传入的 `elapsed`（亚秒精度）决定，而非进程级时钟，因此测试中
 /// 完全确定。
@@ -43,7 +43,7 @@ fn status_verb_shimmer_spans(text: &str, elapsed: Duration) -> Vec<Span<'static>
 }
 
 /// [`shimmer_spans_from`] 的推广：静息色可以沿文本变化，从显示列 `col`
-/// 开始的字符用 `base(col)`。波的运动按字符推进，与 codex 一致；变化的
+/// 开始的字符用 `base(col)`。波的运动按字符推进，与 一致；变化的
 /// 只是每个字符被抬起的底色。
 fn shimmer_spans_over(
     text: &str,
@@ -369,7 +369,7 @@ pub fn status_line(status: &TurnStatus, width: u16) -> Line<'static> {
 /// [`status_line`] 的动词**覆盖**版——任务清单的转圈规则
 ///（`docs/tools/task-tools.md`）：有任务进行中时，状态行改用它的
 /// `activeForm`（`Setting up project structure…`），而不是回合的随性动词，
-/// 即 Claude Code 的 `currentTodo.activeForm ?? randomVerb`。`None` 保留
+/// 即 的 `currentTodo.activeForm ?? randomVerb`。`None` 保留
 /// 回合自己的动词；调用方逐帧推导覆盖值
 ///（[`zeroth_app::app::App::task_verb`]），这样任务一完成就能在回合中途
 /// 弹回。与 [`status_line`] 一样使用默认样式。

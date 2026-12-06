@@ -55,8 +55,8 @@ pub use verdicts::{
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// 整个 `SessionEnd` 事件的硬性时间预算：退出（或 `/clear`）
-/// 绝不能卡在 hook 上 —— Claude Code 将此事件默认设为 1.5 秒，
-/// codex 将其限制为 3 秒，而其他每个事件都有 600 秒。
+/// 绝不能卡在 hook 上 —— 将此事件默认设为 1.5 秒，
+/// 将其限制为 3 秒，而其他每个事件都有 600 秒。
 const SESSION_END_BUDGET: Duration = Duration::from_secs(2);
 
 /// hook 的进程退出后，其输出管道还能保持打开多久 ——
@@ -66,12 +66,12 @@ const SESSION_END_BUDGET: Duration = Duration::from_secs(2);
 const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// hook 脚本读取的项目根目录变量。`CLAUDE_PROJECT_DIR`
-/// 别名是刻意并排放置的：实现 Claude Code 契约的意义在于，
+/// 别名是刻意并排放置的：实现 契约的意义在于，
 /// 为它编写的脚本可以在这里原封不动地工作，而找到项目根目录是
 /// 这类脚本做的第一件事。
 const PROJECT_DIR_VARS: &[&str] = &["ZEROTH_PROJECT_DIR", "CLAUDE_PROJECT_DIR"];
 
-/// 权限提示所触发的 `Notification` 标题 —— Claude Code 的。
+/// 权限提示所触发的 `Notification` 标题 —— 的。
 const PERMISSION_PROMPT_TITLE: &str = "Permission needed";
 
 /// agent loop 和审批门查询的接缝。
@@ -97,7 +97,7 @@ pub trait HookSink: Send + Sync + std::fmt::Debug {
     }
 
     /// 在一次调用运行并**失败**之后 —— `PostToolUse` 的双胞胎，回答相同
-    /// （Claude Code 的 `PostToolUseFailure`；`PostToolUse` 仅为成功时触发）。
+    /// 。
     fn post_tool_use_failure(
         &self,
         _call: &ToolCallRequest,
@@ -118,7 +118,7 @@ pub trait HookSink: Send + Sync + std::fmt::Debug {
     }
 
     /// 针对 `call` 的权限提示正在弹出：一旦它**出现在屏幕上**要运行什么 ——
-    /// Claude Code 的 `Notification`，`notification_type` 为
+    /// 的 `Notification`，`notification_type` 为
     /// `permission_prompt`，即真正在询问人类的时刻（在
     /// classifier 之前查询的 `PermissionRequest` 无法说明这一点）。loop
     /// 打开提示时，门会运行该 job（[`PermissionGate::on_shown`]），
@@ -153,7 +153,7 @@ pub trait HookSink: Send + Sync + std::fmt::Debug {
 
     /// 模型完成回答 —— 主 sink 触发 `Stop`，
     /// 带 [`for_subagent`](Self::for_subagent) 标记的 sink 触发 `SubagentStop`
-    /// （Claude Code 也以同样的方式选择事件：根据是否存在
+    /// （也以同样的方式选择事件：根据是否存在
     /// agent id）。由 `run_agent` 在本轮即将完成时触发 —— 绝不在 cancel、错误、compact
     /// turn 或 `!` shell 时触发。
     ///
@@ -163,7 +163,7 @@ pub trait HookSink: Send + Sync + std::fmt::Debug {
     /// block（`docs/tools/hooks.md` *The hook-run cell*）。
     /// 在同一个 turn 内第二次及之后的触发中，`stop_hook_active` 为 true ——
     /// 这是 loop guard 的标志，hook 自己检查它以避免无限循环（引擎从不拒绝
-    /// 再次 block；这正是 Claude Code 的姿态，而 Esc 始终是停止键）。
+    /// 再次 block；这正是 的姿态，而 Esc 始终是停止键）。
     fn stop(
         &self,
         _stop_hook_active: bool,
@@ -173,7 +173,7 @@ pub trait HookSink: Send + Sync + std::fmt::Debug {
         StopVerdict::default()
     }
 
-    /// 本轮以错误而非回答结束 —— Claude Code 的
+    /// 本轮以错误而非回答结束 —— 的
     /// `StopFailure`：`error` 是 [`stop_failure_kind`]（也是 matcher），
     /// `details` 是对话显示的文本。由 `run_agent` 在报告错误之前触发；
     /// 仅限 session 的 turn —— subagent 失败的一轮不算 session 的 turn 结束。
@@ -202,7 +202,7 @@ pub trait HookSink: Send + Sync + std::fmt::Debug {
     /// 用户提交了 `prompt` —— 在 SessionStart 排空之后、首个请求之前
     /// 立即触发。绝不为 loop 发起的 turn（后台完成的后续）、`/compact`
     /// 摘要、subagent 的 prompt 或 `!` 命令触发 —— 这些都不是用户
-    /// prompt（Claude Code 的 bash-mode 也跳过它）。
+    /// prompt。
     fn user_prompt_submit(&self, _prompt: &str, _cancel: &CancelToken) -> PromptVerdict {
         PromptVerdict::default()
     }
@@ -218,9 +218,9 @@ pub trait HookSink: Send + Sync + std::fmt::Debug {
 
     /// 对话正在关闭（`reason`：`clear` —— 一个 `/clear` 开始新对话 ——
     /// `resume`，一个 `/resume` 切换到另一个，或 `prompt_input_exit`，退出；
-    /// 均为 Claude Code 的取值）。仅 envelope，输出被忽略，并且**有界**：
-    /// 退出绝不能卡在 hook 上，因此整个事件在硬性预算下运行（Claude Code
-    /// 上限为 1.5 秒，codex 限制为 3 秒；我们的是 `SESSION_END_BUDGET`，2 秒）。
+    /// 均为 的取值）。仅 envelope，输出被忽略，并且**有界**：
+    /// 退出绝不能卡在 hook 上，因此整个事件在硬性预算下运行（
+    /// 上限为 1.5 秒，限制为 3 秒；我们的是 `SESSION_END_BUDGET`，2 秒）。
     /// 没有 cancel token —— 会话已经过了可取消的阶段。
     fn session_end(&self, _reason: &str) {}
 
@@ -451,7 +451,7 @@ impl CommandHooks {
                 Ok(None) => {}
                 Err(err) => {
                     // 退出前先回收：遗留运行中的子进程会让
-                    // 它的管道一直打开，越过下面的排空 —— codex 出于
+                    // 它的管道一直打开，越过下面的排空 —— 出于
                     // 同样的原因在等待出错时杀掉进程。
                     subprocess::kill_process_group(&mut child);
                     run.error = Some(format!("failed to wait: {err}"));
@@ -529,7 +529,7 @@ impl CommandHooks {
     }
 
     /// **现在**在后台触发排队的 `SessionStart` source ——
-    /// Claude Code 的时序（*hooks 在后台运行，因此你可以立刻输入；
+    /// 的时序（*hooks 在后台运行，因此你可以立刻输入；
     /// Claude 的第一个响应仍然会等待它们*）。它们返回的 context 在
     /// [`HookHandles::started`] 中等待下一个 turn，后者的
     /// [`session_start`](HookSink::session_start) 会先等待这次运行。
@@ -595,9 +595,9 @@ impl CommandHooks {
 
     /// `PreCompact`（`docs/tools/hooks.md`）：由 compact wrapper 在
     /// 摘要生成 spawn 的线程上触发。它不能阻塞 —— **在两个参考实现中都是
-    /// 如此**（Claude Code 自己的应用内文档声称 exit 2 会阻止
+    /// 如此**（自己的应用内文档声称 exit 2 会阻止
     /// compaction，但任何调用点都从不读取 `blocked` 字段；
-    /// codex 没有针对它的 exit-2 分支）—— 其真正的契约是 stdout /
+    /// 没有针对它的 exit-2 分支）—— 其真正的契约是 stdout /
     /// `additionalContext` 成为摘要 prompt 的额外指令，也就是返回的字符串。
     fn pre_compact(&self, trigger: &str, custom: &str, cancel: &CancelToken) -> HookContexts {
         let payload =
@@ -782,7 +782,7 @@ fn post_verdict(event: HookEvent, hooked: HookOutcome) -> PostToolVerdict {
 /// （[`shown_file`] —— cell 的形式），否则为绝对路径（模型的形式）；
 /// 未知 handler 时为空。命令是用户写的东西，因此
 /// 它是用户认识这个 hook 的名字，也是 agent 能读取它的路径；
-/// 文件则是查看或修改规则的地方（codex 的
+/// 文件则是查看或修改规则的地方（的
 /// `hook_run_id` 在 Stop 提示上命名它）。
 fn hook_lines(origin: Option<&HookOrigin>, home: Option<&Path>) -> String {
     let Some(origin) = origin else {
@@ -860,7 +860,7 @@ const fn decides_continuation(event: HookEvent) -> bool {
     matches!(event, HookEvent::Stop | HookEvent::SubagentStop)
 }
 
-/// `event` 的 hooks 是否没有 block 能停止的东西 —— 按 Claude Code
+/// `event` 的 hooks 是否没有 block 能停止的东西 —— 按
 /// 的规则，这些事件的 block（退出码 `2`、`decision: "block"`）只展示给
 /// 用户：hook 想说的话，只有它的 cell 能展示。`UserPromptSubmit` 不是
 /// 这类事件（它的 block 会拒绝 prompt），`StopFailure` 也不是，它的输出
@@ -971,7 +971,7 @@ const BLOCKED_NEXT_STEP: &str = "Do not retry the same call; address the reason 
 
 /// hook 拒绝的 cell/模型文本对 —— 与权限门拒绝使用的两文本形状相同，
 /// 因此整个记录、transcript 和 `/resume` 路径都复用已有的那套。两者都是
-/// codex 的 `Blocked by PreToolUse hook: {reason}`，并在其下命名 hook ——
+/// 的 `Blocked by PreToolUse hook: {reason}`，并在其下命名 hook
 /// `event` 是其 hook 拒绝的事件，`PreToolUse` 或
 /// `PermissionRequest`。cell 从 `home` 命名 hook 的 `hooks.json`
 /// （`~/.zeroth/hooks.json`，`docs/tools/hooks.md` *What the user sees*）；
@@ -1077,7 +1077,7 @@ pub fn subagent_start_note(
     )
 }
 
-/// 模型阅读 `additionalContext` 时的样子 —— Claude Code 的 `{hookName}
+/// 模型阅读 `additionalContext` 时的样子 —— 的 `{hookName}
 /// hook additional context:` label，因为它总是落在其他文本（调用自身的
 /// 输出、用户的 prompt）旁边，绝不能与之混淆。
 fn context_line(event: &str, contexts: &[String]) -> Option<String> {
@@ -1098,8 +1098,8 @@ pub fn context_note_texts(event: &str, contexts: &[String]) -> Option<(String, S
 }
 
 /// `Stop`/`SubagentStop` block 的继续 feedback，作为 transcript label +
-/// 模型读到的逐字 user 角色消息 —— Claude Code 的 `Stop hook feedback:`
-/// 开头接 hook 的理由，然后是 hook 本身，codex 的 `hook_prompt` 以同样
+/// 模型读到的逐字 user 角色消息 —— 的 `Stop hook feedback:`
+/// 开头接 hook 的理由，然后是 hook 本身，的 `hook_prompt` 以同样
 /// 的方式命名其来源。dummy 场景也调用它，让离线的 cell 与实时的
 /// 逐字节一致。
 #[must_use]
@@ -1328,7 +1328,7 @@ impl HookSink for CommandHooks {
         last_message: &str,
         cancel: &CancelToken,
     ) -> StopVerdict {
-        // sink 的标记决定事件 —— Claude Code 自己的规则（主 sink 用 `Stop`，
+        // sink 的标记决定事件 —— 自己的规则（主 sink 用 `Stop`，
         // 存在 agent id 时用 `SubagentStop`）；subagent 事件按其 agent type
         // 匹配，主 sink 不匹配任何东西。
         let context = self.live_context();
@@ -1353,7 +1353,7 @@ impl HookSink for CommandHooks {
         let dispatch = self.dispatch_runs(event, query.as_deref(), &payload, cancel);
         let report = self.report(&dispatch);
         let outcome = dispatch.outcome();
-        // `continue: false` 的优先级高于 block（codex 的聚合规则）：
+        // `continue: false` 的优先级高于 block：
         // 一个说*停止一切*的 hook 不是在请求再来一轮。
         StopVerdict {
             block: if outcome.stopped {
@@ -1367,7 +1367,7 @@ impl HookSink for CommandHooks {
 
     fn stop_failure(&self, error: &str, details: &str, cancel: &CancelToken) -> Option<HookReport> {
         // session 的 turn，而非 subagent 的一轮：带标记的 sink 是
-        // subagent 的（Claude Code 触发其 stop 事件的方式相同）。
+        // subagent 的。
         if self.context.agent_id.is_some() {
             return None;
         }
@@ -1385,11 +1385,11 @@ impl HookSink for CommandHooks {
 
     fn session_start(&self, cancel: &CancelToken) -> HookContexts {
         // 边界在 session 打开时于后台触发的内容 —— 先等待它
-        // （Claude Code 的规则：第一个响应等待其 SessionStart
+        // （的规则：第一个响应等待其 SessionStart
         // hooks），因此它的 context 属于本轮。
         let mut started = self.handles.started.take(cancel);
         // …然后是任何仍在排队的内容：边界无法触发的一个 source
-        // （hooks 关闭、尚无真实后端）在这里运行，即 codex 的排空。
+        // （hooks 关闭、尚无真实后端）在这里运行，即 的排空。
         for (source, payload) in self.queued_session_starts() {
             started = self.session_start_source(started, &source, &payload, cancel);
         }

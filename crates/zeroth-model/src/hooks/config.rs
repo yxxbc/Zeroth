@@ -10,9 +10,9 @@
 //! 解析上有两种刻意区分的态度：
 //!
 //! - **我们不实现的 handler 类型**（`mcp_tool`、`prompt`、`agent`）和
-//!   **我们不建模的事件**是宽容的：照常加载，跳过时给一条警告。codex 也会
-//!   解析这些 handler 类型却一个都不实现，而 Claude Code 有二十七个事件、
-//!   我们只有十一个，所以一份跨工具共用的配置在这里不能算错误。
+//!   **我们不建模的事件**是宽容的：照常加载，跳过时给一条警告。常见完整
+//!   配置会有更多事件与 handler 类型，而我们只实现了核心十一个事件，
+//!   所以一份跨工具共用的配置在这里不能算错误。
 //! - **格式坏掉的文件**是错误，不是空配置。把写错的 `hooks.json` 悄悄读成
 //!   “没有钩子”，正是用户误以为某道防护在运行、实际却没有的来路。
 
@@ -71,12 +71,12 @@ pub struct HookHandler {
     /// 发出后不管结果。会解析但**忽略**——v1 的所有钩子都是同步的。
     #[serde(rename = "async", default)]
     pub is_async: bool,
-    /// Claude Code 的权限规则预过滤（`"Bash(git *)"`）。我们不求值；照跑
+    /// 的权限规则预过滤（`"Bash(git *)"`）。我们不求值；照跑
     /// 就等于**超出作者划定的范围**去执行——所以带这个字段的 handler 直接
     /// 跳过并给警告。
     #[serde(rename = "if", default)]
     pub if_condition: Option<String>,
-    /// Claude Code 的 shell 选择（`"bash"` / `"powershell"`）。这里一律在
+    /// 的 shell 选择（`"bash"` / `"powershell"`）。这里一律在
     /// `sh` 下跑；`bash` 足够接近，可以跑，`powershell` 跑不了，跳过并警告。
     #[serde(default)]
     pub shell: Option<String>,
@@ -121,7 +121,7 @@ pub struct CommandHook {
 }
 
 impl CommandHook {
-    /// Claude Code 的 `TOOL_HOOK_EXECUTION_TIMEOUT_MS`——十分钟。之所以长，
+    /// 的 `TOOL_HOOK_EXECUTION_TIMEOUT_MS`——十分钟。之所以长，
     /// 是因为钩子跑一整套测试是正常需求；真正的停止键是轮次里的 Esc，runner
     /// 会轮询它。
     pub const DEFAULT_TIMEOUT_SECS: u64 = 600;
@@ -229,7 +229,7 @@ impl HooksFile {
     /// source/trigger/reason，无事可匹配的事件为 `None`。
     ///
     /// 重复项会被丢弃（先出现的赢）：同一个 handler 同时列在 `"bash"` 和
-    /// `"*"` 下只跑**一次**，与 Claude Code 一致，用户放宽 matcher 时不会
+    /// `"*"` 下只跑**一次**，与 一致，用户放宽 matcher 时不会
     /// 悄悄把 linter 跑两遍。
     #[must_use]
     pub fn select(&self, event: HookEvent, query: Option<&str>) -> Selection {
@@ -291,7 +291,7 @@ impl Selection {
 /// 这个组是否适用于 `query`。
 ///
 /// 无事可匹配的事件（Stop，SessionEnd 的 reason 除外）跑每个组，有没有
-/// matcher 都一样——Claude Code 的规则。工具事件的查询还认它的 Claude Code
+/// matcher 都一样——的规则。工具事件的查询还认它的
 /// 拼写（`bash` 的 `Bash`——[`matcher::claude_code_alias`]），为参考实现写的
 /// 配置因此能选中同一个工具。
 fn group_applies(event: HookEvent, pattern: Option<&str>, query: Option<&str>) -> bool {
@@ -574,9 +574,9 @@ mod tests {
 
     #[test]
     fn a_claude_code_spelling_selects_this_apps_tool() {
-        // 移植的全部意义在于：为 Claude Code 写的配置在这里原样可用——而
+        // 移植的全部意义在于：为 写的配置在这里原样可用——而
         // 实际配置里最常见的 matcher 就是 `"Bash"`。仍然逐个别名精确相等，
-        // 但每个别名也认我们工具的 Claude Code 拼写。
+        // 但每个别名也认我们工具的 拼写。
         let cases = [
             ("Bash", "bash"),
             ("Write|Edit", "edit"),
@@ -616,7 +616,7 @@ mod tests {
     #[test]
     fn agent_types_are_never_aliased() {
         // 别名表映射的是*工具名*；SubagentStart 的 matcher 卡的是 agent 类型，
-        // 后者没有可借用的 Claude Code 拼写。
+        // 后者没有可借用的 拼写。
         let parsed = parse(
             r#"{"hooks":{"SubagentStart":[{"matcher":"Explore","hooks":[
                  {"type":"command","command":"./x.sh"}]}]}}"#,
@@ -632,7 +632,7 @@ mod tests {
 
     #[test]
     fn a_handler_with_an_if_condition_is_skipped_not_run_unscoped() {
-        // Claude Code 的 `if` 字段是权限规则预过滤（`"Bash(git *)"`）。我们
+        // 的 `if` 字段是权限规则预过滤（`"Bash(git *)"`）。我们
         // 不求值；照跑就会*超出作者划定的范围*，保守的读法是跳过并说明。
         let parsed = parse(
             r#"{"hooks":{"PreToolUse":[{"hooks":[

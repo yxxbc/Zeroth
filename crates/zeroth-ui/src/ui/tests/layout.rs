@@ -495,7 +495,7 @@ fn the_search_cursor_clamps_inside_a_narrow_terminal() {
     let h = live_height(&state.editor.input, 20, 24, false, 0, 0, 0, 0, 0, 1, 0);
     let area = Rect::new(0, 0, 20, h);
     let (x, _) = cursor_position(area, &state);
-    assert!(x < 20, "clamped inside the width (codex clamps the same)");
+    assert!(x < 20, "clamped inside the width");
 }
 
 #[test]

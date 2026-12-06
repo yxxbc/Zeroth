@@ -101,7 +101,7 @@ const ENDED_SESSIONS_KEPT: usize = 64;
 /// 任务 id 所用的 base36 字母表。
 const TASK_ID_ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
-/// 一个 Claude-Code 风格的任务 id —— `b` 前缀 + 8 个 base36 小写字符
+/// 一个 builtin 风格的任务 id —— `b` 前缀 + 8 个 base36 小写字符
 /// （`bvyo7tkbe`）。对 `seed` 是确定性的（纯函数，因此格式可测试）；
 /// 注册表在每次启动时喂入新的熵，并对罕见的碰撞重新抽取。见
 /// `docs/tools/background.md`。
@@ -731,7 +731,7 @@ impl BackgroundRegistry {
         }
         let (id, output_path) = {
             let mut inner = self.inner.lock().expect("registry lock");
-            // 抽取一个新的 Claude-Code 风格 id，若与仍在运行的任务发生
+            // 抽取一个新的 builtin 风格 id，若与仍在运行的任务发生
             // （极其罕见的）碰撞则重新抽取。
             let id = loop {
                 inner.next_id += 1;

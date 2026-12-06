@@ -4,91 +4,97 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# the `/skills` MENU (docs/tools/skills.md). The `/settings` menu's
-# twin — same frame, same grammar — under the pages' header (the `Skills`
-# title over a `{n} skills · {k} enabled` count), over the discovered skills,
-# each one toggled with Space or Enter and its value led by a `✔`/`◯` mark,
-# the rows' `→` under the search line's `❯`. Drive it
-# end to end against a REAL skill directory (the rest of the suite runs
-# skill-free, so this phase points ZEROTH_SKILLS_DIR at one it plants):
-# open it from the palette, check the header, the rows and the value column,
-# disable one, confirm the toast, the flipped value and the count, and prove
-# it PERSISTED — a second process against the same config home must open the
-# menu already showing it off.
-S77="${S}_skillsmenu"
-SK_CFG="$(mktemp -d)"
-SK_DIR="$(mktemp -d)"
-mkdir -p "$SK_DIR/alpha-skill" "$SK_DIR/beta-skill"
-cat >"$SK_DIR/alpha-skill/SKILL.md" <<'SKILL'
----
-name: alpha-skill
-description: The first demo skill, for the smoke suite only
----
-Alpha body.
-SKILL
-cat >"$SK_DIR/beta-skill/SKILL.md" <<'SKILL'
----
-name: beta-skill
-description: The second demo skill, for the smoke suite only
----
-Beta body.
-SKILL
-APP_SK="env ZEROTH_PROJECT_CONFIG=0 ZEROTH_CONFIG_DIR=$SK_CFG ZEROTH_CHECKPOINTS=0 ZEROTH_HISTORY_FILE=/dev/null ZEROTH_SKILLS_DIR=$SK_DIR ZEROTH_STARTUP_DELAY_MS=$SMOKE_STARTUP_MS $BIN"
-launch "$S77" 90 32 "$APP_SK"
-# The palette lists it (a bare `/skil` token filters to it).
-tmux send-keys -t "$S77" -l "/skil"
+# The /skills menu (docs/tools/skills.md) mirrors /settings: pages' header, a
+# `Skills` title above a `{n} skills · {k} enabled` count, rows with a `✔`/`◯`
+# value marker, `→` row pointers under the `❯` search line, and toggling on
+# Space or Enter. The phase plants a real skills directory (the rest of the
+# suite runs without skills and points ZEROTH_SKILLS_DIR at this one), opens
+# from the palette, checks the frame/rows/value column, disables one skill,
+# checks the toast + flipped row + count, then restarts against the same
+# config home to prove the state was persisted.
+menu_sess="${S}_skillsmenu"
+cfg_home="$(mktemp -d)"
+skills_root="$(mktemp -d)"
+
+plant_skill() {
+	local slug="$1" blurb="$2" body="$3"
+	mkdir -p "$skills_root/$slug"
+	{
+		printf -- '---\n'
+		printf 'name: %s\n' "$slug"
+		printf 'description: %s\n' "$blurb"
+		printf -- '---\n%s\n' "$body"
+	} >"$skills_root/$slug/SKILL.md"
+}
+plant_skill alpha-skill "The first demo skill, for the smoke suite only" "Alpha body."
+plant_skill beta-skill "The second demo skill, for the smoke suite only" "Beta body."
+
+menu_app="env ZEROTH_PROJECT_CONFIG=0 ZEROTH_CONFIG_DIR=$cfg_home ZEROTH_CHECKPOINTS=0 ZEROTH_HISTORY_FILE=/dev/null ZEROTH_SKILLS_DIR=$skills_root ZEROTH_STARTUP_DELAY_MS=$SMOKE_STARTUP_MS $BIN"
+launch "$menu_sess" 90 32 "$menu_app"
+
+# A partial token (`/skil`) should narrow the palette to /skills.
+type_text "$menu_sess" "/skil"
 sleep 0.4
-skills_palette="$(tmux capture-pane -t "$S77" -p)"
-echo "==== Phase 77: the palette filtered to /skills ===="
-printf '%s\n' "$skills_palette"
-expect_has "$skills_palette" -F "Browse skills and enable or disable each one" "/skills is missing from the slash-command palette"
-tmux send-keys -t "$S77" Enter
+palette="$(pane "$menu_sess")"
+dump "the palette filtered to /skills" "$palette"
+expect_has "$palette" -F "Browse skills and enable or disable each one" \
+	"/skills does not appear in the slash-command palette"
+
+keys "$menu_sess" Enter
 sleep 0.6
-skills_open="$(tmux capture-pane -t "$S77" -p)"
-echo "==== Phase 77: the skills menu open ===="
-printf '%s\n' "$skills_open"
-for expect in "alpha-skill" "beta-skill" "(1/2)" \
-	"The first demo skill, for the smoke suite only" \
-	"Type to search · Space to toggle · Esc to cancel"; do
-	expect_has "$skills_open" -F "$expect" "the skills menu is missing '$expect'"
+opened="$(pane "$menu_sess")"
+dump "the skills menu open" "$opened"
+
+menu_marks=(
+	"alpha-skill"
+	"beta-skill"
+	"(1/2)"
+	"The first demo skill, for the smoke suite only"
+	"Type to search · Space to toggle · Esc to cancel"
+)
+for mark in "${menu_marks[@]}"; do
+	expect_has "$opened" -F "$mark" "the skills menu is missing '$mark'"
 done
-expect_has "$skills_open" -E "^  Skills *$" "the skills menu does not open on its title"
-expect_has "$skills_open" -F "2 skills · 2 enabled" "the header does not count the skills and how many are on"
-expect_has "$skills_open" -E "^  → alpha-skill +✔ enabled" "the first row is not marked, under the search prompt, with its value in the value column"
-expect_has "$skills_open" -E "^    \(1/2\)$" "the counter does not hang under the skill names"
-# Enter disables the highlighted skill: the row flips and a toast confirms.
-tmux send-keys -t "$S77" Enter
+expect_has "$opened" -E "^  Skills *$" "the skills menu does not open on its title"
+expect_has "$opened" -F "2 skills · 2 enabled" "the header's skill/enabled counts are wrong"
+expect_has "$opened" -E "^  → alpha-skill +✔ enabled" \
+	"the first row is not marked under the search prompt with its value in the value column"
+expect_has "$opened" -E "^    \(1/2\)$" "the counter is not indented under the skill names"
+
+# Enter toggles the highlighted row off and raises a confirmation toast.
+keys "$menu_sess" Enter
 sleep 0.6
-skills_off="$(tmux capture-pane -t "$S77" -p)"
-echo "==== Phase 77: after Enter disabled the highlighted skill ===="
-printf '%s\n' "$skills_off"
-expect_has "$skills_off" -E "alpha-skill +◯ disabled" "Enter did not flip alpha-skill to disabled"
-expect_has "$skills_off" -F "Skill alpha-skill: disabled" "the toggle was not confirmed with a toast above the box"
-expect_has "$skills_off" -E "beta-skill +✔ enabled" "the toggle moved a sibling row's value too"
-expect_has "$skills_off" -F "2 skills · 1 enabled" "the header's count did not follow the toggle"
-# The menu stays open across toggles; Esc closes back to the composer.
-tmux send-keys -t "$S77" Escape
+toggled="$(pane "$menu_sess")"
+dump "after Enter disabled the highlighted skill" "$toggled"
+expect_has "$toggled" -E "alpha-skill +◯ disabled" "Enter did not flip alpha-skill to disabled"
+expect_has "$toggled" -F "Skill alpha-skill: disabled" "the toggle has no toast confirmation above the box"
+expect_has "$toggled" -E "beta-skill +✔ enabled" "the toggle changed a sibling row's value too"
+expect_has "$toggled" -F "2 skills · 1 enabled" "the header count did not follow the toggle"
+
+# The menu survives toggles; Esc returns to the composer.
+keys "$menu_sess" Escape
 sleep 0.5
-skills_closed="$(tmux capture-pane -t "$S77" -p)"
-expect_lacks "$skills_closed" -F "Space to toggle" "Esc did not close the skills menu"
-expect_has "$skills_closed" -F "dummy_model_name" "the composer (and its footer) did not come back"
-tmux kill-session -t "$S77" 2>/dev/null
-echo "==== Phase 77: skills.json on disk ===="
-cat "$SK_CFG/skills.json" 2>/dev/null || echo "(no file)"
-if ! grep -qF "alpha-skill" "$SK_CFG/skills.json" 2>/dev/null; then
-	fail "the disabled skill was not persisted to skills.json"
+closed="$(pane "$menu_sess")"
+expect_lacks "$closed" -F "Space to toggle" "Esc did not close the skills menu"
+expect_has "$closed" -F "dummy_model_name" "the composer (and its footer) did not come back"
+
+tmux kill-session -t "$menu_sess" 2>/dev/null
+dump "skills.json on disk" "$(cat "$cfg_home/skills.json" 2>/dev/null || echo "(no file)")"
+if ! grep -qF "alpha-skill" "$cfg_home/skills.json" 2>/dev/null; then
+	fail "the disabled skill was not written to skills.json"
 fi
-# A SECOND process against the same config home opens the menu already off.
-launch "$S77" 90 32 "$APP_SK"
-tmux send-keys -t "$S77" -l "/skills"
+
+# A fresh process on the same config home must open with alpha-skill already off.
+launch "$menu_sess" 90 32 "$menu_app"
+type_text "$menu_sess" "/skills"
 sleep 0.3
-tmux send-keys -t "$S77" Enter
+keys "$menu_sess" Enter
 sleep 0.6
-skills_reopened="$(tmux capture-pane -t "$S77" -p)"
-echo "==== Phase 77: a fresh process shows the persisted state ===="
-printf '%s\n' "$skills_reopened"
-expect_has "$skills_reopened" -E "alpha-skill +◯ disabled" "the disabled skill did not survive a restart"
-expect_has "$skills_reopened" -E "beta-skill +✔ enabled" "the restart lost the ENABLED skill's state"
-expect_has "$skills_reopened" -F "2 skills · 1 enabled" "the restart's header miscounted the skills that are on"
-tmux kill-session -t "$S77" 2>/dev/null
-rm -rf "$SK_CFG" "$SK_DIR"
+reopened="$(pane "$menu_sess")"
+dump "a fresh process shows the persisted state" "$reopened"
+expect_has "$reopened" -E "alpha-skill +◯ disabled" "the disabled skill did not survive a restart"
+expect_has "$reopened" -E "beta-skill +✔ enabled" "the restart lost the ENABLED skill's state"
+expect_has "$reopened" -F "2 skills · 1 enabled" "the restart's header miscounted the skills that are on"
+
+tmux kill-session -t "$menu_sess" 2>/dev/null
+rm -rf "$cfg_home" "$skills_root"

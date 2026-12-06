@@ -239,7 +239,7 @@ fn passwd_lookup(uid: u32) -> Option<String> {
         .find_map(|line| llm::backend::passwd_name(&String::from_utf8_lossy(&line), uid))
 }
 
-/// UTC write-time stamp for rollout lines — codex's
+/// UTC write-time stamp for rollout lines —
 /// `YYYY-MM-DDTHH:MM:SS.mmmZ` shape.
 pub(crate) fn utc_stamp() -> String {
     chrono::Utc::now()

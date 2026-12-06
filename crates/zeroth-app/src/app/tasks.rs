@@ -1,7 +1,7 @@
 use super::*;
 
 /// One resolved task tool call — [`ToolCall`]'s cell-less sibling. It renders
-/// **nothing** inline (Claude Code hides these calls; the live checklist is
+/// **nothing** inline (hides these calls; the live checklist is
 /// their display) but is recorded for everything else: the Ctrl+O transcript
 /// expands it as an ordinary tool cell ([`TaskCallRecord::as_tool_call`]),
 /// the derived context replays it natively so the model keeps its memory of
@@ -85,7 +85,7 @@ impl App {
     }
 
     /// The spinner-verb override while some task is in progress: the first
-    /// such task's `activeForm` (or its subject) — Claude Code's rule — else
+    /// such task's `activeForm` (or its subject) — rule — else
     /// `None` and the turn's own verb stands. Derived, never stored, so
     /// completing the task snaps the verb back mid-turn
     /// (`ui::status_line_with_verb`).

@@ -51,6 +51,40 @@ pub const UNAVAILABLE_SUFFIX: &str = " (unavailable)";
 /// (`ZEROTH_PERMISSIONS=0`) — the mode is not `manual`, it is absent.
 pub const PERMISSIONS_DISABLED_LABEL: &str = "disabled";
 
+/// 界面语言偏好：默认 `Auto` 走环境变量/系统区域自检测，也可手动指定英文或简体中文。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LanguageSetting {
+    #[default]
+    Auto,
+    En,
+    Zh,
+}
+
+impl LanguageSetting {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::En => "English",
+            Self::Zh => "中文",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::En,
+            Self::En => Self::Zh,
+            Self::Zh => Self::Auto,
+        }
+    }
+}
+
+fn is_auto_lang(lang: &LanguageSetting) -> bool {
+    *lang == LanguageSetting::Auto
+}
+
 /// One row of the `/settings` menu. The order here is the order they list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingKey {
@@ -103,6 +137,8 @@ pub enum SettingKey {
     /// so under the banner (`docs/ops/update.md`). Persists **per user**
     /// (`update.json`), like its neighbour.
     UpdateCheck,
+    /// 手动切换界面语言（默认 `auto` 走自检测）。
+    Language,
 }
 
 impl SettingKey {
@@ -126,6 +162,7 @@ impl SettingKey {
         Self::Temperature,
         Self::MaxToolCalls,
         Self::AskTimeout,
+        Self::Language,
         Self::Tips,
         Self::UpdateCheck,
     ];
@@ -154,6 +191,7 @@ impl SettingKey {
             Self::AskTimeout => "Ask timeout",
             Self::Tips => "Show tips",
             Self::UpdateCheck => "Update check",
+            Self::Language => "Language",
         }
     }
 
@@ -212,6 +250,9 @@ impl SettingKey {
             }
             Self::UpdateCheck => {
                 "Ask GitHub once a day whether a newer release is out and say so under the banner — one request that carries nothing about you"
+            }
+            Self::Language => {
+                "UI language — auto detects from ZEROTH_LANG or system locale, or pick English / 中文"
             }
         }
     }
@@ -282,7 +323,7 @@ pub struct SessionSettings {
     #[serde(skip_serializing_if = "is_false")]
     pub hide_thinking: bool,
     /// Show every tool call as its own cell (default `false` — a run of
-    /// reads, searches and listings collapses into one line, Claude Code's
+    /// reads, searches and listings collapses into one line,
     /// default, `docs/ui/tool-groups.md`).
     #[serde(skip_serializing_if = "is_false")]
     pub verbose: bool,
@@ -325,7 +366,7 @@ pub struct SessionSettings {
     #[serde(skip_serializing_if = "is_true")]
     pub project_memory: bool,
     /// Run the lifecycle hooks (default `true` — every hook still runs only
-    /// once the user has trusted it in the startup review, codex's answer
+    /// once the user has trusted it in the startup review, answer
     /// (`docs/state/config-review.md`); a directory turning them off is what its
     /// entry records, and a session with no such file reports the row
     /// unavailable either way).
@@ -354,12 +395,15 @@ pub struct SessionSettings {
     #[serde(skip, default = "on")]
     pub update_check: bool,
     /// Hang a tip off the status line while a turn runs (default `true` —
-    /// Claude Code's `spinnerTipsEnabled`, `docs/ui/tips.md`). **Never in
+    /// `spinnerTipsEnabled`, `docs/ui/tips.md`). **Never in
     /// `settings.json`**: whether you want tips is yours, not a project's,
     /// so the switch lives in `tips.json` beside the walk's position and the
     /// boundary seeds it from there (the `update_check` pattern).
     #[serde(skip, default = "on")]
     pub tips: bool,
+    /// 手动选择的界面语言（默认 `auto` 走自检测）。
+    #[serde(default, skip_serializing_if = "is_auto_lang")]
+    pub language: LanguageSetting,
     /// What this host can actually run — never persisted, never cycled.
     #[serde(skip)]
     pub availability: SettingAvailability,
@@ -387,6 +431,7 @@ impl Default for SessionSettings {
             ask_timeout_secs: crate::ask::DEFAULT_ASK_TIMEOUT.as_secs(),
             update_check: true,
             tips: true,
+            language: LanguageSetting::Auto,
             availability: SettingAvailability::default(),
         }
     }
@@ -515,6 +560,7 @@ impl SessionSettings {
             SettingKey::AskTimeout => ask_timeout_text(self.ask_timeout_secs),
             SettingKey::Tips => bool_text(self.tips),
             SettingKey::UpdateCheck => bool_text(self.update_check_active()),
+            SettingKey::Language => self.language.label().to_string(),
         };
         if self.is_available(key, mode) {
             text
@@ -562,6 +608,7 @@ impl SessionSettings {
             }
             SettingKey::Tips => self.tips = !self.tips,
             SettingKey::UpdateCheck => self.update_check = !self.update_check,
+            SettingKey::Language => self.language = self.language.next(),
         }
         true
     }
@@ -596,6 +643,7 @@ impl SessionSettings {
             SettingKey::Temperature => self.temperature = live.temperature,
             SettingKey::MaxToolCalls => self.max_tool_calls = live.max_tool_calls,
             SettingKey::AskTimeout => self.ask_timeout_secs = live.ask_timeout_secs,
+            SettingKey::Language => self.language = live.language,
             // Not ours — the posture persists per project in permissions.json.
             SettingKey::PermissionMode => {}
             // Nor this one — update.json (`docs/ops/update.md`).

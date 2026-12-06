@@ -618,7 +618,7 @@ pub(in crate::stream) fn prompt_block_turn(_cue: &Cue) -> Vec<StreamEvent> {
 // --- 任务清单 ---------------------------------------------------------------
 
 /// 任务工具演示的旁白，每轮任务调用一段——后一轮的调用冲刷缓冲时，前一段
-/// 才定稿成自己的 `●` 条目（不变量 4），也就是 Claude Code 的节奏。最后一段
+/// 才定稿成自己的 `●` 条目（不变量 4），也就是 的节奏。最后一段
 /// 照例以交接收尾。
 const TASKS_SEGMENTS: [&str; 4] = [
     "Happy to demo the task tools. I'll plan a tiny feature as a structured \
@@ -759,7 +759,7 @@ pub(in crate::stream) fn tasks_finished_turn(cue: &Cue) -> Vec<StreamEvent> {
 // --- 纯文本回合 -------------------------------------------------------------
 
 /// `/compact` 的总结请求演一段**纯文本**的固定摘要——没有思考阶段、没有
-/// 工具批次（codex 发总结请求时不带工具）——离线 dummy 路径（以及
+/// 工具批次——离线 dummy 路径（以及
 /// `smoke.sh`）因此不接 provider 也能跑完整个 compact 流程。它也是唯一
 /// 不做图片确认的脚本回合：这个请求由循环自己构造，从不会附图片。
 pub(in crate::stream) fn compact_turn(_cue: &Cue) -> Vec<StreamEvent> {

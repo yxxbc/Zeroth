@@ -77,10 +77,10 @@ pub enum PermissionMode {
     /// Code's default posture, and the only one that can't be wrong about
     /// what is safe, so a mode that can't be read degrades to it.
     Manual,
-    /// Auto-approve `write`/`edit` (Claude Code's "auto-accept edits on");
+    /// Auto-approve `write`/`edit` ;
     /// `bash` commands still ask until allow-listed.
     Edit,
-    /// Claude Code's auto mode, and **the default**: `write`/`edit` run
+    /// auto mode, and **the default**: `write`/`edit` run
     /// unasked like [`Edit`], and a `bash` command is reviewed by the
     /// **auto mode classifier** — a silent LLM safety check — instead of
     /// the user. An allowed call runs
@@ -91,7 +91,7 @@ pub enum PermissionMode {
     /// [`Edit`]: Self::Edit
     #[default]
     Auto,
-    /// Everything runs unasked — Claude Code's bypass-permissions posture.
+    /// Everything runs unasked — bypass-permissions posture.
     /// No prompt, no classifier: the user has taken the seatbelt off.
     Master,
 }
@@ -164,7 +164,7 @@ pub fn mode_by_env(value: Option<&str>) -> Option<PermissionMode> {
 
 /// A call an unattended gate refused (`docs/cli/headless.md` *Permissions*): the
 /// request a prompt would have shown, and the call as the model made it —
-/// what a headless run's `permission_denials` report, in Claude Code's terms.
+/// what a headless run's `permission_denials` report, in terms.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionDecision {
@@ -245,7 +245,7 @@ pub const OPTION_COUNT: usize = 3;
 /// The `bash` remember row names the rule it would store —
 /// [`CommandScope::display`]'s `{prefix} *`, the star saying "this program,
 /// any arguments" (an exact-only scope shows the whole command, no star) —
-/// and is picked with `2` or ↑/↓ + Enter, like Claude Code. The file-change
+/// and is picked with `2` or ↑/↓ + Enter,. The file-change
 /// remember row carries its shortcut: **Shift+Tab**, the permission-mode toggle,
 /// because choosing it *is* the switch to [`PermissionMode::Edit`].
 #[must_use]
@@ -306,7 +306,7 @@ pub fn denied_display(request: &PermissionRequest, feedback: Option<&str>) -> St
     }
 }
 
-/// The model-facing tool result for a rejection — Claude Code's wording, with
+/// The model-facing tool result for a rejection — wording, with
 /// the amended feedback appended when the user typed some.
 #[must_use]
 pub fn denial_result(feedback: Option<&str>) -> String {
@@ -399,7 +399,7 @@ pub fn classifier_denied_display(reason: Option<&str>) -> String {
 }
 
 /// The model-facing tool result for a classifier denial — adapted from
-/// Claude Code's auto-mode rejection message: the call did not run, other
+/// auto-mode rejection message: the call did not run, other
 /// work may continue, a safer approach is fine, but the intent behind the
 /// denial must not be bypassed; if the capability is essential, stop and ask
 /// the user.
@@ -445,7 +445,7 @@ impl CommandScope {
 
     /// What the option-2 label and the boundary's toast show: a prefix rule
     /// as `{prefix} *` — the star saying "this program, any arguments",
-    /// Claude Code's `Bash(prefix:*)` — and an exact rule as the whole
+    /// `Bash(prefix:*)` — and an exact rule as the whole
     /// command, whose promise is exactly itself.
     #[must_use]
     pub fn display(&self) -> String {
@@ -633,7 +633,7 @@ fn end_segment(segments: &mut Vec<String>, current: &mut String) {
 /// Programs whose second word is a *subcommand* worth keeping in the rule:
 /// `git *` would cover `git push --force`, so `git status` keeps its verb —
 /// while for everything else the second token is an argument
-/// (`python3 script.py` → `python3`), Claude Code's `prefix:*` shape.
+/// (`python3 script.py` → `python3`), `prefix:*` shape.
 const SUBCOMMAND_TOOLS: &[&str] = &[
     "apt",
     "apt-get",

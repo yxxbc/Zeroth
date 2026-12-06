@@ -2,7 +2,7 @@
 
 use super::*;
 
-// --- `!` shell 命令（docs/input/shell-command.md —— codex 的 bang 模式，
+// --- `!` shell 命令（docs/input/shell-command.md —— 的 bang 模式，
 // 并吞掉开头的 `!`：bang 成为提示符，而不是文本）---
 
 /// 造一条完成通知，只给出会改变结论的字段。
@@ -52,7 +52,7 @@ fn esc_on_an_empty_shell_composer_exits_the_mode_instead_of_quitting() {
     let mut app = App::new();
     feed(&mut app, "!");
     assert_eq!(app.on_key(key(KeyCode::Esc)), Action::None);
-    assert!(!app.shell_mode, "Esc exits shell mode (codex)");
+    assert!(!app.shell_mode, "Esc exits shell mode");
     // 再按一次 Esc，此时已出了模式，照常退出。
     assert_eq!(app.on_key(key(KeyCode::Esc)), Action::Quit);
 }

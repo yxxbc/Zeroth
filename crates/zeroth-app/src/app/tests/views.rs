@@ -299,7 +299,7 @@ fn scroll_keys_move_the_tool_view_offset() {
 
 #[test]
 fn home_and_end_jump_the_tool_view_to_the_edges() {
-    // codex's pager jump keys: Home to the very top (leaving tail-follow),
+    // pager jump keys: Home to the very top (leaving tail-follow),
     // End back to the bottom (re-engaging it).
     let mut app = App::new();
     app.on_key(ctrl('o'));
@@ -317,7 +317,7 @@ fn home_and_end_jump_the_tool_view_to_the_edges() {
 
 #[test]
 fn q_closes_the_tool_view_like_esc() {
-    // codex's pager close key: q quits the overlay, back to the chat.
+    // pager close key: q quits the overlay, back to the chat.
     let mut app = App::new();
     app.on_key(ctrl('o'));
     assert_eq!(app.on_key(key(KeyCode::Char('q'))), Action::ToggleToolView);

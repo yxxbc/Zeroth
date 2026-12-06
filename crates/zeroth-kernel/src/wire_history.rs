@@ -88,7 +88,7 @@ fn content_size(content: &MessageContent) -> usize {
                 ContentPart::Text { text, .. } => text.len(),
                 // 共享句柄依然占着整块缓冲：要按它实际保留的量计费，而不是只算
                 // 它展示出来的部分。
-                ContentPart::ImageUrl { image_url } => image_url.url.len(),
+                ContentPart::ImageUrl { image_url } => image_url.url.resident_bytes(),
             })
         }),
     }

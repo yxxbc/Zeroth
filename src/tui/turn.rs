@@ -11,7 +11,7 @@
 //!   with no special cases (`docs/input/shell-command.md`).
 //! - [`Session::start_background_turn`] — the automatic follow-up that tells the
 //!   model a background shell or agent finished (`docs/tools/background.md`).
-//! - [`Session::start_compact_turn`] — codex's summarization turn, whose reply is
+//! - [`Session::start_compact_turn`] — summarization turn, whose reply is
 //!   diverted into the compact buffer instead of the transcript
 //!   (`docs/architecture/compact.md`).
 //! - [`Session::submit_startup_prompt`] — the `[PROMPT]` given on the command
@@ -50,7 +50,7 @@ use super::shell::spawn_shell_command;
 
 /// One turn's user input handed to [`Session::start_turn`]: the text message(s)
 /// — a Submit is a batch of one, a queue flush a batch — plus any Ctrl+V-attached
-/// images as their `(placeholder, path)` pairs (codex's `UserMessage`'s `text` +
+/// images as their `(placeholder, path)` pairs (`UserMessage`'s `text` +
 /// `local_images`): the names let recording match each path to the message whose
 /// text carries its placeholder. See `docs/input/image-paste.md`.
 pub(crate) struct TurnInput {
@@ -207,7 +207,7 @@ impl Session<'_> {
     /// as its running tool), then spawns the runner on the same streamed-reply
     /// channel — so the existing `ToolEnd`/`StreamDone` arms commit the cell with
     /// **no** `Ran for Ns` summary (`App::end_turn` deliberately returns `None`
-    /// for a shell turn — the cell is the record, codex parity), and Esc routes
+    /// for a shell turn — the cell is the record, parity), and Esc routes
     /// through the normal interrupt path.
     pub(crate) fn run_shell(&mut self, command: String) {
         // See `start_turn`: a `!` command is a turn too, and must not run
@@ -220,7 +220,7 @@ impl Session<'_> {
         // begin_shell records the cell's `! command` header (Role::Shell) in
         // history; commit it with NO trailing blank — the `⎿ Running…` preview
         // (and later the committed `⎿` output) sits flush below it, forming the
-        // codex-style exec cell (docs/input/shell-command.md). Suppressed under an
+        // exec cell (docs/input/shell-command.md). Suppressed under an
         // agent session view — and an active view flow — like every main
         // commit (docs/agents/agent-tool.md, docs/ui/view-flow.md).
         self.conversation.app.begin_shell(&command);
@@ -281,7 +281,7 @@ impl Session<'_> {
     /// Start a `/compact` summarization turn (`docs/architecture/compact.md`) — manual
     /// (`Action::Compact`) or auto-triggered (the loop bottom's
     /// `should_auto_compact`). Like [`Session::start_background_turn`], no user
-    /// message is recorded: the context is derived as-is and codex's
+    /// message is recorded: the context is derived as-is and
     /// summarization prompt rides as its final user entry (the real backend
     /// ignores the bare `prompt` whenever the context is non-empty; the prompt
     /// argument still serves the dummy, which scripts a text-only canned summary
@@ -300,7 +300,7 @@ impl Session<'_> {
         self.conversation.clocks.start_turn();
         let cancel = CancelToken::new();
         // The summarizer reads the same window the model does — the AGENTS.md
-        // instructions in front (codex's compact request keeps its initial
+        // instructions in front (compact request keeps its initial
         // context too). See docs/state/project-doc.md.
         // …but **not** the skill listing: the summarizer runs on the
         // tools-free backend, so naming a `skill` tool it was never given is
@@ -356,6 +356,27 @@ impl Session<'_> {
         // close point reached can never hold its reads out of scrollback.
         let committing = self.commits_allowed();
         self.close_tool_group(committing, self.screen.screen().width);
+        // 首轮对话完成后在后台静默生成会话主题标题并追加到 rollout 文件末尾。
+        if !self.conversation.title_requested
+            && let Some(path) = self
+                .conversation
+                .recorder
+                .active_path()
+                .map(std::path::Path::to_path_buf)
+            && let Some((user_text, assistant_text)) =
+                zeroth::session::first_turn_texts(&self.conversation.app.conversation.history)
+            && !assistant_text.is_empty()
+            && let Some(cfg) = self.conversation.models.title_model_config()
+        {
+            self.conversation.title_requested = true;
+            super::workers::spawn_session_title(
+                cfg,
+                path,
+                user_text,
+                assistant_text,
+                self.conversation.worker_tx.clone(),
+            );
+        }
         // The turn just ended and its history is settled. The snapshot runs
         // on its own thread; when it lands, the queued follow-up (or the
         // automatic completion turn) is dispatched — so nothing starts
@@ -411,7 +432,7 @@ impl Session<'_> {
 
     /// Flush the next queued turn, if any, dispatching by its kind: a text batch
     /// goes to the model ([`Session::start_turn`]) and a `!` command runs locally
-    /// ([`Session::run_shell`]) — codex's action-tagged drain
+    /// ([`Session::run_shell`]) — action-tagged drain
     /// (`maybe_send_next_queued_input`). Returns whether anything dispatched.
     /// Shared by every turn-end drain site (`StreamDone`/`Error` — in the overlay
     /// too — and an Esc interrupt) so they can't drift. See `docs/input/queue.md`.

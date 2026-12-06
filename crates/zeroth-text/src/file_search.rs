@@ -2,7 +2,7 @@
 //! 模糊匹配与排序。
 //!
 //! 真正的目录遍历和异步请求/应答在边界层（它在后台线程里调 [`rank_files`]），
-//! 这里全是纯函数，可以直接单测。参考实现是 openai/codex 的 `file_search.rs` 与
+//! 这里全是纯函数，可以直接单测。参考实现是 openai/的 `file_search.rs` 与
 //! `bottom_pane/chat_composer.rs` 里的 `@` 词识别，但那份实现带着 nucleo 引擎、
 //! 异步会话、`.gitignore` 遍历和工具/技能提及——这里一样都没有
 //! （`docs/input/file-search.md`）。

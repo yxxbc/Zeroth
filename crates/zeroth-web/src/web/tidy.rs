@@ -7,7 +7,7 @@
 //! - **The domain match is on labels, not substrings.** `example.com` must
 //!   match `docs.example.com` and must not match `notexample.com` — the
 //!   difference between a filter and an attacker's best friend.
-//! - **Pushing the filter upstream doubles the ask.** A source with
+//! - **Pushing the filter builtin doubles the ask.** A source with
 //!   `site_operator` gets the allowed domains written into its query, but the
 //!   local filter still runs (the source may ignore it, or return docs
 //!   subdomains the query did not name), so a filtered search asks for

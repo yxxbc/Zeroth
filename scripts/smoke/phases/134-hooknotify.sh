@@ -4,128 +4,151 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# A real backend — a stub provider whose "model" asks for one `bash` call —
-# raises the permission prompt, and a hooks.json records PreToolUse,
-# Notification and PostToolUse. What it proves (docs/tools/hooks.md):
+# Against a stub backend whose "model" asks for one `bash` call, answer the
+# permission prompt while a hooks.json records PreToolUse, Notification and
+# PostToolUse. What this phase establishes (docs/tools/hooks.md):
 #   - Notification(permission_prompt) fires for the prompt on screen;
-#   - it never holds the prompt up: answered at once, the command runs at
-#     once, while the notifier is still asleep;
-#   - it keeps its place: the call's PostToolUse waits for it, so the hooks
-#     see PreToolUse, Notification, PostToolUse — the order things happened.
-#     Run beside the conversation with no order, the slow notifier used to
-#     land last, after the call it announced had finished.
-S134="${S}_hooknotify"
-WORK="$(work_dir notify)"
-HN_LOG="$SMOKE_TMP/events134.jsonl"
-HN_RAN="$SMOKE_TMP/ran134"
-HN_PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
-python3 - "$HN_PORT" "$HN_RAN" <<'PY' &
-import json, sys
+#   - it does not delay the prompt: the answer goes through immediately and
+#     the command runs right away, while the notifier is still sleeping;
+#   - it holds its place in the sequence: the call's PostToolUse waits for it,
+#     so the log reads PreToolUse, Notification, PostToolUse, the order in
+#     which things really happened. When the notifier ran loose beside the
+#     conversation it used to arrive last, after the call it was announcing.
+notify_sess="${S}_hooknotify"
+notify_work="$(work_dir notify)"
+notify_log="$SMOKE_TMP/events134.jsonl"
+notify_stamp="$SMOKE_TMP/ran134"
+notify_port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+
+python3 - "$notify_port" "$notify_stamp" <<'PY' &
+import json
+import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-port, ran = int(sys.argv[1]), sys.argv[2]
+PORT = int(sys.argv[1])
+STAMP = sys.argv[2]
 
-def sse(frames):
-    body = "".join("data: %s\n\n" % json.dumps(f) for f in frames) + "data: [DONE]\n\n"
-    return body.encode()
+
+def sse_body(chunks):
+    data = "".join("data: " + json.dumps(chunk) + "\n\n" for chunk in chunks)
+    return (data + "data: [DONE]\n\n").encode()
+
+
+def reply_chunks(payload):
+    messages = json.loads(payload).get("messages") or [{}]
+    if messages[-1].get("role") != "user":
+        return [{"choices": [{"delta": {"content": "Done."}}]},
+                {"choices": [{"delta": {}, "finish_reason": "stop"}]}]
+    command = ("python3 -c 'import time; print(int(time.time() * 1000))' > %s; "
+               "echo smoke134-ran" % STAMP)
+    arguments = {"command": command, "description": "Mark the run"}
+    call = {"index": 0, "id": "call_134", "type": "function",
+            "function": {"name": "bash", "arguments": json.dumps(arguments)}}
+    return [{"choices": [{"delta": {"tool_calls": [call]}}]},
+            {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}]
+
 
 class Stub(BaseHTTPRequestHandler):
+    def write_body(self, payload, media_type):
+        self.send_response(200)
+        self.send_header("content-type", media_type)
+        self.send_header("content-length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
     def do_GET(self):
-        self.send(b'{"object":"list","data":[{"id":"stub-model"}]}', "application/json")
+        self.write_body(b'{"object":"list","data":[{"id":"stub-model"}]}',
+                        "application/json")
 
     def do_POST(self):
-        body = self.rfile.read(int(self.headers.get("content-length") or 0)).decode()
-        last = json.loads(body).get("messages", [{}])[-1]
-        if last.get("role") == "user":
-            args = {"command": "python3 -c 'import time; print(int(time.time() * 1000))' > %s; echo smoke134-ran" % ran,
-                    "description": "Mark the run"}
-            call = {"index": 0, "id": "call_134", "type": "function",
-                    "function": {"name": "bash", "arguments": json.dumps(args)}}
-            frames = [{"choices": [{"delta": {"tool_calls": [call]}}]},
-                      {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}]
-        else:
-            frames = [{"choices": [{"delta": {"content": "Done."}}]},
-                      {"choices": [{"delta": {}, "finish_reason": "stop"}]}]
-        self.send(sse(frames), "text/event-stream")
-
-    def send(self, data, kind):
-        self.send_response(200)
-        self.send_header("content-type", kind)
-        self.send_header("content-length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        length = int(self.headers.get("content-length") or 0)
+        request = self.rfile.read(length).decode()
+        self.write_body(sse_body(reply_chunks(request)), "text/event-stream")
 
     def log_message(self, *_args):
         pass
 
-HTTPServer(("127.0.0.1", port), Stub).serve_forever()
-PY
-HN_STUB=$!
-smoke_on_exit kill "$HN_STUB"
-HN_PROVIDERS="$SMOKE_TMP/providers134.toml"
-printf '[providers.stub]\nname = "Stub"\n\n[providers.stub.kwargs]\napi_base = "http://127.0.0.1:%s/v1"\n' "$HN_PORT" >"$HN_PROVIDERS"
 
-HN_HOOKS="$SMOKE_TMP/hooks134.json"
-hn_record="cat >> $HN_LOG; echo >> $HN_LOG"
-cat >"$HN_HOOKS" <<HOOKS
+HTTPServer(("127.0.0.1", PORT), Stub).serve_forever()
+PY
+notify_stub=$!
+smoke_on_exit kill "$notify_stub"
+
+notify_providers="$SMOKE_TMP/providers134.toml"
+printf '[providers.stub]\nname = "Stub"\n\n[providers.stub.kwargs]\napi_base = "http://127.0.0.1:%s/v1"\n' "$notify_port" >"$notify_providers"
+
+notify_hooks="$SMOKE_TMP/hooks134.json"
+record_cmd="cat >> $notify_log; echo >> $notify_log"
+cat >"$notify_hooks" <<HOOKS
 {"hooks": {
-  "PreToolUse": [{"hooks": [{"type": "command", "command": "$hn_record"}]}],
+  "PreToolUse": [{"hooks": [{"type": "command", "command": "$record_cmd"}]}],
   "Notification": [{"matcher": "permission_prompt",
-    "hooks": [{"type": "command", "command": "sleep 4; $hn_record"}]}],
-  "PostToolUse": [{"hooks": [{"type": "command", "command": "$hn_record"}]}]
+    "hooks": [{"type": "command", "command": "sleep 4; $record_cmd"}]}],
+  "PostToolUse": [{"hooks": [{"type": "command", "command": "$record_cmd"}]}]
 }}
 HOOKS
-HN_APP="env NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 $CFG_ENV_NOHIST ZEROTH_HOOKS=1 ZEROTH_HOOKS_FILE=$HN_HOOKS ZEROTH_PROVIDERS_FILE=$HN_PROVIDERS ZEROTH_PROVIDER=stub ZEROTH_MODEL=stub-model STUB_API_KEY=stand-in $BIN_ABS"
 
-# hn_events — the logged events' names, in the order they were recorded.
-hn_events() {
-	[ -f "$HN_LOG" ] || return 0
-	python3 - "$HN_LOG" <<'PY'
-import json, sys
+notify_app="env NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 $CFG_ENV_NOHIST ZEROTH_HOOKS=1 ZEROTH_HOOKS_FILE=$notify_hooks ZEROTH_PROVIDERS_FILE=$notify_providers ZEROTH_PROVIDER=stub ZEROTH_MODEL=stub-model STUB_API_KEY=stand-in $BIN_ABS"
+
+# notify_events — the recorded event names, in log order.
+notify_events() {
+	[ -f "$notify_log" ] || return 0
+	python3 - "$notify_log" <<'PY'
+import json
+import sys
+
 for line in open(sys.argv[1], encoding="utf-8"):
     if line.strip():
         print(json.loads(line)["hook_event_name"])
 PY
 }
-# hn_at_least N — N or more events logged; a function, so a poll counts afresh
-# each try (an inline "$(…)" would be expanded once, before it).
-hn_at_least() { [ "$(hn_events | wc -l | tr -d ' ')" -ge "$1" ]; }
-# hn_field EVENT FIELD — FIELD of EVENT's first logged payload.
-hn_field() {
-	python3 - "$HN_LOG" "$1" "$2" <<'PY'
-import json, sys
+
+# notify_count_at_least N — N or more events logged. A function so a poll
+# recounts on every try (an inline "$(…)" would be fixed before the first).
+notify_count_at_least() { [ "$(notify_events | wc -l | tr -d ' ')" -ge "$1" ]; }
+
+# notify_field EVENT FIELD — FIELD from the first logged EVENT.
+notify_field() {
+	python3 - "$notify_log" "$1" "$2" <<'PY'
+import json
+import sys
+
 for line in open(sys.argv[1], encoding="utf-8"):
-    if line.strip():
-        row = json.loads(line)
-        if row["hook_event_name"] == sys.argv[2]:
-            print(row.get(sys.argv[3]))
-            break
+    if not line.strip():
+        continue
+    event = json.loads(line)
+    if event["hook_event_name"] == sys.argv[2]:
+        print(event.get(sys.argv[3]))
+        break
 PY
 }
 
-launch -n -c "$WORK" "$S134" 120 40 "$HN_APP"
-trust_hooks "$S134"
-submit "$S134" "smoke134 notify"
-hn_prompt="$(wait_pane 20 "$S134" -F "Bash command")" || fail "the permission prompt never opened"
-dump "the permission prompt" "$hn_prompt"
-# Answer at once — option 1, Yes — while the notifier still sleeps.
-hn_answered="$(smoke_now_ms)"
-keys "$S134" Enter
-hn_settled="$(wait_settled 30 "$S134" -S -200 -- -F "Done.")" || fail "the turn never settled"
-dump "the settled turn" "$hn_settled"
-poll 10 hn_at_least 3 || fail "the hooks never all recorded"
-note "events"
-hn_events
+launch -n -c "$notify_work" "$notify_sess" 120 40 "$notify_app"
+trust_hooks "$notify_sess"
+submit "$notify_sess" "smoke134 notify"
+notify_prompt="$(wait_pane 20 "$notify_sess" -F "Bash command")" || fail "the permission prompt never opened"
+dump "the permission prompt" "$notify_prompt"
 
-expect_eq "$(hn_events | tr '\n' ' ')" "PreToolUse Notification PostToolUse " \
+# Answer right away — option 1, Yes — while the notifier still sleeps.
+notify_answered="$(smoke_now_ms)"
+keys "$notify_sess" Enter
+notify_done="$(wait_settled 30 "$notify_sess" -S -200 -- -F "Done.")" || fail "the turn never settled"
+dump "the settled turn" "$notify_done"
+
+poll 10 notify_count_at_least 3 || fail "the hooks never all recorded"
+note "events"
+notify_events
+
+expect_eq "$(notify_events | tr '\n' ' ')" "PreToolUse Notification PostToolUse " \
 	"the call's hooks out of order — the notification must keep its place"
-expect_eq "$(hn_field Notification notification_type)" "permission_prompt" "the notification's type"
-expect_eq "$(hn_field Notification message)" "Zeroth needs your permission to use Bash" \
+expect_eq "$(notify_field Notification notification_type)" "permission_prompt" "the notification's type"
+expect_eq "$(notify_field Notification message)" "Zeroth needs your permission to use Bash" \
 	"the notification's message"
-[ -s "$HN_RAN" ] || fail "the approved command never ran"
-hn_ran="$(cat "$HN_RAN" 2>/dev/null || echo 0)"
-hn_delay_ms=$((hn_ran - hn_answered))
-note "the command ran ${hn_delay_ms} ms after the answer (the notifier sleeps 4 s)"
-if [ "$hn_delay_ms" -ge 2000 ]; then
-	fail "the notifier held the prompt up: the command ran ${hn_delay_ms} ms after the answer"
+
+[ -s "$notify_stamp" ] || fail "the approved command never ran"
+notify_ran_at="$(cat "$notify_stamp" 2>/dev/null || echo 0)"
+notify_delay_ms=$((notify_ran_at - notify_answered))
+note "the command ran ${notify_delay_ms} ms after the answer (the notifier sleeps 4 s)"
+if [ "$notify_delay_ms" -ge 2000 ]; then
+	fail "the notifier held the prompt up: the command ran ${notify_delay_ms} ms after the answer"
 fi

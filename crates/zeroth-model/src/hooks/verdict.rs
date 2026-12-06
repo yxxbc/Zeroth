@@ -2,7 +2,7 @@
 //!
 //! 处理器在 **stdout** 上作答，字段用 `camelCase`——正好与喂给它的
 //! `snake_case` 载荷互为镜像。它的**退出码**和输出一样重要，三路划分沿用
-//! Claude Code 的规则，原样照抄，因为现实中的脚本依赖它：
+//! 的规则，原样照抄，因为现实中的脚本依赖它：
 //!
 //! | 退出码 | 含义                                                       |
 //! | ------ | ---------------------------------------------------------- |
@@ -22,7 +22,7 @@ use serde_json::Value;
 use super::event::HookEvent;
 use zeroth_fs::frontmatter::truncate_chars;
 
-/// 保留多少处理器输出（stdout/stderr）。codex 会把超大的
+/// 保留多少处理器输出（stdout/stderr）。会把超大的
 /// `additionalContext` 溢写到文件、只给模型预览；我们截断到上限，等有人
 /// 真需要更多再说（`docs/tools/hooks.md`）。
 pub const HOOK_OUTPUT_MAX_BYTES: usize = 64 * 1024;
@@ -208,7 +208,7 @@ pub fn hook_label(command: &str) -> String {
 /// 什么。
 pub const NO_REASON: &str = "no reason given";
 
-/// 这些事件的纯文本 stdout 会成为上下文。Claude Code 的规则：对它们而言，
+/// 这些事件的纯文本 stdout 会成为上下文。的规则：对它们而言，
 /// 处理器只是打印就是在给模型喂内容——具体到 `PreCompact`，打印会追加
 /// **压缩指令**（`hooks.ts` 把成功的 stdout 并进摘要提示词）；其他事件打印
 /// 只是闲聊，只有 JSON 裁决才携带意义。
@@ -338,7 +338,7 @@ fn read<'a>(run: &'a HookRun) -> Reading<'a> {
     }
 }
 
-/// `camelCase` 裁决对象，逐字段读取。未知键忽略而非报错：Claude Code 有
+/// `camelCase` 裁决对象，逐字段读取。未知键忽略而非报错：有
 /// 二十七个事件那么多的 `hookSpecificOutput` 形状，照着更新版本写的脚本，
 /// 能理解多少就得理解多少。
 fn parse_verdict(value: &Value, run: &HookRun, event: HookEvent) -> ParsedHook {
@@ -376,7 +376,7 @@ impl ParsedHook {
         match value["decision"].as_str() {
             Some("block") => match text(&value["reason"]) {
                 Some(reason) => self.block_reason = Some(truncate_output(&reason)),
-                // codex 的规则，而且很对：没人解释得清的拒绝，多半是脚本
+                // 的规则，而且很对：没人解释得清的拒绝，多半是脚本
                 // 的 bug，而不是策略。
                 None => warnings.push(format!(
                     "hook {label} returned decision \"block\" with no reason — ignored"
@@ -748,7 +748,7 @@ mod tests {
             HookEvent::UserPromptSubmit,
             HookEvent::SessionStart,
             HookEvent::SubagentStart,
-            // PreCompact 的 stdout 是 Claude Code 的“自定义压缩指令”通道
+            // PreCompact 的 stdout 是 的“自定义压缩指令”通道
             // ——同样算上下文。
             HookEvent::PreCompact,
         ] {
@@ -909,7 +909,7 @@ mod tests {
 
     #[test]
     fn an_unknown_hook_specific_field_does_not_fail_the_verdict() {
-        // Claude Code 有二十七个事件那么多的这类形状；照着更新版本写的配置
+        // 有二十七个事件那么多的这类形状；照着更新版本写的配置
         // 或脚本，能理解多少就得理解多少。
         let parsed = parse(
             r#"{"systemMessage":"ok","hookSpecificOutput":{"hookEventName":"PreToolUse",

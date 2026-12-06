@@ -54,13 +54,13 @@ fn natural_word_widths(rows: &[StyledCells], ncols: usize) -> Vec<usize> {
 /// 为必须塞进 `avail` 显示列的表格分配各列宽度：`natural` 是每列最宽单元格，
 /// `word` 是每列最宽的不可断单词（[`natural_word_widths`]）。
 ///
-/// 按顺序有三种情形——Claude Code 的适配（docs/ui/table-streaming.md）：
+/// 按顺序有三种情形——的适配（docs/ui/table-streaming.md）：
 ///
 /// 1. **自然网格放得下**：原样返回，表格因此只和内容一样宽，不会撑满终端。
 /// 2. **溢出，但每列的"按词可折"底线之和放得下**：每列先安置在
 ///    `min(natural, word)`——即它只在空**格**处折行所需的宽度——再按各列
 ///    **未满足的需求**（`natural - floor`）成比例瓜分余量，用最大余数法保证
-///    恰好填满预算。这才让表格读起来像 Claude Code 的：某一列被一个超长离群值
+///    恰好填满预算。这才让表格读起来更自然：某一列被一个超长离群值
 ///    （`cargo clippy --all-targets -- -D warnings`）撑宽时，不会白占别行本就不
 ///    需要的空间，真正长的那一列反而拿到宽度；同时只要别的列还能在空格处让位，
 ///    不可断的记号（33 列的 IPv6）就能保持完整。
@@ -188,11 +188,11 @@ fn table_border_row(col_w: &[usize], left: char, mid: char, right: char) -> Vec<
 }
 
 /// 把一个表格行（各列带样式的 `cells`）画成盒线内容行：每个单元格按列宽经
-/// [`wrap_inline`] **按词折行**（超宽的记号按字素硬断，如 codex/img2）。
+/// [`wrap_inline`] **按词折行**。
 /// 行数取最高的那个折行单元格——于是单元格折行时数据行会占多行——每行都用
 /// `│` 夹住、两侧留一个空格，各列的片段再按列补齐/对齐。
 ///
-/// 比整行矮的单元格会**垂直居中**（Claude Code 的样子）：旁边折成三行时，
+/// 比整行矮的单元格会**垂直居中**：旁边折成三行时，
 /// 单行单元格坐在中间那一行，两者才读作同一条记录。开头留白向下取整，所以
 /// 两行高的行里单行单元格仍留在上方（`(height - lines) / 2`，与
 /// [`pad_cell_line`] 水平居中的取整方式一致）。
@@ -315,7 +315,7 @@ fn table_open_rows(
 }
 
 /// **表头**单元格在分隔行的 `align` 之下如何对齐：分隔行没声明时居中
-/// （Claude Code 的样子——居中标签压在左对齐的数据上，读起来是列标题而不是
+/// （的样子——居中标签压在左对齐的数据上，读起来是列标题而不是
 /// 第一行），否则用作者真正要求的对齐。只有默认值被改；写明的 `:--`/`:-:`/`--:`
 /// 依旧有效，markdown 渲染器不得丢弃明示的意图。
 fn header_align(align: markdown::Alignment) -> markdown::Alignment {
@@ -338,7 +338,7 @@ fn normalize_raw_cells(line: &str, ncols: usize) -> Vec<String> {
 }
 
 /// 块关闭时判断：网格是否已挤到难以扫读、应当改画成纵向的键/值**记录**
-/// （codex 的键值转置）。判断依据是表头和**全部**缓冲行——与列宽所用的是
+/// 。判断依据是表头和**全部**缓冲行——与列宽所用的是
 /// 同一份完整信息（docs/ui/table-streaming.md）。当某一列既**窄**
 /// （`< TABLE_SCANNABLE_COL`）又在分配宽度下折出 `>= TABLE_RECORDS_MIN_LINES`
 /// 行时为真——也就是说，网格之所以变高是因为列被饿死，而不是某个宽单元格
@@ -362,13 +362,13 @@ pub(super) fn table_should_use_records(header: &str, rows: &[String], col_w: &[u
 
 /// 分隔两条记录的 `─` 横线，和表格边框一样是暗色。长度封顶在
 /// [`TABLE_RECORD_SEPARATOR_WIDTH`]（`width` 更窄时随之缩短），而不是铺满整个
-/// 内容宽度——Claude Code 那种更干净的短分隔。
+/// 内容宽度——那种更干净的短分隔。
 pub(super) fn table_record_separator(width: usize) -> Vec<Span<'static>> {
     let rule = "─".repeat(width.clamp(1, TABLE_RECORD_SEPARATOR_WIDTH));
     vec![Span::styled(rule, Style::new().fg(table_border_color()))]
 }
 
-/// 把一条数据行画成纵向的**键/值记录**块（Claude Code 的键值转置）：
+/// 把一条数据行画成纵向的**键/值记录**块：
 /// 每列一个 `label: value` 字段——加粗标签、一个 `: ` 分隔，随后是内联解析并按
 /// 剩余宽度折行的取值，续行对齐到取值下方。标签列不对齐、行尾不留填充，读起来
 /// 干净紧凑。当连 `label: ` 加一个最小取值都放不下（`content_width` 太小）时，
@@ -506,7 +506,7 @@ fn grid_rows(
 ) -> Vec<Vec<Span<'static>>> {
     let mut out = table_open_rows(header, col_w, aligns);
     for (index, row) in rows.iter().enumerate() {
-        // Claude Code 的完整网格：每条数据行都带框——相邻行之间也有一条
+        // 的完整网格：每条数据行都带框——相邻行之间也有一条
         // `├──┼──┤`，不只是表头下面。
         if index > 0 {
             out.push(table_border_row(col_w, '├', '┼', '┤'));

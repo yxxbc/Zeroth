@@ -151,7 +151,7 @@ fn the_number_keys_pick_an_option_directly() {
 #[test]
 fn a_bare_a_no_longer_answers_the_prompt() {
     // 旧的 `a` 快捷键随 `(a)` 提示一起消失：选项靠
-    // 数字或 ↑/↓ + 回车选择（Claude Code 的形状）——裸字母离一次手滑
+    // 数字或 ↑/↓ + 回车选择——裸字母离一次手滑
     // 就能变成常设批准。
     let mut app = App::new();
     app.open_permission(bash_request("p1"));

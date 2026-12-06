@@ -22,7 +22,7 @@
 use super::palette::palette;
 use super::*;
 
-// --- Claude-Code-ish styling. Centralised so it's trivial to retheme. ---
+// --- styling. Centralised so it's trivial to retheme. ---
 
 /// Prompt shown at the start of the input field.
 pub(super) const PROMPT: &str = "❯ ";
@@ -60,20 +60,20 @@ pub(super) const CURSOR_COLUMN: u16 = 1;
 // `docs/ui/markdown.md`). Code sits under the bullet (no gutter, no language
 // label), rendered VERBATIM (indentation preserved, no word-wrap) — the fix
 // for code losing its indentation — and **syntax-highlighted** by the `highlight`
-// module (syntect + two_face grammars, Catppuccin Mocha theme — codex parity;
+// module (syntect + two_face grammars, Catppuccin Mocha theme — parity;
 // the theme owns the code palette now, so there are no `CODE_*_COLOR` consts).
-// Headings keep their `#` markers and style the line per level, matching codex
+// Headings keep their `#` markers and style the line per level, matching
 // (`heading_style`); their text is inline markdown like any other. ---
 /// A tab inside a code block expands to this many spaces **for display**. A tab
 /// is zero display columns (unicode-width treats it as a control char), so code
 /// rendered verbatim would lose all its tab indentation (Go, Makefiles, …
 /// collapse flush-left). A fixed substitution — not tab-stop alignment — keeps
-/// it simple and prefix-stable, matching codex's `expand_tabs`. Copy is
+/// it simple and prefix-stable, matching `expand_tabs`. Copy is
 /// unaffected: `/copy` reads the raw message text, not the rendered rows.
 pub(super) const CODE_TAB_WIDTH: usize = 4;
 
 /// A markdown thematic break (`---` / `***` / `___`) renders as this em-dash rule,
-/// a direct port of codex's `Event::Rule` (`Line::from("———")` — three U+2014 EM
+/// a direct port of `Event::Rule` (`Line::from("———")` — three U+2014 EM
 /// DASH, unstyled/default foreground). See `docs/ui/markdown.md`.
 pub(super) const THEMATIC_BREAK: &str = "———";
 
@@ -82,19 +82,19 @@ pub(super) const THEMATIC_BREAK: &str = "———";
 // Column widths are locked from the header + first data row (fit to the width),
 // so once the first row streams the block is prefix-stable and its rows commit
 // to scrollback one at a time; every cell **word-wraps** into its column (taller
-// rows) instead of truncating with `…` when the grid is narrow, matching codex.
+// rows) instead of truncating with `…` when the grid is narrow,.
 // See `AssistantRenderer`/`StreamRender`. ---
 /// Dim colour of a table's box-drawing borders (`│ ─ ┌┬┐ ├┼┤ └┴┘`).
 pub(super) fn table_border_color() -> Color {
     tool_dim_color()
 }
 
-/// The floor a table column shrinks to before its cells word-wrap (codex uses 3):
+/// The floor a table column shrinks to before its cells word-wrap :
 /// a narrow column keeps at least this many display columns, and cells wrap into
 /// it across multiple rows rather than losing text to a `…`.
 pub(super) const TABLE_MIN_COL: usize = 3;
 
-/// Records fallback (`docs/ui/table-streaming.md`, Claude Code's key/value transpose):
+/// Records fallback :
 /// a column at least this wide is considered scannable, so it never triggers the
 /// fallback even if its content wraps (it's a legitimately wide narrative column).
 pub(super) const TABLE_SCANNABLE_COL: usize = 12;
@@ -111,7 +111,7 @@ pub(super) const TABLE_RECORD_MIN_VALUE: usize = 12;
 pub(super) const TABLE_RECORD_STACK_INDENT: usize = 2;
 
 /// The `─` rule between records caps at this many columns instead of spanning the
-/// full content width — Claude Code's shorter separator reads cleaner for the
+/// full content width — shorter separator reads cleaner for the
 /// short key/value fields (a wide records table's full-width rule looked heavy).
 pub(super) const TABLE_RECORD_SEPARATOR_WIDTH: usize = 40;
 
@@ -129,23 +129,23 @@ pub(super) fn link_url_color() -> Color {
     palette().link
 }
 
-// --- List and blockquote styling (docs/ui/markdown.md), codex's look: every
+// --- List and blockquote styling (docs/ui/markdown.md), look: every
 // bullet renders `•` whatever its source marker, a task item a ballot box,
 // an ordered item `N.` in an accent colour, renumbered from the list's start;
 // each nesting level sits `LIST_NEST_WIDTH` columns deeper and continuation
 // rows hang under the item's text. A blockquote's `>` and text render green,
-// codex's quote dress. ---
-/// The glyph an unordered list item renders with, at every depth (codex's
+// quote dress. ---
+/// The glyph an unordered list item renders with, at every depth (
 /// `"• "`), whether the model wrote `-`, `*` or `+`.
 pub(super) const LIST_BULLET: &str = "•";
 
-/// A task item's open checkbox (`- [ ]`), replacing its bullet (codex).
+/// A task item's open checkbox (`- [ ]`), replacing its bullet .
 pub(super) const LIST_TASK_OPEN: &str = "☐";
 
 /// A task item's ticked checkbox (`- [x]` / `- [X]`), replacing its bullet.
 pub(super) const LIST_TASK_DONE: &str = "☑";
 
-/// Columns each list nesting level adds — codex's `depth * 4 - 3` geometry: a
+/// Columns each list nesting level adds — `depth * 4 - 3` geometry: a
 /// level's bullet sits this much deeper than its parent's, whatever indent the
 /// source nested it by.
 pub(super) const LIST_NEST_WIDTH: usize = 4;
@@ -155,13 +155,13 @@ pub(super) fn list_marker_color() -> Color {
     palette().link
 }
 
-/// A blockquote's `>` marker and text — green, codex's quote dress.
+/// A blockquote's `>` marker and text — green, quote dress.
 pub(super) fn quote_color() -> Color {
     palette().success
 }
 
 // Code syntax-highlight colours now come from the `highlight` module's theme
-// (syntect + two_face, Catppuccin Mocha — codex parity), baked into each
+// , baked into each
 // `highlight::Seg`'s `Style`. `ui` no longer owns a code palette or maps token
 // kinds to colours; it just renders the segments the grammar produced. See
 // `docs/ui/markdown.md`.
@@ -232,6 +232,6 @@ pub(crate) use zeroth_state::i18n::ui::*;
 /// `main.rs` 用它决定初始 viewport 高度。
 pub const LIVE_MIN_HEIGHT: u16 = INPUT_CHROME_ROWS + 1;
 
-/// `/compact` 标记单元格的文本——codex 的 "Context compacted" 信息单元格，
+/// `/compact` 标记单元格的文本——的 "Context compacted" 信息单元格，
 /// 原样保留。见 `docs/architecture/compact.md`。
 pub const COMPACTED_NOTICE: &str = "Context compacted";

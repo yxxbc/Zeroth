@@ -1,24 +1,24 @@
 ---
 name: general-purpose
 description: General-purpose agent for researching complex questions, searching for code, and running multi-step tasks. Use it when a job is open-ended and you want the conclusion rather than every intermediate step.
-# `model:` — any model id this session's provider serves (`kimi-k3`,
-#   `claude-sonnet-5`, …), or `inherit` for the session's own model. `inherit`
-#   is the default, written out so the knob is visible rather than remembered.
+# `model:` picks what this type runs on: any model id the session's provider
+#   serves (`kimi-k3`, `claude-sonnet-5`, …), or `inherit` to reuse the session's
+#   own model. `inherit` is spelled out here rather than left implicit.
 model: inherit
-# `tools:` — a comma-separated allowlist of what this type may call. OMIT IT
-#   for every tool the session has, which is what this file does.
+# `tools:` is a comma-separated allowlist of the calls this type may make. With
+#   no such key (as here) the type gets every tool the session has.
 #
 #     tools: Bash, Read, Edit, Skill, mcp__deepwiki__*
 #
-#   Built-in names are capitalized (`Bash` matches the `bash` tool — the match
-#   folds case); MCP tools keep their wire spelling, and a trailing `*` globs,
-#   so `mcp__deepwiki__*` takes one server and `mcp__*` takes them all. Leaving
-#   `Write` and `Edit` out is how a type is made read-only — the allowlist is
-#   enforced when a call runs, not only when the tools are offered. The `Agent`
-#   tool is never available whatever this says: subagents do not nest.
+#   Built-in names are capitalized (`Bash` covers the `bash` tool — matching
+#   folds case). MCP tools keep their wire spelling, and a trailing `*` globs:
+#   `mcp__deepwiki__*` takes that one server, `mcp__*` takes every server.
+#   Dropping `Write` and `Edit` is how a type becomes read-only; the allowlist is
+#   checked when a call runs, not merely when tools are offered. `Agent` is never
+#   available regardless of what is listed: subagents do not nest.
 #
-# Anything written BELOW the closing `---` becomes this type's system prompt,
-# replacing the Zeroth persona for agents of this type (the environment and
-# scratchpad blocks still ride along). There is nothing below it here, so this
+# Everything under the closing `---` is this type's system prompt, and it
+# replaces the Zeroth persona for agents of this type (the environment and
+# scratchpad blocks still ride along). Nothing follows the marker below, so this
 # type keeps the session's own persona.
 ---

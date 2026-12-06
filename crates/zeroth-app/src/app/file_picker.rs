@@ -86,7 +86,7 @@ impl App {
         at_token(self.editor.input.text(), self.editor.input.cursor()).map(|t| t.query)
     }
 
-    /// Feed asynchronously-fetched file matches into the open picker — codex's
+    /// Feed asynchronously-fetched file matches into the open picker —
     /// `on_file_search_result`. Stale results (the token moved on since the
     /// search was dispatched) are dropped; otherwise they replace the band's
     /// matches, clear the `waiting` flag, and clamp the highlight. `truncated`
@@ -125,7 +125,7 @@ impl App {
     }
 
     /// Accept the highlighted file: replace the `@token` under the cursor with the
-    /// path plus a trailing space (codex's `insert_selected_path`; paths with
+    /// path plus a trailing space (`insert_selected_path`; paths with
     /// whitespace are quoted), and close the picker. `Action::None` if nothing is
     /// highlighted.
     pub(super) fn accept_file_selection(&mut self) -> Action {

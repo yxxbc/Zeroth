@@ -759,7 +759,7 @@ fn a_reply_that_keeps_getting_cut_off_gives_up_as_max_output_tokens() {
     assert_eq!(ran, MAX_CONTINUATIONS + 1);
     let message = unfinished_error(Unfinished::CutOff);
     assert!(matches!(events.last(), Some(StreamEvent::Error(m)) if *m == message));
-    // Claude Code 的 StopFailure 类型，正是为此而设。
+    // 的 StopFailure 类型，正是为此而设。
     assert_eq!(
         hooks.stop_failures(),
         vec![("max_output_tokens".to_string(), message)]
@@ -1076,7 +1076,7 @@ fn round_with(
 
 #[test]
 fn a_pre_tool_use_block_refuses_an_agent_launch_too() {
-    // Claude Code 会为它的 Task 工具触发 PreToolUse，所以一份用于限制
+    // 会为它的 Task 工具触发 PreToolUse，所以一份用于限制
     // 子代理启动的配置（`"matcher": "Task"`——在我们的实现中别名到 `agent`）
     // 必须在这里限制它们：启动器从未被调用，拒绝结果是一条
     // 普通的红色单元格，模型能读到原因。
@@ -1157,7 +1157,7 @@ fn a_pre_tool_use_block_refuses_an_agent_launch_too() {
 
 #[test]
 fn a_stop_hook_block_makes_the_same_turn_run_another_round() {
-    // 和 Claude Code 的形态完全一致：stop hook 在查询
+    // 和 的形态完全一致：stop hook 在查询
     // 循环内部触发，而一次阻止就是下一轮迭代——到目前为止的回复变成
     // 一条 assistant 消息，反馈变成下一条用户消息，标志位
     // 变为 true，StreamDone 则等待一次放行的触发。
@@ -1257,7 +1257,7 @@ fn a_stop_hook_block_makes_the_same_turn_run_another_round() {
 
 #[test]
 fn a_cancelled_or_failed_round_never_fires_stop() {
-    // Claude Code 在中止时会在其 stop hook 之前返回，而在 API 错误时
+    // 在中止时会在其 stop hook 之前返回，而在 API 错误时
     // 则触发 StopFailure——无论哪种情况，Stop 都不会看到
     // 一个没有完成作答的回合。
     for outcome in [
@@ -1291,8 +1291,8 @@ fn a_cancelled_or_failed_round_never_fires_stop() {
 #[test]
 fn a_post_tool_use_hook_never_fires_for_a_failed_call() {
     // 两个参考实现都只在工具成功时才触发 PostToolUse
-    // （Claude Code 会把失败路由到单独的 PostToolUseFailure
-    // 事件；codex 则完全不构建负载）——所以为其中任一实现编写的
+    // （会把失败路由到单独的 PostToolUseFailure
+    // 事件；则完全不构建负载）——所以为其中任一实现编写的
     // 写后格式化 hook 绝不能在写入失败后运行。
     let hooks = FakeHooks {
         post: PostToolVerdict {
@@ -1318,7 +1318,7 @@ fn a_post_tool_use_hook_never_fires_for_a_failed_call() {
 
 #[test]
 fn a_failed_call_fires_post_tool_use_failure_and_its_context_reaches_the_model() {
-    // Claude Code 的拆分方式：失败是独立事件，并带有与
+    // 的拆分方式：失败是独立事件，并带有与
     // PostToolUse 相同的回答——这样失败的写入或红色的 `bash`
     // 才能被观察到（`docs/tools/hooks.md`）。
     let hooks = FakeHooks {
@@ -1352,7 +1352,7 @@ fn a_successful_call_never_fires_post_tool_use_failure() {
 
 #[test]
 fn a_failed_round_fires_stop_failure_with_the_classified_error() {
-    // Claude Code 的 StopFailure：回合因后端错误而结束，
+    // 的 StopFailure：回合因后端错误而结束，
     // hook 会在错误被报告之前听到它属于哪一类。
     let (tx, mut rx) = unbounded_channel();
     let hooks = FakeHooks::default();
@@ -3337,7 +3337,7 @@ fn an_image_read_outcome_attaches_a_user_image_message_after_the_results() {
     let ContentPart::ImageUrl { image_url } = &parts[1] else {
         panic!("the pixels follow the note: {parts:?}");
     };
-    assert_eq!(&*image_url.url, "data:image/png;base64,AAAA");
+    assert_eq!(image_url.url.to_data_url(), "data:image/png;base64,AAAA");
     // 工具结果本身仍保持单元格所显示的纯文本。
     assert_eq!(seen[2].role, "tool");
     assert!(

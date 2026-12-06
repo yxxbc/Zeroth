@@ -81,7 +81,7 @@ mod collapsed {
     #[test]
     fn a_stop_block_shows_the_count_and_the_feedback_over_it() {
         // 最初的缺口：一个让 agent 继续干活的 Stop hook 内联时什么都不显示。
-        // 它的单元格就是 Claude Code 的形状——圆点下的计数、提示，以及
+        // 它的单元格就是 的形状——圆点下的计数、提示，以及
         // agent 继续时依据的反馈，挂在折角之下。
         let report = stop(vec![check_git(vec![HookSaid::Feedback(FEEDBACK.into())])]);
         assert_eq!(
@@ -151,7 +151,7 @@ mod collapsed {
 
     #[test]
     fn a_long_row_wraps_under_its_own_text_not_under_the_corner() {
-        // Claude Code 的 Ink 盒把折行送回 `⎿` 之下；这里的单元格让每个续行
+        // 的 Ink 盒把折行送回 `⎿` 之下；这里的单元格让每个续行
         // 都挂在文字下方，和工具输出一样。
         let reason = "Stop hook feedback: There are uncommitted Git changes. Review the changes \
                       and commit the relevant files with a descriptive commit message before \

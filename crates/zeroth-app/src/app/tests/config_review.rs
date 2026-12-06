@@ -64,7 +64,7 @@ fn a_review_opens_on_its_first_item_with_everything_selected() {
     assert_eq!(review.pages.len(), 1);
     assert_eq!(page(&app).kind, ReviewKind::Hooks);
     assert_eq!(page(&app).selected, 0);
-    // Everything starts selected (Claude Code's default).
+    // Everything starts selected .
     assert_eq!(checked(&app), vec![true, true]);
 }
 

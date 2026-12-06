@@ -4,139 +4,150 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# docs/agents/agent-progress.md, driven through the REAL backend against a stub
-# provider. The lead launches one FOREGROUND agent. The agent's first reply
-# is held mid-stream after its first sentence, so the lead's live cell can be
-# read while the agent talks: `⎿  Agent: …`, where the row used to name only
-# calls. Released, the agent runs a command, says what it found, runs another
-# and answers. The lead then asks `agentoutput` about it, and the report —
-# the lead's AgentOutput cell, and the tool result in the request the stub
-# sees next — lists both of the agent's updates where it said them, among its
-# calls. Before this, the forwarder cleared the agent's words at every call
-# and the report listed the calls alone.
+# docs/agents/agent-progress.md, end to end against a stub provider. The lead
+# starts a single FOREGROUND agent. The agent's opening reply is frozen after
+# its first sentence so the lead's live cell can be read while the agent is
+# still talking — `⎿  Agent: …`, the row that previously named only calls.
+# Once released, the agent runs a command, reports, runs a second, then
+# answers. The lead follows up with `agentoutput`, and the report — both the
+# lead's AgentOutput cell and the tool result visible in the stub's next
+# request — has to list the agent's two updates at the points where it said
+# them, interleaved with its calls. Previously the forwarder erased the
+# agent's words at every call, so the report had only the calls.
 S144="${S}_agentprogress"
 WORK="$(work_dir progress)"
 STUB_LOG="$SMOKE_TMP/stub144.log"
 HELD="$SMOKE_TMP/held144"
 GO="$SMOKE_TMP/go144"
 STUB_PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+
 python3 - "$STUB_PORT" "$STUB_LOG" "$HELD" "$GO" <<'PY' &
 import json, os, re, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-port, log, held, go = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+port = int(sys.argv[1])
+log_path, held_path, go_path = sys.argv[2], sys.argv[3], sys.argv[4]
 lock = threading.Lock()
 
-def text(message):
+
+def message_text(message):
     content = message.get("content")
     if isinstance(content, list):
         return " ".join(part.get("text", "") for part in content if isinstance(part, dict))
     return content or ""
 
-def said(words):
+
+def answer(words):
     return [{"choices": [{"delta": {"content": words}}]}]
 
-def finish(reason):
+
+def stop(reason):
     return [{"choices": [{"delta": {}, "finish_reason": reason}]}]
 
-def calling(name, args, n):
-    call = {"index": 0, "id": "call_144_%d" % n, "type": "function",
-            "function": {"name": name, "arguments": json.dumps(args)}}
-    return [{"choices": [{"delta": {"tool_calls": [call]}}]}] + finish("tool_calls")
+
+def call(name, arguments, seq):
+    tool_call = {"index": 0, "id": "call_144_%d" % seq, "type": "function",
+                 "function": {"name": name, "arguments": json.dumps(arguments)}}
+    return [{"choices": [{"delta": {"tool_calls": [tool_call]}}]}] + stop("tool_calls")
+
 
 class Stub(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_GET(self):
-        body = b'{"object":"list","data":[{"id":"stub-model"}]}'
+        listing = b'{"object":"list","data":[{"id":"stub-model"}]}'
         self.send_response(200)
         self.send_header("content-type", "application/json")
-        self.send_header("content-length", str(len(body)))
+        self.send_header("content-length", str(len(listing)))
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(listing)
 
     def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)).decode())
-        messages = body.get("messages", [])
-        # Only the lead is offered `agent` — subagents never nest.
+        request = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)).decode())
+        messages = request.get("messages", [])
+        # Subagents never nest, so only the lead has the `agent` tool.
         lead = any((tool.get("function") or {}).get("name") == "agent"
-                   for tool in body.get("tools") or [])
-        with lock, open(log, "a") as f:
-            f.write(json.dumps({"lead": lead, "messages": messages}) + "\n")
-        last, n = messages[-1], len(messages)
+                   for tool in request.get("tools") or [])
+        with lock, open(log_path, "a") as sink:
+            sink.write(json.dumps({"lead": lead, "messages": messages}) + "\n")
+
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")
         self.send_header("connection", "close")
         self.end_headers()
+
+        newest = messages[-1]
+        answered = sum(1 for message in messages if message.get("role") == "tool")
         if not lead:
-            # The agent talks, runs a command, talks again, runs another,
-            # and answers — one round per request.
-            results = sum(1 for m in messages if m.get("role") == "tool")
-            if results == 0:
-                self.out(said("I'll list the work directory first."))
-                # Held mid-reply until the script has read the live row.
-                open(held, "w").close()
-                deadline = time.time() + 60
-                while not os.path.exists(go) and time.time() < deadline:
+            # Agent turns: talk, call, talk, call, conclude.
+            if answered == 0:
+                self.emit(answer("I'll list the work directory first."))
+                open(held_path, "w").close()  # the script reads the live row now
+                give_up = time.time() + 60
+                while not os.path.exists(go_path) and time.time() < give_up:
                     time.sleep(0.05)
-                self.out(calling("bash", {"command": "echo listing",
-                                          "description": "List the work directory"}, n))
-            elif results == 1:
-                self.out(said("The directory is empty.\n\nChecking the date next."))
-                self.out(calling("bash", {"command": "echo dated",
-                                          "description": "Print the date"}, n))
+                self.emit(call("bash", {"command": "echo listing",
+                                        "description": "List the work directory"}, len(messages)))
+            elif answered == 1:
+                self.emit(answer("The directory is empty.\n\nChecking the date next."))
+                self.emit(call("bash", {"command": "echo dated",
+                                        "description": "Print the date"}, len(messages)))
             else:
-                self.out(said("Surveyed: the directory is empty."))
-                self.out(finish("stop"))
-        elif last.get("role") == "user" and "smoke144 survey" in text(last):
-            self.out(calling("agent", {"description": "Survey the work directory",
-                                       "prompt": "Survey the work directory.",
-                                       "run_in_background": False}, n))
-        elif last.get("role") == "tool" and "agentsend continues this conversation" in text(last):
-            agent = re.search(r"\[agent (\S+) — agentsend continues", text(last)).group(1)
-            self.out(calling("agentoutput", {"agent_id": agent}, n))
+                self.emit(answer("Surveyed: the directory is empty."))
+                self.emit(stop("stop"))
+        elif newest.get("role") == "user" and "smoke144 survey" in message_text(newest):
+            self.emit(call("agent", {"description": "Survey the work directory",
+                                     "prompt": "Survey the work directory.",
+                                     "run_in_background": False}, len(messages)))
+        elif newest.get("role") == "tool" and "agentsend continues this conversation" in message_text(newest):
+            agent = re.search(r"\[agent (\S+) — agentsend continues", message_text(newest)).group(1)
+            self.emit(call("agentoutput", {"agent_id": agent}, len(messages)))
         else:
-            self.out(said("All done."))
-            self.out(finish("stop"))
+            self.emit(answer("All done."))
+            self.emit(stop("stop"))
         self.wfile.write(b"data: [DONE]\n\n")
         self.wfile.flush()
 
-    def out(self, frames):
-        for frame in frames:
-            self.wfile.write(("data: %s\n\n" % json.dumps(frame)).encode())
+    def emit(self, chunks):
+        for chunk in chunks:
+            self.wfile.write(("data: %s\n\n" % json.dumps(chunk)).encode())
         self.wfile.flush()
 
     def log_message(self, *_args):
         pass
 
+
 ThreadingHTTPServer(("127.0.0.1", port), Stub).serve_forever()
 PY
 STUB_PID=$!
 smoke_on_exit kill "$STUB_PID"
-PROVIDERS="$SMOKE_TMP/providers144.toml"
-cat >"$PROVIDERS" <<EOF
+
+PROVIDER_FILE="$SMOKE_TMP/provider-144.toml"
+cat >"$PROVIDER_FILE" <<EOF
 [providers.stub]
 name = "Stub"
 
 [providers.stub.kwargs]
 api_base = "http://127.0.0.1:$STUB_PORT/v1"
 EOF
-# No permission gate: the agent's commands run unasked.
-# NO_PROXY keeps a developer's proxy off the loopback.
-REAL_APP="env NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 $CFG_ENV_NOHIST ZEROTH_PERMISSIONS=0 ZEROTH_PROVIDERS_FILE=$PROVIDERS ZEROTH_PROVIDER=stub ZEROTH_MODEL=stub-model STUB_API_KEY=stand-in $BIN_ABS"
-launch -c "$WORK" "$S144" 120 40 "$REAL_APP"
 
-# ---- the agent talks: the lead's live cell says what it is saying ----
+# No permission gate, so the agent's commands run unasked; NO_PROXY keeps a
+# developer's proxy away from the loopback stub.
+APP_CMD="env NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 $CFG_ENV_NOHIST ZEROTH_PERMISSIONS=0 ZEROTH_PROVIDERS_FILE=$PROVIDER_FILE ZEROTH_PROVIDER=stub ZEROTH_MODEL=stub-model STUB_API_KEY=stand-in $BIN_ABS"
+launch -c "$WORK" "$S144" 120 40 "$APP_CMD"
+
+# ---- while the agent speaks, the lead's live row repeats its words ----
 submit "$S144" "smoke144 survey"
 poll 30 test -e "$HELD" || fail "the agent's first request never reached the stub"
 live="$(wait_pane 20 "$S144" -F "⎿  Agent: I'll list the work directory first.")" ||
 	fail "the lead's live agent cell never showed what the agent was saying"
 dump "the lead's live cell while the agent talks" "$live"
-# Matched without its bullet: a running cell's `●` blinks (docs/ui/tool-pulse.md).
+# The bullet is omitted from the needle: a running cell's `●` blinks
+# (docs/ui/tool-pulse.md).
 expect_has "$live" -F "Agent(Survey the work directory)" "the lone agent's live cell is missing"
 touch "$GO"
 
-# ---- the lead asks agentoutput: the report carries the agent's updates ----
+# ---- the agentoutput report echoes both of the agent's updates ----
 main="$(wait_settled 60 "$S144" -S -300 -- -F 'All done.')" ||
 	fail "the lead's turn never ended"
 dump "the lead's transcript" "$main"
@@ -153,30 +164,35 @@ import json, sys
 
 requests = [json.loads(line) for line in open(sys.argv[1]) if line.strip()]
 
-def text(message):
+
+def flat_text(message):
     content = message.get("content")
     if isinstance(content, list):
         return " ".join(part.get("text", "") for part in content if isinstance(part, dict))
     return content or ""
 
-lead = [r["messages"] for r in requests if r["lead"]]
-reports = [text(msg) for m in lead for msg in m
-           if msg.get("role") == "tool" and text(msg).startswith("Done (agent ")]
+
+lead_messages = [entry["messages"] for entry in requests if entry["lead"]]
+reports = [flat_text(message)
+           for messages in lead_messages
+           for message in messages
+           if message.get("role") == "tool" and flat_text(message).startswith("Done (agent ")]
 if not reports:
     print("FAIL: no lead request carried the agentoutput report")
     sys.exit(1)
 report = reports[-1]
 print(report)
-parts = (
+
+expected = [
     "Agent: I'll list the work directory first.\n",
     "Bash(echo listing)\n",
     "Agent: The directory is empty.\n  Checking the date next.\n",
     "Bash(echo dated)\n",
     "Final response:\nSurveyed: the directory is empty.",
-)
-order = [report.find(part) for part in parts]
-if -1 in order or order != sorted(order):
-    print("FAIL: the report does not list the agent's updates among its calls: %r" % (order,))
+]
+positions = [report.find(piece) for piece in expected]
+if -1 in positions or positions != sorted(positions):
+    print("FAIL: the report does not list the agent's updates among its calls: %r" % (positions,))
     sys.exit(1)
 PY
 tmux kill-session -t "$S144" 2>/dev/null

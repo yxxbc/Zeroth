@@ -37,8 +37,8 @@ fn background_agents() -> App {
 }
 
 #[test]
-fn the_init_prompt_is_codexs_agents_md_generator() {
-    // 固定提示本身就是功能 —— 提交之后全是普通的回合机制。codex 的
+fn the_init_prompt_is_the_agents_md_generator() {
+    // 固定提示本身就是功能 —— 提交之后全是普通的回合机制。的
     // prompt_for_init_command.md 要求模型生成 AGENTS.md，并放过已有的那个。
     assert!(INIT_PROMPT.contains("AGENTS.md"));
     assert!(

@@ -50,7 +50,7 @@ pub struct ClassifierVerdict {
     pub reason: String,
 }
 
-/// 离线启发式分类器视为安全的程序前缀——只读检查（Claude Code 只读白名单里
+/// 离线启发式分类器视为安全的程序前缀——只读检查（只读白名单里
 /// 刻意挑选的一小部分），加上运行项目自己的测试；足够支撑 dummy 的自动模式演示，
 /// 而演示里那份只读清单根本到不了这里（approve 接缝的快路径，`crate::read_only`）。
 /// 子命令工具保留动词（[`segment_prefix`] 的形态），所以 `git status` 安全，
@@ -192,7 +192,7 @@ impl PermissionRules {
 const PREFIX_RULE_SUFFIX: &str = " *";
 
 /// 持久化的权限——`~/.zeroth/permissions.json`——按**项目目录**分键，让“别再问”
-/// 和 [`PermissionMode`] 跟着授权时的项目走，和 Claude Code 的按项目设置一致：
+/// 和 [`PermissionMode`] 跟着授权时的项目走，和 的按项目设置一致：
 ///
 /// ```json
 /// {
@@ -860,7 +860,7 @@ mod tests {
         );
         assert_eq!(edits[2], "No");
         // 命令提示写明它将保存的规则——最后一段的程序名，
-        // 加 `*` 表示“任意参数”，也就是 Claude Code 的 `prefix:*`——
+        // 加 `*` 表示“任意参数”，也就是 的 `prefix:*`
         // 没有 `(a)` 快捷键（只有 2/↑↓+Enter 能选中它）。
         let bash = options(
             &request(PermissionKind::Bash, r#"echo "" | python3 script.py"#),
@@ -960,7 +960,7 @@ mod tests {
     #[test]
     fn a_segment_reduces_to_its_program_word() {
         // 文件参数只是参数，不属于规则——批准
-        // `python3 script.py` 会给出 `python3 *`，即 Claude Code 的 `python3:*`
+        // `python3 script.py` 会给出 `python3 *`，即 的 `python3:*`
         // （旧前缀保留了脚本名，于是每个新文件都要再问一次）。
         assert_eq!(segment_prefix("python3 script.py"), Some("python3".into()));
         assert_eq!(segment_prefix("mkdir foo"), Some("mkdir".into()));

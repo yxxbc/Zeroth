@@ -42,7 +42,7 @@ fn turn_events_chunks_still_reconstruct_the_reply() {
 #[test]
 fn a_compact_prompt_plays_a_text_only_summary_turn() {
     // `/compact` 的总结 prompt 绝不能触发脚本化的工具批次或思考阶段——
-    // codex 发总结请求时不带工具，离线路径（以及 smoke.sh）驱动的正是这一
+    // 发总结请求时不带工具，离线路径（以及 smoke.sh）驱动的正是这一
     // 支。
     let events = turn_events(crate::context::SUMMARIZATION_PROMPT, 0);
     assert!(
@@ -884,7 +884,7 @@ fn a_markdown_prompt_streams_a_long_structured_document_token_by_token() {
         "](https://",
         "\n- ",
         "\n  - ",
-        // 一份重复 `8.` 的有序列表：codex 的重编号画出 8、9、10，所以它
+        // 一份重复 `8.` 的有序列表：的重编号画出 8、9、10，所以它
         // 也带着两位数序号。
         "\n8. ",
         "- [x] ",

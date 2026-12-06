@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # scripts/release.sh — cut, package, verify and publish a release
-# (docs/ops/release.md). One entry point over the steps under scripts/release/,
-# the smoke suite's runner-over-phases shape: each step is its own file that
-# sources scripts/release/lib.sh, and .github/workflows/release.yml is a
-# thin caller of these same commands, so a release can be rehearsed — and
-# every piece of it verified — on a laptop with no tag pushed.
+# (docs/ops/release.md). This file is only a dispatcher: every step lives under
+# scripts/release/ as its own script that sources scripts/release/lib.sh, the
+# same runner-over-steps shape the smoke suite uses. .github/workflows/release.yml
+# calls these very commands, which is what lets a release be rehearsed end to end
+# on a laptop before anything is tagged or pushed.
 #
 #   scripts/release.sh version                   # the version Cargo.toml names
 #   scripts/release.sh check [TAG]               # Cargo.toml, Cargo.lock, the README badge and CHANGELOG.md agree (and with TAG)
@@ -19,13 +19,28 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STEPS="check gate build verify notes publish download prepare selftest"
 
+# The help text is this file's own header comment, ending where the shell code
+# starts — so the usage above cannot drift away from the commands below.
 usage() {
-	sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'
+	awk 'NR > 1 && /^set -euo/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"
 }
 
-cmd="${1:-help}"
-[ $# -gt 0 ] && shift
+if [ $# -eq 0 ]; then
+	usage
+	exit 0
+fi
+cmd="$1"
+shift
+
+# Steps are separate scripts; anything in STEPS is exec'd, never parsed here.
+case " $STEPS " in
+*" $cmd "*)
+	exec bash "$HERE/release/$cmd.sh" "$@"
+	;;
+esac
+
 case "$cmd" in
 version)
 	# shellcheck source-path=SCRIPTDIR
@@ -33,16 +48,12 @@ version)
 	. "$HERE/release/lib.sh"
 	manifest_version
 	;;
-check | gate | build | verify | notes | publish | download | prepare | selftest)
-	exec bash "$HERE/release/$cmd.sh" "$@"
-	;;
 -h | --help | help)
 	usage
 	;;
 *)
 	usage >&2
-	echo >&2
-	echo "release.sh: unknown command '$cmd'" >&2
+	printf '\nrelease.sh: unknown command %q\n' "$cmd" >&2
 	exit 2
 	;;
 esac

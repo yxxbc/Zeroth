@@ -40,10 +40,10 @@ pub fn invalid_regex(matcher: Option<&str>) -> bool {
     }
 }
 
-/// 本项目工具名在 Claude Code 里的写法。
+/// 本项目工具名在 里的写法。
 ///
 /// 这样一份照着参考实现写的配置（`"matcher": "Bash"`，现实中远远最常见的
-/// hook 配置）在这里也能选中同一个工具。Claude Code 自己也会在 matcher 上
+/// hook 配置）在这里也能选中同一个工具。自己也会在 matcher 上
 /// 归一化旧别名（`Task` → 它的代理工具），这就是先例：别名是**第二个精确
 /// 名字**，绝不是前缀或大小写折叠规则。`Task` 对应我们的 `agent`，因为两者
 /// 都是启动子代理的工具。
@@ -155,7 +155,7 @@ mod tests {
 
     #[test]
     fn anything_outside_the_fast_path_class_compiles_as_a_regex() {
-        // `^…$` 是 Claude Code 最常见的写法，必须能用。
+        // `^…$` 是 最常见的写法，必须能用。
         assert!(matches(Some("^bash$"), "bash"));
         assert!(!matches(Some("^bash$"), "xbash"));
         assert!(matches(Some("^(write|edit)$"), "write"));

@@ -67,7 +67,7 @@ mod widths {
 
     #[test]
     fn cols_measures_emoji_clusters_as_two_columns() {
-        // Claude-Code / string-width 的策略，由 unicode-width 0.2 兑现：每个
+        // builtin / string-width 的策略，由 unicode-width 0.2 兑现：每个
         // emoji 簇——VS16 呈现对、ZWJ 序列、肤色修饰、旗帜、键帽——都算
         // **两列**，与现代终端的画法一致。所有表格列计算都压在这上面。
         for (cluster, what) in [
@@ -667,7 +667,7 @@ mod rendered {
     #[test]
     fn a_very_long_header_is_truncated_with_an_ellipsis() {
         // 超长命令在 TOOL_HEADER_MAX_COLS 列处内联截断，余下部分换成 `…)`
-        // （Claude-Code 的截断命令）；完整内容仍在 Ctrl+O 视图里。这里用单条
+        // ；完整内容仍在 Ctrl+O 视图里。这里用单条
         // 长命令，而不是 `&&` 链：链的摘要是最后一段，很短；这条必须被裁。
         let cmd = format!("echo {}", "x".repeat(200));
         assert!(

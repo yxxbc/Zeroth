@@ -364,7 +364,7 @@ fn is_blank(grapheme: &str) -> bool {
 }
 
 /// 从字节 `space` 处开头的词，是否就地填满当前行而不是整体下移——Ink 的
-/// 折行法（wrap-ansi 的 `hard` 模式），Claude Code 的 `Bash(…)` 头正是靠它
+/// 折行法（wrap-ansi 的 `hard` 模式），的 `Bash(…)` 头正是靠它
 /// 填满行（`docs/tools/tools.md` *Long headers*）。放得进 `rest` 宽行的词
 /// 从不这样做：它整体下移，就是普通折词。在任何行上都放不下的词反正要被硬
 /// 断，问题只剩第一段落在哪里：从当前行剩下的 `remaining` 列开始，除非另起
@@ -471,7 +471,7 @@ pub(super) fn truncate_cols(s: &str, max: usize) -> String {
     out
 }
 
-/// 把 `fg` 按 `1 - alpha` 混向 `bg`（codex 的 `blend`）：`alpha` 为 1 是纯
+/// 把 `fg` 按 `1 - alpha` 混向 `bg`：`alpha` 为 1 是纯
 /// `fg`，0 是纯 `bg`。对 [`Color`] 整体处理，完全不用 RGB 的调色板也能解析
 /// ——见各匹配分支。
 pub(super) fn blend_color(fg: Color, bg: Color, alpha: f32) -> Color {

@@ -205,7 +205,7 @@ fn compact_list(
 ///    任何东西（`docs/ui/view-flow.md` 的 *The frame hugs its content*）：
 ///    窗口与提示作为页面的块，任何选中位置下高度都一样。
 ///
-/// 列表先缩，再轮到页头消失——codex 的顺序，也是其它选择器的顺序
+/// 列表先缩，再轮到页头消失——的顺序，也是其它选择器的顺序
 /// （`docs/ui/view-flow.md` 的 *A page that sheds rows before it flows*）。
 /// 空库存没有可开窗的东西——新增行是唯一一行——所以它的短页就是去掉页头的
 /// 整页，空说明独自交代密钥是干什么用的。提示页页都在。

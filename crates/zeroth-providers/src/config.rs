@@ -450,7 +450,7 @@ impl ProvidersFile {
         let user_models = layer.remove("models");
         // Whatever sits beside `providers` is read by nothing — most often a
         // provider written without its `providers.` prefix, or a table of
-        // them under another name (`[provider.groq]`, codex's
+        // them under another name (`[provider.groq]`,
         // `[model_providers.groq]`), which is no provider called `provider`.
         let mut issues: Vec<String> = layer
             .iter()
@@ -908,7 +908,7 @@ pub struct Selection {
     /// requests land on the same provider/server and hit its warm prompt
     /// cache. The boundary mints one per process. See `docs/providers/prompt-caching.md`.
     pub cache_key: Option<String>,
-    /// The selected **speed tier**'s wire id (`priority` for codex's fast
+    /// The selected **speed tier**'s wire id (`priority` for fast
     /// mode) — the `/fast` choice, riding the request as `service_tier`.
     /// `None` is standard: no field at all. Only ever set to a tier the
     /// model's own record listed (`docs/providers/fast-mode.md`).
@@ -1037,7 +1037,7 @@ impl ModelConfig {
     #[must_use]
     pub fn chat_route(&self) -> Option<crate::route::ChatRoute<'_>> {
         // Subscription auth may replace the configured base with a different
-        // upstream. The verified DeepSeek/OpenRouter routes use API keys.
+        // builtin. The verified DeepSeek/OpenRouter routes use API keys.
         (self.wire_api == WireApi::Chat
             && self.auth == AuthScheme::ApiKey
             && !self.extra_body.contains_key("model"))

@@ -18,7 +18,7 @@ use super::event::HookEvent;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HookContext {
     /// 会话 id——也就是其 rollout 文件的 id、`--resume` 接受的句柄（沿用
-    /// Claude Code 的含义：`/clear` 会开一个新的，`/resume` 则采用被恢复文件
+    /// 的含义：`/clear` 会开一个新的，`/resume` 则采用被恢复文件
     /// 的那个）。录制器移动时，边界会实时发布它（`docs/tools/hooks.md`）；
     /// 这里只是发布之前的兜底值。
     pub session_id: String,
@@ -29,11 +29,11 @@ pub struct HookContext {
     pub model: String,
     /// `manual` / `edit` / `auto` / `master`；权限门整体关闭时为 `None`。
     pub permission_mode: Option<String>,
-    /// **子代理**动手时设置：Claude Code 自己的规则是，hook 靠 `agent_id`
+    /// **子代理**动手时设置：自己的规则是，hook 靠 `agent_id`
     /// 是否存在来区分子代理调用与主线程调用。
     pub agent_id: Option<String>,
     pub agent_type: Option<String>,
-    /// 会话的 scratchpad（`docs/tools/scratchpad.md`），即 Claude Code 通用的
+    /// 会话的 scratchpad（`docs/tools/scratchpad.md`），即 通用的
     /// `scratchpad_dir`——既然 `session_id` 跟着对话走而不是跟着进程走，hook
     /// 就靠它找到会话的临时目录树。会话没有时省略该字段。
     pub scratchpad_dir: Option<String>,
@@ -48,7 +48,7 @@ impl Payload {
     fn base(ctx: &HookContext, event: HookEvent) -> Self {
         let mut fields = Map::new();
         fields.insert("session_id".into(), json!(ctx.session_id));
-        // 没有 rollout 时显式写 null 而不是省略——沿用 codex 的
+        // 没有 rollout 时显式写 null 而不是省略——沿用 的
         // `NullableString`，脚本才能分清“没有 transcript”与“字段缺失，多半是
         // 旧版本”。
         fields.insert("transcript_path".into(), json!(ctx.transcript_path));
@@ -170,7 +170,7 @@ pub fn post_tool_use_payload(
         .into_json()
 }
 
-/// `PostToolUseFailure`——调用跑完但**失败**了（Claude Code 的划分：
+/// `PostToolUseFailure`——调用跑完但**失败**了（的划分：
 /// `PostToolUse` 只负责成功）。`error` 是调用返回的内容——我们的工具把失败
 /// 也当文本报告，与单元格显示的一致；`is_interrupt` 恒为 `false`：被取消的
 /// 调用在 hook 有机会运行之前就被回收了，这也是参考实现的规则（“取消正在
@@ -192,7 +192,7 @@ pub fn post_tool_use_failure_payload(
         .into_json()
 }
 
-/// `StopFailure`——本轮以错误而非回答收场（字段取自 Claude Code）：
+/// `StopFailure`——本轮以错误而非回答收场：
 /// `error` 是分类后的类型（`rate_limit`、`server_error`、……、`unknown`），
 /// 同时也是匹配串；`error_details` 是提供方自己的说明；`last_assistant_message`
 /// 是会话里展示的错误文本，对本事件而言就是错误本身。
@@ -210,7 +210,7 @@ pub fn stop_failure_payload(
         .into_json()
 }
 
-/// `Notification`——Claude Code 的 `{notification_type, title, message}`；
+/// `Notification`——的 `{notification_type, title, message}`；
 /// 本应用目前只会发出 `permission_prompt` 这一种。
 #[must_use]
 pub fn notification_payload(
@@ -384,7 +384,7 @@ mod tests {
 
     #[test]
     fn the_scratchpad_rides_the_base_only_when_the_session_has_one() {
-        // Claude Code 通用的 `scratchpad_dir`：既然 `session_id` 跟着对话走
+        // 通用的 `scratchpad_dir`：既然 `session_id` 跟着对话走
         // （`/clear` 或 `/resume` 会换掉它，目录树却留着），hook 就靠这个字段
         // 找到会话的临时树。
         let without = parse(&stop_payload(&ctx(), false, ""));
@@ -548,7 +548,7 @@ mod tests {
 
     #[test]
     fn a_failed_call_reports_its_error_where_a_success_reports_its_response() {
-        // Claude Code 的 PostToolUseFailure：用 `error` 而不是 `tool_response`，
+        // 的 PostToolUseFailure：用 `error` 而不是 `tool_response`，
         // 并带 `is_interrupt`——这里恒为 false，因为被取消的调用在 hook 运行前
         // 就被回收了（参考实现自己的规则：取消正在运行的工具不触发此 hook）。
         let value = parse(&post_tool_use_failure_payload(
@@ -572,7 +572,7 @@ mod tests {
 
     #[test]
     fn a_stop_failure_names_the_error_type_its_details_and_the_shown_text() {
-        // Claude Code 的 StopFailure：`error` 是类型（也是匹配串），
+        // 的 StopFailure：`error` 是类型（也是匹配串），
         // `error_details` 是提供方的说明，`last_assistant_message` 是会话里
         // 展示的错误文本——对本事件来说就是错误本身，而不是回答。
         let value = parse(&stop_failure_payload(

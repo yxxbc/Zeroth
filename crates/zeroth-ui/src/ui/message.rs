@@ -167,7 +167,7 @@ pub(super) fn compaction_full_lines(
 /// A hook-injected conversation entry's transcript cell (`docs/tools/hooks.md`):
 /// a dim `● {label}` heading over the wire text, wrapped + indented — what
 /// the model read, readable in place. **Transcript-only**: the inline view
-/// skips the item entirely (Claude Code hides these from its normal view
+/// skips the item entirely (hides these from its normal view
 /// too), so this renders nowhere else.
 pub(super) fn hook_note_lines(
     note: &zeroth_model::types::HookNote,

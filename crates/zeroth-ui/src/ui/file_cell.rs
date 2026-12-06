@@ -1,4 +1,4 @@
-//! `read`/`write`/`edit` 文件单元：`⎿` 槽里的 codex 式 `diff_render` 外观——
+//! `read`/`write`/`edit` 文件单元：`⎿` 槽里的 式 `diff_render` 外观
 //! 暗色行号、绿/红标记、语法高亮的正文，以及带底色条纹的新增/删除行。
 //! 见 `docs/tools/tools.md`。
 
@@ -20,7 +20,7 @@ fn gutter_prefix(index: usize) -> String {
 }
 
 /// 带显式内容色（`None` 即暗色）的 `⎿` 行：首行以折角开场，续行缩进到折角
-/// 的显示宽度，正文因此对齐在它下方（Claude-Code 的 exec-cell 输出样式）。
+/// 的显示宽度，正文因此对齐在它下方。
 /// 暗色 [`result_row`] 与按 diff 着色的行共用的基底。
 pub(super) fn gutter_row(index: usize, text: String, color: Option<Color>) -> Line<'static> {
     let dim = Style::new().fg(tool_dim_color());
@@ -249,7 +249,7 @@ fn summary_counts(head: &str) -> Option<(usize, &str, &str)> {
 
 /// 文件单元的摘要头（`Wrote …`/`Updated …`/`Read N lines`），用白色输出色
 /// （[`tool_output_color`]）让它和输出一样显眼；有 `(+A -D)` 计数时两个数字
-/// 分别着绿/红（codex 的头部计数），没有计数就整段白色。
+/// 分别着绿/红，没有计数就整段白色。
 fn file_summary_spans(head: &str) -> Vec<Span<'static>> {
     let ink = Style::new().fg(tool_output_color());
     let Some((open, added, removed)) = summary_counts(head) else {
@@ -289,7 +289,7 @@ fn summary_head_lines(head: &str, width: u16) -> Vec<Line<'static>> {
 }
 
 /// 带编号文件单元正文的左缩进（显示列）——行号槽坐在 `⎿` 折角内容之后
-/// **一列**（[`TOOL_RESULT_PREFIX`]），与 Claude-Code 的文件变更观感一致
+/// **一列**（[`TOOL_RESULT_PREFIX`]），与 builtin 的文件变更观感一致
 /// （编号恰好落在折角内侧）。`⋮` 区块间隔与 `…` 说明也对齐在这里。见
 /// `docs/tools/tools.md`。
 fn file_body_indent() -> usize {
@@ -311,7 +311,7 @@ fn floor_boundary(s: &str, at: usize) -> usize {
 ///
 /// 行自己的 `bg` 底色垫在一切之下；变更区间被抬到更亮的 `mark_bg` 上并加粗，
 /// 于是柔和的整行底色回答*这一行变了*，亮色回答*这里*——而且只覆盖真正不同
-/// 的字符，绝不盖到编辑没碰过的文字。删除行上未变的文字变暗（codex 的观感），
+/// 的字符，绝不盖到编辑没碰过的文字。删除行上未变的文字变暗，
 /// 变更文字则刻意**不**变暗：把眼睛要找的那一段调暗，等于白标。
 ///
 /// 变更区间保留语法色，只要它在标记上仍然可读；否则朝主题文字色抬升，直到
@@ -661,7 +661,7 @@ fn raw_note_row(indent: &str, text: &str, room: usize, ink: Style) -> Line<'stat
 }
 
 /// 为输出是带编号 `llm::tools` 格式的 `read`/`write`/`edit` 单元构造样式化的
-/// `⎿` 块——现有槽里的 codex 文件观感：白色摘要头（`(+A -D)` 计数着色）落在
+/// `⎿` 块——现有槽里的 文件观感：白色摘要头（`(+A -D)` 计数着色）落在
 /// 折角行，太长时按词折到它下面（[`summary_head_lines`]），随后每个正文行走
 /// [`numbered_row_lines`]，`⋮` 区块间隔与 `…` 说明暗色。`peek` 把正文封顶在
 /// [`FILE_PEEK_LINES`] 个显示行：预算还有空间就开始新的源行，剩余行放得下

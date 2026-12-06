@@ -9,10 +9,10 @@ use super::theme::*;
 use super::wrap::cols;
 use super::*;
 
-/// `level` 级（1–6）ATX 标题的样式——忠实移植 codex 的
+/// `level` 级（1–6）ATX 标题的样式——忠实移植 的
 /// `markdown_render.rs::start_heading`：`#` 标记**保留**（见
 /// [`AssistantRenderer::heading_rows`]），整行只带文字*修饰符*、不设前景色，
-/// 因此读起来和 codex 一样：h1 粗体+下划线，h2 粗体，h3 粗体+斜体，h4–h6
+/// 因此读起来和 一样：h1 粗体+下划线，h2 粗体，h3 粗体+斜体，h4–h6
 /// 斜体。见 `docs/ui/markdown.md`。
 fn heading_style(level: u8) -> Style {
     match level {
@@ -31,7 +31,7 @@ fn heading_style(level: u8) -> Style {
 
 /// 把一行代码里的制表符展开成**用于显示**的空格（见 [`CODE_TAB_WIDTH`]）。
 /// 制表符的显示宽度为零，原样渲染时用 tab 缩进的代码会贴到最左；这里换成固定
-/// 长度的空格串（不是制表位对齐），缩进因此得以保留，与 codex 的 `expand_tabs`
+/// 长度的空格串（不是制表位对齐），缩进因此得以保留，与 的 `expand_tabs`
 /// 一致。常见的无 tab 行直接借用原串。只在渲染路径上展开——存储的消息文本保留
 /// 原 tab，`/copy` 因此逐字节一致。
 pub(super) fn expand_code_tabs(line: &str) -> Cow<'_, str> {
@@ -165,7 +165,7 @@ pub(super) fn code_content_tail_rows(
 
 /// 构造一条助手回复的各行，识别 markdown（`docs/ui/markdown.md`）：在源码行上
 /// 驱动一个 [`AssistantRenderer`]——散文按词折、内联 markdown 带样式，列表与
-/// 引用按 codex 的样子排版，块与块之间隔一空行，**代码块逐字渲染**（每个源码
+/// 引用按 的样子排版，块与块之间隔一空行，**代码块逐字渲染**（每个源码
 /// 行逐字节保留、语法高亮、只在超宽时经 [`code_content_rows`] 硬断，两侧围栏
 /// 与语言标签都隐藏）。bullet 落在第 0 行，其余行用 `INDENT`，与纯文本路径
 /// 完全一致。
@@ -240,7 +240,7 @@ pub(super) fn row_is_blank(line: &Line<'_>) -> bool {
     line.spans.iter().all(|s| s.content.trim().is_empty())
 }
 
-/// 当前作用域最后一个块是什么——codex 的块间距读的就是它
+/// 当前作用域最后一个块是什么——的块间距读的就是它
 /// （`docs/ui/markdown.md` *Block layout*）：段落可被紧接着的文本行延续，
 /// 列表可与同类项相邻，其他块与下一个块之间隔一空行。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -261,10 +261,10 @@ enum Last {
 struct ListState {
     /// 列表项的种类；另一种项开启新列表。
     kind: ListKind,
-    /// 下一项显示的编号——有序列表从自己的起点重新编号，与 codex 的解析器
+    /// 下一项显示的编号——有序列表从自己的起点重新编号，与 的解析器
     /// 一致（`1.`、`1.`、`1.` 读作 1、2、3）。
     next: u64,
-    /// 最近一个已闭合项渲染出的行数（含嵌套内容）：codex 的 AfterMultiline
+    /// 最近一个已闭合项渲染出的行数（含嵌套内容）：的 AfterMultiline
     /// 规则让占多行的项与下一个兄弟之间隔一空行。
     prev_rows: usize,
 }
@@ -338,7 +338,7 @@ pub(super) struct AssistantRenderer {
     /// 消息顶层的最后一个块。
     root: Last,
     /// 上一条内容行之后来过空行：下一个块要与前一块隔开（除非它是兄弟列表
-    /// 项——codex 会压紧松散列表——或懒延续，空行排除了后者）。
+    /// 项——会压紧松散列表——或懒延续，空行排除了后者）。
     pending_blank: bool,
     /// 上一次产出的行是否为空行，分隔行因此不会叠在它上面（比如代码块自己
     /// 的尾随空行）。
@@ -402,7 +402,7 @@ fn task_glyph(done: bool) -> &'static str {
     if done { LIST_TASK_DONE } else { LIST_TASK_OPEN }
 }
 
-/// 列表项的渲染标记（`docs/ui/markdown.md`），codex 的几何：`depth` 层深每层
+/// 列表项的渲染标记（`docs/ui/markdown.md`），的几何：`depth` 层深每层
 /// 内缩 [`LIST_NEST_WIDTH`] 列；圆点是 [`LIST_BULLET`]（或任务框），有序项把
 /// 编号右对齐在该层补齐里、着 [`list_marker_color`] 色（任务框跟在后面）。
 fn list_marker(
@@ -526,6 +526,11 @@ impl AssistantRenderer {
         self.stamp(rows)
     }
 
+    /// 标记已产出过首行，供超大单行尾部窗口预览跳过重复的项目符号。
+    pub(super) fn mark_emitted(&mut self) {
+        self.emitted_any = true;
+    }
+
     /// `line` 的行*内容* span（尚未加 bullet/缩进前缀）。
     fn content_rows(&mut self, line: &str) -> Vec<Vec<Span<'static>>> {
         // CRLF 回复的行尾会带 '\r'（源只按 '\n' 切分）：CR 属于行尾而非内容，
@@ -635,7 +640,7 @@ impl AssistantRenderer {
     /// （标记与一个空格被吃掉）；列表项靠空行或缩进到正文列的行延续（该缩进被
     /// 吃掉）——也靠**块起点**（列表项、围栏、引用、标题或表格）延续，条件是
     /// 它比项的标记多缩进两列以上、又短于正文列（全部吃掉）。模型会把子列表
-    /// 缩进在 `1. ` 与 `10. ` 下两格，CommonMark——以及 codex——会把它们拍平成
+    /// 缩进在 `1. ` 与 `10. ` 下两格，CommonMark——以及 builtin——会把它们拍平成
     /// 另一个列表、打断编号；超过父标记两列正是模型的意图，而只进一列就是
     /// 兄弟。那里的散文行仍需要正文列（否则是懒延续）；延续打开表格的行
     /// （`in_table`）不必是块起点。这样延续的项以 `(index, consumed spaces)`
@@ -882,7 +887,7 @@ impl AssistantRenderer {
         out
     }
 
-    /// 散文叶子：ATX 标题（保留标记、按级装扮——与 codex 一致——正文走内联
+    /// 散文叶子：ATX 标题（保留标记、按级装扮——与 一致——正文走内联
     /// markdown）、分隔线（`———`）、表头候选（缓存等分隔行），或散文行。
     fn prose_leaf(&mut self, rest: &str, opened: bool) -> Vec<Vec<Span<'static>>> {
         if let Some((level, text)) = markdown::heading_level(rest) {
@@ -892,7 +897,7 @@ impl AssistantRenderer {
             return out;
         }
         if markdown::thematic_break(rest).is_some() {
-            // codex 把 `---`/`***`/`___` 渲染成独占一行、无样式的 `———`
+            // 把 `---`/`***`/`___` 渲染成独占一行、无样式的 `———`
             // （`Event::Rule`）——在散文行之后也一样，CommonMark 会把那里的
             // `-` 串读成 setext 下划线：在回复里它只是一条丢了空行的分隔线，
             // 显示 `---` 反而会留下唯一一个裸标记。
@@ -917,7 +922,7 @@ impl AssistantRenderer {
     }
 
     /// 渲染一条散文行：内联解析、按容器前缀宽度 span 折行。`may_continue` 时，
-    /// 紧跟在散文行后（中间无空行）的行延续它——codex 的软换行，新行不隔
+    /// 紧跟在散文行后（中间无空行）的行延续它——的软换行，新行不隔
     /// 分隔行；否则开启新段落，与前一块隔开。强调是行内局部的，完整行的样式
     /// 因此是最终样式；末尾带未闭合标记的行由 `StreamRender` 扣住
     /// （`markdown::has_open_inline`）。
@@ -990,9 +995,9 @@ impl AssistantRenderer {
 
     /// 在当前作用域打开列表项 `item`（由 `rest` 解析），返回它需要的分隔行、
     /// 标记（与任务框）之后的正文，以及是否带任务框。与同类项相邻时是兄弟：
-    /// 取列表的下一个编号，只有前一项占多行时才隔空行（codex 的
+    /// 取列表的下一个编号，只有前一项占多行时才隔空行（的
     /// AfterMultiline）。否则开启新列表——从自己的标记重新编号，与前一块隔开，
-    /// 除非嵌在项内（嵌套列表贴着父项，codex 如此）。
+    /// 除非嵌在项内。
     fn open_item<'a>(
         &mut self,
         rest: &'a str,
@@ -1082,9 +1087,9 @@ impl AssistantRenderer {
         self.emit_separator()
     }
 
-    /// 供标题、引用或表格用的 [`Self::separator`]——codex 只在段落*结束*后
+    /// 供标题、引用或表格用的 [`Self::separator`]——只在段落*结束*后
     /// 才把它们隔开（`needs_newline`）：紧凑列表项自己的正文不会结束段落，
-    /// 所以紧贴它（中间无空行）的这类块会贴着，而代码与分隔线（codex 无条件
+    /// 所以紧贴它（中间无空行）的这类块会贴着，而代码与分隔线（无条件
     /// 留白）照旧隔开。空行会让项变松散。
     fn separator_unless_tight(&mut self) -> Vec<Vec<Span<'static>>> {
         let in_item = matches!(self.containers.last(), Some(Container::Item(_)));
@@ -1095,7 +1100,7 @@ impl AssistantRenderer {
     }
 
     /// 产出一条分隔行：空的，或者——在引用内——引用前缀，引用的 `>` 列因此
-    /// 不断开（codex 的空行规则）。
+    /// 不断开。
     fn emit_separator(&mut self) -> Vec<Vec<Span<'static>>> {
         let row: Vec<Span<'static>> = if self.in_quote() {
             self.row_prefix(false)
@@ -1138,7 +1143,7 @@ impl AssistantRenderer {
 
     /// 一行之前的容器前缀（`first` = 块的第一行，带待处理标记）。每个引用加
     /// `> `；两个引用之间的项里只有最内层说话——首行是标记、之后是悬挂缩进
-    /// ——因为嵌套标记已经自带深度补齐（codex 的 `prefix_spans`）。
+    /// ——因为嵌套标记已经自带深度补齐。
     fn row_prefix(&self, first: bool) -> Vec<(String, Style)> {
         let quote = Style::new().fg(quote_color());
         let mut out = Vec::new();
@@ -1176,7 +1181,7 @@ impl AssistantRenderer {
         wrap_inline_hanging(segments, self.width_beside(true), self.width_beside(false))
     }
 
-    /// 把一条产出的行计进每个打开的项（codex 的 AfterMultiline 读项的行数，
+    /// 把一条产出的行计进每个打开的项（的 AfterMultiline 读项的行数，
     /// 含嵌套内容）。
     fn count_row(&mut self) {
         for container in &mut self.containers {

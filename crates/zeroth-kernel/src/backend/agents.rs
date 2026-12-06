@@ -826,7 +826,7 @@ pub(super) fn spawn_subagent_run(
         // `SubagentStop` 现在在 agent 自己的循环内触发——与主 agent 的
         // `Stop` 相同的 `HookSink::stop` 接缝，由带标签的 sink 路由——
         // 因此自然完成可以被阻塞并转为续接，
-        // 而被终止或出错的 agent 不触发任何东西（Claude Code 的
+        // 而被终止或出错的 agent 不触发任何东西（的
         // 姿态），注册表在运行结束的瞬间就落定，而非
         // 等到清理 hook 超时之后。暂扣的终止事件随结果
         // 一同发出 (docs/agents/agent-tools.md *One notice per answer*)。

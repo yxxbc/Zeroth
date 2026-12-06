@@ -1,5 +1,4 @@
-//! The `$` skill-mention picker's [`App`](super::App) state: the codex-style
-//! popup that fuzzy-matches the discovered skills while the cursor sits in a
+//! The `$` skill-mention picker's [`App`](super::App) state: the //! popup that fuzzy-matches the discovered skills while the cursor sits in a
 //! `$mention`, and the Tab/Enter accept that completes it in place.
 //! See `docs/input/skill-mentions.md`.
 
@@ -135,10 +134,10 @@ impl App {
     }
 
     /// Accept the highlighted skill: replace the `$mention` under the cursor
-    /// with `$name` **keeping the sigil** (codex inserts the mention, not the
+    /// with `$name` **keeping the sigil** (inserts the mention, not the
     /// bare name — the `$` is what marks it in the submitted text), plus a
     /// separating space. An accept mid-sentence **reuses** the space already
-    /// following the mention instead of doubling it (codex's
+    /// following the mention instead of doubling it (
     /// `advance_past_completion_separator`), the cursor landing past the
     /// separator either way, ready to keep typing. `Action::None` if nothing
     /// is highlighted.

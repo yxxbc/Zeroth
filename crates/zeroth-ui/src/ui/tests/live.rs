@@ -326,7 +326,7 @@ fn render_live_shows_streaming_text_in_preview_row() {
 fn render_live_previews_a_running_tool_with_a_blinking_bullet() {
     // While a tool runs, the strip's preview row shows its coloured header
     // instead of the assistant text, so the user sees what's executing — and
-    // the bullet **blinks** at the injected frame phase, Claude Code's running
+    // the bullet **blinks** at the injected frame phase, running
     // dot: shown in the one resting grey, then hidden, the header text never
     // moving (`docs/ui/tool-pulse.md`). This is the only place the blink reaches
     // the screen, so it is the wiring this test pins — on the per-call cell
@@ -808,7 +808,7 @@ fn the_running_preview_hints_ctrl_b_but_the_committed_cell_does_not() {
 
 #[test]
 fn the_ctrl_b_hint_waits_a_few_seconds_before_showing() {
-    // Like Claude Code: a command that finishes right away never shows the
+    //: a command that finishes right away never shows the
     // Ctrl+B hint (it isn't needed) — the hint appears only once the
     // command has been running a few seconds. The boundary injects the
     // running command's own elapsed each frame (`set_command_elapsed`);
@@ -1187,7 +1187,7 @@ fn every_band_and_terminal_size_keeps_the_composer() {
 
 #[test]
 fn a_word_that_would_touch_the_box_edge_wraps_instead() {
-    // Claude Code's rule: one column of the field is the caret's, so a draft
+    // rule: one column of the field is the caret's, so a draft
     // never fills a row to the terminal's edge — `who` moves to the next row
     // and the caret sits after it. Filling the row used to leave the caret
     // no cell, and the wrap added an empty row for it, which read as a

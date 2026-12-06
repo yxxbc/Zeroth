@@ -7,7 +7,7 @@
 //! turn-end checkpoint's result.
 //! `select!` polls its branches in
 //! randomized order, so input and draws can't starve each other — the
-//! round-robin fairness codex builds explicitly.
+//! round-robin fairness builds explicitly.
 //!
 //! Every branch is one call on the [`Session`] that owns both ends of all the
 //! channels, then [`Session::after_iteration`] for the loop-bottom bookkeeping.

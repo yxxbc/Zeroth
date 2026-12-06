@@ -4,129 +4,148 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# Esc during a PARALLEL batch (docs/input/interrupt.md; docs/tools/parallel-tools.md
-# "Interrupting a batch"). The dummy's "parallel" prompt announces three
-# `Bash(ping …)` calls up front; its output lines are slowed so the first call
-# is still running — its two siblings `⎿ Waiting…` — when Esc lands. Every one
-# of the three must then commit its red `⎿ Interrupted by user` cell ABOVE the
-# `Conversation interrupted` notice, in the batch's order. Two bugs lived here:
-# the interrupt dropped the waiting siblings outright (no record, so no cell and
-# no place in the model's next context), and it committed no cell at all — the
-# notice was already recorded behind the resolved call, and the commit path
-# only ever looked at the last history item — so the pane showed the notice
-# alone until something rebuilt it from history. Ctrl+D then shows the context
-# the next request derives: all three calls, each answered. And a resize's
-# purge rebuild renders the same history: each cell exactly once.
-S_INT="${S}_batchint"
-launch "$S_INT" 90 40 "env $CFG_ENV_NOHIST ZEROTH_STARTUP_DELAY_MS=$SMOKE_STARTUP_MS ZEROTH_CHUNK_DELAY_MS=400 $BIN"
-submit "$S_INT" "run three pings in parallel"
-if ! wait_for 25 "$S_INT" -F "Waiting…"; then
+# Esc lands in the middle of a parallel batch (docs/input/interrupt.md,
+# docs/tools/parallel-tools.md "Interrupting a batch"). The dummy's "parallel"
+# prompt declares three `Bash(ping …)` calls up front, and its chunks are
+# slowed so that when Esc arrives the first call still runs and its two
+# siblings still read `⎿ Waiting…`.
+#
+# The contract: each of the three commits a red `⎿ Interrupted by user` cell,
+# in batch order and above the `Conversation interrupted` notice, and the
+# turn's receipt closes the round beneath the notice. Two regressions are
+# covered: dropping the waiting siblings (no cell, and nothing for the next
+# request to know about), and committing nothing until a rebuild — the notice
+# arrived behind the resolved call while the commit path only inspected the
+# finish of history, so the live pane showed just the notice.
+#
+# The same check then runs from the other side: a cold purge rebuild from
+# history must agree with the live commit (each cell exactly once), and Ctrl+D
+# must show all three calls, every one answered. Finally the reported variant:
+# Esc on the batch's own permission prompt, where both calls still wait.
+batch_sess="${S}_batchint"
+perm_sess="${S}_batchperm"
+BATCH_CMDS=("ping -c 20 google.com" "ping -c 20 facebook.com" "ping -c 20 x.invalid")
+
+# first_row TEXT NEEDLE — 1-based row of the first line holding NEEDLE (0 if
+# absent).
+first_row() {
+	printf '%s\n' "$1" | awk -v needle="$2" 'row == 0 && index($0, needle) { row = NR } END { print row + 0 }'
+}
+# count_of TEXT NEEDLE — number of lines holding NEEDLE as a literal.
+count_of() {
+	printf '%s\n' "$1" | grep -cF -- "$2"
+}
+# receipt_row TEXT — first row holding a committed turn summary, 0 if none.
+receipt_row() {
+	printf '%s\n' "$1" | awk -v re="$SUMMARY_RE" 'row == 0 && $0 ~ "^" re { row = NR } END { print row + 0 }'
+}
+# check_cells LABEL TEXT COUNT — each named command has one cell, and the
+# text holds COUNT `Interrupted by user` rows.
+check_cells() {
+	local label="$1" frame="$2" want="$3" cmd copies
+	expect_eq "$(count_of "$frame" "Interrupted by user")" "$want" \
+		"$label: expected $want '⎿ Interrupted by user' rows, one per call"
+	for cmd in "${BATCH_CMDS[@]}"; do
+		copies="$(count_of "$frame" "Bash($cmd)")"
+		expect_eq "$copies" "1" "$label: the 'Bash($cmd)' cell appears $copies times, expected exactly once"
+	done
+}
+
+# ---- part 1: Esc while the batch runs ----
+launch "$batch_sess" 90 40 \
+	"env $CFG_ENV_NOHIST ZEROTH_STARTUP_DELAY_MS=$SMOKE_STARTUP_MS ZEROTH_CHUNK_DELAY_MS=400 $BIN"
+submit "$batch_sess" "run three pings in parallel"
+wait_for 25 "$batch_sess" -F "Waiting…" ||
 	fail "the parallel batch never showed a ⎿ Waiting… sibling"
-fi
-keys "$S_INT" Escape
-interrupted="$(wait_settled 5 "$S_INT" -S -60 -- -F "Conversation interrupted")"
-note "the pane after Esc mid-batch — no rebuild has run"
-printf '%s\n' "$interrupted"
+keys "$batch_sess" Escape
+interrupted="$(wait_settled 5 "$batch_sess" -S -60 -- -F "Conversation interrupted")"
+dump "after Esc mid-batch, before any rebuild" "$interrupted"
 
-keys "$S_INT" C-d
-context="$(wait_settled 5 "$S_INT" -- -F "C O N T E X T")"
-note "Ctrl+D: the context the next request derives"
-printf '%s\n' "$context"
-keys "$S_INT" C-d # close it (idle Esc could arm a backtrack instead)
-
-# A width change purge-rebuilds scrollback from history (invariant 3).
-tmux resize-window -t "$S_INT" -x 80 -y 40
-rebuilt="$(wait_settled 5 "$S_INT" -S -200 -- -F "Conversation interrupted")"
-note "after a resize rebuild (scrollback included)"
-printf '%s\n' "$rebuilt"
-tmux kill-session -t "$S_INT" 2>/dev/null
-
-# Every call of the batch keeps its cell — the running one and both siblings.
-expect_has "$interrupted" -F "Conversation interrupted" "Esc mid-batch did not commit the 'Conversation interrupted' notice"
+# Every call keeps its cell: the running one and both waiting siblings.
+expect_has "$interrupted" -F "Conversation interrupted" \
+	"Esc mid-batch did not commit the 'Conversation interrupted' notice"
 expect_lacks "$interrupted" -F "Waiting…" "a ⎿ Waiting… cell survived the interrupt (a sibling still live)"
 expect_lacks "$interrupted" -F "Running…" "a ⎿ Running… cell survived the interrupt"
 expect_lacks "$interrupted" -F "esc to interrupt" "the live status line is still showing after the interrupt"
-for cmd in "ping -c 20 google.com" "ping -c 20 facebook.com" "ping -c 20 x.invalid"; do
+for cmd in "${BATCH_CMDS[@]}"; do
 	expect_has "$interrupted" -F "Bash($cmd)" "the interrupted batch lost its 'Bash($cmd)' cell"
 done
-cells=$(printf '%s\n' "$interrupted" | grep -cF "Interrupted by user")
-expect_eq "${cells:-0}" 3 "each of the three calls resolves to its own '⎿ Interrupted by user' row"
-# …in the batch's order, all above the notice.
-line_of() { printf '%s\n' "$interrupted" | grep -nF "$1" | head -1 | cut -d: -f1; }
-google="$(line_of "Bash(ping -c 20 google.com)")"
-facebook="$(line_of "Bash(ping -c 20 facebook.com)")"
-invalid="$(line_of "Bash(ping -c 20 x.invalid)")"
-notice="$(line_of "Conversation interrupted")"
-if ! [ "${google:-0}" -gt 0 ] || ! [ "${google:-0}" -lt "${facebook:-0}" ] ||
-	! [ "${facebook:-0}" -lt "${invalid:-0}" ] || ! [ "${invalid:-0}" -lt "${notice:-0}" ]; then
-	fail "the interrupted cells are not in batch order above the notice (google=$google facebook=$facebook x.invalid=$invalid notice=$notice)"
-fi
-# …and the turn's receipt closes it, under the notice (docs/input/interrupt.md).
-receipt="$(printf '%s\n' "$interrupted" | grep -nE "^$SUMMARY_RE" | head -1 | cut -d: -f1)"
-if ! [ "${receipt:-0}" -gt "${notice:-0}" ]; then
-	fail "the interrupted batch's receipt does not sit under the notice (notice=$notice receipt=$receipt)"
-fi
-expect_has "$interrupted" -E "^${SUMMARY_RE}[0-9]*s · ≈[0-9][0-9.]*k? tokens$" "the receipt does not carry the turn's estimated tally"
+expect_eq "$(count_of "$interrupted" "Interrupted by user")" "3" \
+	"each of the three calls resolves to its own '⎿ Interrupted by user' row"
 
-# The context replays the whole round: three calls, three answers.
-calls=$(printf '%s\n' "$context" | grep -cF '→ bash(')
-expect_eq "${calls:-0}" 3 "Ctrl+D does not carry every call of the interrupted batch"
-answers=$(printf '%s\n' "$context" | grep -cF "Interrupted by user")
-expect_eq "${answers:-0}" 3 "Ctrl+D does not answer every interrupted call"
+# …in batch order, above the notice, which is above the receipt.
+row_google="$(first_row "$interrupted" "Bash(ping -c 20 google.com)")"
+row_facebook="$(first_row "$interrupted" "Bash(ping -c 20 facebook.com)")"
+row_invalid="$(first_row "$interrupted" "Bash(ping -c 20 x.invalid)")"
+row_notice="$(first_row "$interrupted" "Conversation interrupted")"
+if ! [ "${row_google:-0}" -gt 0 ] || ! [ "${row_google:-0}" -lt "${row_facebook:-0}" ] ||
+	! [ "${row_facebook:-0}" -lt "${row_invalid:-0}" ] || ! [ "${row_invalid:-0}" -lt "${row_notice:-0}" ]; then
+	fail "the interrupted cells are not in batch order above the notice (google=$row_google facebook=$row_facebook x.invalid=$row_invalid notice=$row_notice)"
+fi
+row_receipt="$(receipt_row "$interrupted")"
+if ! [ "${row_receipt:-0}" -gt "${row_notice:-0}" ]; then
+	fail "the interrupted batch's receipt does not sit under the notice (notice=$row_notice receipt=$row_receipt)"
+fi
+expect_has "$interrupted" -E "^${SUMMARY_RE}[0-9]*s · ≈[0-9][0-9.]*k? tokens$" \
+	"the receipt does not carry the turn's estimated tally"
+
+# Ctrl+D replays the whole round: three calls, three answers, no receipt.
+keys "$batch_sess" C-d
+context="$(wait_settled 5 "$batch_sess" -- -F "C O N T E X T")"
+dump "Ctrl+D: the context the next request derives" "$context"
+keys "$batch_sess" C-d # close (an idle Esc would arm a backtrack instead)
+expect_eq "$(count_of "$context" '→ bash(')" "3" \
+	"Ctrl+D does not carry every call of the interrupted batch"
+expect_eq "$(count_of "$context" "Interrupted by user")" "3" \
+	"Ctrl+D does not answer every interrupted call"
 expect_has "$context" -F "[error] Conversation interrupted" "Ctrl+D lost the interrupt notice"
 expect_lacks "$context" -E "$SUMMARY_RE" "the receipt reached the model's context — a summary is chrome"
 
-# The rebuild agrees with the live commit: every cell, each exactly once — no
-# record duplicated, nothing the purge left behind.
-rebuilt_cells=$(printf '%s\n' "$rebuilt" | grep -cF "Interrupted by user")
-expect_eq "${rebuilt_cells:-0}" 3 "the rebuild does not show the three interrupted calls exactly once each"
-for cmd in "ping -c 20 google.com" "ping -c 20 facebook.com" "ping -c 20 x.invalid"; do
-	count=$(printf '%s\n' "$rebuilt" | grep -cF "Bash($cmd)")
-	expect_eq "${count:-0}" 1 "the rebuild does not show the 'Bash($cmd)' cell exactly once"
-done
-rebuilt_notices=$(printf '%s\n' "$rebuilt" | grep -cF "Conversation interrupted")
-expect_eq "${rebuilt_notices:-0}" 1 "the rebuild does not show the notice exactly once"
-rebuilt_receipts=$(count_summaries "$rebuilt")
-expect_eq "${rebuilt_receipts:-0}" 1 "the rebuild does not show the receipt exactly once"
+# A width change purge-rebuilds scrollback from history (invariant 3); it
+# must agree with the live commit exactly.
+tmux resize-window -t "$batch_sess" -x 80 -y 40
+rebuilt="$(wait_settled 5 "$batch_sess" -S -200 -- -F "Conversation interrupted")"
+dump "after a resize rebuild (scrollback included)" "$rebuilt"
+tmux kill-session -t "$batch_sess" 2>/dev/null
 
-# ---- the reported case: Esc on the batch's PERMISSION prompt ----
+check_cells "the rebuild" "$rebuilt" 3
+expect_eq "$(count_of "$rebuilt" "Conversation interrupted")" "1" \
+	"the rebuild does not show the notice exactly once"
+expect_eq "$(count_summaries "$rebuilt")" "1" "the rebuild does not show the receipt exactly once"
+
+# ---- part 2: Esc on the batch's permission prompt ----
 # The approve seam runs before a call's ToolStart, so while the first call
-# asks, BOTH cells still read `⎿ Waiting…`. Esc there cancels the prompt and
-# interrupts the turn — and both calls must resolve, the asked-about one and
-# its sibling, instead of the first alone (the prompt's close purge-rebuilds
-# the screen from history, which is why that one used to show). The model
-# must read both next turn, too.
-S_PERM="${S}_batchperm"
-launch "$S_PERM" 90 40
-submit "$S_PERM" "parallel permission demo"
-asking="$(wait_pane 20 "$S_PERM" -S -60 -- -F "Do you want to proceed?")"
-note "the batch's first permission prompt"
-printf '%s\n' "$asking"
-keys "$S_PERM" Escape
-cancelled="$(wait_settled 5 "$S_PERM" -S -60 -- -F "Conversation interrupted")"
-note "the pane after Esc on the prompt"
-printf '%s\n' "$cancelled"
-keys "$S_PERM" C-d
-perm_context="$(wait_settled 5 "$S_PERM" -- -F "C O N T E X T")"
-note "Ctrl+D after Esc on the prompt"
-printf '%s\n' "$perm_context"
-keys "$S_PERM" C-d
-tmux kill-session -t "$S_PERM" 2>/dev/null
+# asks both cells still read `⎿ Waiting…`. Closing the prompt purge-rebuilds
+# from history — which is why this variant used to show only the first cell.
+launch "$perm_sess" 90 40
+submit "$perm_sess" "parallel permission demo"
+asking="$(wait_pane 20 "$perm_sess" -S -60 -- -F "Do you want to proceed?")"
+dump "the batch's first permission prompt" "$asking"
+expect_eq "$(count_of "$asking" "Waiting…")" "2" \
+	"while the first call asks, both cells of the batch read ⎿ Waiting…"
 
-waiting=$(printf '%s\n' "$asking" | grep -cF "Waiting…")
-expect_eq "${waiting:-0}" 2 "while the first call asks, both cells of the batch read ⎿ Waiting…"
+keys "$perm_sess" Escape
+cancelled="$(wait_settled 5 "$perm_sess" -S -60 -- -F "Conversation interrupted")"
+dump "after Esc on the prompt" "$cancelled"
+keys "$perm_sess" C-d
+perm_context="$(wait_settled 5 "$perm_sess" -- -F "C O N T E X T")"
+dump "Ctrl+D after Esc on the prompt" "$perm_context"
+keys "$perm_sess" C-d
+tmux kill-session -t "$perm_sess" 2>/dev/null
+
 expect_has "$cancelled" -F "Conversation interrupted" "Esc on the prompt did not interrupt the turn"
 expect_lacks "$cancelled" -F "Waiting…" "a ⎿ Waiting… cell survived Esc on the prompt"
 expect_lacks "$cancelled" -F "Do you want to proceed?" "the permission prompt is still open"
 for cmd in "sudo whoami" "ping -c 4 google.com"; do
 	expect_has "$cancelled" -F "Bash($cmd)" "Esc on the prompt lost the 'Bash($cmd)' cell"
 done
-perm_cells=$(printf '%s\n' "$cancelled" | grep -cF "Interrupted by user")
-expect_eq "${perm_cells:-0}" 2 "the asked-about call and its sibling each resolve to '⎿ Interrupted by user'"
-# The prompt's close purge-rebuilds from history, where the receipt now is.
-perm_receipts=$(count_summaries "$cancelled")
-expect_eq "${perm_receipts:-0}" 1 "Esc on the prompt does not leave exactly one receipt under the notice"
-expect_has "$perm_context" -F 'bash({"command":"sudo whoami"})' "Ctrl+D lost the call the prompt asked about"
-expect_has "$perm_context" -F 'bash({"command":"ping -c 4 google.com"})' "Ctrl+D lost the waiting sibling — the model would never know it asked for it"
-perm_answers=$(printf '%s\n' "$perm_context" | grep -cF "Interrupted by user")
-expect_eq "${perm_answers:-0}" 2 "Ctrl+D does not answer both calls of the cancelled batch"
+expect_eq "$(count_of "$cancelled" "Interrupted by user")" "2" \
+	"the asked-about call and its sibling each resolve to '⎿ Interrupted by user'"
+expect_eq "$(count_summaries "$cancelled")" "1" \
+	"Esc on the prompt does not leave exactly one receipt under the notice"
+expect_has "$perm_context" -F 'bash({"command":"sudo whoami"})' \
+	"Ctrl+D lost the call the prompt asked about"
+expect_has "$perm_context" -F 'bash({"command":"ping -c 4 google.com"})' \
+	"Ctrl+D lost the waiting sibling — the model would never know it asked for it"
+expect_eq "$(count_of "$perm_context" "Interrupted by user")" "2" \
+	"Ctrl+D does not answer both calls of the cancelled batch"

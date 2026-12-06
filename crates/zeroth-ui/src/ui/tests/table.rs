@@ -33,7 +33,7 @@ fn draws_a_bordered_grid() {
 
 #[test]
 fn header_cells_center_unless_told_otherwise() {
-    // Claude Code 的样子：表头格在列内**居中**，数据格左对齐。
+    // 的样子：表头格在列内**居中**，数据格左对齐。
     let source: Vec<String> = [
         "| Check | Result |",
         "|-------|--------|",
@@ -71,7 +71,7 @@ fn header_keeps_a_declared_alignment() {
 
 #[test]
 fn a_short_cell_centers_against_a_wrapped_one() {
-    // Claude Code 让一行的字段**垂直**居中：旁边有折成多行的单元格时，
+    // 让一行的字段**垂直**居中：旁边有折成多行的单元格时，
     // 单行单元格坐在中间，两者才读作同一条记录。
     let fields = vec![
         table_cell_segments("one two three", Style::default()),
@@ -209,7 +209,7 @@ fn cell_markup_is_parsed_not_literal() {
 
 #[test]
 fn a_rule_sits_between_every_row() {
-    // Claude Code 的网格样子（用户的参照）：每条数据行都带框，相邻行之间也
+    // 的网格样子（用户的参照）：每条数据行都带框，相邻行之间也
     // 有一条 `├──┼──┤`，不只是表头下面。
     let source: Vec<String> = ["| a | b |", "|---|---|", "| 1 | 2 |", "| 3 | 4 |"]
         .iter()
@@ -299,7 +299,7 @@ fn a_narrow_table_keeps_short_cells_whole() {
 #[test]
 fn cells_wrap_instead_of_truncating() {
     // 比列宽的单元格**折行**成多个绘制行（超宽记号按字素硬断），而不是用
-    // `…` 截断——Claude Code 的适配规则。
+    // `…` 截断——的适配规则。
     let fields = vec![table_cell_segments("世界世界", Style::default())]; // 8 cols
     let painted = table_row_lines(&fields, &[5], &[markdown::Alignment::None]);
     let md = rendered_rows(&painted);
@@ -364,7 +364,7 @@ fn a_narrow_table_grows_rows_not_ellipses() {
 #[test]
 fn a_very_narrow_table_becomes_key_value_records() {
     // 极窄宽度下网格太挤、无法扫读，于是翻成纵向的键/值**记录**
-    // （codex 的键值转置）。
+    // 。
     let table = "| Name | Email | Role |\n|------|-------|------|\n\
                  | Alice Johnson | alice@example.com | Administrator |\n\
                  | Bob Smith | bob@example.com | Editor |";
@@ -412,7 +412,7 @@ fn a_very_narrow_table_becomes_key_value_records() {
 
 #[test]
 fn a_record_block_is_colon_key_value() {
-    // 记录渲染成 Claude Code 式的 `label: value` 字段——一个冒号加一个空格，
+    // 记录渲染成 式的 `label: value` 字段——一个冒号加一个空格，
     // 取值按剩余宽度折行，续行对齐到取值下方；不画盒线，行尾不留填充。
     let labels = vec!["Name".to_string(), "Role".to_string()];
     let block = table_record_block(&labels, "| Alice Johnson | Admin |", 40);
@@ -730,7 +730,7 @@ fn a_fragment_joins_and_a_real_row_does_not() {
 
 #[test]
 fn bash_output_aligns_under_the_corner() {
-    // Claude Code 的 bash 单元格：折角占两个空格，所以输出缩进在它下方。
+    // 的 bash 单元格：折角占两个空格，所以输出缩进在它下方。
     let out = "l1\nl2\nl3\nl4\nl5\nl6";
     let source = tool_lines(
         &tool("Bash", "seq 6", ToolStatus::Ok, out),

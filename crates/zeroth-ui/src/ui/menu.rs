@@ -135,7 +135,7 @@ fn menu_row_lines(item: &PaletteItem, selected: bool, width: u16) -> Vec<Line<'s
     let desc_width = (width as usize).saturating_sub(MENU_DESC_COL);
     if desc_width == 0 {
         // 放不下描述列：只留标记与名字（文件选择器的标记加名字退化），并用
-        // `…` 裁到剩余宽度——codex 的弹层也这样省略名字（`/statuslin…`）。
+        // `…` 裁到剩余宽度——的弹层也这样省略名字（`/statuslin…`）。
         let space = (width as usize).saturating_sub(cols(marker)).max(1);
         return vec![Line::from(vec![
             marker_span,
@@ -313,7 +313,7 @@ fn file_menu_highlight(
     }
 }
 
-/// 一条文件选择器行——codex 风格的列：
+/// 一条文件选择器行——风格的列：
 ///
 /// ```text
 /// → public      ./                                          Dir
@@ -553,7 +553,7 @@ pub fn band_rows(app: &App, width: u16) -> u16 {
 }
 
 /// `shortcuts()` 条目在某个上下文状态下显示的文本。只有 `esc` 条目会变，
-/// 且分三种（codex 的退出条目）：回合进行中是
+/// 且分三种：回合进行中是
 /// [`shortcuts_interrupt()`]；空闲且有上一条用户消息可编辑时是
 /// [`shortcuts_backtrack()`] 的 `esc esc` 提示；无处可回退时才用条目自己的
 /// `` ` to quit` ``（docs/input/backtrack.md）。

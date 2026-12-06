@@ -14,7 +14,7 @@
 //! 修法是让子进程**根本没有控制终端**：`setsid()` 把它移进一个新会话，于是
 //! 打开 `/dev/tty` 失败（`ENXIO`），要提示符的程序立刻报错——
 //! `sudo: a terminal is required to read the password`——单元格以红色和一条
-//! 可操作的信息结束（Claude Code 也是这样）。`setsid()` 必须在**子进程里、
+//! 可操作的信息结束。`setsid()` 必须在**子进程里、
 //! 命令之前**跑；经典钩子是 `pre_exec`，但它是 `unsafe`（本 crate 全面禁止）。
 //! 因此 [`spawn_detached_shell`] 走一条 [`DetachTier`] 链，最偏好的在前
 //! （[`tiers`]）：

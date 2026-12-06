@@ -10,7 +10,7 @@
 
 use super::*;
 
-/// 一个排队等待自己时段的回合，对应 codex 里带动作标签的排队消息
+/// 一个排队等待自己时段的回合，对应 里带动作标签的排队消息
 /// （`QueuedInputAction`）。队列本身是 `VecDeque<QueuedTurn>`，按 FIFO 每次
 /// 回合结束取一项；枚举变体就是派发依据——文本批次送给模型，`!` 命令在本地
 /// 执行。细节见 `docs/input/queue.md`。
@@ -29,7 +29,7 @@ pub enum QueuedTurn {
     },
     /// 一条独立的 `!` shell 命令，作为单独回合在本地运行（入口
     /// [`App::begin_shell`]）。它**绝不**与相邻项合并——下一条回车文本会另起
-    /// 新的 [`Messages`] 批次——与 codex 按完成事件派发 shell 的行为
+    /// 新的 [`Messages`] 批次——与 按完成事件派发 shell 的行为
     /// （`submit_queued_shell_prompt`）一致。
     ///
     /// [`Messages`]: QueuedTurn::Messages
@@ -170,7 +170,7 @@ impl App {
 
     /// 取**最后**一个排队批次（`pop_back`），供 Alt+Up 只把最近那个回合
     /// 批次拉回输入区，成为一份可编辑草稿——消息按换行拼接，更早的批次留在
-    /// 队列里（codex 的 `edit_queued_message` 也是弹最近的项）。队列为空时
+    /// 队列里。队列为空时
     /// 返回 `None`。
     pub(super) fn drain_last_batch(&mut self) -> Option<QueuedTurn> {
         self.composer.queued.pop_back()
@@ -219,7 +219,7 @@ impl App {
 
     /// 把 shell 模式草稿排成独立的 [`QueuedTurn::Shell`] 项——队列排到它时
     /// 作为单独回合在本地运行（`main.rs` 的 `flush_next_queued` →
-    /// `run_shell`），**绝不**与相邻批次合并（对应 codex 在排队 `RunShell`
+    /// `run_shell`），**绝不**与相邻批次合并（对应 在排队 `RunShell`
     /// 动作上的 `submit_queued_shell_prompt`：队尾是 `Shell`，下一条回车文本
     /// 自然另起批次）。退出 shell 模式，并像空闲时的 [`Action::RunShell`]
     /// 路径一样把完整 `!command` 记入 ↑ 历史。见

@@ -17,7 +17,7 @@ pub(super) const TOOL_VIEW_PAGE: usize = 10;
 
 impl App {
     /// Keys while the full-screen tool-output view is showing: it is a read-only
-    /// scroller (codex's transcript pager), so typing is ignored; Esc and `q`
+    /// scroller , so typing is ignored; Esc and `q`
     /// (like Ctrl+O) return to the chat, Home/End jump to the transcript's edges.
     pub(super) fn on_key_tool_view(&mut self, key: KeyEvent) -> Action {
         match key.code {
@@ -43,7 +43,7 @@ impl App {
                 Action::ConfirmBacktrack
             }
             // Esc in a plain Ctrl+O view *begins* the preview in place when
-            // idle with a target — codex's Ctrl+T → Esc path; without one
+            // idle with a target — Ctrl+T → Esc path; without one
             // (or mid-turn) it keeps closing the overlay below. The guard is
             // the shared [`App::overlay_esc_backtracks`], which also decides
             // the closing hint row's wording (`esc to edit prev` vs
@@ -84,7 +84,7 @@ impl App {
             }
             KeyCode::End => {
                 // Past any end — `settle_tool_scroll` pins it to the bottom
-                // and re-engages tail-follow (codex's jump_bottom).
+                // and re-engages tail-follow .
                 self.pager.tool_scroll = usize::MAX;
                 Action::None
             }
@@ -144,7 +144,7 @@ impl App {
         self.shortcuts_open = false;
         // Any toggle abandons an in-flight backtrack gesture — Ctrl+O/q close
         // a preview without truncating, and Ctrl+O over a primed composer is
-        // "any other key" activity (codex resets its BacktrackState on
+        // "any other key" activity (resets its BacktrackState on
         // overlay close the same way; docs/input/backtrack.md).
         self.composer.backtrack = Backtrack::default();
         self.nav.view = match self.nav.view {
@@ -268,7 +268,7 @@ impl App {
 
     /// Whether the draw tick should **re-arm** the next animation frame — the
     /// 32 ms clock chain that keeps the status line's shimmer sweeping and its
-    /// timer advancing when no event arrives (codex's status-widget cadence).
+    /// timer advancing when no event arrives .
     ///
     /// Everything it animates lives in the **inline** live region: the
     /// spinner, the elapsed counter, the pulsing tool bullet, a background

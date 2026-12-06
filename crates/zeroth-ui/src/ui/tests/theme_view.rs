@@ -314,7 +314,7 @@ mod list_page {
 
     #[test]
     fn a_wide_terminal_lays_the_preview_beside_the_list() {
-        // codex 的主题选择器：列表在左、高亮主题的样例在右，每条预览行都从
+        // 的主题选择器：列表在左、高亮主题的样例在右，每条预览行都从
         // 同一列开始。
         let texts = page_text(&picker_app(), WIDE);
         let zeroth = theme_row(&texts, "zeroth");
@@ -442,9 +442,9 @@ mod preview {
     use super::*;
 
     #[test]
-    fn the_caption_is_codexs_bold_title_over_a_dim_subtitle() {
+    fn the_caption_is_a_bold_title_over_a_dim_subtitle() {
         // 高亮主题的标题加粗，下面一行是它描述剩下的部分——标题不重复、首
-        // 字母大写——用页框的暗色：codex 的 `Select Syntax Theme` 页头，点名
+        // 字母大写——用页框的暗色：的 `Select Syntax Theme` 页头，点名
         // 预览所穿的主题。
         let mut app = picker_app();
         move_highlight(&mut app, 7); // gruvbox
@@ -843,7 +843,7 @@ mod pages {
 
     #[test]
     fn a_short_terminal_keeps_the_theme_choices_on_screen() {
-        // codex 的短面板规则：预览先让位，搜索行、三行主题与提示才能在整页
+        // 的短面板规则：预览先让位，搜索行、三行主题与提示才能在整页
         // 放不下的地方保留——底部锚定以前只把预览留在屏上，却把主题名流进
         // 回滚缓冲。
         for width in [WIDE, NARROW] {
@@ -883,8 +883,8 @@ mod pages {
     }
 
     #[test]
-    fn the_compact_page_is_codexs_short_picker() {
-        // 横线、页头与其间隔、搜索行及其正下方的 `↑` 槽（codex 的搜索行
+    fn the_compact_page_is_a_short_picker() {
+        // 横线、页头与其间隔、搜索行及其正下方的 `↑` 槽（的搜索行
         // 盖着箭头）、三行、紧贴提示上方的 `↓` 槽、横线——两条横线旁都没有
         // 空行。两个槽始终在——那侧没藏东西时为空——所以每个选中下页面同高，
         // 空槽正是页面本该留的间隔。

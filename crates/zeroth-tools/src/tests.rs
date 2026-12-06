@@ -1512,7 +1512,7 @@ fn is_image_path_detects_the_vision_formats_by_extension() {
 
 #[test]
 fn format_read_image_is_one_concise_fact_line() {
-    // Claude Code 的观感：`⎿ Read image (PNG, 512x512, 17 KB)`——路径不出现
+    // 的观感：`⎿ Read image (PNG, 512x512, 17 KB)`——路径不出现
     // （表头会显示参数；后续 `[image]` 提示会向模型说明路径），也没有第二行
     // 供头部预览隐藏。
     let out = format_read_image("PNG", 512, 512, 17 * 1024);
@@ -1768,7 +1768,7 @@ fn the_file_tools_tell_the_model_not_to_read_back_what_it_just_sent() {
 #[test]
 fn file_tool_path_params_instruct_absolute_paths() {
     // 用户看到的摘要显示紧凑的相对形式，所以 Schema 引导模型**发送**绝对路径
-    // （Claude Code 的指示）——相对路径仍能解析。每条描述只有一句短话：模型
+    // ——相对路径仍能解析。每条描述只有一句短话：模型
     // 每次调用都会读这些参数，每个词都要付费，而 "the absolute path to the
     // file to X" 已经说明一切。
     for spec in [read_spec(), write_spec(), edit_spec()] {

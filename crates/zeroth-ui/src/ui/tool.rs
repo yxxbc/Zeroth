@@ -28,7 +28,7 @@ pub(super) fn tool_status_color(status: ToolStatus) -> Color {
 
 /// Whether a blinking bullet is **shown** on the frame at `elapsed`: on for
 /// the first half of every [`TOOL_PULSE_PERIOD`], off for the second —
-/// Claude-Code's running dot, which flicks between there and not there
+/// running dot, which flicks between there and not there
 /// rather than easing between two greys. Inside each half it holds; there is
 /// no in-between frame.
 ///
@@ -96,7 +96,7 @@ fn running_blink(status: ToolStatus, pulse: Option<Duration>) -> Option<Duration
 /// When the header overflows `width` the args **wrap** across continuation
 /// rows, each indented to align **under the opening `(`** (the width of
 /// `● {name}`), so a long command reads clean and is never clipped at the
-/// terminal edge — Claude Code's wrapped `Bash(…)` header, row for row: words
+/// terminal edge — wrapped `Bash(…)` header, row for row: words
 /// move down whole, and a token that fits on **no** row — a long URL — fills
 /// the row it stands on before it is broken (`wrap_output_hanging`, the
 /// hanging-indent form of [`wrap_output`]), so every row runs to the edge
@@ -105,7 +105,7 @@ fn running_blink(status: ToolStatus, pulse: Option<Duration>) -> Option<Duration
 /// newline takes a row of its own, like the permission prompt that asked
 /// about the same command), and an argument too wide for the name's row
 /// spills to the next one whole. `collapsed` — the inline peek and the live
-/// preview — **cuts** the command Claude Code's way ([`header_cut`]): its
+/// preview — **cuts** the command way ([`header_cut`]): its
 /// first [`TOOL_HEADER_MAX_LINES`] lines and [`TOOL_HEADER_MAX_COLS`]
 /// columns, then [`TOOL_HEADER_ELLIPSIS`] + `)`, so a huge command doesn't
 /// flood the cell; the Ctrl+O transcript passes `false` and renders the
@@ -265,7 +265,7 @@ pub(super) fn tool_header_lines(
         .collect()
 }
 
-/// The collapsed header's cut of a call's `args` — Claude Code's
+/// The collapsed header's cut of a call's `args` —
 /// `Bash(…)` rule, ported whole: the first [`TOOL_HEADER_MAX_LINES`] lines,
 /// then at most [`TOOL_HEADER_MAX_COLS`] display columns, trimmed at both
 /// ends when anything was cut (so the `…` the caller appends never follows a
@@ -327,11 +327,11 @@ fn cap_header_rows(mut rows: Vec<String>, first: usize, rest: usize) -> Vec<Stri
 
 /// A `bash` command's `"$(cat <<'EOF'\n{body}\nEOF\n)"` message collapsed into
 /// the quoted message itself — `git commit -m "$(cat <<'EOF'\nAdd X\nEOF\n)"`
-/// shows as `git commit -m "Add X"` — Claude Code's header rule for the
+/// shows as `git commit -m "Add X"` — header rule for the
 /// idiom every commit with a body uses: the `cat` scaffolding is how a
 /// multi-line string reaches the shell, not what the command does. `None`
 /// when the command is not that shape, which leaves it shown verbatim. The
-/// shape is Claude Code's own (its regex, ported): the opener must sit on the
+/// shape is own (its regex, ported): the opener must sit on the
 /// command's first line, the body runs to the first `EOF` line that is
 /// followed by the closing `)"`, and whatever trails the closer must stay on
 /// its line — a command that goes on after it is not the idiom. Display
@@ -568,13 +568,13 @@ pub(super) fn command_display_lines(tool: &ToolCall) -> Vec<String> {
 /// record byte-exact: the `Exit code: N` frame dropped
 /// ([`command_display_output`]; a shell command's output is never framed),
 /// each line that is a JSON document reshaped with two-space indentation
-/// ([`prettify_json_lines`] — Claude Code's tool result does the same, which
+/// ([`prettify_json_lines`] — tool result does the same, which
 /// is why its `curl` of an API reads `{` / `"batchcomplete": "",` where a
 /// compact line read as a wall of braces), tabs expanded, and trailing blank
 /// lines dropped (`docs/ui/long-lines.md`) — a formatter's closing newlines are
 /// nothing to show and nothing to hide. A generic backend cell whose output
 /// is not the numbered file format shares it (the same result surface in
-/// Claude Code). The running tail ([`running_command_lines`]) deliberately
+/// builtin). The running tail ([`running_command_lines`]) deliberately
 /// does not: what is still streaming is shown as it was printed.
 pub(super) fn exec_display_lines(tool: &ToolCall) -> Vec<String> {
     let body = if tool.shell {
@@ -590,7 +590,7 @@ pub(super) fn exec_display_lines(tool: &ToolCall) -> Vec<String> {
 }
 
 /// `text` with every line that is a whole JSON document reshaped for display
-/// — Claude Code's rule, ported: an output longer than
+/// — rule, ported: an output longer than
 /// [`TOOL_JSON_PRETTY_MAX_BYTES`] is left alone whole (the bound on what a
 /// render may parse), and a line is reshaped only when it **round-trips**
 /// ([`pretty_json_line`]). Borrowed back unchanged when nothing qualifies,
@@ -619,7 +619,7 @@ fn prettify_json_lines(text: &str) -> std::borrow::Cow<'_, str> {
 
 /// One output line as a two-space-indented JSON document, when it is one:
 /// it parses as a JSON object or array **and** re-serializes to the same
-/// text once whitespace is ignored — Claude Code's guard, so a document the
+/// text once whitespace is ignored — guard, so a document the
 /// command never printed is never shown: duplicate keys (the last wins in the
 /// parse), a number the serializer would spell differently, an escape it
 /// would resolve, all stay verbatim. Prose, scalars and partial JSON are
@@ -674,7 +674,7 @@ fn command_clock_clause(elapsed: Duration, wait_ms: u64) -> String {
 /// `wait` read off the call's verbatim arguments
 /// ([`bash_wait_ms`](zeroth_tools::bash_wait_ms) — the executor's
 /// default-and-clamp rule, so the cell names exactly what the call waits).
-/// This is Claude-Code's running-command look (the mock;
+/// This is running-command look (the mock;
 /// `docs/ui/tool-streaming.md`) with the wait beside the clock — the asymmetric twin of the finished
 /// head peek in [`tool_lines`]. The `elapsed` is boundary-supplied (like the
 /// shell running row and the status timer), so this is drawn from
@@ -810,7 +810,7 @@ fn approval_note_row(tool: &ToolCall) -> Option<Line<'static>> {
 /// hint, and the dim `…` marker closes a cell the in-memory cap cut. A
 /// backend tool keeps its coloured `● name(args)` header over a **folded**
 /// peek — `TOOL_FOLD_ROWS` display rows, then `… +N lines (ctrl+o to
-/// expand)` when more is hidden (Claude-Code's exec cell) — with the full
+/// expand)` when more is hidden — with the full
 /// output only in the separate tool-output view.
 ///
 /// A **running** bullet renders at rest (the flat grey) — this is the renderer
@@ -1173,7 +1173,7 @@ fn tool_cell_body(
     }
 
     // A `write`/`edit` cell in the numbered `llm::tools` format renders
-    // codex-style — numbers, hunk gaps, tints, syntax colour
+    // — numbers, hunk gaps, tints, syntax colour
     // ([`file_cell_lines`]); output that doesn't parse (old sessions, error
     // bodies) falls through to the legacy first-char colouring below.
     if let Some(body) = file_cell_lines(tool, width, true) {
@@ -1183,7 +1183,7 @@ fn tool_cell_body(
     }
 
     // An `edit`/`write` diff tool: coloured header + a multi-line `⎿` peek whose
-    // `+`/`-` rows are diff-coloured (the codex trick shows inline, not just in
+    // `+`/`-` rows are diff-coloured (the trick shows inline, not just in
     // the Ctrl+O view). Other backend tools keep the single collapsed peek line.
     if is_diff_tool(tool) && tool.status != ToolStatus::Running && !out_lines.is_empty() {
         let mut lines = tool_header_lines(tool, width, /*collapsed=*/ true, pulse, paths);
@@ -1318,7 +1318,7 @@ pub(super) fn result_full_block(out_lines: &[String], peek_width: usize) -> Vec<
         .collect()
 }
 
-/// The head peek of `out_lines`, folded Claude Code's way: its first
+/// The head peek of `out_lines`, folded way: its first
 /// [`TOOL_FOLD_ROWS`] display **rows** — each line wrapped to `peek_width`
 /// with `mode` ([`WrapMode::Output`] for command/shell output: word
 /// boundaries, spaces preserved, like the Ctrl+O view; [`WrapMode::Verbatim`]

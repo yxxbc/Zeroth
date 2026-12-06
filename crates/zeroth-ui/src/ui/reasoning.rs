@@ -175,7 +175,7 @@ fn gutter_body(text: &str, width: u16) -> Vec<Line<'static>> {
 
 /// 运行中思考块的标题行：`● Thinking…` —— 圆点按 `pulse` 闪，标签带状态行那条
 /// **流光**（[`shimmer_spans_from`]，和下方 `Working…` 同一个波；但底色压到
-/// 近白的 [`reasoning_shimmer_base`]，波峰之间是粗白而不是 codex 的灰）。
+/// 近白的 [`reasoning_shimmer_base`]，波峰之间是粗白而不是 的灰）。
 /// 后面依次接实时 token 数、展开/收起提示。
 ///
 /// 只做标题：推理正文**默认不上屏**（`docs/ui/redesign.md` §1.3.1）。运行中屏幕上

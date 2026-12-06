@@ -626,7 +626,7 @@ fn the_retry_clause_stands_out_in_its_own_colour() {
 
 #[test]
 fn status_line_always_ends_with_the_interrupt_hint() {
-    // codex 的可发现性提示，在任何阶段都是详情最后的暗色子句
+    // 的可发现性提示，在任何阶段都是详情最后的暗色子句
     // （docs/input/interrupt.md）。
     for status in [
         status(0, TokenArrow::Down, 0, None),

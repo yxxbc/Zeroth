@@ -109,7 +109,7 @@ fn checkpoints_are_off_until_a_directory_turns_them_on() {
 
 #[test]
 fn verbose_output_is_off_so_reads_and_searches_collapse_by_default() {
-    // Claude Code 的 `verbose: false` 默认（docs/ui/tool-groups.md）：一串
+    // 的 `verbose: false` 默认（docs/ui/tool-groups.md）：一串
     // 读、搜索和列目录会折叠成一行，直到用户要求看每一次调用。关闭不会写到
     // 文件里；打开才是目录条目记录的内容。
     let defaults = SessionSettings::default();
@@ -691,7 +691,7 @@ fn the_update_check_never_reaches_settings_json() {
 
 #[test]
 fn the_show_tips_row_is_on_by_default_and_cycles_anywhere() {
-    // Claude Code 的 `spinnerTipsEnabled`：默认开，直到被关掉。它不需要宿主
+    // 的 `spinnerTipsEnabled`：默认开，直到被关掉。它不需要宿主
     // 提供任何东西——不要配置目录，也不要闸门——所以永远不会不可用（没有
     // 配置目录时，选择只是不会被保存）。
     let mut settings = SessionSettings::default();
@@ -817,5 +817,25 @@ fn the_ask_timeout_row_follows_max_tool_calls() {
         .position(|row| *row == SettingKey::AskTimeout)
         .expect("listed");
     assert_eq!(rows[at - 1], SettingKey::MaxToolCalls);
-    assert_eq!(rows[at + 1], SettingKey::Tips);
+    assert_eq!(rows[at + 1], SettingKey::Language);
+}
+
+#[test]
+fn language_setting_cycles_and_defaults_to_auto() {
+    let mut settings = SessionSettings::default();
+    assert_eq!(settings.language, LanguageSetting::Auto);
+    assert_eq!(settings.value_text(SettingKey::Language, None), "auto");
+    // 默认 Auto 不写入 JSON，保持向后兼容。
+    assert!(!settings.to_json().contains("language"));
+
+    assert!(settings.cycle(SettingKey::Language));
+    assert_eq!(settings.language, LanguageSetting::En);
+    assert_eq!(settings.value_text(SettingKey::Language, None), "English");
+
+    assert!(settings.cycle(SettingKey::Language));
+    assert_eq!(settings.language, LanguageSetting::Zh);
+    assert_eq!(settings.value_text(SettingKey::Language, None), "中文");
+
+    assert!(settings.cycle(SettingKey::Language));
+    assert_eq!(settings.language, LanguageSetting::Auto);
 }

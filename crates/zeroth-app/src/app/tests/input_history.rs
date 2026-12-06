@@ -12,7 +12,7 @@ fn up_recalls_the_last_submitted_message() {
     assert_eq!(
         app.editor.input.cursor(),
         "first message".len(),
-        "recall puts the cursor at the end (codex's placement)"
+        "recall puts the cursor at the end"
     );
 }
 
@@ -58,7 +58,7 @@ fn adjacent_duplicate_submissions_collapse_in_history() {
     assert_eq!(
         app.composer.input_history.entries,
         ["same"],
-        "an entry identical to the newest is not re-recorded (codex)"
+        "an entry identical to the newest is not re-recorded"
     );
 }
 
@@ -120,7 +120,7 @@ fn a_seeded_duplicate_of_the_first_submission_is_not_re_persisted() {
 
 #[test]
 fn ctrl_c_cleared_draft_is_recallable_with_up() {
-    // codex's clear_for_ctrl_c records the cleared draft so ↑ undoes it.
+    // clear_for_ctrl_c records the cleared draft so ↑ undoes it.
     let mut app = App::new();
     app.editor.input = TextArea::from_text("draft the user cleared");
     app.on_key(ctrl('c'));
@@ -232,7 +232,7 @@ fn ctrl_r_steps_older_and_clamps_at_the_oldest_match() {
     type_query(&mut app, "git");
     app.on_key(ctrl('r'));
     assert_eq!(app.editor.input.text(), "git status");
-    // At the boundary the match is kept (codex's AtBoundary — no flicker).
+    // At the boundary the match is kept .
     app.on_key(ctrl('r'));
     assert_eq!(app.editor.input.text(), "git status");
     let search = app.overlays.history_search.as_ref().expect("search open");
@@ -301,7 +301,7 @@ fn recalling_a_bang_entry_restores_shell_mode() {
     type_query(&mut app, "!echo hello");
     app.on_key(key(KeyCode::Enter));
     // ↑ recalls the recorded "!echo hello" — absorbed back into the mode
-    // (codex records the full text and re-absorbs it on recall).
+    // .
     app.on_key(key(KeyCode::Up));
     assert!(app.shell_mode);
     assert_eq!(app.editor.input.text(), "echo hello");

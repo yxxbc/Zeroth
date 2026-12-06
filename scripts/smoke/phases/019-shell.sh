@@ -4,58 +4,71 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# `!` shell commands (docs/input/shell-command.md). Typing `!cmd` enters
-# shell mode: the bang is absorbed into the prompt (the composer reads `! cmd`,
-# not `❯ !cmd`) and the footer flips to "Shell mode". Enter from an idle
-# composer runs the command locally as a codex-style exec cell — the `! cmd`
-# header on the dark user-style line with its `⎿` output flush below (and
-# `⎿ Running…` while it runs); a long command is interruptible with Esc.
-S16="${S}_shell"
-launch "$S16" 80 24
-# Shell mode: the bang becomes the prompt and the footer hint shows.
-tmux send-keys -t "$S16" -l "!echo smoke_shell_ok"
+# Bang commands (docs/input/shell-command.md). A `!cmd` typed into the composer
+# turns it into shell mode: the bang is absorbed by the prompt, so the line
+# reads `! cmd` rather than `❯ !cmd`, and the footer hint becomes "Shell mode".
+# Enter from an idle composer runs the command as a codex-style exec cell: a
+# `! cmd` header on the dark user line, and flush beneath it a `⎿` output row
+# (`⎿ Running…` while the command still runs). A long command yields to Esc.
+SH_SESSION="${S}_shell"
+launch "$SH_SESSION" 80 24
+
+show() { # heading frame
+	echo "==== $1 ===="
+	printf '%s\n' "$2"
+}
+
+# Typing the bang: absorbed by the prompt, with the Shell mode hint below.
+tmux send-keys -t "$SH_SESSION" -l "!echo smoke_shell_ok"
 sleep 0.3
-shell_mode="$(tmux capture-pane -t "$S16" -p)"
-echo "==== captured visible screen (typing !echo … — Shell mode hint) ===="
-printf '%s\n' "$shell_mode"
-# Run it: Enter dispatches the command; poll for the cell's ⎿ output line.
-tmux send-keys -t "$S16" Enter
-shell_ran="$(wait_pane 6 "$S16" -S -40 -- -F "⎿  smoke_shell_ok")" # up to ~6s
-echo "==== captured pane (after !echo ran) ===="
-printf '%s\n' "$shell_ran"
-# A failing command resolves the cell red (non-zero exit) and keeps running.
-submit "$S16" "!exit 3"
-shell_fail="$(wait_pane 6 "$S16" -S -40 -- -F "exit status: 3")"
-echo "==== captured pane (after !exit 3 — failure) ===="
-printf '%s\n' "$shell_fail"
-# A long command runs with the `⎿ Running… (Ns)` preview and NO spinner status
-# line (req 3 — the elapsed rides the preview instead of the hidden status).
-submit "$S16" "!sleep 9"
-sleep 1.2 # let it run long enough to show a non-zero elapsed
-shell_running="$(tmux capture-pane -t "$S16" -p -S -40)"
-echo "==== captured pane (!sleep 9 running — ⎿ Running… (Ns) preview, no status) ===="
-printf '%s\n' "$shell_running"
-# Esc resolves the cell `⎿ Interrupted by user` — NOT the `Conversation
-# interrupted` notice (req 2: the shell cell is its own record).
-tmux send-keys -t "$S16" Escape
-shell_interrupt="$(wait_pane 4 "$S16" -S -40 -- -F "Interrupted by user")" # up to ~4s — far less than the 9s sleep
-echo "==== captured pane (after Esc interrupts !sleep 9) ===="
-printf '%s\n' "$shell_interrupt"
-tmux kill-session -t "$S16" 2>/dev/null
-# How each command ran rides its record in the rollout
-# (docs/state/rollout-records.md): its exit status, its time, why it failed.
-# The recorder writes at the loop bottom, so poll for the third call's line.
+shell_mode="$(pane "$SH_SESSION")"
+show "captured visible screen (typing !echo … — Shell mode hint)" "$shell_mode"
+
+# Enter dispatches it; wait for the cell's output row.
+tmux send-keys -t "$SH_SESSION" Enter
+shell_ran="$(wait_pane 6 "$SH_SESSION" -S -40 -- -F "⎿  smoke_shell_ok")"
+show "captured pane (after !echo ran)" "$shell_ran"
+
+# A failing command paints the cell as an error (non-zero exit) without
+# interrupting the session.
+submit "$SH_SESSION" "!exit 3"
+shell_fail="$(wait_pane 6 "$SH_SESSION" -S -40 -- -F "exit status: 3")"
+show "captured pane (after !exit 3 — failure)" "$shell_fail"
+
+# A long command gets the `⎿ Running… (Ns)` preview and no spinner status line
+# (req 3: for shell commands the elapsed time belongs to the preview, the status
+# line stays hidden).
+submit "$SH_SESSION" "!sleep 9"
+sleep 1.2 # long enough that the elapsed counter is past zero
+shell_running="$(pane "$SH_SESSION" -S -40)"
+show "captured pane (!sleep 9 running — ⎿ Running… (Ns) preview, no status)" "$shell_running"
+
+# Esc settles the cell as `⎿ Interrupted by user`, not as the generic
+# `Conversation interrupted` notice (req 2: the shell cell is its own record).
+tmux send-keys -t "$SH_SESSION" Escape
+shell_interrupt="$(wait_pane 4 "$SH_SESSION" -S -40 -- -F "Interrupted by user")"
+show "captured pane (after Esc interrupts !sleep 9)" "$shell_interrupt"
+
+tmux kill-session -t "$SH_SESSION" 2>/dev/null
+
+# Each command's record in the rollout (docs/state/rollout-records.md) carries
+# how it ran: exit status, duration, and the reason it stopped. The recorder
+# flushes at the bottom of the loop, so give the third call's row time to land.
+rollout_tools() {
+	cat "$SMOKE_SESSIONS"/*/*/*/rollout-*.jsonl 2>/dev/null | grep -F '"type":"tool"'
+}
 shell_rollout=""
-for _ in $(seq 1 30); do
-	shell_rollout="$(cat "$SMOKE_SESSIONS"/*/*/*/rollout-*.jsonl 2>/dev/null | grep -F '"type":"tool"')"
-	[ "$(printf '%s\n' "$shell_rollout" | grep -c '"shell":true')" -ge 3 ] && break
-	sleep 0.1
-done
-echo "==== the rollout's tool lines ===="
-printf '%s\n' "$shell_rollout"
-shell_ok_line="$(printf '%s\n' "$shell_rollout" | grep -F '"name":"echo smoke_shell_ok"')"
-shell_fail_line="$(printf '%s\n' "$shell_rollout" | grep -F '"name":"exit 3"')"
-shell_sleep_line="$(printf '%s\n' "$shell_rollout" | grep -F '"name":"sleep 9"')"
+have_three() {
+	shell_rollout="$(rollout_tools)"
+	[ "$(printf '%s\n' "$shell_rollout" | grep -c '"shell":true')" -ge 3 ]
+}
+poll 3 have_three
+show "the rollout's tool lines" "$shell_rollout"
+
+field() { printf '%s\n' "$1" | grep -F "$2"; }
+shell_ok_line="$(field "$shell_rollout" '"name":"echo smoke_shell_ok"')"
+shell_fail_line="$(field "$shell_rollout" '"name":"exit 3"')"
+shell_sleep_line="$(field "$shell_rollout" '"name":"sleep 9"')"
 
 # Phase 19: `!` shell commands.
 expect_has "$shell_mode" -F "Shell mode" "typing a !command did not show the 'Shell mode' footer hint"
@@ -73,9 +86,9 @@ expect_lacks "$shell_running" -F "esc to interrupt" "a running !command showed t
 # commit the redundant `Conversation interrupted` notice (the cell is the record).
 expect_has "$shell_interrupt" -F "Interrupted by user" "Esc did not resolve a long-running !command as '⎿ Interrupted by user'"
 expect_lacks "$shell_interrupt" -F "Conversation interrupted" "a shell interrupt committed the redundant 'Conversation interrupted' notice — req 2: the ⎿ cell is the record"
-# The rollout records how each command ran (docs/state/rollout-records.md): a
-# success's exit and time, a failure's exit and kind, and an Esc'd command's
-# kind with the second-plus it ran before the Esc — but no exit status.
+# The record itself: success keeps exit + duration and no error kind; failure
+# keeps its exit and a tool_error kind; an Esc'd command keeps an interrupted
+# kind and the seconds it ran, but no exit status.
 expect_has "$shell_ok_line" -F '"exit_code":0' "a !command's record lacks its exit status"
 expect_has "$shell_ok_line" -E '"duration_ms":[0-9]+' "a !command's record lacks its time"
 expect_lacks "$shell_ok_line" -F '"error_kind"' "a successful !command's record names an error kind"

@@ -83,7 +83,7 @@ enum Severity {
 
 impl HookSaid {
     /// 出错 hook 的一行——`Stop hook error: ./check.sh failed (exit 1): …`，
-    /// 也就是 Claude Code 那种点名 hook 的 `Stop hook error:` 行——由解析时
+    /// 也就是 那种点名 hook 的 `Stop hook error:` 行——由解析时
     /// 写下的警告构造。runner 的每条警告都以 `hook {label} …` 开头
     /// （`hooks::hook_label`），所以只去掉那个词、留下标签：折叠单元格不显示
     /// hook 名，行文字才是说明“是哪一个坏了”的地方。其他形状的警告则原样

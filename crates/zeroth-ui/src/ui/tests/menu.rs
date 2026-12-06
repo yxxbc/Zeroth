@@ -552,7 +552,7 @@ fn the_palette_lists_the_active_models_speed_tiers_after_model() {
 #[test]
 fn a_degenerate_width_ellipsizes_the_command_name() {
     // 宽度不足描述列时根本没有空间放描述；只显示标记和名字，名字以 `…`
-    // 收到剩余宽度内——类似 `codex` 的弹窗形状（`/statuslin…`）——而不是
+    // 收到剩余宽度内——类似 `builtin` 的弹窗形状（`/statuslin…`）——而不是
     // 在缓冲区边缘被硬切。
     let lines = command_menu_lines(&palette("/settings", 0), 7);
     let text = plain(&lines[0]);
@@ -1192,7 +1192,7 @@ fn the_band_lists_every_binding_the_composer_answers() {
 
 #[test]
 fn shortcuts_lines_flip_the_esc_entry_while_a_turn_runs() {
-    // `codex` 的退出条目随上下文变化：任务运行时显示 “to interrupt”。
+    // `builtin` 的退出条目随上下文变化：任务运行时显示 “to interrupt”。
     // 我们的 Esc 条目也照此翻转。
     let idle: String = shortcut_band(false, false, 80).iter().map(plain).collect();
     let busy: String = shortcut_band(true, false, 80).iter().map(plain).collect();

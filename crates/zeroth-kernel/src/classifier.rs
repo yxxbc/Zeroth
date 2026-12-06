@@ -1,6 +1,6 @@
 //! The **auto mode classifier** (`docs/state/permissions.md`): the silent LLM
 //! safety check a shell command or interactive session input goes through in
-//! [`PermissionMode::Auto`] instead of the user prompt — Claude Code's
+//! [`PermissionMode::Auto`] instead of the user prompt —
 //! auto-mode classifier, on the session's own provider.
 //!
 //! The request/response shape follows the reference: a fixed system prompt
@@ -357,7 +357,7 @@ pub fn parse_verdict(text: &str) -> Result<ClassifierVerdict, String> {
 
 /// The auto mode classifier bound to one provider: a tools-free client on
 /// the session's model (or the `ZEROTH_CLASSIFIER_MODEL` override — a
-/// cheap fast model on the same provider, Claude Code's small-model slot),
+/// cheap fast model on the same provider, small-model slot),
 /// plus the working directory named in every user prompt.
 const VERDICT_CACHE_MAX_ENTRIES: usize = 64;
 

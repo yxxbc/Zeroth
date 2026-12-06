@@ -299,7 +299,7 @@ fn ctrl_v_requests_an_image_paste() {
 
 #[test]
 fn ctrl_alt_v_also_requests_an_image_paste() {
-    // The WSL-friendly alias — codex binds both Ctrl+V and Ctrl+Alt+V.
+    // The WSL-friendly alias — binds both Ctrl+V and Ctrl+Alt+V.
     let mut app = App::new();
     let key = KeyEvent::new(
         KeyCode::Char('v'),
@@ -738,7 +738,7 @@ fn a_paste_mid_search_flattens_control_characters_into_the_query() {
 
 #[test]
 fn typing_a_bang_into_an_empty_composer_enters_shell_mode() {
-    // codex's absorbed prefix: the `!` flips the mode flag and is *not*
+    // absorbed prefix: the `!` flips the mode flag and is *not*
     // inserted — the prompt renders it instead (`! pwd`, not `❯ !pwd`).
     let mut app = App::new();
     type_query(&mut app, "!pwd");
@@ -775,10 +775,7 @@ fn an_empty_bang_posts_the_help_notice_and_stays_in_the_mode() {
         app.on_key(key(KeyCode::Enter)),
         Action::Notice(SHELL_EMPTY_NOTICE.to_string())
     );
-    assert!(
-        app.shell_mode,
-        "codex keeps the mode open on the help notice"
-    );
+    assert!(app.shell_mode, "keeps the mode open on the help notice");
     type_query(&mut app, "   ");
     assert_eq!(
         app.on_key(key(KeyCode::Enter)),
@@ -828,7 +825,7 @@ fn typing_filters_the_rows_and_reseats_the_selection() {
     let picker = app.overlays.resume_picker.as_ref().unwrap();
     assert_eq!(picker.query, "wrap");
     assert_eq!(picker.selected, 0, "a query edit reseats the selection");
-    // Case-insensitive substring over the preview (codex's matches_query).
+    // Case-insensitive substring over the preview .
     let matches = picker.matches();
     assert_eq!(matches.len(), 2);
     assert_eq!(matches[0].preview, "wrap bug");
@@ -847,7 +844,7 @@ fn backspace_pops_the_query() {
 
 #[test]
 fn a_paste_joins_the_picker_search_query_flattened() {
-    // Codex normalizes a pasted search query: whitespace runs collapse to
+    // normalizes a pasted search query: whitespace runs collapse to
     // single spaces, a non-empty query gains a separating space, and a
     // whitespace-only paste is ignored.
     let mut app = picker_app(&[("a", "wrap bug"), ("b", "other")]);

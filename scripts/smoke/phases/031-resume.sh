@@ -4,81 +4,72 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# /resume SESSION RECORDING + PICKER (docs/state/resume.md). Every
-# conversation records to a rollout JSONL file under ZEROTH_SESSIONS_DIR
-# (created lazily on the first user message — the session_meta line first). A
-# second launch's /resume opens the full-screen session picker (the
-# slash-tiled R E S U M E title, a "Type to search" line, the saved session's
-# `❯ {age} {preview}` row); Enter loads the conversation back inline — the old
-# exchange repainted from the file — and a follow-up turn APPENDS to the SAME
-# file (still exactly one rollout). /clear then starts a FRESH file: the next
-# message must land in a second rollout, the resumed one untouched.
-S31="${S}_resume"
-RESUME_DIR="$(mktemp -d "$SMOKE_TMP/sessions.XXXXXX")"
-RAPP="env $CFG_ENV ZEROTH_SESSIONS_DIR=$RESUME_DIR ZEROTH_STARTUP_DELAY_MS=$SMOKE_STARTUP_MS $BIN"
-launch "$S31" 80 24 "$RAPP"
-submit "$S31" "$USER_MSG"
-wait_summaries 20.1 "$S31" 1 -S -40 >/dev/null # instance 1, turn 1 settles
-tmux send-keys -t "$S31" C-c # quit instance 1 (empty composer)
-sleep 0.4
-tmux kill-session -t "$S31" 2>/dev/null
-resume_files_after_one="$(find "$RESUME_DIR" -type f -name 'rollout-*.jsonl' | wc -l | tr -d ' ')"
-resume_first_file="$(find "$RESUME_DIR" -type f -name 'rollout-*.jsonl' | head -1)"
-resume_file_head="$(head -c 300 "$resume_first_file" 2>/dev/null)"
-echo "==== recorded rollout head (instance 1's session file) ===="
-printf '%s\n' "$resume_file_head"
-launch "$S31" 80 24 "$RAPP"
-tmux send-keys -t "$S31" -l "/resume"
-sleep 0.3
-tmux send-keys -t "$S31" Enter # run the palette's highlighted /resume
-sleep 0.6
-resume_picker="$(tmux capture-pane -t "$S31" -p)"
-echo "==== captured pane (/resume — the session picker on the alt screen) ===="
-printf '%s\n' "$resume_picker"
-tmux send-keys -t "$S31" Enter # resume the highlighted session
-sleep 0.8
-resume_loaded="$(tmux capture-pane -t "$S31" -p -S -60)"
-echo "==== captured pane (Enter — the saved conversation repainted inline) ===="
-printf '%s\n' "$resume_loaded"
-submit "$S31" "again please"
-# The follow-up turn: the loaded summary plus its own make two.
-resume_appended="$(wait_summaries 20.1 "$S31" 2 -S -200)"
-echo "==== captured pane (follow-up turn on the resumed session) ===="
-printf '%s\n' "$resume_appended"
-resume_files_after_append="$(find "$RESUME_DIR" -type f -name 'rollout-*.jsonl' | wc -l | tr -d ' ')"
-# 20 KB, not 2: one turn's records now carry a numbered read and a diff, so a
-# small tail no longer reaches back to the user message that opened it.
-resume_appended_tail="$(tail -c 20000 "$resume_first_file" 2>/dev/null)"
-tmux send-keys -t "$S31" -l "/clear"
-sleep 0.3
-tmux send-keys -t "$S31" Enter
-sleep 0.4
-submit "$S31" "fresh session"
-wait_for 20.1 "$S31" -S -40 -- -E "^$SUMMARY_RE" # the post-/clear turn (the only summary on the cleared screen)
-sleep 0.3
-resume_files_after_clear="$(find "$RESUME_DIR" -type f -name 'rollout-*.jsonl' | wc -l | tr -d ' ')"
-tmux kill-session -t "$S31" 2>/dev/null
+# A conversation writes a rollout JSONL file under ZEROTH_SESSIONS_DIR, lazily
+# on the first user message, starting with its session_meta line. The phase
+# then starts a second process: `/resume` opens the full-screen picker (RS
+# slash-tiled title, search placeholder, saved preview row), Enter repaints
+# the conversation inline, and the next turn appends to the very same file.
+# `/clear` must instead begin a second rollout, leaving the resumed file alone.
+resume_sess="${S}_resume"
+sessions_dir="$(mktemp -d "$SMOKE_TMP/sessions.XXXXXX")"
+resume_app="env $CFG_ENV ZEROTH_SESSIONS_DIR=$sessions_dir ZEROTH_STARTUP_DELAY_MS=$SMOKE_STARTUP_MS $BIN"
+rollouts() { find "$sessions_dir" -type f -name 'rollout-*.jsonl'; }
+rollout_count() { rollouts | wc -l | tr -d ' '; }
 
-# Phase 31: /resume — record a session, pick it, load it, append to it.
-if [ "$resume_files_after_one" != "1" ]; then
-	fail "instance 1 should have recorded exactly one rollout file, found $resume_files_after_one"
+launch "$resume_sess" 80 24 "$resume_app"
+submit "$resume_sess" "$USER_MSG"
+wait_summaries 20.1 "$resume_sess" 1 -S -40 >/dev/null
+keys "$resume_sess" C-c
+sleep 0.4
+tmux kill-session -t "$resume_sess" 2>/dev/null
+
+first_count="$(rollout_count)"
+first_rollout="$(rollouts | head -1)"
+rollout_head="$(head -c 300 "$first_rollout" 2>/dev/null)"
+dump "head of the first instance's rollout" "$rollout_head"
+
+launch "$resume_sess" 80 24 "$resume_app"
+type_text "$resume_sess" "/resume"
+sleep 0.3
+keys "$resume_sess" Enter
+picker="$(wait_pane 5 "$resume_sess" -F "R E S U M E")"
+dump "the /resume picker" "$picker"
+keys "$resume_sess" Enter
+sleep 0.8
+loaded="$(pane "$resume_sess" -S -60)"
+dump "the saved conversation repainted inline" "$loaded"
+
+submit "$resume_sess" "again please"
+appended="$(wait_summaries 20.1 "$resume_sess" 2 -S -200)"
+dump "follow-up turn on the resumed session" "$appended"
+after_append_count="$(rollout_count)"
+# 20 KB: one turn's records now include a numbered read and a diff, so the
+# opening user message is no longer within a small tail.
+appended_tail="$(tail -c 20000 "$first_rollout" 2>/dev/null)"
+
+type_text "$resume_sess" "/clear"
+sleep 0.3
+keys "$resume_sess" Enter
+sleep 0.4
+submit "$resume_sess" "fresh session"
+wait_for 20.1 "$resume_sess" -S -40 -- -E "^$SUMMARY_RE"
+sleep 0.3
+after_clear_count="$(rollout_count)"
+tmux kill-session -t "$resume_sess" 2>/dev/null
+
+expect_eq "$first_count" "1" "the first instance should have one rollout file"
+expect_has "$rollout_head" -F '"type":"session_meta"' "the rollout does not begin with session_meta"
+expect_has "$picker" -F "R E S U M E" "/resume did not show the picker title"
+expect_has "$picker" -F "Type to search" "the picker's search placeholder is missing"
+expect_has "$picker" -F "Filter: [Cwd] All" "the Filter toolbar does not default to Cwd"
+expect_has "$picker" -F "Sort: [Updated] Created" "the Sort toolbar does not default to Updated"
+expect_has "$picker" -E "ago|now" "the picker shows no humanized age"
+if ! printf '%s' "$picker" | grep -qF "❯" || ! printf '%s' "$picker" | grep -qF "$USER_MSG"; then
+	fail "the session preview row ('❯ {age} $USER_MSG') is missing"
 fi
-expect_has "$resume_file_head" -F '"type":"session_meta"' "the rollout file does not open with a session_meta line"
-expect_has "$resume_picker" -F "R E S U M E" "/resume did not open the session picker (no slash-tiled R E S U M E title)"
-expect_has "$resume_picker" -F "Type to search" "the picker's search line placeholder is missing"
-expect_has "$resume_picker" -F "Filter: [Cwd] All" "the picker's Filter toolbar tab pair is missing (or not defaulting to Cwd)"
-expect_has "$resume_picker" -F "Sort: [Updated] Created" "the picker's Sort toolbar tab pair is missing (or not defaulting to Updated)"
-expect_has "$resume_picker" -E "ago|now" "the picker shows no humanized session age (neither '…s ago' nor 'now')"
-if ! printf '%s' "$resume_picker" | grep -qF "❯" || ! printf '%s' "$resume_picker" | grep -qF "$USER_MSG"; then
-	fail "the saved session's preview row ('❯ {age} $USER_MSG') is not listed"
-fi
-expect_has "$resume_loaded" -F "❯ $USER_MSG" "resuming did not repaint the saved user message inline"
-expect_has "$resume_loaded" -F "$EXPECT_REPLY" "resuming did not repaint the saved assistant reply inline"
-expect_has "$resume_appended" -F "❯ again please" "the follow-up turn on the resumed session never ran"
-if [ "$resume_files_after_append" != "1" ]; then
-	fail "the follow-up turn should append to the SAME rollout file, found $resume_files_after_append files"
-fi
-expect_has "$resume_appended_tail" -F "again please" "the resumed rollout file did not gain the follow-up message"
-if [ "$resume_files_after_clear" != "2" ]; then
-	fail "/clear should start a fresh rollout file (expected 2 files, found $resume_files_after_clear)"
-fi
+expect_has "$loaded" -F "❯ $USER_MSG" "resume did not repaint the saved user message"
+expect_has "$loaded" -F "$EXPECT_REPLY" "resume did not repaint the saved assistant reply"
+expect_has "$appended" -F "❯ again please" "the follow-up turn never ran on the resumed session"
+expect_eq "$after_append_count" "1" "the follow-up should append to the one rollout, not create another"
+expect_has "$appended_tail" -F "again please" "the rollout did not receive the follow-up message"
+expect_eq "$after_clear_count" "2" "/clear should have started a second rollout file"

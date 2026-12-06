@@ -1417,7 +1417,7 @@ mod attachment_cache {
         std::fs::write(&path, &png).unwrap();
 
         let first = attachment_data_url(&path).expect("读得出来的图能编码");
-        assert_eq!(&*first, data_url("image/png", &png));
+        assert_eq!(first.to_data_url(), data_url("image/png", &png));
         let again = attachment_data_url(&path).expect("还在");
         assert!(
             AttachmentUrl::ptr_eq(&first, &again),
@@ -1447,7 +1447,7 @@ mod attachment_cache {
             !AttachmentUrl::ptr_eq(&first, &second),
             "变了的文件是新的一条"
         );
-        assert_eq!(&*second, data_url("image/png", &replacement));
+        assert_eq!(second.to_data_url(), data_url("image/png", &replacement));
     }
 
     #[test]
@@ -1473,7 +1473,7 @@ mod attachment_cache {
         let jpeg = jpeg_of(64, 48);
         std::fs::write(&path, &jpeg).unwrap();
         let remembered = remember_attachment(&path, &jpeg, "image/jpeg");
-        assert_eq!(&*remembered, data_url("image/jpeg", &jpeg));
+        assert_eq!(remembered.to_data_url(), data_url("image/jpeg", &jpeg));
         let later = attachment_data_url(&path).expect("走缓存");
         assert!(AttachmentUrl::ptr_eq(&remembered, &later));
     }
@@ -1570,7 +1570,7 @@ mod attachment_cache {
         std::fs::write(&path, &png).unwrap();
         let small = downscale_to(&png, image::ImageFormat::Png, 2000).expect("被缩");
         assert_eq!(
-            &*attachment_data_url(&path).unwrap(),
+            &*attachment_data_url(&path).unwrap().to_data_url(),
             data_url("image/png", &small.bytes),
             "发上去的是 2000 像素的那份载荷"
         );
@@ -1580,7 +1580,7 @@ mod attachment_cache {
             ..ImagePolicy::default()
         });
         assert_eq!(
-            &*attachment_data_url(&path).unwrap(),
+            &*attachment_data_url(&path).unwrap().to_data_url(),
             data_url("image/png", &png),
             "开关关了原件原样上去——条目按设置重新取键"
         );
@@ -1593,7 +1593,7 @@ mod attachment_cache {
         let jpeg = jpeg_of(80, 60);
         std::fs::write(&path, &jpeg).unwrap();
         assert_eq!(
-            &*attachment_data_url(&path).unwrap(),
+            &*attachment_data_url(&path).unwrap().to_data_url(),
             data_url("image/jpeg", &jpeg)
         );
     }

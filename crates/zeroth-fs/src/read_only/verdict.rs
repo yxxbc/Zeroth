@@ -16,7 +16,7 @@ use super::shared::{FIND_WRITES, uniq_positionals};
 /// The most simple commands one line may chain and still be judged.
 const MAX_SEGMENTS: usize = 50;
 
-/// Programs that are read-only with any words at all (Claude Code's
+/// Programs that are read-only with any words at all (
 /// `makeRegexForSafeCommand` list): none of them has a flag that writes a
 /// file or runs a program, and the shell constructs that could (a redirect,
 /// a substitution) are refused before the words are read.

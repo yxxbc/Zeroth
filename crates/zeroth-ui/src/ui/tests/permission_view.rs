@@ -604,7 +604,7 @@ fn the_call_being_asked_about_stays_visible_above_the_prompt() {
 
 #[test]
 fn the_pending_call_shows_a_waiting_row_like_its_siblings() {
-    // Claude Code 的观感：提示下方的调用与批处理兄弟完全一样——表头下压
+    // 的观感：提示下方的调用与批处理兄弟完全一样——表头下压
     // 一行暗色 ⎿ Waiting…。它是真的在**等待**（批准接缝先于 ToolStart
     // 运行，因此什么都还没开始）。
     let state = waiting_write();

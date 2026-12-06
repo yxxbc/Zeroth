@@ -44,6 +44,11 @@ pub(crate) enum WorkerEvent {
     /// chain's last complaint, shown as a red toast. Success sends nothing —
     /// the desktop window itself is the feedback.
     OpenFailed(String),
+    /// 后台为指定 rollout 文件生成了新的会话主题标题。
+    SessionTitle {
+        path: PathBuf,
+        title: String,
+    },
 }
 
 /// One conversation's runtime state.
@@ -113,6 +118,10 @@ pub(crate) struct Conversation {
     pub(crate) device_rx: tokio::sync::mpsc::UnboundedReceiver<DeviceEvent>,
     pub(crate) device_cancel: Option<CancelToken>,
     pub(crate) device_expires: Option<Instant>,
+    /// 本会话是否已发起过自动标题生成（避免每轮重复请求）。
+    pub(crate) title_requested: bool,
+    /// 打开 `/resume` 时后台补全历史会话标题的取消令牌。
+    pub(crate) title_backfill_cancel: Option<CancelToken>,
     /// The `/model` picker's fetch results (`docs/providers/llm.md`), and the startup
     /// capability probe's own channel — separate so a concurrently-open picker
     /// can't confuse the results (`docs/providers/reasoning.md`).

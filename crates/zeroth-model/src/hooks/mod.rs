@@ -8,7 +8,7 @@
 //! 与 `session`、`history` 各自处理 JSONL 格式时的切分方式相同。真正拉起
 //! 进程属于边界层的职责（`llm::hooks`）。
 //!
-//! 线上协议照搬 **Claude Code**，没有另起炉灶；codex 的 `hooks` crate 对着
+//! 线上协议照搬 **builtin**，没有另起炉灶；的 `hooks` crate 对着
 //! 的也是同一份协议（它的引擎类型名字就叫 `ClaudeHooksEngine`）。因此，为
 //! 这两者写的钩子脚本放到这里可以原样使用。协议两半的拼写并不一致，两份
 //! 参考实现都承认这种不对称，所以这里也照原样保留：**payload 是

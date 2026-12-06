@@ -4,176 +4,146 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# an alternate-screen overlay is SILENT on a page that has not
-# changed, so its text can be selected and copied WHILE A TURN RUNS
-# (docs/ui/overlay-repaint.md). A terminal drops the user's mouse selection the
-# moment the cells under it are rewritten, and the overlay used to
-# re-serialize every cell of the screen on every frame — up to 120 a second
-# while a turn streamed, floored at ~31 by the status animation's clock chain
-# — so text in Ctrl+O / Ctrl+D could not be copied until the turn finished
-# (the reported bug). `draw_overlay` now diffs against the frame already on
-# the alternate screen and emits nothing at all when nothing moved, and the
-# draw tick stops re-arming the clock chain under an overlay (none of what it
-# animates is on screen there). Measured, not eyeballed: `tmux pipe-pane`
-# captures every byte the app writes to the pane. The turn is a 30s local
-# `!sleep`, so it is unambiguously ACTIVE for the whole window and the pane's
-# own liveness is asserted after each measurement. The INLINE control must
-# write something — otherwise a zero would only prove the meter is broken —
-# and each overlay must then write nothing while still coming back to life on
-# the next keypress.
-S94="${S}_overlaysilence"
-op_bytes() { # keys… → bytes written to the pane over 2s of an active turn
+# Copying text out of an overlay while a turn streams is only possible if the
+# overlay stops rewriting cells: a terminal discards a mouse selection the
+# instant the cells beneath it change. Later `draw_overlay` diffs against the
+# alternate screen's current frame and emits nothing when the page is still,
+# and the draw tick no longer keeps the animation clock alive underneath an
+# overlay. The probe is a 30-second local `!sleep`, so the turn is definitely
+# running: count bytes with `tmux pipe-pane` for the inline view (which must
+# write, or the meter proves nothing) and for Ctrl+D / Ctrl+O (which must not).
+# Then prove silence is not a freeze: a live page still repaints, an
+# incrementally painted overlay matches a full repaint cell for cell, and the
+# animation clock resumes after an overlay round trip.
+phase_sess="${S}_overlaysilence"
+
+write_bytes() { # SESSION SECONDS → bytes the app wrote in that window
+	local sess="$1" secs="$2" sink count
+	sink="$(mktemp "${TMPDIR:-/tmp}/zeroth-bytes.XXXXXX")"
+	tmux pipe-pane -t "$sess" -o "cat >> '$sink'"
+	sleep "$secs"
+	tmux pipe-pane -t "$sess"
+	count="$(wc -c <"$sink" | tr -d '[:space:]')"
+	rm -f "$sink"
+	printf '%s' "$count"
+}
+
+overlay_writes() { # SESSION [KEYS…] → bytes over 2s with a !sleep turn active
 	local sess="$1"
 	shift
 	tmux kill-session -t "$sess" 2>/dev/null
-	tmux new-session -d -s "$sess" -x 100 -y 30 "$APP"
-	sleep 0.7
-	tmux send-keys -t "$sess" -l '!sleep 30'
+	launch "$sess" 100 30
+	type_text "$sess" '!sleep 30'
 	sleep 0.3
-	tmux send-keys -t "$sess" Enter
-	local started=""
-	for _ in $(seq 1 80); do
-		if tmux capture-pane -t "$sess" -p | grep -qF "Running…"; then
-			started=1
-			break
-		fi
-		sleep 0.1
-	done
-	if [ -z "$started" ]; then
-		echo "-1"
+	keys "$sess" Enter
+	if ! wait_for 8 "$sess" -F "Running…"; then
+		printf '%s' "-1"
 		return
 	fi
-	local k
-	for k in "$@"; do
-		tmux send-keys -t "$sess" "$k"
+	local key
+	for key in "$@"; do
+		keys "$sess" "$key"
 		sleep 0.5
 	done
 	sleep 0.3
-	local log="${TMPDIR:-/tmp}/zeroth_smoke_bytes_$$_${sess##*_}"
-	: >"$log"
-	tmux pipe-pane -t "$sess" -o "cat >> $log"
-	sleep 2
-	tmux pipe-pane -t "$sess"
-	wc -c <"$log"
-	rm -f "$log"
+	write_bytes "$sess" 2
 }
-inline_bytes="$(op_bytes "${S94}_inline")"
-# The meter itself: the inline view animates its status line, so it MUST write.
-if [ "${inline_bytes:-0}" -le 0 ]; then
-	fail "the inline control wrote $inline_bytes bytes during an active turn, so the byte meter proves nothing"
+
+inline_writes="$(overlay_writes "${phase_sess}_plain")"
+# Control: the inline status line animates, so it has to write something.
+if [ "${inline_writes:-0}" -le 0 ]; then
+	fail "inline control wrote $inline_writes bytes during a running turn — the meter is not measuring"
 fi
-for probe in "C-d:the Ctrl+D context view" "C-o:the Ctrl+O transcript"; do
-	key="${probe%%:*}"
-	what="${probe#*:}"
-	got="$(op_bytes "${S94}_${key//-/}" "$key")"
-	echo "==== Phase 94: $what wrote $got bytes over 2s of an active turn (inline control: $inline_bytes) ===="
-	if [ "${got:-1}" -lt 0 ]; then
-		fail "the shell turn never started under $what"
-	elif [ "${got:-1}" -ne 0 ]; then
-		fail "$what rewrote the terminal ($got bytes) over an unchanged page: a mouse selection there is dropped, so its text cannot be copied mid-turn"
+
+for case_spec in "C-d|the Ctrl+D context view" "C-o|the Ctrl+O transcript"; do
+	overlay_key="${case_spec%%|*}"
+	overlay_name="${case_spec#*|}"
+	wrote="$(overlay_writes "${phase_sess}_${overlay_key//-/}" "$overlay_key")"
+	note "$overlay_name wrote $wrote bytes in 2s of a running turn (inline control wrote $inline_writes)"
+	if [ "${wrote:-1}" -lt 0 ]; then
+		fail "the shell turn never started beneath $overlay_name"
+	elif [ "${wrote:-1}" -ne 0 ]; then
+		fail "$overlay_name rewrote the terminal ($wrote bytes) although its page was unchanged — a selection there cannot survive mid-turn"
 	fi
 done
-# …and silence is not death: the page still repaints the moment its content
-# changes. Open the transcript mid-turn, let the reply stream under it, and
-# assert the view actually moved — the diff baseline going stale would show
-# here as a frozen page.
-tmux kill-session -t "$S94" 2>/dev/null
-tmux new-session -d -s "$S94" -x 100 -y 30 "$APP"
-sleep 0.7
-tmux send-keys -t "$S94" -l "$USER_MSG"
+
+# A still page is silent; a changing one is not. Open the transcript while the
+# reply streams underneath and require that the view actually moved.
+tmux kill-session -t "$phase_sess" 2>/dev/null
+launch "$phase_sess" 100 30
+type_text "$phase_sess" "$USER_MSG"
 sleep 0.3
-tmux send-keys -t "$S94" Enter
+keys "$phase_sess" Enter
 sleep 0.4
-tmux send-keys -t "$S94" C-o # open before the dummy's pre-stream pause ends
+keys "$phase_sess" C-o
 sleep 0.5
-live_a="$(tmux capture-pane -t "$S94" -p)"
-wait_for 12 "$S94" -F "$EXPECT_REPLY" # …and let the reply stream under it
+transcript_before="$(pane "$phase_sess")"
+wait_for 12 "$phase_sess" -F "$EXPECT_REPLY"
 sleep 1.2
-live_b="$(tmux capture-pane -t "$S94" -p)"
-echo "==== Phase 94: the transcript after the reply streamed under it ===="
-printf '%s\n' "$live_b" | sed -n '1,14p'
-expect_has "$live_b" -F "Transcript" "the transcript is not up"
-if [ "$live_a" = "$live_b" ]; then
-	fail "the overlay froze: the reply streamed underneath and the page never repainted (a stale diff baseline)"
+transcript_after="$(pane "$phase_sess")"
+note "the transcript after the reply streamed underneath"
+printf '%s\n' "$transcript_after" | sed -n '1,14p'
+expect_has "$transcript_after" -F "Transcript" "the transcript overlay is not open"
+if [ "$transcript_before" = "$transcript_after" ]; then
+	fail "the overlay froze: the streamed reply never changed the page (stale diff baseline)"
 fi
-expect_has "$live_b" -F "$EXPECT_REPLY" "the streamed reply never reached the open transcript"
-# …and the OTHER half, which the byte count cannot see: that the incremental
-# paints leave the *right* cells on screen. Let the whole turn settle under the
-# overlay (hundreds of diff frames), scroll away from the tail and back (more
-# diffs), then resize away and straight back — a burst whose net size is the one
-# the baseline records, which is why `resized` drops that baseline outright
-# instead of trusting the area check (whether the two events actually coalesce
-# into one frame is up to the scheduler, so this is a best-effort reproduction
-# and a permanent guard on the post-resize repaint path either way). Finally
-# close and REOPEN: `enter_overlay` clears the alternate screen, so that frame
-# is a pure full repaint of the same content at the same scroll seat (End
-# re-engaged tail-follow, and an open re-arms it). The two screens must match
-# exactly — any mismatch is a cell the diff path left stale.
-wait_for 18 "$S94" -F "$SETTLED_REPLY" # let the turn finish under the overlay
-sleep 1.0 # StreamDone + the Done-for summary land under it
+expect_has "$transcript_after" -F "$EXPECT_REPLY" "the streamed reply did not appear in the open transcript"
+
+# The bytes don't show correctness, only activity. Let the turn settle under
+# the overlay, scroll away and back, resize out and in, then close and reopen:
+# reopening clears the alternate screen and repaints the same content at the
+# same seat, so the two captures must be identical. Any difference is a cell
+# the incremental path left stale. (The resize burst is best effort: whether
+# the two resizes coalesce depends on the scheduler.)
+wait_for 18 "$phase_sess" -F "$SETTLED_REPLY"
+sleep 1.0
 for _ in 1 2 3; do
-	tmux send-keys -t "$S94" PageUp
+	keys "$phase_sess" PageUp
 	sleep 0.15
 done
-tmux send-keys -t "$S94" End
+keys "$phase_sess" End
 sleep 0.5
-tmux resize-window -t "$S94" -x 88 -y 26 2>/dev/null
-tmux resize-window -t "$S94" -x 100 -y 30 2>/dev/null
+tmux resize-window -t "$phase_sess" -x 88 -y 26 2>/dev/null
+tmux resize-window -t "$phase_sess" -x 100 -y 30 2>/dev/null
 sleep 0.8
-overlay_incremental="$(tmux capture-pane -t "$S94" -p)"
-tmux send-keys -t "$S94" -l "q" # close (q, not Esc: idle Esc arms the backtrack)
+incremental_paint="$(pane "$phase_sess")"
+keys "$phase_sess" -l "q"
 sleep 0.7
-tmux send-keys -t "$S94" C-o # …and reopen: a clear + full repaint
+keys "$phase_sess" C-o
 sleep 0.9
-overlay_full="$(tmux capture-pane -t "$S94" -p)"
-if ! printf '%s' "$overlay_full" | grep -qF "Transcript"; then
-	fail "the transcript did not reopen, so the stale-cell check proves nothing"
-elif [ "$overlay_incremental" != "$overlay_full" ]; then
-	fail "the incrementally-painted overlay differs from a full repaint of the same content: the diff left a stale cell on the alternate screen"
-	echo "---- incrementally painted ----" >&2
-	printf '%s\n' "$overlay_incremental" >&2
+full_repaint="$(pane "$phase_sess")"
+if ! printf '%s' "$full_repaint" | grep -qF "Transcript"; then
+	fail "the transcript did not reopen — the stale-cell comparison is meaningless"
+elif [ "$incremental_paint" != "$full_repaint" ]; then
+	fail "incremental painting diverged from a full repaint of the same page"
+	echo "---- incremental ----" >&2
+	printf '%s\n' "$incremental_paint" >&2
 	echo "---- full repaint ----" >&2
-	printf '%s\n' "$overlay_full" >&2
+	printf '%s\n' "$full_repaint" >&2
 fi
-# …and the clock chain the draw tick stopped re-arming must come BACK on the
-# return: it seeds from the Submit keypress and would otherwise stay broken for
-# the rest of the turn, freezing the inline timer and the spinner's sweep. Round
-# trip through the overlay mid-turn, then assert the inline view is writing
-# again and its elapsed counter is advancing.
-tmux kill-session -t "$S94" 2>/dev/null
-tmux new-session -d -s "$S94" -x 100 -y 30 "$APP"
-sleep 0.7
-tmux send-keys -t "$S94" -l '!sleep 30'
+
+# The clock chain the draw tick stopped re-arming must resume on the return:
+# round-trip through the overlay mid-turn and verify the inline view writes
+# again and its elapsed counter advances.
+tmux kill-session -t "$phase_sess" 2>/dev/null
+launch "$phase_sess" 100 30
+type_text "$phase_sess" '!sleep 30'
 sleep 0.3
-tmux send-keys -t "$S94" Enter
-reseed_go=""
-for _ in $(seq 1 80); do
-	if tmux capture-pane -t "$S94" -p | grep -qF "Running…"; then
-		reseed_go=1
-		break
-	fi
-	sleep 0.1
-done
-if [ -z "$reseed_go" ]; then
-	fail "the shell turn never started for the re-seed check"
+keys "$phase_sess" Enter
+if ! wait_for 8 "$phase_sess" -F "Running…"; then
+	fail "the shell turn never started for the clock-reseed check"
 fi
-tmux send-keys -t "$S94" C-o # into the overlay (the chain stops)…
+keys "$phase_sess" C-o
 sleep 0.8
-tmux send-keys -t "$S94" C-o # …and back out (it must re-seed)
+keys "$phase_sess" C-o
 sleep 0.8
-reseed_log="${TMPDIR:-/tmp}/zeroth_smoke_reseed_$$"
-: >"$reseed_log"
-tmux pipe-pane -t "$S94" -o "cat >> $reseed_log"
-sleep 2.5
-tmux pipe-pane -t "$S94"
-reseed_bytes="$(wc -c <"$reseed_log")"
-rm -f "$reseed_log"
-echo "==== Phase 94: inline wrote $reseed_bytes bytes over 2.5s after an overlay round trip mid-turn ===="
-if [ "${reseed_bytes:-0}" -le 0 ]; then
-	fail "the animation chain never re-seeded after the overlay return: the inline status line is frozen for the rest of the turn"
+reseeding="$(write_bytes "$phase_sess" 2.5)"
+note "inline wrote $reseeding bytes in 2.5s after an overlay round trip mid-turn"
+if [ "${reseeding:-0}" -le 0 ]; then
+	fail "the animation chain never resumed after returning from the overlay — the inline status line stays frozen"
 fi
-if ! tmux capture-pane -t "$S94" -p | grep -qE "Running… \([0-9]+s\)"; then
+if ! pane "$phase_sess" | grep -qE "Running… \([0-9]+s\)"; then
 	fail "the live region's elapsed counter is not advancing after the overlay return"
 fi
-tmux kill-session -t "$S94" 2>/dev/null
+tmux kill-session -t "$phase_sess" 2>/dev/null
 echo "==== Phase 94: the overlays are silent on an unchanged page and repaint the moment one changes ===="

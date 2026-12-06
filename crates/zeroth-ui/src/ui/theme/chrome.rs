@@ -14,7 +14,7 @@ pub fn timestamp_color() -> Color {
     tool_dim_color()
 }
 
-// --- Live status indicator (codex / Claude-Code style). While a turn is in
+// --- Live status indicator . While a turn is in
 // flight a status line sits in the strip above the box (with a blank gap row
 // between it and the box's top rule):
 // `⣤⣀⣀⣀⣀⣀⣀⣀ {verb}… ({elapsed} · {↓|↑} {n} tokens · Thinking for {m})`. The
@@ -25,14 +25,14 @@ pub fn timestamp_color() -> Color {
 // forth between dim walls, one frame per `SPINNER_INTERVAL`), which is still
 // what the `SPINNER_*` consts just below describe. The working verb is picked
 // per-turn (in `App`) and rests in the page titles' gradient
-// ([`status_verb_color`]) under a codex-style **shimmer**: a bright band
-// sweeps across it (see [`shimmer_spans`], ported from openai/codex
+// ([`status_verb_color`]) under **shimmer**: a bright band
+// sweeps across it (see [`shimmer_spans`], ported from openai/
 // `tui/src/shimmer.rs`). The elapsed / thinking / done
 // times are humanized by [`format_elapsed`] (`45s`, `1m 30s`, `1h 1m`). On
 // finish a dim, bullet-less `{done verb} for {n}` summary commits to scrollback (a
 // `HistoryItem::Summary`). See docs/ui/status-indicator.md. ---
 
-/// White — the comet's head (matches the codex/Claude-Code white status text).
+/// White — the comet's head .
 pub fn status_color() -> Color {
     ai_color()
 }
@@ -155,16 +155,16 @@ pub const STATUS_ROWS: u16 = 1;
 /// never butts up against the box (mirrors the gap above, under the preview).
 pub const STATUS_GAP_ROWS: u16 = 1;
 
-// --- The verb's shimmer wave (ported from openai/codex `shimmer_spans`): each
+// --- The verb's shimmer wave : each
 // char's colour blends from its resting colour toward the bright text colour
 // by a raised-cosine band that sweeps the text once per `SHIMMER_SWEEP`. The wave's
 // phase derives from the boundary-supplied `TurnStatus::elapsed`, keeping the
-// renderer pure (codex reads a process clock instead). ---
+// renderer pure . ---
 
 /// The status verb's **resting** colour at display column `col` of its
 /// `total`-column text (`Working…`, a task's activeForm): the page titles'
 /// dress (`/mcp`, `/skills` — [`header_gradient_at`]), so the one word in
-/// motion on the line follows `/theme` the way the headlines do. Codex rests
+/// motion on the line follows `/theme` the way the headlines do. rests
 /// its verb on grey; the crest's sweep toward [`shimmer_highlight`] is
 /// unchanged over the gradient (`docs/ui/status-indicator.md`).
 pub fn status_verb_color(col: usize, total: usize) -> Color {
@@ -180,10 +180,10 @@ pub fn shimmer_highlight() -> Color {
 pub const SHIMMER_SWEEP: Duration = Duration::from_secs(5);
 
 /// Off-text run-in/out, in chars, so the band slides on and off the ends
-/// instead of wrapping abruptly (codex's `padding`).
+/// instead of wrapping abruptly .
 pub const SHIMMER_PADDING: usize = 10;
 
-/// The band's half-width in chars (codex's `band_half_width`).
+/// The band's half-width in chars .
 pub const SHIMMER_BAND_HALF_WIDTH: f32 = 5.0;
 
 /// The crest's blend toward the highlight (kept subtle to avoid visual fatigue).
@@ -366,7 +366,7 @@ pub fn menu_dim_color() -> Color {
 
 // --- The `@` file picker. A file list pinned **below the input box** (the
 // palette's slot — the bands never show together), opened by an `@token` under
-// the cursor — a port of codex's file-search popup. Each row is columned —
+// the cursor — a port of file-search popup. Each row is columned —
 // `→ name  parent/  …  File|Dir` — reusing the palette's `→` marker and its
 // cyan-selected / dim-unselected colours, additionally **bolding the
 // characters the query matched** (worked out for the rows drawn), over the
@@ -410,10 +410,10 @@ pub const SKILL_MENU_MAX_ROWS: u16 = 5;
 
 // --- The `?` shortcuts band. A keyboard-shortcuts overview pinned **below the
 // input box** (the palette's slot — the two never show together), toggled by
-// `?` from an empty composer — a port of codex's footer shortcut overlay
+// `?` from an empty composer — a port of footer shortcut overlay
 // (`footer.rs::shortcut_overlay_lines`): `{key} for {thing}` entries, keys
 // cyan, labels dim, inset by `MENU_INDENT` like the footer row whose slot it
-// takes (codex's overlay, a footer mode, wears its footer's indent too). The
+// takes . The
 // entries run down **as many columns as the terminal holds whole** — up to
 // six on a wide one; two with each label's `for`/`to` dropped on a narrow
 // pane, then one — so a wider terminal spends its width on columns rather
@@ -450,16 +450,16 @@ pub fn shortcuts_key_color() -> Color {
     menu_selected_color()
 }
 
-/// Dim grey — an entry's label (codex dims the whole overlay), and the
+/// Dim grey — an entry's label , and the
 /// `… +N more` row of a band cut short.
 pub fn shortcuts_text_color() -> Color {
     tool_dim_color()
 }
 
 // --- Esc-Esc backtrack (docs/input/backtrack.md). A primed first Esc takes the
-// footer slot with a hint naming the second (codex's `esc_backtrack_hint`
+// footer slot with a hint naming the second (`esc_backtrack_hint`
 // footer); the transcript overlay then highlights the selected user message
-// by *reversing* its rows (codex's `user_message_style().reversed()`). ---
+// by *reversing* its rows (`user_message_style().reversed()`). ---
 
 /// The primed hint's key, bold-cyan like the search-line hint keys.
 pub const BACKTRACK_HINT_KEY: &str = "esc";
@@ -490,21 +490,21 @@ pub const GITHUB_PULL_MARK: &str = "⑂";
 pub const GITHUB_ISSUE_MARK: &str = "◉";
 
 // --- The session-context footer: the dim `{model} · {cwd}` row pinned under
-// the input box (codex's footer status line). See docs/ui/footer.md. ---
+// the input box . See docs/ui/footer.md. ---
 
-/// Indent prefixed to the footer row (codex's `FOOTER_INDENT_COLS`).
+/// Indent prefixed to the footer row .
 pub const FOOTER_INDENT: &str = "  ";
 
-/// Separator between the footer's segments (codex's dim ` · `).
+/// Separator between the footer's segments .
 pub const FOOTER_SEPARATOR: &str = " · ";
 
-/// The footer's text colour — every segment dim, codex's no-theme-colours
+/// The footer's text colour — every segment dim, no-theme-colours
 /// status-line style.
 pub fn footer_color() -> Color {
     tool_dim_color()
 }
 
-/// The model's name — the accent, codex's cyan model (its status line with
+/// The model's name — the accent, cyan model (its status line with
 /// theme colours on): what the session talks to is the row's first fact.
 /// The separators stay [`footer_color`], so the named things stand out from
 /// the punctuation between them (`docs/ui/footer.md`).
@@ -519,7 +519,7 @@ pub fn footer_qualifier_color() -> Color {
     status_thinking_color()
 }
 
-/// The working directory — green, codex's path colour.
+/// The working directory — green, path colour.
 pub fn footer_cwd_color() -> Color {
     tool_ok_color()
 }
@@ -554,7 +554,7 @@ pub fn brand_color(tone: zeroth_state::brand::Tone) -> Color {
 /// before everything and stays dim with the rest of the row, `edit` (file
 /// changes unasked) takes the link blue, `auto` (the classifier approves
 /// commands) the caution amber, and `master` (asks nothing) the error red,
-/// Claude Code's bypass-permissions dress. Four hues every theme paints apart.
+/// bypass-permissions dress. Four hues every theme paints apart.
 pub fn footer_mode_color(mode: zeroth_model::permission::PermissionMode) -> Color {
     use zeroth_model::permission::PermissionMode;
     match mode {
@@ -573,7 +573,7 @@ pub const FOOTER_MODE_GAP: usize = 2;
 
 /// The **focused** shell indicator's fill: ↓ lights the footer's `{n} shell(s)`
 /// segment on the palette-selection cyan and waits for the Enter that opens the
-/// ↓ manager band (Claude-Code-style — see `docs/tools/background.md`). Only that one
+/// ↓ manager band . Only that one
 /// segment changes; the model / cwd / context-gauge segments stay dim.
 pub fn footer_focus_bg() -> Color {
     menu_selected_color()
@@ -614,27 +614,27 @@ pub fn toast_error_color() -> Color {
     lerp_color(error_color(), toast_color(), TOAST_ERROR_DIM_MIX)
 }
 
-// --- The Ctrl+R reverse history search line (codex's reverse-i-search footer,
+// --- The Ctrl+R reverse history search line (reverse-i-search footer,
 // `chat_composer/history_search.rs::history_search_footer_line`). It takes the
 // session footer's slot while a search is open, and the previewed match in the
 // composer highlights the query occurrences. See docs/input/history-search.md. ---
 
-/// Cyan — the query text and the accept/cancel hint keys (codex's `.cyan()`;
+/// Cyan — the query text and the accept/cancel hint keys (`.cyan()`;
 /// the palette-selection accent).
 pub fn search_query_color() -> Color {
     menu_selected_color()
 }
 
 /// How a previewed match's query occurrences light up in the input box
-/// (codex's `REVERSED | BOLD` textarea highlight).
+/// .
 pub const SEARCH_HIGHLIGHT: Modifier = Modifier::REVERSED.union(Modifier::BOLD);
 
 // --- The `!` shell-mode footer hint. While the composer holds a `!command`
-// the footer slot reads `Shell mode` in red (codex's light-red
+// the footer slot reads `Shell mode` in red (light-red
 // `shell_mode_footer_line`), displacing the `{model} · {cwd}` line. See
 // docs/input/shell-command.md. ---
 
-/// The hint's colour — red, like codex's `light_red()` (reuses our error red).
+/// The hint's colour — red, like `light_red()` (reuses our error red).
 /// Also colours the `! ` bullet/prompt everywhere shell mode shows.
 pub fn shell_mode_color() -> Color {
     error_color()

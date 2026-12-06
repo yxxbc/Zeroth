@@ -19,7 +19,7 @@ use crate::stream::{CancelToken, StreamEvent};
 /// `main.rs`）。它应当轮询 `cancel`，一旦收到取消请求就尽早收手；失败时可以发
 /// [`StreamEvent::Error`] 代替 [`StreamEvent::StreamDone`]。
 ///
-/// `images` 是本轮通过 Ctrl+V 粘贴的图片的临时 PNG 路径（对应 codex 的
+/// `images` 是本轮通过 Ctrl+V 粘贴的图片的临时 PNG 路径（对应 的
 /// `UserInput::LocalImage` 类型化通道，与文本 `prompt` 分开）。真正的视觉后端会
 /// 逐个读取文件并挂到请求上；内置 `DummyAi` 没有视觉能力，只会确认图片数量。
 /// 参见 `docs/input/image-paste.md`。

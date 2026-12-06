@@ -82,7 +82,7 @@ pub type ConversationCell = Arc<std::sync::RwLock<Conversation>>;
 pub type SessionSources = Arc<std::sync::Mutex<Vec<String>>>;
 
 /// 会话打开时边界在后台触发的 `SessionStart` hook，以及它们返回的上下文
-/// （`docs/tools/hooks.md`）—— Claude Code 的时机：用户可以立即输入，而第一轮会
+/// （`docs/tools/hooks.md`）—— 的时机：用户可以立即输入，而第一轮会
 /// 等待它们，使其上下文仍然生效。最多只持有一个运行：后续触发（`/clear`、
 /// `/resume`）会替换一个没有轮次读取过的运行，因为它的上下文属于已结束的对话。
 #[derive(Debug, Clone, Default)]
@@ -280,7 +280,7 @@ pub struct HookHandles {
 impl HookHandles {
     /// 遗忘没有轮次读取过的后台 `SessionStart` —— 它所属的对话正在结束
     /// （`/clear`、`/resume`、退出）—— 若其 hook 仍在运行则杀死它们。
-    /// Claude Code 的规则：它们返回的内容不再适用于该会话。
+    /// 的规则：它们返回的内容不再适用于该会话。
     pub fn discard_session_start(&self) {
         self.started.discard();
     }

@@ -4,95 +4,114 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# the ↓ MANAGER BAND FLOWS ITS PAGE TOP (docs/ui/view-flow.md,
-# docs/tools/background.md). On a terminal shorter than the details page, the band
-# bottom-anchors — and the rows the anchor skips used to be dropped into NO
-# buffer at all: the conversation ran straight into a headless output box, and
-# scrolling the terminal up never found the `Shell details` title, the status
-# or the command (the reported bug). They flow into real scrollback now, like
-# every other framed view — while the page itself keeps live-tailing, because
-# this one flow is signed on the SHELL rather than on its ticking rows
-# (`FlowSign::Frozen`), so the frozen top costs no purge rebuild per frame.
-# Closing the band purges the flowed rows and leaves the conversation intact.
-S105="${S}_bgflow"
-BGF_SCRIPT="$SMOKE_CFG/bgflow.sh"
-cat >"$BGF_SCRIPT" <<'EOS'
+# A background shell's details page is taller than this 18-row terminal. The
+# band is anchored at the bottom, so its top rows have nowhere to sit in the
+# viewport; they must instead flow into real terminal scrollback (see
+# docs/ui/view-flow.md and docs/tools/background.md). The old behaviour simply
+# dropped them into no buffer, which meant scrolling the terminal up could not
+# find the "Shell details" title, the status block or the command.
+#
+# This fixture drives a long-running shell whose output keeps ticking, then
+# opens its details page, and checks four things:
+#   * the visible screen holds the page's tail, with the closing rule last;
+#   * the skipped top is reachable via terminal scrollback;
+#   * the box keeps live-tailing while the flowed top stays put exactly once;
+#   * Esc purges the flowed rows but leaves the conversation above intact.
+flow_sess="${S}_bgflow"
+flow_script="$SMOKE_CFG/flowjob.sh"
+
+# A job that emits a numbered row every 50 ms for ~45 s, so the details box
+# visibly advances while the phase inspects it.
+cat >"$flow_script" <<'JOB'
 i=0
 while [ $i -lt 900 ]; do
 	echo flowline$i
 	i=$((i + 1))
 	sleep 0.05
 done
-EOS
-# 18 rows: shorter than the details page (24 rows at this width), so the top
-# rule, the title and the whole field block are what the anchor skips.
-launch "$S105" 100 18
-# A committed cell above the band, so the close can be checked to leave the
-# conversation — the thing the user scrolls up for — untouched.
-submit "$S105" "!echo FLOWCONV_MARKER_105"
+JOB
+
+# last_flowline — newest numbered row on the live screen.
+last_flowline() {
+	tmux capture-pane -t "$flow_sess" -p | grep -oE 'flowline[0-9]+' | tail -1
+}
+
+# Start at 100x18: the details page needs 24 rows, so the anchor eats its top.
+launch "$flow_sess" 100 18
+
+# One committed cell above the band gives the close a witness to survive.
+submit "$flow_sess" "!echo FLOWCONV_MARKER_105"
 sleep 0.6
-submit "$S105" "!sh $BGF_SCRIPT"
-# Wait past TOOL_BACKGROUND_HINT_DELAY, then hand the run to the registry.
-wait_for 8 "$S105" -F "(ctrl+b to run in background)"
-tmux send-keys -t "$S105" C-b
+submit "$flow_sess" "!sh $flow_script"
+
+# Let the shell run past the background hint, hand it to the registry, then
+# walk the footer's shell indicator into the details page.
+wait_for 8 "$flow_sess" -F "(ctrl+b to run in background)"
+keys "$flow_sess" C-b
 sleep 0.5
-tmux send-keys -t "$S105" Down # focus the footer's shell indicator
+keys "$flow_sess" Down
 sleep 0.3
-tmux send-keys -t "$S105" Enter # open the list
+keys "$flow_sess" Enter
 sleep 0.4
-tmux send-keys -t "$S105" Enter # open the details page
-wait_for 4 "$S105" -F "flowline"
-bgf_pane="$(wait_pane 4 "$S105" -F "to go back")"
-bgf_full="$(tmux capture-pane -t "$S105" -p -S -200)"
-echo "==== Phase 105: the screen-tall details page (visible pane) ===="
-printf '%s\n' "$bgf_pane"
-# The visible screen keeps the page's TAIL — the hints and the closing rule.
-expect_has "$bgf_pane" -F "to go back" "the details tail (← to go back …) is not on screen"
-if ! printf '%s\n' "$bgf_pane" | awk 'END { exit ($0 ~ /──/) ? 0 : 1 }'; then
-	fail "the bottom rule is not the last screen row"
-fi
-# …and the page genuinely overflowed: its top is NOT on the visible screen…
-expect_lacks "$bgf_pane" -F "Shell details" "the page fits the pane; the fixture must overflow for this phase to test the flow"
-# …but IS in the terminal's real scrollback, whole — the bug this phase guards.
-for expect in "Shell details" "Status:" "Runtime:" "Command:"; do
-	if ! printf '%s' "$bgf_full" | grep -qF "$expect"; then
-		fail "the flowed page top is missing '$expect' from scrollback+screen"
-		printf '%s\n' "$bgf_full" >&2
-	fi
+keys "$flow_sess" Enter
+wait_for 4 "$flow_sess" -F "flowline"
+
+visible="$(wait_pane 4 "$flow_sess" -F "to go back")"
+full="$(tmux capture-pane -t "$flow_sess" -p -S -200)"
+dump "the screen-tall details page (visible pane)" "$visible"
+
+# The bottom of the page is what the 18-row window shows.
+expect_has "$visible" -F "to go back" "the details tail (← to go back …) is not on screen"
+last_row="$(printf '%s\n' "$visible" | tail -1)"
+case "$last_row" in
+*──*) ;;
+*) fail "the bottom rule is not the last screen row" ;;
+esac
+
+# The page really did overflow...
+expect_lacks "$visible" -F "Shell details" \
+	"the page fits the pane; the fixture must overflow for this phase to test the flow"
+
+# ...and everything it pushed off the top is in the terminal's scrollback.
+dump "the flowed page top (scrollback + screen)" "$full"
+for field in "Shell details" "Status:" "Runtime:" "Command:"; do
+	expect_has "$full" -F "$field" "the flowed page top is missing '$field' from scrollback+screen"
 done
-# The flow FREEZES: the page keeps tailing live (the box advances) while the
-# flowed rows stay put — committed once, never re-flowed per tick, and never
-# purge-rebuilt out from under the conversation above them.
-bgf_seq_before="$(printf '%s\n' "$bgf_pane" | grep -oE 'flowline[0-9]+' | tail -1)"
-bgf_seq_after="$bgf_seq_before"
-for _ in $(seq 1 40); do
-	bgf_later="$(tmux capture-pane -t "$S105" -p)"
-	bgf_seq_after="$(printf '%s\n' "$bgf_later" | grep -oE 'flowline[0-9]+' | tail -1)"
-	if [ -n "$bgf_seq_after" ] && [ "$bgf_seq_after" != "$bgf_seq_before" ]; then
-		break
-	fi
+
+# The flow is frozen, the page is not: wait for the newest flowline to move.
+seq_before="$(last_flowline)"
+seq_now="$seq_before"
+tries=0
+while [ "$tries" -lt 40 ]; do
 	sleep 0.2
+	seq_now="$(last_flowline)"
+	[ -n "$seq_now" ] && [ "$seq_now" != "$seq_before" ] && break
+	tries=$((tries + 1))
 done
-if [ "$bgf_seq_after" = "$bgf_seq_before" ]; then
-	fail "the details box stopped tailing under the flow ($bgf_seq_before)"
+[ "$seq_now" != "$seq_before" ] ||
+	fail "the details box stopped tailing under the flow ($seq_before)"
+
+# After the tick, the flowed title must still be committed exactly once.
+after_tick="$(tmux capture-pane -t "$flow_sess" -p -S -200)"
+note "the flowed top after the page has ticked on"
+printf '%s\n' "$after_tick" | grep -n "Shell details" || true
+title_hits="$(printf '%s\n' "$after_tick" | grep -cF "Shell details" || true)"
+if [ "$title_hits" != "1" ]; then
+	fail "the flowed title is in scrollback $title_hits times, expected exactly 1"
+	printf '%s\n' "$after_tick" >&2
 fi
-bgf_held="$(tmux capture-pane -t "$S105" -p -S -200)"
-echo "==== Phase 105: the flowed top after the page has ticked on ===="
-printf '%s\n' "$bgf_held" | grep -n "Shell details" || true
-bgf_titles="$(printf '%s\n' "$bgf_held" | grep -cF "Shell details" || true)"
-if [ "$bgf_titles" != "1" ]; then
-	fail "the flowed title is in scrollback $bgf_titles times, expected exactly 1"
-	printf '%s\n' "$bgf_held" >&2
-fi
-expect_has "$bgf_held" -F "FLOWCONV_MARKER_105" "the conversation above the flowed page was lost from scrollback"
-# Esc closes the band: the flowed rows purge, the conversation stays.
-tmux send-keys -t "$S105" Escape
+expect_has "$after_tick" -F "FLOWCONV_MARKER_105" \
+	"the conversation above the flowed page was lost from scrollback"
+
+# Esc closes the band: flowed rows purge, conversation and cell remain.
+keys "$flow_sess" Escape
 sleep 0.8
-bgf_closed="$(tmux capture-pane -t "$S105" -p -S -200)"
-echo "==== Phase 105: closed back to the composer ===="
-printf '%s\n' "$bgf_closed" | tail -14
-expect_lacks "$bgf_closed" -F "Shell details" "stale flowed rows survived the close (the purge should have wiped them)"
-expect_has "$bgf_closed" -F "FLOWCONV_MARKER_105" "the conversation did not survive the flow-exit rebuild"
-expect_has "$bgf_closed" -F "Running in the background" "the backgrounded cell did not survive the flow-exit rebuild"
-tmux kill-session -t "$S105" 2>/dev/null
-rm -f "$BGF_SCRIPT"
+closed="$(tmux capture-pane -t "$flow_sess" -p -S -200)"
+note "closed back to the composer"
+printf '%s\n' "$closed" | tail -14
+expect_lacks "$closed" -F "Shell details" "stale flowed rows survived the close (the purge should have wiped them)"
+expect_has "$closed" -F "FLOWCONV_MARKER_105" "the conversation did not survive the flow-exit rebuild"
+expect_has "$closed" -F "Running in the background" "the backgrounded cell did not survive the flow-exit rebuild"
+
+tmux kill-session -t "$flow_sess" 2>/dev/null
+rm -f "$flow_script"

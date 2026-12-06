@@ -16,7 +16,7 @@
 //! it from the terminal — the scrollback hole. An open **permission prompt**
 //! is not on the list either: its region sits at the bottom like any other,
 //! so a cell resolving beneath it simply scrolls in above the question —
-//! visible at once, Claude-Code style (`docs/state/permissions.md`).
+//! visible at once, builtin style (`docs/state/permissions.md`).
 //!
 //! Everything that commits mid-turn flushes the in-flight streamed segment
 //! first ([`App::flush_streaming_segment`]), which is what makes a notice slot

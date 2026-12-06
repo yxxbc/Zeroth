@@ -49,7 +49,7 @@ impl OutputFormat {
 
 /// 与 prompt 参数**并列**给出的 socket 最多沉默多久，超了就不等它继续跑：
 /// 父进程握着它却一个字不写——Node 的 `exec`，也就是 n8n 的命令节点——否则
-/// 会永远卡住这次运行，codex 当年就是这样挂死的。期间只要有动静——数据或
+/// 会永远卡住这次运行，当年就是这样挂死的。期间只要有动静——数据或
 /// EOF——就读到它的末尾。管道永不被切断：shell 的 `|` 随写入者结束，慢写入
 /// 者还没发来的数据一旦切断就丢了。
 pub const STDIN_WAIT: Duration = Duration::from_secs(3);
@@ -158,7 +158,7 @@ pub fn decode_stdin(bytes: Vec<u8>) -> StdinText {
 }
 
 /// 这次运行要回答的 prompt，由参数和 stdin 的内容合成：只有参数；没有参数
-/// （或参数是 `-`）时只有 stdin；两者都有时照 codex 的拼法
+/// （或参数是 `-`）时只有 stdin；两者都有时照 的拼法
 /// `{prompt}\n\n<stdin>\n{input}\n</stdin>`——模型因此知道管道里还来了什么。
 /// 空白输入什么也不加；什么都没剩时是 `None`。
 #[must_use]
@@ -290,7 +290,7 @@ impl RunOutcome {
         }
     }
 
-    /// 结果对象的 `subtype`——Claude Code 的词汇。
+    /// 结果对象的 `subtype`——的词汇。
     #[must_use]
     pub const fn subtype(&self) -> &'static str {
         match self {
@@ -371,7 +371,7 @@ pub fn toast_line(text: &str, error: bool, verbose: bool) -> Option<Emit> {
 }
 
 /// 无头运行因无人可批而拒掉的一次调用——结果对象 `permission_denials` 里
-/// 的一条，字段照 Claude Code：模型怎么叫的这个工具、调用 id、它的输入。
+/// 的一条，字段照 builtin：模型怎么叫的这个工具、调用 id、它的输入。
 /// `agent` 补上发问的子代理类型；主代理自己的调用没有。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Denial {
@@ -487,7 +487,7 @@ pub struct Reporter {
     format: OutputFormat,
     /// `--verbose`：任何格式下都往 stderr 写步骤日志。
     verbose: bool,
-    /// 下一个条目的编号——`item_N`，按进程计数（codex 的 id 规则）。
+    /// 下一个条目的编号——`item_N`，按进程计数。
     next_item: u64,
     /// 已宣告开始、结果尚未定案的主代理工具调用——同一时刻只有一个，因为
     /// 它的调用是依次跑的。
@@ -1270,7 +1270,7 @@ fn result_line(end: &RunEnd<'_>) -> String {
 }
 
 /// 一个事件作为它的 JSON 行。序列化这些形状不会失败；真失败了也仍是一行，
-/// codex 的规矩。
+/// 的规矩。
 fn event_line(event: &JsonEvent<'_>) -> String {
     serde_json::to_string(event).unwrap_or_else(|err| {
         format!("{{\"type\":\"error\",\"message\":\"failed to serialize an event: {err}\"}}")
@@ -1375,7 +1375,7 @@ enum ItemBody<'a> {
         agents: Vec<SubagentItem<'a>>,
     },
     // 绝不能有名为 `id` 的字段：信封展平进来的 `id` 是条目自己的，再来一个
-    // 就是重复键（codex 的 `web_search`）。
+    // 就是重复键。
     BackgroundNotice {
         shell_id: &'a str,
         description: &'a str,
@@ -2460,7 +2460,7 @@ mod tests {
         assert_eq!(events[3]["item"]["id"], "item_1", "the same item completes");
         assert_eq!(events[3]["item"]["status"], "completed");
         assert_eq!(events[3]["item"]["output"], "Exit code: 0\nok");
-        // `id` 在前、`type` 在后——codex 的排布。
+        // `id` 在前、`type` 在后——的排布。
         assert!(
             lines[3].starts_with(
                 r#"{"type":"item.completed","item":{"id":"item_1","type":"tool_call""#
@@ -2658,7 +2658,7 @@ mod tests {
 
     #[test]
     fn a_denial_reports_the_call_in_claude_codes_terms() {
-        // 主代理自己的调用：Claude Code 的条目形状，输入被压实。
+        // 主代理自己的调用：的条目形状，输入被压实。
         let lead = Denial::from(&refusal(PermissionKind::Bash, "rm -rf build", None));
         assert_eq!(
             serde_json::to_string(&lead).expect("serializes"),

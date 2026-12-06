@@ -259,7 +259,7 @@ impl RequestSource {
 
 impl super::body::BodySource for RequestSource {
     fn write_to(&self, out: &mut dyn std::io::Write) -> serde_json::Result<()> {
-        serde_json::to_writer(out, &assemble(&self.cfg, &self.tools, &self.messages))
+        super::body::write_json_streaming(out, &assemble(&self.cfg, &self.tools, &self.messages))
     }
 }
 
@@ -314,7 +314,43 @@ struct Message<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tool_calls: Vec<Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    images: Vec<&'a str>,
+    images: Vec<OllamaImage<'a>>,
+}
+
+enum OllamaImage<'a> {
+    Str(&'a str),
+    Attachment(zeroth_model::types::AttachmentBase64<'a>),
+}
+
+impl OllamaImage<'_> {
+    #[cfg(test)]
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s),
+            Self::Attachment(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Debug for OllamaImage<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Str(s) => f.debug_tuple("Str").field(s).finish(),
+            Self::Attachment(att) => f.debug_tuple("Attachment").field(&att.0).finish(),
+        }
+    }
+}
+
+impl serde::Serialize for OllamaImage<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Str(s) => serializer.serialize_str(s),
+            Self::Attachment(att) => att.serialize(serializer),
+        }
+    }
 }
 
 impl<'a> Message<'a> {
@@ -406,13 +442,22 @@ fn user_message<'a>(role: &'a str, content: &'a MessageContent) -> Message<'a> {
             images: parts
                 .iter()
                 .filter_map(|part| match part {
-                    ContentPart::ImageUrl { image_url } => base64_payload(&image_url.url),
+                    ContentPart::ImageUrl { image_url } => image_payload(&image_url.url),
                     ContentPart::Text { .. } => None,
                 })
                 .collect(),
             ..Message::plain(role, flatten_text(content))
         },
     }
+}
+
+fn image_payload(url: &zeroth_model::types::AttachmentUrl) -> Option<OllamaImage<'_>> {
+    if url.file_parts().is_some() {
+        return Some(OllamaImage::Attachment(
+            zeroth_model::types::AttachmentBase64(url),
+        ));
+    }
+    base64_payload(url.inline_str()?).map(OllamaImage::Str)
 }
 
 /// The base64 body of a `data:` URL, or `None` for anything else.
@@ -1694,8 +1739,8 @@ mod tests {
             vec![ContentPart::text("look"), ContentPart::image(url.clone())],
         )];
         let list = message_list(&input);
-        let payload = &url["data:image/png;base64,".len()..];
-        let image = list[0].images[0];
+        let payload = &url.inline_str().unwrap()["data:image/png;base64,".len()..];
+        let image = list[0].images[0].as_str().expect("inline str");
         assert!(std::ptr::eq(image.as_ptr(), payload.as_ptr()));
         assert_eq!(image.len(), payload.len());
         let borrowed = match &input[0].content {
