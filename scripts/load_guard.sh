@@ -94,7 +94,6 @@ per_core() { # per_core LOAD CORES → 每核负载，保留两位
 
 deadline=$((SECONDS + BUDGET))
 waited=0
-first=1
 
 while :; do
 	read -r load n <<EOF
@@ -131,5 +130,4 @@ EOF
 
 	sleep "$POLL"
 	waited=$((waited + POLL))
-	first=0
 done
