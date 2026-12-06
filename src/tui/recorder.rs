@@ -1,4 +1,4 @@
-//! Recording the conversation to a rollout file as it happens — codex's
+//! Recording the conversation to a rollout file as it happens —
 //! `RolloutRecorder`, sized down to this loop (`docs/state/resume.md`).
 //!
 //! The pure format lives in the library's `session` module; this owns the
@@ -27,7 +27,7 @@ use zeroth::session::{self, RequestUsage, SessionMeta};
 use super::host::{session_id, utc_stamp};
 use super::resume::sessions_root;
 
-/// Records the conversation to a rollout file as it happens — codex's
+/// Records the conversation to a rollout file as it happens —
 /// `RolloutRecorder`, sized down to this loop (see `docs/state/resume.md`).
 ///
 /// The pure format lives in [`session`]; this owns the impurities: the root
@@ -36,7 +36,7 @@ use super::resume::sessions_root;
 /// (the scrollback `committed` pattern): [`sync`] appends history growth,
 /// rewrites on a truncation (the Esc-Esc backtrack rewind), and does nothing
 /// when the length is unchanged. Every failure is swallowed — recording must
-/// never kill the TUI (codex logs and carries on the same way).
+/// never kill the TUI .
 ///
 /// [`sync`]: SessionRecorder::sync
 pub(crate) struct SessionRecorder {
@@ -45,7 +45,7 @@ pub(crate) struct SessionRecorder {
     /// `None` disables recording (no HOME and no override).
     root: Option<PathBuf>,
     /// The active session's file + meta, once anything was recorded — created
-    /// lazily on the first item so empty sessions never touch disk (codex's
+    /// lazily on the first item so empty sessions never touch disk (
     /// deferred create). The meta is kept for rewrites.
     active: Option<(PathBuf, SessionMeta)>,
     /// How many history items are already on disk.
@@ -69,9 +69,10 @@ pub(crate) struct SessionRecorder {
     usage: Vec<RequestUsage>,
     /// How many of [`usage`](Self::usage) are already on disk.
     usage_written: usize,
-    /// The meta context of a *new* session file: the cwd once at startup, the
-    /// model name as of the last [`set_model`](Self::set_model).
+    /// 会话所在工作目录的原始字符串、稳定项目标识与项目名称。
     cwd: String,
+    project_id: String,
+    project_name: String,
     model: String,
     /// The session's own model selection (`docs/state/session-model.md`) — what
     /// the file's `model` sidecar line records, so a resume brings the
@@ -136,6 +137,7 @@ impl SessionRecorder {
         cwd: &Path,
         id: String,
     ) -> Self {
+        let (project_id, project_name) = super::resume::resolve_project_identity(cwd);
         Self {
             root: sessions_root(),
             active: None,
@@ -146,6 +148,8 @@ impl SessionRecorder {
             usage: Vec::new(),
             usage_written: 0,
             cwd: cwd.display().to_string(),
+            project_id,
+            project_name,
             model: model.to_string(),
             selection,
             written: None,
@@ -221,7 +225,7 @@ impl SessionRecorder {
     /// (`docs/state/checkpoint.md`): held in memory now, flushed to the file by the
     /// next [`sync`](Self::sync) (a turn always grows history, so the flush
     /// rides that append — and a session that never grows history never
-    /// materializes a file, keeping codex's deferred create).
+    /// materializes a file, keeping deferred create).
     pub(crate) fn record_checkpoint(&mut self, checkpoint: checkpoint::Checkpoint) {
         self.checkpoints.push(checkpoint);
     }
@@ -309,7 +313,7 @@ impl SessionRecorder {
             return;
         }
         // A checkpoint with no file yet (the startup/`/clear` pristine snapshot)
-        // must NOT materialize a rollout file — codex's deferred create: an
+        // must NOT materialize a rollout file — deferred create: an
         // empty session leaves no file. Hold it in memory until a history item
         // creates the file, at which point `append` flushes it alongside. A
         // pending checkpoint with a file that already exists does flush now.
@@ -325,7 +329,7 @@ impl SessionRecorder {
         self.append(fresh);
     }
 
-    /// `/clear` starts a fresh session (codex's `/new`): the next recorded
+    /// `/clear` starts a fresh session : the next recorded
     /// item creates a new file; the old file keeps what it had.
     pub(crate) fn start_new(&mut self) {
         self.active = None;
@@ -347,7 +351,7 @@ impl SessionRecorder {
         self.publish_conversation();
     }
 
-    /// Adopt a resumed session's file: further items append there (codex's
+    /// Adopt a resumed session's file: further items append there (
     /// resume-mode open), and a rewrite re-serializes its own meta. `torn`
     /// flags a file whose last line lost its newline — the next append
     /// repairs it first. `checkpoints` are the file's own recorded snapshots
@@ -443,7 +447,7 @@ impl SessionRecorder {
     }
 
     /// Create the session file lazily: derive the dated path from the local
-    /// clock (codex's layout), create the date dirs, and write the meta line.
+    /// clock , create the date dirs, and write the meta line.
     /// `None` when recording is disabled or any I/O fails.
     fn create_session(&self) -> Option<(PathBuf, SessionMeta)> {
         use chrono::{Datelike, Timelike};
@@ -462,8 +466,10 @@ impl SessionRecorder {
             timestamp: utc_stamp(),
             cwd: self.cwd.clone(),
             model: self.model.clone(),
-            originator: "zeroth".to_string(),
+            originator: String::new(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            project_id: Some(self.project_id.clone()),
+            project_name: Some(self.project_name.clone()),
         };
         let mut head = format!("{}\n", session::meta_line(&meta, &meta.timestamp));
         // The session's model, right after the meta (docs/state/session-model.md).

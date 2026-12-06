@@ -11,6 +11,8 @@ fn meta() -> SessionMeta {
         model: "dummy_model_name".into(),
         originator: "zeroth".into(),
         version: "0.1.0".into(),
+        project_id: None,
+        project_name: None,
     }
 }
 
@@ -1191,7 +1193,7 @@ fn an_unknown_summary_verb_falls_back_to_done() {
 
 #[test]
 fn malformed_and_unknown_lines_are_skipped_not_fatal() {
-    // Codex 的前向兼容读取器：垃圾内容、空行、未知
+    // 的前向兼容读取器：垃圾内容、空行、未知
     // 记录类型以及未知角色全部跳过；好的条目会保留下来。
     let file = format!(
         "{}\n{{\n\n{}\nnot json at all\n{}\n{}\n",
@@ -1285,10 +1287,10 @@ fn a_long_title_is_capped_by_display_columns_not_bytes() {
     );
 }
 
-// ===== relative_age（codex 的 format_relative_time） =====
+// ===== relative_age =====
 
 #[test]
-fn relative_age_buckets_match_codex() {
+fn relative_age_buckets_match_expected() {
     assert_eq!(relative_age(0), "now");
     assert_eq!(relative_age(1), "1s ago");
     assert_eq!(relative_age(59), "59s ago");
@@ -1300,7 +1302,7 @@ fn relative_age_buckets_match_codex() {
     assert_eq!(relative_age(864_000), "10d ago");
 }
 
-// ===== 文件路径（codex 的布局） =====
+// ===== 文件路径 =====
 
 #[test]
 fn rollout_rel_path_pads_and_dashes_the_stamp() {
@@ -1357,7 +1359,9 @@ fn summary(path: &str, updated: u64, cwd: &str) -> SessionSummary {
         updated_secs: updated,
         created_secs: updated,
         cwd: cwd.into(),
+        cwd_exists: true,
         preview: "hi".into(),
+        ..Default::default()
     }
 }
 
@@ -1811,4 +1815,116 @@ fn model_lines_are_invisible_to_the_transcript_and_checkpoint_parses() {
         "the model record doesn't leak into the transcript"
     );
     assert!(parse_checkpoints(&text).is_empty());
+}
+
+#[test]
+fn single_pass_reader_matches_legacy_four_pass_parsers() {
+    let items = vec![message(Role::User, "hi"), message(Role::Assistant, "yo")];
+    let mut text = file_of(&items);
+    text.push_str(&checkpoint_line(
+        &Checkpoint {
+            after: 1,
+            commit: "deadbeef".into(),
+        },
+        "t1",
+    ));
+    text.push('\n');
+    text.push_str(&model_line(&selection(), "t2"));
+    text.push('\n');
+    text.push_str(&usage_line(&request(2, 10, 20), "t3"));
+    // 故意省略末尾换行以验证 torn 检测。
+
+    let (expected_meta, expected_items) = parse_session(&text).expect("legacy parse_session");
+    let expected_checkpoints = parse_checkpoints(&text);
+    let expected_model = parse_model(&text);
+    let expected_usage = parse_usage(&text);
+
+    let parsed = parse_session_reader(std::io::Cursor::new(text.as_bytes()))
+        .expect("io ok")
+        .expect("meta present");
+    assert_eq!(parsed.meta, expected_meta);
+    assert_eq!(parsed.items, expected_items);
+    assert_eq!(parsed.checkpoints, expected_checkpoints);
+    assert_eq!(parsed.model, expected_model);
+    assert_eq!(parsed.usage, expected_usage);
+    assert!(parsed.torn);
+    assert!(!parsed.has_title);
+}
+
+#[test]
+fn title_sidecar_round_trips_and_latest_wins_without_touching_history() {
+    let items = vec![
+        message(Role::User, "fix the 107ms stall in stream_render"),
+        message(Role::Assistant, "Sure, let's check preview_tail_window."),
+    ];
+    let mut text = file_of(&items);
+    text.push_str(&title_line("Old title", "t1"));
+    text.push('\n');
+    text.push_str(&title_line("  \"Fix stream_render stall\"  ", "t2"));
+    text.push('\n');
+
+    assert_eq!(
+        parse_title(&text).as_deref(),
+        Some("Fix stream_render stall")
+    );
+    let parsed = parse_session_reader(std::io::Cursor::new(text.as_bytes()))
+        .expect("io ok")
+        .expect("meta");
+    assert!(parsed.has_title);
+    assert_eq!(parsed.items, items);
+    let (u, a) = first_turn_texts(&parsed.items).expect("first turn");
+    assert!(u.contains("107ms stall"));
+    assert!(a.contains("preview_tail_window"));
+}
+
+#[test]
+fn latest_for_project_matches_moved_directory_by_project_id() {
+    let sessions = vec![
+        SessionSummary {
+            path: PathBuf::from("/s/old_moved.jsonl"),
+            updated_secs: 30,
+            created_secs: 30,
+            cwd: "/old/path/repo".into(),
+            project_id: "git-remote:github.com/org/repo".into(),
+            project_name: "repo".into(),
+            cwd_exists: false,
+            preview: "old".into(),
+            ..Default::default()
+        },
+        SessionSummary {
+            path: PathBuf::from("/s/other.jsonl"),
+            updated_secs: 10,
+            created_secs: 10,
+            cwd: "/other/repo".into(),
+            project_id: "git-remote:github.com/org/other".into(),
+            project_name: "other".into(),
+            cwd_exists: true,
+            preview: "other".into(),
+            ..Default::default()
+        },
+    ];
+    assert_eq!(
+        latest_for_project(
+            &sessions,
+            "git-remote:github.com/org/repo",
+            "repo",
+            "/new/path/repo"
+        ),
+        Some(Path::new("/s/old_moved.jsonl"))
+    );
+}
+
+#[test]
+fn extract_summary_details_counts_messages_and_builds_snippets() {
+    let items = vec![
+        message(Role::User, "first question"),
+        message(Role::Assistant, "first answer"),
+        message(Role::Shell, "cargo test"),
+    ];
+    let (count, snippet) = extract_summary_details(&items);
+    assert_eq!(count, 3);
+    assert_eq!(snippet.len(), 3);
+    assert!(snippet[0].is_user);
+    assert!(!snippet[1].is_user);
+    assert_eq!(snippet[2].text, "! cargo test");
 }

@@ -1,114 +1,394 @@
-//! Finding recorded sessions on disk: the `/resume` picker's listing and the
-//! `--resume {id}` / `--continue` lookups (`docs/state/resume.md`, `docs/cli/cli.md`).
+//! 磁盘历史会话扫描与恢复：`--resume {id}` / `--continue` 查找与 `/resume` 选择器列表。
 //!
-//! The sessions root is a dated tree of rollout files
-//! (`{root}/YYYY/MM/DD/rollout-*.jsonl`), and the only hard problem here is
-//! **cost**: a listing must stay cheap however many sessions have piled up.
-//! So the scan is layered — a readdir-only walk newest-first
-//! ([`RESUME_WALK_CAP`] paths), an mtime sort, then head reads of only the
-//! newest [`RESUME_SCAN_CAP`] candidates, each bounded by
-//! [`RESUME_HEAD_LINES`]/[`RESUME_HEAD_BYTES`]. Nothing reads a whole file:
-//! that happens once, when a session is actually chosen.
-//!
-//! Eligibility is codex's — a session lists only if its head yields both a
-//! meta line and a first user message to preview, so a conversation that was
-//! never typed into never shows up.
-//!
-//! The format and the picker's own display logic are pure and live in the
-//! library's `session` module; this is the filesystem half.
+//! 会话文件按日期目录树统一存储在 `{root}/YYYY/MM/DD/rollout-*.jsonl`。
+//! 为避免大量会话文件导致扫描变慢或被硬截断，本模块在 `{root}/index.v1.json`
+//! 维护一份轻量级本地索引，按文件 `mtime` 增量更新；同时结合 Git 仓库指纹与
+//! 目录名称解析稳定的项目标识，使项目文件夹在本地移动后仍能正确归类与续接。
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Instant, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use zeroth::app::{CHECKPOINT_RESTORED_NOTICE, CHECKPOINT_REWOUND_NOTICE, ToastKind};
 use zeroth::checkpoint;
 use zeroth::cli;
-use zeroth::session::{self, SessionSummary};
+use zeroth::session::{self, SessionSnippet, SessionSummary};
 
 use super::Session;
 
-/// How many candidate paths the `/resume` walk will collect before stopping —
-/// codex's `MAX_SCAN_FILES` runaway bound (readdir only; cheap).
+/// `/resume` 目录遍历收集的最大候选路径数上限（仅 readdir，开销极低）。
 pub(crate) const RESUME_WALK_CAP: usize = 10_000;
 
-/// How many of the newest-modified candidates get their heads read per
-/// `/resume` open — the expensive per-file work (codex pages at 25 with the
-/// same 10k scan bound; ours loads one capped page).
-pub(crate) const RESUME_SCAN_CAP: usize = 200;
-
-/// How many lines of a rollout file's head the scan reads while hunting for
-/// the meta line + first-user-message preview — codex's 10-line head extended
-/// by a 200-line user-message hunt.
+/// 读取 rollout 文件头寻找 `session_meta` 与首条用户输入的最大行数。
 pub(crate) const RESUME_HEAD_LINES: usize = 210;
 
-/// A byte ceiling on the head read so a pathological no-newline file stays
-/// bounded — generous, so a large pasted first message (expanded back to its
-/// full text on send) still yields its preview. A line cut at the ceiling
-/// fails to parse and is skipped — safe by construction.
+/// 读取 rollout 文件头的字节上限，防止超长无换行文件占用过多内存。
 pub(crate) const RESUME_HEAD_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Scan the sessions root for resumable rollout files, newest-modified first
-/// (codex's Updated sort): walk the `YYYY/MM/DD` date dirs newest-first,
-/// head-read each `rollout-*.jsonl` for its meta line and first-user-message
-/// preview — files without both never list (codex's eligibility) — and stop
-/// considering files past [`RESUME_SCAN_CAP`]. `exclude` is the recorder's
-/// active file. Ages are humanized here and frozen (codex freezes its
-/// reference when the picker opens).
+/// 本地轻量级索引文件名，存放在 sessions 根目录下。
+const SESSION_INDEX_FILE: &str = "index.v1.json";
+const SESSION_INDEX_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SessionIndex {
+    version: u32,
+    entries: BTreeMap<String, IndexEntry>,
+}
+
+impl Default for SessionIndex {
+    fn default() -> Self {
+        Self {
+            version: SESSION_INDEX_VERSION,
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct IndexEntry {
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    cwd: String,
+    project_id: String,
+    project_name: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    created_epoch_secs: Option<i64>,
+    preview: String,
+    #[serde(default)]
+    has_title: bool,
+    #[serde(default)]
+    message_count: usize,
+    #[serde(default)]
+    snippet: Vec<SessionSnippet>,
+}
+
+/// 根据工作目录解析稳定的 `(project_id, project_name)`：
+/// 优先识别 Git 仓库（`origin` remote URL 归一化，或初始 commit / common git dir），
+/// 无 Git 时回退为 `path:<cwd>` 与最后一级目录名。全程只读 `.git` 元文件，不派生子进程。
+pub(crate) fn resolve_project_identity(cwd: &Path) -> (String, String) {
+    let fallback_name = session::project_name_from_cwd(&cwd.display().to_string());
+    if let Some((repo_root, common_git_dir)) = find_git_dirs(cwd) {
+        let repo_name = session::project_name_from_cwd(&repo_root.display().to_string());
+        let project_name = if repo_name.is_empty() {
+            fallback_name
+        } else {
+            repo_name
+        };
+        if let Some(remote) = read_git_origin_url(&common_git_dir) {
+            return (
+                format!("git-remote:{}", normalize_git_remote(&remote)),
+                project_name,
+            );
+        }
+        if let Some(root_commit) = read_git_initial_commit(&common_git_dir) {
+            return (format!("git-commit:{root_commit}"), project_name);
+        }
+        if let Some(head_ref) = read_git_head_ref(&common_git_dir) {
+            return (format!("git-head:{project_name}:{head_ref}"), project_name);
+        }
+        return (format!("git-dir:{project_name}"), project_name);
+    }
+    (format!("path:{}", cwd.display()), fallback_name)
+}
+
+/// 向上查找 `.git` 目录或 worktree `.git` 文件，返回 `(repo_root, common_git_dir)`。
+fn find_git_dirs(start: &Path) -> Option<(PathBuf, PathBuf)> {
+    let mut cur = Some(start);
+    while let Some(dir) = cur {
+        let dot_git = dir.join(".git");
+        if dot_git.is_dir() {
+            return Some((dir.to_path_buf(), dot_git));
+        }
+        if dot_git.is_file() {
+            let content = std::fs::read_to_string(&dot_git).ok()?;
+            let gitdir_line = content.lines().next()?.trim();
+            let raw = gitdir_line.strip_prefix("gitdir:")?.trim();
+            let git_dir = if Path::new(raw).is_absolute() {
+                PathBuf::from(raw)
+            } else {
+                dir.join(raw)
+            };
+            let commondir_file = git_dir.join("commondir");
+            if let Ok(common_raw) = std::fs::read_to_string(&commondir_file) {
+                let common_trimmed = common_raw.trim();
+                let common = if Path::new(common_trimmed).is_absolute() {
+                    PathBuf::from(common_trimmed)
+                } else {
+                    git_dir.join(common_trimmed)
+                };
+                let repo_root = common
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| dir.to_path_buf());
+                return Some((repo_root, common));
+            }
+            return Some((dir.to_path_buf(), git_dir));
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// 从 `.git/config` 解析 `[remote "origin"]` 的 `url`。
+fn read_git_origin_url(git_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(git_dir.join("config")).ok()?;
+    let mut in_origin = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_origin = trimmed == r#"[remote "origin"]"#;
+            continue;
+        }
+        if in_origin && let Some(rest) = trimmed.strip_prefix("url") {
+            let rest = rest.trim_start();
+            if let Some(val) = rest.strip_prefix('=') {
+                let url = val.trim();
+                if !url.is_empty() {
+                    return Some(url.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 归一化 Git remote URL（忽略协议与末尾 `.git` 差异），作为跨迁移的项目指纹。
+fn normalize_git_remote(url: &str) -> String {
+    let mut s = url.trim().trim_end_matches('/').to_string();
+    if let Some(stripped) = s.strip_suffix(".git") {
+        s = stripped.to_string();
+    }
+    if let Some((_, rest)) = s.split_once("://") {
+        let rest = rest.split_once('@').map_or(rest, |(_, r)| r);
+        return rest.to_lowercase();
+    }
+    if let Some((host_part, path_part)) = s.split_once(':') {
+        let host = host_part.split_once('@').map_or(host_part, |(_, h)| h);
+        return format!("{host}/{path_part}").to_lowercase();
+    }
+    s.to_lowercase()
+}
+
+/// 读取 `.git/logs/HEAD` 首条记录的提交哈希（仓库初始提交，跨分支与目录移动稳定）。
+fn read_git_initial_commit(git_dir: &Path) -> Option<String> {
+    use std::io::{BufRead, BufReader};
+    let file = std::fs::File::open(git_dir.join("logs").join("HEAD")).ok()?;
+    let mut line = String::new();
+    BufReader::new(file).read_line(&mut line).ok()?;
+    let mut parts = line.split_whitespace();
+    let _old = parts.next()?;
+    let new_oid = parts.next()?;
+    if new_oid.len() >= 12 && new_oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(new_oid.to_string())
+    } else {
+        None
+    }
+}
+
+/// 读取 `.git/HEAD` 指向的分支名或哈希作为兜底标识。
+fn read_git_head_ref(git_dir: &Path) -> Option<String> {
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let trimmed = head.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// 扫描 sessions 目录中所有可恢复的 rollout 文件，按最后修改时间降序返回。
 pub(crate) fn list_sessions(root: Option<&Path>, exclude: Option<&Path>) -> Vec<SessionSummary> {
+    list_sessions_with_unlabelled(root, exclude).0
+}
+
+/// 扫描 sessions 目录并借助 `{root}/index.v1.json` 轻量索引快速返回全量摘要列表，
+/// 同时返回尚无自动标题的会话路径列表供后台按需补生成。
+pub(crate) fn list_sessions_with_unlabelled(
+    root: Option<&Path>,
+    exclude: Option<&Path>,
+) -> (Vec<SessionSummary>, Vec<PathBuf>) {
     let Some(root) = root else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let files = rollout_candidates(root);
+    let mut index = load_session_index(root);
+    let mut dirty = false;
 
-    // Order by mtime (newest-modified first — a resumed old session floats
-    // back to the top, codex's Updated sort) BEFORE capping the expensive
-    // head reads, so the cap can't cut a recently-touched old file.
-    let mut stamped: Vec<(std::time::SystemTime, PathBuf)> = files
-        .into_iter()
-        .filter(|path| exclude.is_none_or(|active| active != path))
-        .map(|path| {
-            let modified = std::fs::metadata(&path)
-                .and_then(|meta| meta.modified())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            (modified, path)
-        })
-        .collect();
+    let mut active_keys = std::collections::HashSet::with_capacity(files.len());
+    let mut stamped = Vec::with_capacity(files.len());
+    for path in files {
+        if exclude.is_some_and(|active| active == path) {
+            continue;
+        }
+        let modified = std::fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .unwrap_or(UNIX_EPOCH);
+        let key = index_key(root, &path);
+        active_keys.insert(key.clone());
+        stamped.push((modified, path, key));
+    }
+
+    // 清理磁盘上已删除的历史索引条目。
+    let prev_len = index.entries.len();
+    index.entries.retain(|k, _| active_keys.contains(k));
+    if index.entries.len() != prev_len {
+        dirty = true;
+    }
+
+    // 按 mtime 降序排列，保证最新修改的会话排在最前。
     stamped.sort_by_key(|a| std::cmp::Reverse(a.0));
-    stamped.truncate(RESUME_SCAN_CAP);
 
     let now = std::time::SystemTime::now();
+    let now_epoch = now
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let mut cwd_exists_cache: HashMap<String, bool> = HashMap::new();
+    let mut project_cache: HashMap<String, (String, String)> = HashMap::new();
     let mut sessions = Vec::new();
-    for (modified, path) in stamped {
-        let Some(head) = read_head(&path, RESUME_HEAD_LINES, RESUME_HEAD_BYTES) else {
-            continue;
+    let mut unlabelled = Vec::new();
+
+    for (modified, path, key) in stamped {
+        let (mtime_secs, mtime_nanos) = system_time_parts(modified);
+        let cached = index.entries.get(&key).filter(|entry| {
+            entry.mtime_secs == mtime_secs
+                && entry.mtime_nanos == mtime_nanos
+                && !entry.project_id.is_empty()
+        });
+
+        let entry = if let Some(hit) = cached {
+            hit.clone()
+        } else {
+            let Some(parsed) =
+                parse_index_entry(&path, mtime_secs, mtime_nanos, &mut project_cache)
+            else {
+                continue;
+            };
+            index.entries.insert(key, parsed.clone());
+            dirty = true;
+            parsed
         };
-        // Eligibility (codex's): a parseable meta line AND a user message to
-        // preview, both within the head window.
-        let Some((meta, items)) = session::parse_session(&head) else {
-            continue;
-        };
-        let Some(preview) = session::preview_of(&items) else {
-            continue;
-        };
+
+        if !entry.has_title {
+            unlabelled.push(path.clone());
+        }
+
         let updated_secs = now.duration_since(modified).map_or(0, |age| age.as_secs());
-        // The Created sort key comes from the meta line's session-start
-        // stamp; a foreign/unparseable stamp falls back to the mtime so the
-        // row still sorts sanely under either key.
-        let created_secs = chrono::DateTime::parse_from_rfc3339(&meta.timestamp)
-            .ok()
-            .map_or(updated_secs, |created| {
-                let age = chrono::Utc::now() - created.with_timezone(&chrono::Utc);
-                u64::try_from(age.num_seconds()).unwrap_or(0)
-            });
+        let created_secs = entry.created_epoch_secs.map_or(updated_secs, |epoch| {
+            u64::try_from(now_epoch - epoch).unwrap_or(0)
+        });
+        let cwd_exists = *cwd_exists_cache
+            .entry(entry.cwd.clone())
+            .or_insert_with(|| Path::new(&entry.cwd).exists());
+
         sessions.push(SessionSummary {
             path,
             updated_secs,
             created_secs,
-            cwd: meta.cwd,
-            preview,
+            cwd: entry.cwd,
+            project_id: entry.project_id,
+            project_name: entry.project_name,
+            model: entry.model,
+            message_count: entry.message_count,
+            snippet: entry.snippet,
+            cwd_exists,
+            preview: entry.preview,
         });
     }
-    sessions
+
+    if dirty {
+        save_session_index(root, &index);
+    }
+    (sessions, unlabelled)
+}
+
+fn parse_index_entry(
+    path: &Path,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    project_cache: &mut HashMap<String, (String, String)>,
+) -> Option<IndexEntry> {
+    let head = read_head(path, RESUME_HEAD_LINES, RESUME_HEAD_BYTES)?;
+    let (meta, items) = session::parse_session(&head)?;
+    let fallback_preview = session::preview_of(&items)?;
+    let tail_title = read_tail(path, 4096)
+        .and_then(|tail| session::parse_title(&tail))
+        .or_else(|| session::parse_title(&head));
+    let (preview, has_title) = match tail_title {
+        Some(title) => (title, true),
+        None => (fallback_preview, false),
+    };
+    let (message_count, snippet) = session::extract_summary_details(&items);
+    let (project_id, project_name) = match (meta.project_id, meta.project_name) {
+        (Some(pid), Some(pname)) if !pid.is_empty() && !pname.is_empty() => (pid, pname),
+        _ => project_cache
+            .entry(meta.cwd.clone())
+            .or_insert_with(|| resolve_project_identity(Path::new(&meta.cwd)))
+            .clone(),
+    };
+    let created_epoch_secs = chrono::DateTime::parse_from_rfc3339(&meta.timestamp)
+        .ok()
+        .map(|dt| dt.timestamp());
+
+    Some(IndexEntry {
+        mtime_secs,
+        mtime_nanos,
+        cwd: meta.cwd,
+        project_id,
+        project_name,
+        model: meta.model,
+        created_epoch_secs,
+        preview,
+        has_title,
+        message_count,
+        snippet,
+    })
+}
+
+fn index_key(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn system_time_parts(t: std::time::SystemTime) -> (u64, u32) {
+    t.duration_since(UNIX_EPOCH)
+        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()))
+}
+
+fn load_session_index(root: &Path) -> SessionIndex {
+    let path = root.join(SESSION_INDEX_FILE);
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return SessionIndex::default();
+    };
+    match serde_json::from_str::<SessionIndex>(&text) {
+        Ok(idx) if idx.version == SESSION_INDEX_VERSION => idx,
+        _ => SessionIndex::default(),
+    }
+}
+
+fn save_session_index(root: &Path, index: &SessionIndex) {
+    let Ok(bytes) = serde_json::to_vec(index) else {
+        return;
+    };
+    let tmp = root.join(format!(".{SESSION_INDEX_FILE}.tmp"));
+    let target = root.join(SESSION_INDEX_FILE);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    use std::io::Write as _;
+    if let Ok(mut f) = options.open(&tmp)
+        && f.write_all(&bytes).is_ok()
+    {
+        let _ = std::fs::rename(&tmp, &target);
+    }
 }
 
 /// Candidate rollout paths under `root`, newest-first by the date layout
@@ -217,7 +497,7 @@ fn sessions_root_from(
 }
 
 /// The numerically-named subdirectories of `dir`, sorted descending — the
-/// `YYYY`/`MM`/`DD` walk visits newest first (codex's listing walk).
+/// `YYYY`/`MM`/`DD` walk visits newest first .
 fn numeric_dirs_desc(dir: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<(u32, PathBuf)> = std::fs::read_dir(dir)
         .map(|entries| {
@@ -240,7 +520,7 @@ fn numeric_dirs_desc(dir: &Path) -> Vec<PathBuf> {
 
 /// Read up to `max_lines` lines of `path`'s head, stopping past the `cap`
 /// byte ceiling (so a pathological no-newline file stays bounded). Line-based
-/// like codex's head scan, so a long line — a large pasted first message —
+/// like head scan, so a long line — a large pasted first message —
 /// is read whole; a line cut by the ceiling fails to parse and is skipped by
 /// the caller. `None` when the file can't be opened or isn't UTF-8.
 fn read_head(path: &Path, max_lines: usize, cap: u64) -> Option<String> {
@@ -262,6 +542,33 @@ fn read_head(path: &Path, max_lines: usize, cap: u64) -> Option<String> {
     Some(head)
 }
 
+/// 供后台标题补全读取 rollout 文件头部。
+pub(crate) fn read_head_for_title(path: &Path) -> Option<String> {
+    read_head(path, RESUME_HEAD_LINES, RESUME_HEAD_BYTES)
+}
+
+/// 只读取文件末尾最多 `cap` 字节，用于快速探测后追加的 `title` 记录。
+fn read_tail(path: &Path, cap: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let start = len.saturating_sub(cap);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    // 若从文件中间截断，跳过第一条可能不完整的半行。
+    if start > 0 {
+        let rest = text.split_once('\n').map_or("", |(_, r)| r);
+        Some(rest.to_string())
+    } else {
+        Some(text.into_owned())
+    }
+}
+
 // ===== the loop's `/resume` + backtrack arms =====
 
 impl Session<'_> {
@@ -270,14 +577,34 @@ impl Session<'_> {
     /// picker on the alternate screen, painted at once (the Ctrl+O
     /// no-black-flash pattern).
     pub(crate) fn open_resume_picker(&mut self) -> std::io::Result<()> {
-        let sessions = list_sessions(
+        let (sessions, unlabelled) = list_sessions_with_unlabelled(
             self.conversation.recorder.root(),
             self.conversation.recorder.active_path(),
         );
-        // The picker's cwd seeds its default Cwd filter — the same display
-        // formatting the recorder writes into each session's meta line.
+        if let Some(prev) = self.conversation.title_backfill_cancel.take() {
+            prev.cancel();
+        }
+        if !unlabelled.is_empty()
+            && let Some(cfg) = self.conversation.models.title_model_config()
+        {
+            let cancel = zeroth::stream::CancelToken::new();
+            self.conversation.title_backfill_cancel = Some(cancel.clone());
+            super::workers::spawn_backfill_titles(
+                cfg,
+                unlabelled,
+                cancel,
+                self.conversation.worker_tx.clone(),
+            );
+        }
+        // 传入当前工作目录及其稳定的项目指纹与项目名称，支持跨路径归类与默认项目过滤。
         let cwd = self.conversation.cwd.display().to_string();
-        self.conversation.app.open_resume_picker(sessions, cwd);
+        let (project_id, project_name) = resolve_project_identity(&self.conversation.cwd);
+        self.conversation.app.open_resume_picker_for_project(
+            sessions,
+            cwd,
+            project_id,
+            project_name,
+        );
         self.screen.enter_overlay()?;
         self.draw_resume_picker()
     }
@@ -285,6 +612,9 @@ impl Session<'_> {
     /// Esc/Ctrl+C dismissed the picker: the view is already back on the
     /// conversation — leave the overlay and catch up, the Ctrl+O return.
     pub(crate) fn close_resume_picker(&mut self) -> std::io::Result<()> {
+        if let Some(cancel) = self.conversation.title_backfill_cancel.take() {
+            cancel.cancel();
+        }
         // A bare `--resume` boot held its `SessionStart` for the pick; with
         // none made, the fresh conversation it lands in is the one that
         // begins, so its `startup` fires now, in the background
@@ -297,13 +627,14 @@ impl Session<'_> {
 
     /// Enter on a picker row: read + parse the rollout here (the I/O). Success
     /// swaps the conversation and adopts the file for further recording; failure
-    /// leaves the current conversation unharmed under a red notice (codex).
+    /// leaves the current conversation unharmed under a red notice .
     /// Either way the overlay closes and the inline view catches up.
     pub(crate) fn resume_session(&mut self, path: std::path::PathBuf) -> std::io::Result<()> {
-        let loaded = std::fs::read_to_string(&path).ok().and_then(|text| {
-            session::parse_session(&text).map(|(meta, items)| (text, meta, items))
-        });
-        let Some((text, meta, items)) = loaded else {
+        if let Some(cancel) = self.conversation.title_backfill_cancel.take() {
+            cancel.cancel();
+        }
+        let loaded = session::parse_session_file(&path).ok().flatten();
+        let Some(parsed) = loaded else {
             self.conversation.app.close_resume_picker();
             self.screen.exit_overlay()?;
             self.overlay_return_repaint()?;
@@ -312,16 +643,19 @@ impl Session<'_> {
             ));
             return Ok(());
         };
+        let zeroth::session::ParsedSession {
+            meta,
+            items,
+            checkpoints: session_checkpoints,
+            model: recorded_model,
+            usage,
+            has_title,
+            torn,
+        } = parsed;
+        self.conversation.title_requested = has_title;
         let count = items.len();
-        // The code-reset side of resume (docs/state/checkpoint.md): restore the cwd to
-        // the session's *final* checkpoint so the files match the transcript
-        // being loaded. Back up the current tree first (recoverable via the
-        // store's reflog); an unknown commit (a session from a different cwd) or
-        // no checkpoints leave the code untouched.
-        let session_checkpoints = session::parse_checkpoints(&text);
-        let recorded_model = session::parse_model(&text);
         // The conversation being replaced ends for the hooks — SessionEnd
-        // (resume), Claude Code's reason for a switch — before anything of it
+        // (resume), reason for a switch — before anything of it
         // is swapped out, so the event names it (docs/tools/hooks.md).
         self.conversation.models.end_conversation("resume");
         // A snapshot from the conversation being replaced is stale.
@@ -347,7 +681,6 @@ impl Session<'_> {
         // the next append glued onto it — the recorder prefixes the repair. The
         // parsed checkpoints are adopted too so later turns extend the same chain
         // and a backtrack restores against them.
-        let torn = !text.is_empty() && !text.ends_with('\n');
         self.conversation.recorder.adopt(
             path,
             meta,
@@ -356,7 +689,7 @@ impl Session<'_> {
             session_checkpoints,
             // Each request's usage line stays where it sat
             // (docs/state/rollout-records.md).
-            session::parse_usage(&text),
+            usage,
             self.conversation.app.history_generation(),
             recorded_model,
             model.honoured,
@@ -376,6 +709,8 @@ impl Session<'_> {
         self.overlay_resized = false;
         self.conversation.app.close_agent_view();
         self.repaint_conversation()?;
+        // 交互式 /resume 解析完长会话并绘出首帧后，把瞬时释放的大块堆内存归还操作系统。
+        let _ = zeroth_heap::trim();
         // Last, so the actionable failure outranks the confirmation.
         if let Some(failure) = model.failure {
             self.toast(failure, ToastKind::Error);

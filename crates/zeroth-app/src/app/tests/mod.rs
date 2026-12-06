@@ -156,7 +156,7 @@ pub(super) fn usage_of(total_input: u64, output: u64) -> zeroth_kernel::stream::
 pub(super) const STAMP: &str = "2026-06-09 02:32:05 PM";
 
 // --- Ctrl+R history search: InputHistory::search / entry / resume_at
-// (docs/input/history-search.md — codex's chat_composer_history search) ---
+// ---
 
 /// An InputHistory with `texts` recorded oldest → newest.
 pub(super) fn history_of(texts: &[&str]) -> InputHistory {
@@ -168,7 +168,7 @@ pub(super) fn history_of(texts: &[&str]) -> InputHistory {
 }
 
 // --- Ctrl+R history search: the session over App (docs/input/history-search.md —
-// codex's HistorySearchSession in chat_composer/history_search.rs) ---
+// HistorySearchSession in chat_composer/history_search.rs) ---
 
 /// An App with `texts` submitted (each its own finished-enough turn — the
 /// submit helper records them), composer empty again.
@@ -207,7 +207,9 @@ pub(super) fn summary(path: &str, preview: &str) -> zeroth_kernel::session::Sess
         updated_secs: 300,
         created_secs: 300,
         cwd: "/repo".into(),
+        cwd_exists: true,
         preview: preview.into(),
+        ..Default::default()
     }
 }
 

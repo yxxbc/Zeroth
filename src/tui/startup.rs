@@ -18,10 +18,9 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use zeroth::app::HistoryItem;
 use zeroth::cli::{self, Cli, HelpPage, HelpStyle, SessionArgs, SessionStart};
 use zeroth::headless;
-use zeroth::session::{self, SessionMeta};
+use zeroth::session;
 
 use super::resume::{find_session_by_id, list_sessions, sessions_root};
 
@@ -53,14 +52,10 @@ pub(crate) enum StartupSession {
     Picker,
 }
 
-/// A rollout file read + parsed ahead of the TUI. `text` rides along for the
-/// pieces the picker's `ResumeSession` arm also derives from it (the recorded
-/// checkpoints, the torn-tail repair).
+/// TUI 启动前流式解析完的 rollout 会话，避免把整个文件读入大 `String` 或多次扫描。
 pub(crate) struct LoadedSession {
     pub(crate) path: PathBuf,
-    pub(crate) text: String,
-    pub(crate) meta: SessionMeta,
-    pub(crate) items: Vec<HistoryItem>,
+    pub(crate) parsed: zeroth::session::ParsedSession,
 }
 
 /// Parse the process arguments and resolve them to a [`Startup`] directive
@@ -199,14 +194,17 @@ fn resolve_session(start: SessionStart) -> Result<Option<StartupSession>, String
             Ok(Some(StartupSession::Load(Box::new(load_rollout(path)?))))
         }
         SessionStart::Continue => {
-            // The newest session recorded in THIS directory — the picker's
-            // Cwd-filter rule: the meta line's verbatim `Path::display`
-            // string. The listing's eligibility applies too, so a session
-            // never typed into doesn't continue.
+            // 按项目归属匹配最近更新的会话（优先匹配 Git 项目指纹或项目名，回退到精确 cwd）。
             let cwd = std::env::current_dir().unwrap_or_default();
+            let (project_id, project_name) = super::resume::resolve_project_identity(&cwd);
             let root = sessions_root();
             let sessions = list_sessions(root.as_deref(), None);
-            match session::latest_for_cwd(&sessions, &cwd.display().to_string()) {
+            match session::latest_for_project(
+                &sessions,
+                &project_id,
+                &project_name,
+                &cwd.display().to_string(),
+            ) {
                 Some(path) => Ok(Some(StartupSession::Load(Box::new(load_rollout(
                     path.to_path_buf(),
                 )?)))),
@@ -222,18 +220,10 @@ fn resolve_session(start: SessionStart) -> Result<Option<StartupSession>, String
 /// with what went wrong — the CLI twin of the picker arm's read, run before
 /// the terminal boots so an error never flashes a TUI.
 fn load_rollout(path: PathBuf) -> Result<LoadedSession, String> {
-    let text = std::fs::read_to_string(&path).map_err(|err| {
-        zeroth::i18n::tui::failed_read_session(&path.display().to_string(), &err.to_string())
-    })?;
-    let Some((meta, items)) = session::parse_session(&text) else {
-        return Err(zeroth::i18n::tui::not_session_file(
-            &path.display().to_string(),
-        ));
-    };
-    Ok(LoadedSession {
-        path,
-        text,
-        meta,
-        items,
-    })
+    let parsed = session::parse_session_file(&path)
+        .map_err(|err| {
+            zeroth::i18n::tui::failed_read_session(&path.display().to_string(), &err.to_string())
+        })?
+        .ok_or_else(|| zeroth::i18n::tui::not_session_file(&path.display().to_string()))?;
+    Ok(LoadedSession { path, parsed })
 }

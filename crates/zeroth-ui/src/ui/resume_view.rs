@@ -1,15 +1,38 @@
-//! `/resume` 的全屏会话选择器；状态说明见 `docs/state/resume.md`。
+//! `/resume` 的全屏会话选择器：支持按项目分组、跨路径项目识别与右侧对话预览窗格。
 
 use super::theme::*;
 use super::transcript::{overlay_header, rule_with_label};
-use super::wrap::{cols, ellipsize, spans_cols, truncate_cols};
+use super::wrap::{cols, ellipsize, spans_cols, truncate_cols, wrap_text};
 use super::*;
 
+/// 宽屏双栏布局的最小终端宽度阈值；低于该值自动降级为单栏列表。
+const RESUME_SPLIT_MIN_WIDTH: u16 = 90;
+
+/// 正文区域起始行号（标题、空行、搜索行、空行）。
+const BODY_TOP: u16 = 4;
+
+/// 底部区域保留行数（分隔线 + 按键提示 + 末尾留白）。
+const FOOTER_ROWS: u16 = 3;
+
+/// 计算左右分栏宽度：返回 `(left_width, Some((sep_x, right_width)))` 或单栏 `(area_width, None)`。
+fn split_resume_columns(width: u16) -> (u16, Option<(u16, u16)>) {
+    if width < RESUME_SPLIT_MIN_WIDTH {
+        return (width, None);
+    }
+    let left_width = ((u32::from(width) * 52) / 100) as u16;
+    let sep_x = left_width;
+    let right_width = width.saturating_sub(left_width + 1);
+    if right_width < 28 {
+        return (width, None);
+    }
+    (left_width, Some((sep_x, right_width)))
+}
+
 /// 画一行紧凑的会话条目：选中时行首是 `❯ `，未选中则留等宽空白；随后是
-/// 补齐到 [`RESUME_AGE_WIDTH`] 列的时间，余下宽度留给截断后的标题。整行
-/// 要么点亮成选中色，要么压暗——沿用“用颜色表示选择”的约定。
+/// 补齐到 [`RESUME_AGE_WIDTH`] 列的时间，余下宽度留给截断后的标题（必要时附带 `moved` 提示）。
 fn resume_row(
     session: &zeroth_model::session::SessionSummary,
+    current_cwd: &str,
     sort: ResumeSort,
     selected: bool,
     width: u16,
@@ -30,11 +53,27 @@ fn resume_row(
     for _ in cols(&age)..RESUME_AGE_WIDTH {
         age.push(' ');
     }
-    let spare = (width as usize).saturating_sub(cols(marker) + RESUME_AGE_WIDTH);
-    // 标题由首条消息推导（`session::title_of`），并非落盘字段；截断处用
-    // `…` 明示，因为在这个单行列表里标题就是区分会话的唯一线索。
+    let moved_tag =
+        if !session.cwd_exists || (!current_cwd.is_empty() && session.cwd != current_cwd) {
+            " [moved]"
+        } else {
+            ""
+        };
+    let tag_cols = if moved_tag.is_empty() {
+        0
+    } else {
+        cols(moved_tag)
+    };
+    let spare = (width as usize).saturating_sub(cols(marker) + RESUME_AGE_WIDTH + tag_cols);
     let title = ellipsize(&zeroth_model::session::title_of(&session.preview), spare);
     let mut row = format!("{marker}{age}{title}");
+    if !moved_tag.is_empty() && cols(&row) + tag_cols <= width as usize {
+        let gap = (width as usize).saturating_sub(cols(&row) + tag_cols);
+        if gap > 0 {
+            row.push_str(&" ".repeat(gap));
+        }
+        row.push_str(moved_tag);
+    }
     let tint = if selected {
         // 按“列”补满整行，宽字符（CJK/emoji）下底色也不会断开。
         row.push_str(&" ".repeat((width as usize).saturating_sub(cols(&row))));
@@ -45,6 +84,38 @@ fn resume_row(
         Style::new().fg(menu_dim_color())
     };
     Line::from(Span::styled(row, tint))
+}
+
+/// 画一条项目分组标题行（用于 `All` 模式按项目分类）。
+fn group_header_row(
+    project_name: &str,
+    is_current: bool,
+    count: usize,
+    width: u16,
+) -> Line<'static> {
+    let badge = if is_current { " (current)" } else { "" };
+    let suffix = format!("{badge} ({count})");
+    let prefix = "▾ ";
+    let max_name = (width as usize).saturating_sub(cols(prefix) + cols(&suffix) + 1);
+    let name = ellipsize(project_name, max_name);
+    let title_style = if is_current {
+        Style::new().fg(header_accent_color()).bold()
+    } else {
+        Style::new().fg(menu_selected_color()).bold()
+    };
+    Line::from(vec![
+        Span::styled(format!("{prefix}{name}"), title_style),
+        Span::styled(suffix, Style::new().fg(menu_dim_color())),
+    ])
+}
+
+/// 在 `grouped_rows` 中定位 `selected` 对应的行下标。
+fn selected_grouped_position(rows: &[ResumeListRow<'_>], selected: usize) -> usize {
+    rows.iter()
+        .position(
+            |r| matches!(r, ResumeListRow::Session { match_index, .. } if *match_index == selected),
+        )
+        .unwrap_or(0)
 }
 
 /// 过滤模式对应的工具栏标签。
@@ -76,9 +147,7 @@ fn resume_toolbar_value(label: &'static str, active: bool, focused: bool) -> Spa
     Span::styled(text, Style::new().fg(resume_focus_color()))
 }
 
-/// Filter/Sort 工具栏的全部 span：压暗的 `Filter:` / `Sort:` 标签加上各自
-/// 的选项对（`[Cwd] All`、`[Updated] Created`）；`compact` 时每个标签只
-/// 带当前生效的值（`Filter:[Cwd]`）。
+/// Filter/Sort 工具栏的全部 span。
 fn resume_toolbar_spans(picker: &ResumePicker, compact: bool) -> Vec<Span<'static>> {
     let dim = Style::new().fg(menu_dim_color());
     let on_filter = picker.focus == ResumeControl::Filter;
@@ -126,49 +195,174 @@ fn resume_toolbar_spans(picker: &ResumePicker, compact: bool) -> Vec<Span<'stati
     spans
 }
 
-/// 点击落在哪个会话条目上：返回**匹配下标**（即
-/// `ResumePicker::matches()` 的下标），落在行外则返回 `None`。
-///
-/// 选择器独占一个全屏页面，`row` 是相对页面顶部的 0 基行号。正文窗口由
-/// [`centered_window`] 按当前选择算出，因此点击与绘制共用同一份几何——
-/// 一行对应一个会话，不会出现第二套坐标。
+/// 点击落在哪个会话条目上：返回**匹配下标**（即 `ResumePicker::matches()` 的下标），
+/// 落在分组标题、预览区或列表外则返回 `None`。
 #[must_use]
 pub fn resume_row_at(app: &App, area: Rect, row: u16, col: u16) -> Option<usize> {
     let picker = app.overlays.resume_picker.as_ref()?;
-    let inside_page = col < area.width && row < area.height;
-    if !inside_page {
+    let (left_width, _) = split_resume_columns(area.width);
+    if col >= left_width || row >= area.height {
         return None;
     }
-    // `render_resume_picker` 的纵向切分：标题、空隙、搜索行、空隙，之后
-    // 才是正文。
-    const BODY_TOP: u16 = 4;
-    let body_height = area.height.saturating_sub(5 + 2);
+    let body_height = area.height.saturating_sub(BODY_TOP + FOOTER_ROWS);
     let offset = usize::from(row.checked_sub(BODY_TOP)?);
     if offset >= usize::from(body_height) {
         return None;
     }
     let matches = picker.matches();
-    let selected = picker.selected.min(matches.len().saturating_sub(1));
     if matches.is_empty() {
         return None;
     }
-    let start = centered_window(matches.len(), selected, usize::from(body_height).max(1));
-    let index = start + offset;
-    (index < matches.len()).then_some(index)
+    let grouped = picker.grouped_rows();
+    let selected = picker.selected.min(matches.len().saturating_sub(1));
+    let selected_pos = selected_grouped_position(&grouped, selected);
+    let start = centered_window(grouped.len(), selected_pos, usize::from(body_height).max(1));
+    match grouped.get(start + offset)? {
+        ResumeListRow::Session { match_index, .. } => Some(*match_index),
+        ResumeListRow::GroupHeader { .. } => None,
+    }
 }
 
-/// 绘制 `/resume` 全屏会话选择器（说明见 `docs/state/resume.md`）：斜线
-/// 标题、边输入边搜索的行、紧凑的会话条目（窗口由 [`centered_window`]
-/// 保持选中项**居中**，高亮上下都留在视野里），以及底部带
-/// `{selected+1}/{total}` 的分隔线与压暗的按键提示。纯函数，由 `term.rs`
-/// 画到备用屏上。
+/// 构建右侧预览窗格的文本行。
+fn render_preview_pane(
+    session: Option<&zeroth_model::session::SessionSummary>,
+    width: u16,
+    height: u16,
+) -> Vec<Line<'static>> {
+    let inner_width = width.saturating_sub(2) as usize;
+    if inner_width < 8 || height == 0 {
+        return Vec::new();
+    }
+    let Some(session) = session else {
+        return vec![Line::from(Span::styled(
+            " No session selected",
+            Style::new().fg(menu_dim_color()),
+        ))];
+    };
+
+    let dim = Style::new().fg(menu_dim_color());
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    // 标题（完整换行展示，最多 2 行）。
+    let title_text = zeroth_model::session::title_of(&session.preview);
+    for wrapped in wrap_text(&title_text, inner_width as u16)
+        .into_iter()
+        .take(2)
+    {
+        lines.push(Line::from(Span::styled(
+            format!(" {wrapped}"),
+            Style::new().fg(menu_selected_color()).bold(),
+        )));
+    }
+    lines.push(Line::default());
+
+    // 元信息区。
+    let proj = if session.project_name.is_empty() {
+        zeroth_model::session::project_name_from_cwd(&session.cwd)
+    } else {
+        session.project_name.clone()
+    };
+    lines.push(Line::from(vec![
+        Span::styled(" Project: ", dim),
+        Span::styled(
+            ellipsize(&proj, inner_width.saturating_sub(9)),
+            Style::new().fg(header_accent_color()),
+        ),
+    ]));
+
+    let path_label = ellipsize(&session.cwd, inner_width.saturating_sub(14));
+    let mut path_spans = vec![
+        Span::styled(" Path:    ", dim),
+        Span::styled(path_label, Style::new().fg(footer_cwd_color())),
+    ];
+    if !session.cwd_exists {
+        path_spans.push(Span::styled(
+            " (moved)",
+            Style::new().fg(status_retry_color()),
+        ));
+    }
+    lines.push(Line::from(path_spans));
+
+    let model_name = if session.model.is_empty() {
+        "-"
+    } else {
+        session.model.as_str()
+    };
+    let updated = zeroth_model::session::relative_age(session.updated_secs);
+    let created = zeroth_model::session::relative_age(session.created_secs);
+    lines.push(Line::from(vec![
+        Span::styled(" Model:   ", dim),
+        Span::styled(
+            ellipsize(model_name, inner_width.saturating_sub(9)),
+            Style::new().fg(menu_selected_color()),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled(" Stats:   ", dim),
+        Span::styled(
+            format!(
+                "{} msgs · updated {updated} · created {created}",
+                session.message_count
+            ),
+            dim,
+        ),
+    ]));
+
+    // 预览分隔线。
+    let rule_len = inner_width.saturating_sub(10).max(4);
+    lines.push(Line::from(Span::styled(
+        format!(" ─ Preview {}", "─".repeat(rule_len)),
+        Style::new().fg(diff_border_color(false)),
+    )));
+
+    // 对话摘录。
+    if session.snippet.is_empty() {
+        lines.push(Line::from(Span::styled(" (no message preview)", dim)));
+    } else {
+        for turn in &session.snippet {
+            if lines.len() >= height as usize {
+                break;
+            }
+            let (tag, tag_color) = if turn.is_user {
+                ("You", context_user_color())
+            } else {
+                ("AI", context_assistant_color())
+            };
+            let prefix = format!(" {tag}: ");
+            let body_width = inner_width.saturating_sub(cols(&prefix)).max(8);
+            let wrapped = wrap_text(&turn.text, body_width as u16);
+            for (i, seg) in wrapped.into_iter().take(3).enumerate() {
+                if lines.len() >= height as usize {
+                    break;
+                }
+                if i == 0 {
+                    lines.push(Line::from(vec![
+                        Span::styled(prefix.clone(), Style::new().fg(tag_color).bold()),
+                        Span::styled(seg, Style::new().fg(menu_selected_color())),
+                    ]));
+                } else {
+                    lines.push(Line::from(vec![
+                        Span::styled(" ".repeat(cols(&prefix)), dim),
+                        Span::styled(seg, Style::new().fg(menu_selected_color())),
+                    ]));
+                }
+            }
+        }
+    }
+
+    lines.truncate(height as usize);
+    lines
+}
+
+/// 绘制 `/resume` 全屏会话选择器：斜线标题、搜索与工具栏、按项目分类的列表、
+/// 宽屏右侧预览窗格，以及底部分隔线与快捷键提示。
 pub fn render_resume_picker(area: Rect, buf: &mut Buffer, app: &App) {
     let bands: [Rect; 8] = Layout::vertical([
         Constraint::Length(1), // 斜线标题
         Constraint::Length(1), // 空隙
         Constraint::Length(1), // 搜索行
         Constraint::Length(1), // 空隙
-        Constraint::Min(0),    // 会话行
+        Constraint::Min(0),    // 主体（列表 + 可选右侧预览）
         Constraint::Length(1), // ─ 分隔线 + 计数
         Constraint::Length(1), // 按键提示
         Constraint::Length(1), // 末尾留白
@@ -198,8 +392,6 @@ pub fn render_resume_picker(area: Rect, buf: &mut Buffer, app: &App) {
             Style::new().fg(search_query_color()),
         ));
     }
-    // Filter/Sort 工具栏贴在搜索行右缘：先试完整选项对，放不下再试紧凑
-    // 形式，最窄的屏幕上干脆不画。
     if let Some(state) = picker {
         let left = spans_cols(&search_spans);
         let limit = area.width as usize;
@@ -219,13 +411,22 @@ pub fn render_resume_picker(area: Rect, buf: &mut Buffer, app: &App) {
     }
     Paragraph::new(Line::from(search_spans)).render(search_area, buf);
 
+    let (left_width, split_right) = split_resume_columns(body_area.width);
+    let left_area = Rect {
+        x: body_area.x,
+        y: body_area.y,
+        width: left_width,
+        height: body_area.height,
+    };
+
     let matches = picker.map_or_else(Vec::new, |p| p.matches());
     let sort = picker.map_or(ResumeSort::Updated, |p| p.sort);
+    let current_cwd = picker.map_or("", |p| p.cwd.as_str());
     let selected = picker
         .map_or(0, |p| p.selected)
         .min(matches.len().saturating_sub(1));
+
     let rows: Vec<Line> = if matches.is_empty() {
-        // 两种空状态：从未保存过会话，或查询/Cwd 过滤后没有命中。
         let never_saved = picker.is_none_or(|p| p.sessions.is_empty());
         let placeholder = if never_saved {
             RESUME_NO_SESSIONS
@@ -234,18 +435,58 @@ pub fn render_resume_picker(area: Rect, buf: &mut Buffer, app: &App) {
         };
         vec![Line::from(Span::styled(
             format!("{RESUME_INDENT}{placeholder}"),
-            Style::new().fg(menu_dim_color()),
+            dim,
         ))]
     } else {
-        let height = (body_area.height as usize).max(1);
-        let start = centered_window(matches.len(), selected, height);
-        let page = matches.iter().enumerate().skip(start).take(height);
-        page.map(|(index, session)| resume_row(session, sort, index == selected, area.width))
+        let grouped = picker.map_or_else(Vec::new, |p| p.grouped_rows());
+        let height = (left_area.height as usize).max(1);
+        let selected_pos = selected_grouped_position(&grouped, selected);
+        let start = centered_window(grouped.len(), selected_pos, height);
+        grouped
+            .into_iter()
+            .skip(start)
+            .take(height)
+            .map(|row| match row {
+                ResumeListRow::GroupHeader {
+                    project_name,
+                    is_current,
+                    count,
+                } => group_header_row(&project_name, is_current, count, left_width),
+                ResumeListRow::Session {
+                    match_index,
+                    session,
+                } => resume_row(
+                    session,
+                    current_cwd,
+                    sort,
+                    match_index == selected,
+                    left_width,
+                ),
+            })
             .collect()
     };
-    Paragraph::new(rows).render(body_area, buf);
+    Paragraph::new(rows).render(left_area, buf);
 
-    // 列表为空时没有可计数的选择，分隔线只保留本身。
+    if let Some((sep_x, right_width)) = split_right {
+        let sep_col = body_area.x + sep_x;
+        let border_style = Style::new().fg(diff_border_color(false));
+        for dy in 0..body_area.height {
+            if let Some(cell) = buf.cell_mut((sep_col, body_area.y + dy)) {
+                cell.set_symbol("│");
+                cell.set_style(border_style);
+            }
+        }
+        let right_area = Rect {
+            x: sep_col + 1,
+            y: body_area.y,
+            width: right_width,
+            height: body_area.height,
+        };
+        let selected_session = matches.get(selected).copied();
+        let preview_lines = render_preview_pane(selected_session, right_width, body_area.height);
+        Paragraph::new(preview_lines).render(right_area, buf);
+    }
+
     let label = if matches.is_empty() {
         String::new()
     } else {

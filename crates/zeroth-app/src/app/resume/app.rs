@@ -5,17 +5,32 @@ use super::model::*;
 use crate::app::*;
 
 impl App {
-    /// Open the `/resume` picker over `sessions` (the boundary's scan of the
-    /// sessions dir, newest first) — swaps to [`View::ResumePicker`] on the
-    /// alternate screen. `cwd` (the meta-line format) seeds the default `Cwd`
-    /// filter. Any `?` band or in-flight backtrack gesture is abandoned, like
-    /// the Ctrl+O toggle. See `docs/state/resume.md`.
+    /// 打开 `/resume` 选择器（兼容旧签名的便捷入口，从 `cwd` 推导项目名）。
     pub fn open_resume_picker(&mut self, sessions: Vec<SessionSummary>, cwd: String) {
+        let project_name = zeroth_model::session::project_name_from_cwd(&cwd);
+        let project_id = if cwd.is_empty() {
+            String::new()
+        } else {
+            format!("path:{cwd}")
+        };
+        self.open_resume_picker_for_project(sessions, cwd, project_id, project_name);
+    }
+
+    /// 打开 `/resume` 选择器并传入当前项目的稳定指纹与名称，支持跨路径归类。
+    pub fn open_resume_picker_for_project(
+        &mut self,
+        sessions: Vec<SessionSummary>,
+        cwd: String,
+        project_id: String,
+        project_name: String,
+    ) {
         self.shortcuts_open = false;
         self.composer.backtrack = Backtrack::default();
         self.overlays.resume_picker = Some(ResumePicker {
             sessions,
             cwd,
+            project_id,
+            project_name,
             ..ResumePicker::default()
         });
         self.nav.view = View::ResumePicker;
@@ -59,6 +74,21 @@ impl App {
         self.nav.view = View::Conversation;
     }
 
+    /// 后台生成完某条会话的自动标题后，实时更新仍打开的 `/resume` 列表行。
+    pub fn update_resume_title(&mut self, path: &std::path::Path, title: String) -> bool {
+        let Some(picker) = self.overlays.resume_picker.as_mut() else {
+            return false;
+        };
+        let mut updated = false;
+        for row in &mut picker.sessions {
+            if row.path == path {
+                row.preview = title.clone();
+                updated = true;
+            }
+        }
+        updated
+    }
+
     /// Install a loaded session as the conversation — the `/resume` swap.
     /// The `/clear` reset shape (`clear_conversation`: wipe the streaming
     /// buffer/tool/status, drain the queue into discarded images) with
@@ -82,13 +112,13 @@ impl App {
         self.close_resume_picker();
     }
 
-    /// Keys while the `/resume` session picker is showing — codex's picker
+    /// Keys while the `/resume` session picker is showing — picker
     /// key handling, sized down: ↑/↓ move the highlight (wrapping at the
     /// ends), PageUp/PageDown jump by [`RESUME_PAGE`] (clamped), Home/End
     /// jump to the ends, Enter resumes the highlighted session, and Esc
     /// clears a non-empty search before it closes anything. Any plain printable character types
     /// into the search (Backspace pops) — navigation lives on the
-    /// non-printable keys, codex's `allow_plain_char_navigation`. Ctrl+C and
+    /// non-printable keys, `allow_plain_char_navigation`. Ctrl+C and
     /// Ctrl+O are handled globally in [`on_key`] (close / inert).
     ///
     /// [`on_key`]: App::on_key
@@ -111,7 +141,7 @@ impl App {
                     self.close_resume_picker();
                     return Action::CloseResumePicker;
                 }
-                // Esc clears the search first (codex); the next Esc closes.
+                // Esc clears the search first ; the next Esc closes.
                 picker.query.clear();
                 picker.selected = 0;
             }
@@ -119,7 +149,7 @@ impl App {
                 picker.query.pop();
                 picker.selected = 0;
             }
-            // The Filter/Sort toolbar (codex's): Tab moves the focus between
+            // The Filter/Sort toolbar : Tab moves the focus between
             // the two controls (BackTab too — prev == next with two), and
             // ←/→ toggle the focused control's value, reseating the
             // selection like a query edit (the rows re-derive).
@@ -147,7 +177,7 @@ impl App {
                 picker.selected = 0;
             }
             // Plain printable characters are search input, never navigation
-            // (so `q`/`j`/`k` filter instead of closing/moving — codex).
+            // .
             KeyCode::Char(c)
                 if !key
                     .modifiers
@@ -162,7 +192,7 @@ impl App {
     }
 
     /// A bracketed paste while the `/resume` picker is up: the text joins the
-    /// type-to-search query — codex's `normalize_pasted_search_query` —
+    /// type-to-search query — `normalize_pasted_search_query` —
     /// whitespace runs collapsed to single spaces (so a multiline paste stays
     /// one query), a non-empty query gaining a separating space, and a
     /// whitespace-only paste ignored. Reseats the selection like typed input.

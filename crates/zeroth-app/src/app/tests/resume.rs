@@ -25,7 +25,7 @@ fn resume_at_seats_arrow_browsing_at_the_entry() {
     let mut history = history_of(&["oldest", "middle", "newest"]);
     history.resume_at(1);
     // Browsing resumes as if "middle" had just been recalled: ↑ steps to
-    // the entry older than it (codex's shared history cursor on accept).
+    // the entry older than it .
     assert!(history.should_navigate("middle", "middle".len()));
     assert_eq!(history.up(), Some("oldest".to_string()));
 }
@@ -58,7 +58,7 @@ fn open_resume_picker_enters_the_view_and_disarms_a_primed_backtrack() {
         .expect("picker state is open");
     assert_eq!(picker.selected, 0);
     assert!(picker.query.is_empty());
-    // Codex's defaults: filter Cwd, sort Updated, focus on the Filter tab.
+    // defaults: filter Cwd, sort Updated, focus on the Filter tab.
     assert_eq!(picker.filter, ResumeFilter::Cwd);
     assert_eq!(picker.sort, ResumeSort::Updated);
     assert_eq!(picker.focus, ResumeControl::Filter);
@@ -66,7 +66,7 @@ fn open_resume_picker_enters_the_view_and_disarms_a_primed_backtrack() {
 
 #[test]
 fn the_cwd_filter_hides_other_directories_until_toggled_to_all() {
-    // Codex's Filter: [Cwd] All — the default mode lists only sessions
+    // Filter: [Cwd] All — the default mode lists only sessions
     // recorded in the picker's own cwd; → on the focused Filter control
     // switches to All (and back), reseating the selection.
     let mut app = picker_app(&[("a", "here one"), ("b", "here two")]);
@@ -79,7 +79,9 @@ fn the_cwd_filter_hides_other_directories_until_toggled_to_all() {
                 updated_secs: 10,
                 created_secs: 10,
                 cwd: "/elsewhere".into(),
+                cwd_exists: true,
                 preview: "other repo".into(),
+                ..Default::default()
             });
     }
     let picker = app.overlays.resume_picker.as_ref().unwrap();
@@ -127,7 +129,9 @@ fn click_app() -> App {
                 updated_secs: 300,
                 created_secs: 7_200,
                 cwd: "/repo".into(),
+                cwd_exists: true,
                 preview: format!("session {i}"),
+                ..Default::default()
             })
             .collect(),
         "/repo".into(),
@@ -167,4 +171,106 @@ fn a_click_off_the_rows_does_nothing() {
 fn a_click_with_no_picker_open_is_ignored() {
     let mut app = App::new();
     assert_eq!(app.click_resume_row(0), Action::None);
+}
+
+#[test]
+fn moved_project_sessions_still_appear_in_default_filter() {
+    // 项目文件夹移动后，旧会话的 cwd 已变化，但只要项目指纹一致或原目录已消失且项目名一致，
+    // 默认过滤器依然能把历史会话完整列举出来。
+    let mut app = App::new();
+    let sessions = vec![
+        zeroth_kernel::session::SessionSummary {
+            path: PathBuf::from("git_moved.jsonl"),
+            updated_secs: 60,
+            created_secs: 60,
+            cwd: "/old/location/my-repo".into(),
+            project_id: "git-remote:github.com/org/my-repo".into(),
+            project_name: "my-repo".into(),
+            cwd_exists: false,
+            preview: "old git session".into(),
+            ..Default::default()
+        },
+        zeroth_kernel::session::SessionSummary {
+            path: PathBuf::from("nongit_moved.jsonl"),
+            updated_secs: 120,
+            created_secs: 120,
+            cwd: "/old/nongit/my-repo".into(),
+            project_id: "path:/old/nongit/my-repo".into(),
+            project_name: "my-repo".into(),
+            cwd_exists: false,
+            preview: "old nongit session".into(),
+            ..Default::default()
+        },
+        zeroth_kernel::session::SessionSummary {
+            path: PathBuf::from("other_existing.jsonl"),
+            updated_secs: 30,
+            created_secs: 30,
+            cwd: "/other/place/my-repo".into(),
+            project_id: "path:/other/place/my-repo".into(),
+            project_name: "my-repo".into(),
+            cwd_exists: true,
+            preview: "unrelated existing dir".into(),
+            ..Default::default()
+        },
+    ];
+    app.open_resume_picker_for_project(
+        sessions,
+        "/new/location/my-repo".into(),
+        "git-remote:github.com/org/my-repo".into(),
+        "my-repo".into(),
+    );
+    let picker = app.overlays.resume_picker.as_ref().unwrap();
+    let matches = picker.matches();
+    assert_eq!(matches.len(), 2);
+    assert_eq!(matches[0].preview, "old git session");
+    assert_eq!(matches[1].preview, "old nongit session");
+}
+
+#[test]
+fn all_filter_groups_sessions_by_project_with_current_first() {
+    let mut app = App::new();
+    let sessions = vec![
+        zeroth_kernel::session::SessionSummary {
+            path: PathBuf::from("other.jsonl"),
+            updated_secs: 10,
+            created_secs: 10,
+            cwd: "/other/app".into(),
+            project_id: "git-remote:github.com/org/other".into(),
+            project_name: "other".into(),
+            cwd_exists: true,
+            preview: "other newest".into(),
+            ..Default::default()
+        },
+        zeroth_kernel::session::SessionSummary {
+            path: PathBuf::from("curr.jsonl"),
+            updated_secs: 100,
+            created_secs: 100,
+            cwd: "/curr/repo".into(),
+            project_id: "git-remote:github.com/org/curr".into(),
+            project_name: "curr".into(),
+            cwd_exists: true,
+            preview: "current session".into(),
+            ..Default::default()
+        },
+    ];
+    app.open_resume_picker_for_project(
+        sessions,
+        "/curr/repo".into(),
+        "git-remote:github.com/org/curr".into(),
+        "curr".into(),
+    );
+    app.overlays.resume_picker.as_mut().unwrap().filter = ResumeFilter::All;
+    let picker = app.overlays.resume_picker.as_ref().unwrap();
+    let matches = picker.matches();
+    assert_eq!(matches[0].preview, "current session", "当前项目应置顶");
+    assert_eq!(matches[1].preview, "other newest");
+    let grouped = picker.grouped_rows();
+    assert!(matches!(
+        grouped.first(),
+        Some(ResumeListRow::GroupHeader {
+            is_current: true,
+            count: 1,
+            ..
+        })
+    ));
 }

@@ -145,7 +145,7 @@ pub use self::config_review::{
     ConfigReview, ItemChange, ReviewAnswer, ReviewChoice, ReviewItem, ReviewKey, ReviewKind,
     ReviewPage, ReviewSection,
 };
-pub use self::resume::{ResumeControl, ResumeFilter, ResumePicker, ResumeSort};
+pub use self::resume::{ResumeControl, ResumeFilter, ResumeListRow, ResumePicker, ResumeSort};
 pub use self::roster_state::RosterState;
 pub use self::secrets::{SecretField, SecretForm, SecretsPage};
 pub use self::settings::{SettingRow, SettingsPicker};
@@ -192,7 +192,7 @@ pub use zeroth_model::types::{
 pub struct App {
     /// The composer's non-text state (history, queue, backtrack).
     pub composer: ComposerState,
-    /// Whether the composer is in `!` shell mode — codex's absorbed-prefix
+    /// Whether the composer is in `!` shell mode — absorbed-prefix
     /// `is_bash_mode`: the leading `!` is held here, *not* in the textarea, so
     /// the box renders `! pwd` (the bang as the prompt) instead of `❯ !pwd`.
     /// Entered by typing `!` first (`sync_shell_mode` absorbs it), exited by
@@ -200,7 +200,7 @@ pub struct App {
     /// shows a red `Shell mode` hint while it's on. See `docs/input/shell-command.md`.
     ///
     pub shell_mode: bool,
-    /// The messages handed to the turn **already running** — codex's steering,
+    /// The messages handed to the turn **already running** — steering,
     /// what Enter does mid-turn (`docs/input/queue.md`). They wait here, shown above
     /// the box exactly like `App::composer.queued`, only until the model's
     /// next round boundary takes them: [`StreamEvent::Steered`] then turns
@@ -230,7 +230,7 @@ pub struct App {
     /// history, and commits no notice over the output already on screen.
     steered_this_turn: bool,
     /// Whether the `?` shortcuts band (the keyboard-shortcuts overview below
-    /// the input box — codex's footer shortcut overlay) is showing. Toggled by
+    /// the input box — footer shortcut overlay) is showing. Toggled by
     /// `?` from an empty composer; any other key closes it. See
     /// `docs/ui/shortcuts.md`.
     pub shortcuts_open: bool,
@@ -274,7 +274,7 @@ pub struct App {
     /// Each text's estimate, remembered from the last whole-context estimate
     /// so the next one — a usage report's — counts only what is new.
     context_memo: zeroth_model::context_usage::CountMemo,
-    /// One auto-compact attempt per user turn (codex's per-turn semantics):
+    /// One auto-compact attempt per user turn :
     /// set when a compact turn ends **any** way — landed, interrupted, or
     /// failed — and cleared when the next real turn begins, so a compaction
     /// that didn't (or couldn't) shrink the context never re-triggers in a
@@ -530,7 +530,7 @@ pub struct App {
     /// [`set_thinking`]: App::set_thinking
     pub speed: Option<SpeedState>,
     /// Real text behind each large-paste placeholder currently in the composer,
-    /// as `(placeholder, real_text)` pairs in insertion order (codex's
+    /// as `(placeholder, real_text)` pairs in insertion order (
     /// `pending_pastes`). A paste over [`zeroth_text::paste::LARGE_PASTE_CHAR_THRESHOLD`]
     /// shows a compact `[Pasted Content N chars]` placeholder
     /// ([`on_paste`]) while its text waits here; `take_input` splices it back in
@@ -541,7 +541,7 @@ pub struct App {
     /// [`on_paste`]: App::on_paste
     pub pasted: Vec<(String, String)>,
     /// Ctrl+V-pasted images currently in the composer, as `(placeholder, path)`
-    /// pairs in insertion order — the image analogue of [`pasted`] (codex's
+    /// pairs in insertion order — the image analogue of [`pasted`] (
     /// `AttachedImage`). [`attach_image`] inserts an `[Image #N]` placeholder and
     /// records the temp-PNG path here; unlike a text paste the placeholder is
     /// **not** expanded on send (it stays in the message text), and the path is
@@ -556,7 +556,7 @@ pub struct App {
     /// The just-submitted turn's image attachments — the whole
     /// `(placeholder, path)` pairs, staged by the idle submit path (moved out
     /// of [`images`] before [`take_input`] clears the composer) for the loop
-    /// to drain via [`take_submission_images`] — codex's
+    /// to drain via [`take_submission_images`] —
     /// `recent_submission_images`. The names ride along so recording can
     /// match each path to the message text that carries its placeholder
     /// (`paste::distribute_images`). See `docs/input/image-paste.md`.
@@ -611,7 +611,7 @@ pub struct App {
     background: Vec<BackgroundShell>,
     /// Is the footer's `{n} shell(s)` indicator **focused** — lit on cyan,
     /// waiting for the Enter that opens the manager band? ↓ from an idle
-    /// composer sets it (Claude-Code-style: step onto the indicator first,
+    /// composer sets it (: step onto the indicator first,
     /// don't jump straight into the band), any other key clears it, and the
     /// last shell exiting clears it with the indicator. See
     /// `docs/tools/background.md`.
@@ -986,7 +986,7 @@ impl App {
     /// The text of the last assistant message on **the conversation the screen
     /// is showing**, if any non-empty one exists — what `/copy` writes to the
     /// clipboard. Our turn model splits assistant prose around tool calls, so
-    /// this is the last recorded assistant *segment*, mirroring codex's
+    /// this is the last recorded assistant *segment*, mirroring
     /// `last_agent_markdown` (likewise the latest agent message). The
     /// in-progress streaming buffer is not considered — only finished history.
     /// `None` (the nothing-to-copy path) when there's no assistant message, or
@@ -1119,7 +1119,7 @@ impl App {
     /// Record a red error notice in the history (so a resize repaints it), like
     /// [`record_system_message`](App::record_system_message) but [`Role::Error`]. Used
     /// for a Ctrl+V clipboard
-    /// failure — codex's `new_error_event`. See `docs/input/image-paste.md`.
+    /// failure — `new_error_event`. See `docs/input/image-paste.md`.
     pub fn record_error_message(&mut self, text: &str) {
         self.record_message(Role::Error, text);
     }
@@ -1130,7 +1130,7 @@ impl App {
     /// — no partial, no interrupt notice, no summary: the user asked for a
     /// blank screen, not a finished turn. Mid-turn the loop also kills the
     /// backend and drains its channel before repainting (`main.rs`), so a
-    /// stale chunk can't repopulate the cleared state. (Codex instead
+    /// stale chunk can't repopulate the cleared state. (instead
     /// *disables* `/new`/`/clear` while a task runs — `available_during_task`
     /// — killing is our deliberate divergence.) The ↑-recall input history
     /// survives: drafts aren't part of the conversation

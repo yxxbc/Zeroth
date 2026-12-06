@@ -1,14 +1,14 @@
 //! `/resume` 会话文件 —— 纯核心（见 `docs/state/resume.md`）。
 //!
-//! 每段对话都被记录到一个 codex 风格的 JSONL "rollout" 文件：
+//! 每段对话都被记录到一个 风格的 JSONL "rollout" 文件：
 //! 第 1 行是一条 `session_meta` 记录，之后每个完成的 [`HistoryItem`] 在
 //! 落入 `App::history` 时占一行 —— 只记录已完成条目，绝不记录流式增量
-//! （codex 的持久化策略，`rollout/src/policy.rs`）。
+//! 。
 //! `/resume` 选择器列出这些文件并加载其中一个。
 //!
 //! 本模块负责磁盘格式（serde 作用于它**自己的**记录类型 ——
 //! 应用类型保持无 serde）、回读解析（格式错误/未知的行被跳过，
-//! codex 的向前兼容读取器），以及选择器的纯函数素材：首条用户消息预览
+//! 的向前兼容读取器），以及选择器的纯函数素材：首条用户消息预览
 //! 和人性化年龄。所有文件/时钟/pid I/O 都位于 `main.rs` 的边界层
 //! （`SessionRecorder`），它把时间戳和 id 注入这些纯函数 ——
 //! `set_clock` 模式。
@@ -20,14 +20,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::agents::AgentStatus;
 use crate::checkpoint::Checkpoint;
-pub use zeroth_model::session::{SessionSummary, relative_age, title_of};
+pub use zeroth_model::session::{
+    SessionSnippet, SessionSummary, project_name_from_cwd, relative_age, title_of,
+};
 use zeroth_model::status::TurnSummary;
 use zeroth_model::tools::{ToolCall, ToolStatus};
 use zeroth_model::types::STATUS_VERBS;
 use zeroth_model::types::{AgentGroup, AgentGroupEntry, AgentNotice, HistoryItem, Message, Role};
 use zeroth_providers::settings::ModelSelection;
 
-/// `session_meta` 载荷 —— 每个 rollout 文件的第一行（codex 的 `SessionMeta`：
+/// `session_meta` 载荷 —— 每个 rollout 文件的第一行（的 `SessionMeta`：
 /// 身份标识，加上足够在之后标记该会话的上下文）。
 /// `timestamp` 是会话开始时间（UTC，由边界层提供）；`cwd`/`model`
 /// 在记录时镜像页脚的 [`SessionInfo`] 字符串。
@@ -38,7 +40,7 @@ pub struct SessionMeta {
     /// 唯一的会话 id —— 也嵌入文件名中。绝不回读解析
     /// （resume 依据*路径*）；唯一性才是关键。
     pub id: String,
-    /// 会话开始时间戳（UTC `YYYY-MM-DDTHH:MM:SS.mmmZ`，codex 的格式）。
+    /// 会话开始时间戳。
     pub timestamp: String,
     /// 记录该会话时所用的工作目录。
     pub cwd: String,
@@ -46,13 +48,20 @@ pub struct SessionMeta {
     ///
     /// [`ReplySource::model_name`]: crate::stream::ReplySource::model_name
     pub model: String,
-    /// 写入该文件者（`"zeroth"`）—— codex 记录一个 `originator`。
+    /// 可选来源标识（新会话不再写入，保留以兼容旧 rollout 文件）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub originator: String,
     /// 记录所用 crate 的版本（`CARGO_PKG_VERSION`）。
     pub version: String,
+    /// 稳定的项目指纹（可选，兼容旧 rollout 文件）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// 展示用的项目名称（可选，兼容旧 rollout 文件）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
 }
 
-/// 一行 JSONL：写入时的时间戳加上带标签的记录 —— codex 的
+/// 一行 JSONL：写入时的时间戳加上带标签的记录 —— 的
 /// `RolloutLine { timestamp, type, payload }` 形状。
 #[derive(Serialize, Deserialize)]
 struct LineRecord {
@@ -61,7 +70,7 @@ struct LineRecord {
     item: ItemRecord,
 }
 
-/// 每行的带标签载荷（codex 的 `RolloutItem`）：一条 session-meta 行或
+/// 每行的带标签载荷：一条 session-meta 行或
 /// 一个已完成的历史条目。未知的 `type` 会解析失败并被读取器跳过 ——
 /// 这就是向前兼容约定。
 #[derive(Serialize, Deserialize)]
@@ -111,10 +120,17 @@ enum ItemRecord {
     /// 记录类型（向前兼容约定）。
     Model(ModelSelection),
     /// 一次模型请求的用量，按 provider 报告的原样
-    /// （`docs/state/rollout-records.md`）—— codex 的 `token_usage_record`，
+    /// （`docs/state/rollout-records.md`）—— 的 `token_usage_record`，
     /// 写在请求完成之处。不是 [`HistoryItem`]：由 [`parse_usage`] 回读，
     /// 被 [`parse_session`] 跳过，并被早于它的构建作为未知记录类型跳过。
     Usage(UsageRecord),
+    /// 会话自动生成的简短主题标题（旁路记录，最新者胜出，被 [`parse_session`] 跳过）。
+    Title(TitleRecord),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct TitleRecord {
+    title: String,
 }
 
 /// 一次模型请求的用量，按 rollout 保存的原样
@@ -940,8 +956,78 @@ pub fn parse_checkpoints(text: &str) -> Vec<Checkpoint> {
         .collect()
 }
 
+/// 单遍流式解析 rollout 文件产出的完整会话状态。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedSession {
+    pub meta: SessionMeta,
+    pub items: Vec<HistoryItem>,
+    pub checkpoints: Vec<Checkpoint>,
+    pub model: Option<ModelSelection>,
+    pub usage: Vec<RequestUsage>,
+    pub has_title: bool,
+    pub torn: bool,
+}
+
+/// 从带缓冲读取器**单遍流式**解析整份 rollout：避免先把整文件读入大 `String`，
+/// 也避免 `parse_session` / `parse_checkpoints` / `parse_model` / `parse_usage`
+/// 四次重复反序列化与构建两份 `Vec<HistoryItem>`。
+pub fn parse_session_reader<R: std::io::BufRead>(
+    mut reader: R,
+) -> std::io::Result<Option<ParsedSession>> {
+    let mut meta: Option<SessionMeta> = None;
+    let mut items = Vec::new();
+    let mut checkpoints = Vec::new();
+    let mut model: Option<ModelSelection> = None;
+    let mut usage = Vec::new();
+    let mut has_title = false;
+    let mut line = String::new();
+    let mut has_bytes = false;
+    let mut ended_with_newline = true;
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        has_bytes = true;
+        ended_with_newline = line.ends_with('\n');
+        match parse_line(&line) {
+            Some(ItemRecord::SessionMeta(parsed)) => {
+                meta.get_or_insert(parsed);
+            }
+            Some(ItemRecord::Checkpoint(cp)) => checkpoints.push(Checkpoint {
+                after: cp.after,
+                commit: cp.commit,
+            }),
+            Some(ItemRecord::Model(selection)) => {
+                model = Some(selection);
+            }
+            Some(ItemRecord::Title(_)) => has_title = true,
+            Some(ItemRecord::Usage(record)) => usage.push(record.into_request(items.len())),
+            Some(record) => push_history_item(&mut items, record),
+            None => {}
+        }
+    }
+    let torn = has_bytes && !ended_with_newline;
+    Ok(meta.map(|meta| ParsedSession {
+        meta,
+        items,
+        checkpoints,
+        model,
+        usage,
+        has_title,
+        torn,
+    }))
+}
+
+/// 打开并单遍流式解析指定路径的 rollout 文件。
+pub fn parse_session_file(path: &std::path::Path) -> std::io::Result<Option<ParsedSession>> {
+    let file = std::fs::File::open(path)?;
+    parse_session_reader(std::io::BufReader::new(file))
+}
+
 /// 按文件顺序把 rollout 文件的文本解析回其 meta + 历史条目。格式错误的
-/// 行、未知记录类型和未知角色会被**跳过**（codex 的向前兼容读取器）；
+/// 行、未知记录类型和未知角色会被**跳过**；
 /// 当不存在有效的 `session_meta` 行时返回 `None`（空文件或外来文件）。
 /// 无论条目位于 meta 行之前还是之后都会被收集 —— 实践中 meta 是
 /// 第 1 行，但读取器并不强求。
@@ -951,7 +1037,7 @@ pub fn parse_session(text: &str) -> Option<(SessionMeta, Vec<HistoryItem>)> {
     let mut items = Vec::new();
     for line in text.lines() {
         match parse_line(line) {
-            // 第一个 meta 胜出（codex：文件自身的 meta 是第 1 行）。
+            // 第一个 meta 胜出。
             Some(ItemRecord::SessionMeta(parsed)) => {
                 meta.get_or_insert(parsed);
             }
@@ -984,7 +1070,7 @@ pub fn parse_usage(text: &str) -> Vec<RequestUsage> {
 }
 
 /// 一条 rollout 行的记录，对空行、格式错误或未知类型的行返回 `None`
-/// —— 每个读取器都会跳过这些行（codex 的向前兼容读取器）。
+/// —— 每个读取器都会跳过这些行。
 fn parse_line(line: &str) -> Option<ItemRecord> {
     let line = line.trim();
     if line.is_empty() {
@@ -1167,7 +1253,8 @@ fn push_history_item(items: &mut Vec<HistoryItem>, record: ItemRecord) {
         ItemRecord::SessionMeta(_)
         | ItemRecord::Checkpoint(_)
         | ItemRecord::Model(_)
-        | ItemRecord::Usage(_) => {}
+        | ItemRecord::Usage(_)
+        | ItemRecord::Title(_) => {}
     }
 }
 
@@ -1222,6 +1309,67 @@ pub fn rollout_file_id(file_name: &str) -> Option<&str> {
     (stamp_ok && rest.as_bytes()[19] == b'-' && !id.is_empty()).then_some(id)
 }
 
+/// 从已解析的历史条目中提取消息总数与用于预览窗格的对话摘录（最多 4 条，每条最多 180 字符）。
+#[must_use]
+pub fn extract_summary_details(items: &[HistoryItem]) -> (usize, Vec<SessionSnippet>) {
+    let mut messages = Vec::new();
+    for item in items {
+        let HistoryItem::Message(message) = item else {
+            continue;
+        };
+        let is_user = match message.role {
+            Role::User | Role::Shell => true,
+            Role::Assistant => false,
+            Role::Error | Role::System => continue,
+        };
+        let flat = message
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if flat.is_empty() {
+            continue;
+        }
+        let text = if message.role == Role::Shell {
+            format!("! {flat}")
+        } else {
+            flat
+        };
+        let clipped: String = text.chars().take(180).collect();
+        let text = if text.chars().count() > 180 {
+            format!("{clipped}…")
+        } else {
+            clipped
+        };
+        messages.push(SessionSnippet { is_user, text });
+    }
+    let count = messages.len();
+    let snippet = if count <= 4 {
+        messages
+    } else {
+        let mut head: Vec<SessionSnippet> = messages.drain(..2).collect();
+        let tail_start = messages.len().saturating_sub(2);
+        head.extend(messages.drain(tail_start..));
+        head
+    };
+    (count, snippet)
+}
+
+/// 按项目匹配规则选出最近更新的会话 —— 用于 `--continue`（支持项目目录移动后的续接）。
+#[must_use]
+pub fn latest_for_project<'a>(
+    sessions: &'a [SessionSummary],
+    project_id: &str,
+    project_name: &str,
+    cwd: &str,
+) -> Option<&'a Path> {
+    sessions
+        .iter()
+        .filter(|session| session.matches_project(project_id, project_name, cwd))
+        .min_by_key(|session| session.updated_secs)
+        .map(|session| session.path.as_path())
+}
+
 /// `cwd` 中记录的最近更新的会话 —— `--continue` 的选择
 /// （`docs/cli/cli.md`）：在记录的 cwd 逐字匹配的行中，取最小的
 /// `updated_secs`（年龄是秒*之前*，在扫描时冻结）—— 即选择器的 `Cwd`
@@ -1237,9 +1385,9 @@ pub fn latest_for_cwd<'a>(sessions: &'a [SessionSummary], cwd: &str) -> Option<&
 }
 
 /// rollout 文件相对于 sessions 根目录的路径：
-/// `YYYY/MM/DD/rollout-YYYY-MM-DDThh-mm-ss-{id}.jsonl` —— codex 的布局，
+/// `YYYY/MM/DD/rollout-YYYY-MM-DDThh-mm-ss-{id}.jsonl` —— 的布局，
 /// 时间中用 `-` 代替 `:`，使文件名在文件系统上安全。`date`/`time` 来自
-/// 边界层的时钟（本地时间，与 codex 一致）。
+/// 边界层的时钟。
 #[must_use]
 pub fn rollout_rel_path(date: (i32, u32, u32), time: (u32, u32, u32), id: &str) -> PathBuf {
     let (year, month, day) = date;
@@ -1250,6 +1398,126 @@ pub fn rollout_rel_path(date: (i32, u32, u32), time: (u32, u32, u32), id: &str) 
         .join(format!(
             "rollout-{year:04}-{month:02}-{day:02}T{hour:02}-{minute:02}-{second:02}-{id}.jsonl"
         ))
+}
+
+/// 序列化一条会话自动标题记录（JSONL 旁路行）。
+#[must_use]
+pub fn title_line(title: &str, stamp: &str) -> String {
+    let record = LineRecord {
+        timestamp: stamp.to_string(),
+        item: ItemRecord::Title(TitleRecord {
+            title: title.to_string(),
+        }),
+    };
+    serde_json::to_string(&record).unwrap_or_default()
+}
+
+/// 从 rollout 文本中读取最新的会话标题（最新一条 `title` 记录胜出）。
+#[must_use]
+pub fn parse_title(text: &str) -> Option<String> {
+    text.lines().rev().find_map(|line| {
+        match serde_json::from_str::<LineRecord>(line.trim()).ok()?.item {
+            ItemRecord::Title(record) => {
+                let cleaned = clean_generated_title(&record.title);
+                (!cleaned.is_empty()).then_some(cleaned)
+            }
+            _ => None,
+        }
+    })
+}
+
+/// 仅以追加方式向已有 rollout 文件末尾写入一条会话标题记录，避免重写整文件。
+pub fn append_session_title(path: &Path, title: &str, stamp: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let cleaned = clean_generated_title(title);
+    if cleaned.is_empty() {
+        return Ok(());
+    }
+    let line = title_line(&cleaned, stamp);
+    if line.is_empty() {
+        return Ok(());
+    }
+    let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+    writeln!(file, "{line}")?;
+    Ok(())
+}
+
+/// 从历史条目中提取首轮的用户输入与助手回复（各自截取前 400 个字符用于生成标题）。
+#[must_use]
+pub fn first_turn_texts(items: &[HistoryItem]) -> Option<(String, String)> {
+    let user = items.iter().find_map(|item| match item {
+        HistoryItem::Message(m) if m.role == Role::User && !m.text.trim().is_empty() => {
+            Some(clip_chars(m.text.trim(), 400))
+        }
+        HistoryItem::Message(m) if m.role == Role::Shell && !m.text.trim().is_empty() => {
+            Some(clip_chars(&format!("! {}", m.text.trim()), 400))
+        }
+        _ => None,
+    })?;
+    let assistant = items
+        .iter()
+        .find_map(|item| match item {
+            HistoryItem::Message(m) if m.role == Role::Assistant && !m.text.trim().is_empty() => {
+                Some(clip_chars(m.text.trim(), 400))
+            }
+            _ => None,
+        })
+        .unwrap_or_default();
+    Some((user, assistant))
+}
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+/// 清洗模型返回的标题：去首尾引号、换行、Markdown 前缀，并压缩为单行主题。
+#[must_use]
+pub fn clean_generated_title(raw: &str) -> String {
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let stripped = first_line
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '“' | '”' | '‘' | '’'))
+        .trim_start_matches(|c: char| matches!(c, '#' | '-' | '*' | '>') || c.is_whitespace())
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'))
+        .trim();
+    if stripped.is_empty() {
+        String::new()
+    } else {
+        title_of(stripped)
+    }
+}
+
+/// 使用当前模型配置在后台生成简短会话标题（不带工具、不写盘，纯推理返回）。
+#[must_use]
+pub fn summarize_session_title(
+    cfg: &zeroth_providers::config::ModelConfig,
+    user_text: &str,
+    assistant_text: &str,
+    cancel: &crate::stream::CancelToken,
+) -> Option<String> {
+    let user_clip = clip_chars(user_text.trim(), 400);
+    if user_clip.is_empty() {
+        return None;
+    }
+    let assistant_clip = clip_chars(assistant_text.trim(), 400);
+    let prompt = if assistant_clip.is_empty() {
+        format!("User: {user_clip}")
+    } else {
+        format!("User: {user_clip}\nAssistant: {assistant_clip}")
+    };
+    let messages = vec![
+        zeroth_providers::wire::ChatMessage::system(
+            "Summarize the conversation topic into a concise title (max 8 words, same language as the user, no quotes, no markdown). Output ONLY the title.",
+        ),
+        zeroth_providers::wire::ChatMessage::user(prompt),
+    ];
+    let client = zeroth_providers::openai::OpenAiClient::new(cfg.clone());
+    let outcome = client.stream_chat(messages, cancel, |_| {}).ok()?;
+    let cleaned = clean_generated_title(&outcome.text.response);
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
 #[cfg(test)]

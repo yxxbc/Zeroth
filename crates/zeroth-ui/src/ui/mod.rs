@@ -24,8 +24,8 @@ use unicode_width::UnicodeWidthStr;
 
 use zeroth_app::app::{
     App, BackgroundShell, BackgroundView, CommandTab, HistorySearch, KeyOnboarding, KeyStep,
-    ModelLoad, ModelPicker, PaletteItem, QueuedTurn, ResumeControl, ResumeFilter, ResumePicker,
-    ResumeSort, SearchState, command_query,
+    ModelLoad, ModelPicker, PaletteItem, QueuedTurn, ResumeControl, ResumeFilter, ResumeListRow,
+    ResumePicker, ResumeSort, SearchState, command_query,
 };
 use zeroth_model::catalog::ModelEntry;
 use zeroth_model::status::{TokenArrow, TurnStatus, TurnSummary};

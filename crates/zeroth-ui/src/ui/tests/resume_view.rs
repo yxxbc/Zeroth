@@ -50,7 +50,7 @@ fn row_shows_marker_age_preview_and_lights_selection() {
     assert!(top.contains("first message"), "{top:?}");
     assert!(lit.starts_with("❯ 5m ago"), "{lit:?}");
     assert!(lit.contains("second message"), "{lit:?}");
-    // 时间列固定宽度（沿用 codex 的 12 列日期）；在 ASCII 标记行上量，
+    // 时间列固定宽度；在 ASCII 标记行上量，
     // 因为 `find` 按字节索引，而 `❯` 是多字节字符。
     assert_eq!(top.find("first message"), Some(2 + RESUME_AGE_WIDTH));
     // 选中行整体点亮，其余压暗——调色板的“用颜色表示选择”约定。
@@ -106,7 +106,7 @@ fn toolbar_sits_at_the_search_rows_right_edge() {
     let screen = paint(&app, 80);
     let bar = row(&screen, 2, 80);
     assert!(bar.contains("Type to search"), "{bar:?}");
-    // codex 的工具栏：生效值加方括号，两组标签对都显示。
+    // 的工具栏：生效值加方括号，两组标签对都显示。
     assert!(bar.contains("Filter: [Cwd] All"), "{bar:?}");
     assert!(bar.contains("Sort: [Updated] Created"), "{bar:?}");
     assert!(bar.trim_end().ends_with("Created"), "right-aligned");
@@ -131,7 +131,7 @@ fn narrow_search_row_uses_compact_toolbar() {
     let app = resume_app(&["hello"]);
     let screen = paint(&app, 50);
     let bar = row(&screen, 2, 50);
-    // codex 的紧凑形式：标签加当前生效值。
+    // 的紧凑形式：标签加当前生效值。
     assert!(bar.contains("Filter:[Cwd]"), "{bar:?}");
     assert!(bar.contains("Sort:[Updated]"), "{bar:?}");
     // 连紧凑形式都放不下：工具栏整体去掉，搜索行保留。
@@ -147,7 +147,7 @@ fn selection_tint_spans_the_row() {
     app.overlays.resume_picker.as_mut().unwrap().selected = 1;
     let screen = paint(&app, 40);
     // 底色铺满整个选中行——从标记格到文字之后的补白
-    //（codex 的整行背景混合）……
+    //……
     assert_eq!(screen[(0, 5)].bg, resume_selected_bg());
     assert_eq!(screen[(20, 5)].bg, resume_selected_bg());
     assert_eq!(screen[(39, 5)].bg, resume_selected_bg());
@@ -157,7 +157,7 @@ fn selection_tint_spans_the_row() {
 
 #[test]
 fn age_column_follows_the_active_sort() {
-    // codex 每行只显示当前排序键的时间：夹具里的行更新于 5 分钟前，但
+    // 每行只显示当前排序键的时间：夹具里的行更新于 5 分钟前，但
     // 创建于 2 小时前。
     let mut app = resume_app(&["hello"]);
     let screen = paint(&app, 40);
@@ -230,7 +230,9 @@ fn resume_app(previews: &[&str]) -> App {
                 updated_secs: 300,
                 created_secs: 7_200,
                 cwd: "/repo".into(),
+                cwd_exists: true,
                 preview: (*preview).into(),
+                ..Default::default()
             })
             .collect(),
         "/repo".into(),
@@ -301,4 +303,68 @@ fn empty_picker_offers_no_click_target() {
     let app = resume_app(&[]);
     let page = ratatui::layout::Rect::new(0, 0, 40, 12);
     assert_eq!(resume_row_at(&app, page, 4, 3), None);
+}
+
+#[test]
+fn wide_screen_renders_split_preview_and_ignores_right_pane_clicks() {
+    let mut app = App::new();
+    app.open_resume_picker_for_project(
+        vec![zeroth_model::session::SessionSummary {
+            path: std::path::PathBuf::from("s0"),
+            updated_secs: 300,
+            created_secs: 7_200,
+            cwd: "/old/moved/repo".into(),
+            project_id: "git-remote:github.com/org/repo".into(),
+            project_name: "repo".into(),
+            model: "claude-sonnet".into(),
+            message_count: 4,
+            cwd_exists: false,
+            snippet: vec![zeroth_model::session::SessionSnippet {
+                is_user: true,
+                text: "check why moved folder failed".into(),
+            }],
+            preview: "fix moved folder".into(),
+        }],
+        "/new/repo".into(),
+        "git-remote:github.com/org/repo".into(),
+        "repo".into(),
+    );
+    let mut screen = buffer(110, 16);
+    render_resume_picker(screen.area, &mut screen, &app);
+    let body_line = row(&screen, 4, 110);
+    assert!(
+        body_line.contains("│"),
+        "宽屏应渲染左右分栏竖线: {body_line:?}"
+    );
+    let full_text: String = (0..16)
+        .map(|y| row(&screen, y, 110))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(full_text.contains("Project:"), "{full_text}");
+    assert!(full_text.contains("(moved)"), "{full_text}");
+    assert!(full_text.contains("claude-sonnet"), "{full_text}");
+    assert!(full_text.contains("You: check why moved"), "{full_text}");
+    // 点击右侧预览窗格不选中任何会话行。
+    assert_eq!(resume_row_at(&app, screen.area, 4, 80), None);
+    // 点击左侧会话行可正确命中。
+    assert_eq!(resume_row_at(&app, screen.area, 4, 5), Some(0));
+}
+
+#[test]
+fn all_filter_renders_group_headers_and_skips_them_on_click() {
+    let mut app = resume_app(&["first task"]);
+    app.overlays.resume_picker.as_mut().unwrap().filter = zeroth_app::app::ResumeFilter::All;
+    let screen = paint(&app, 60);
+    let header = row(&screen, 4, 60);
+    assert!(header.contains("▾ repo"), "{header:?}");
+    assert_eq!(
+        resume_row_at(&app, screen.area, 4, 5),
+        None,
+        "分组头不可点击"
+    );
+    assert_eq!(
+        resume_row_at(&app, screen.area, 5, 5),
+        Some(0),
+        "会话行可点击"
+    );
 }
