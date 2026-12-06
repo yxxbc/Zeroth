@@ -158,6 +158,10 @@ impl Session<'_> {
             {
                 self.conversation.app.focus_workspace_composer();
                 self.conversation.app.editor.input.set_cursor(cursor);
+                // 按下就是选区的起点；拖动会把另一端拉过去，单击则什么也
+                // 不选（`set_cursor` 已经放掉了旧选区）。
+                self.conversation.app.editor.input.begin_selection();
+                self.view.composer_press = true;
                 self.view.full_press = None;
                 self.view.full_select = None;
                 self.frame.schedule_frame();
@@ -199,6 +203,32 @@ impl Session<'_> {
                 self.frame.schedule_frame();
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                // 从输入框里开始的拖动拉的是草稿自己的选区：高亮到光标
+                // 经过的位置，松开后保留，输入或删除会替换它。
+                if self.view.composer_press {
+                    let screen = self.screen.screen();
+                    let height = self.live_region_height();
+                    let live = ratatui::layout::Rect::new(
+                        0,
+                        screen.height.saturating_sub(height),
+                        screen.width,
+                        height.min(screen.height),
+                    );
+                    if let Some(focus) = ui::composer_cursor_at(
+                        live,
+                        &self.conversation.app,
+                        mouse.column,
+                        mouse.row,
+                    ) {
+                        self.conversation
+                            .app
+                            .editor
+                            .input
+                            .extend_selection_to(focus);
+                    }
+                    self.frame.schedule_frame();
+                    return Ok(());
+                }
                 // 从提示条上开始的拖动不算对它的点击。
                 self.view.full_pin_press = false;
                 if let (Some(press), Some(current)) = (self.view.full_press, self.full_cell(&mouse))
@@ -209,6 +239,12 @@ impl Session<'_> {
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                // 输入框里的拖动到此结束：选区留着，等输入或删除去替换它
+                // （不复制——它不是对话正文的选择）。
+                if std::mem::take(&mut self.view.composer_press) {
+                    self.frame.schedule_frame();
+                    return Ok(());
+                }
                 // 拖动会复制；单击（无拖动）会打开其下的链接。
                 let text = self.full_selected_text();
                 let clicked = self.view.full_press.take().is_some();

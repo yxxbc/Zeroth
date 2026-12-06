@@ -7,6 +7,12 @@ All notable changes to Zeroth are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- The input box keeps a text selection: drag inside it to select, `Cmd+A` (or
+  `Ctrl+Shift+A` where the terminal does not forward `Cmd`), and typing or
+  `Backspace` replaces the selected run in one step.
+
 ## [0.0.0-dev] - 2026-12-06
 
 First development build of the rebuilt Zeroth: a terminal agent that keeps the

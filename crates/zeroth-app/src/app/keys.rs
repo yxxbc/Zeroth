@@ -675,6 +675,19 @@ impl App {
                     Action::None
                 }
             }
+            // Select all (docs/input/textarea.md). Cmd+A reaches the app only
+            // where the terminal forwards Super; Ctrl+Shift+A is the spelling
+            // every terminal can send. Plain Ctrl+A stays readline's "line
+            // start", so nothing here takes a key that already meant
+            // something.
+            KeyCode::Char('a' | 'A')
+                if key.modifiers.contains(KeyModifiers::SUPER)
+                    || (key.modifiers.contains(KeyModifiers::CONTROL)
+                        && key.modifiers.contains(KeyModifiers::SHIFT)) =>
+            {
+                self.editor.input.select_all();
+                Action::None
+            }
             // The readline cursor keys (docs/input/textarea.md): Ctrl+A/Ctrl+E jump
             // to the logical line's ends (Home/End), Ctrl+F steps right
             // (Ctrl+B above steps left when idle). The permission-mode cycle

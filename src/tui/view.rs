@@ -95,6 +95,9 @@ pub(crate) struct ConversationView {
     pub(crate) full_window: Vec<ratatui::text::Line<'static>>,
     pub(crate) full_hover: Option<(u16, u16)>,
     pub(crate) full_press: Option<(usize, u16)>,
+    /// 左键按下落在输入框里：随后的拖动拉的是输入框自己的选区，不是对话
+    /// 正文的（`docs/input/textarea.md`）。
+    pub(crate) composer_press: bool,
     pub(crate) full_select: Option<((usize, u16), (usize, u16))>,
     pub(crate) full_bar_drag: Option<(u16, usize)>,
     pub(crate) full_start: usize,

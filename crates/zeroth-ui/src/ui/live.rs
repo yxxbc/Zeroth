@@ -35,6 +35,7 @@ fn input_row_spans(
     row: &str,
     range: &Range<usize>,
     highlights: &[Range<usize>],
+    selection: Option<&Range<usize>>,
 ) -> Vec<Span<'static>> {
     // Placeholders are whole within a row by construction (the wrapper never
     // splits one), so the row can be scanned on its own: a multi-megabyte
@@ -57,6 +58,21 @@ fn input_row_spans(
                 start - range.start..end - range.start,
                 Style::new().add_modifier(SEARCH_HIGHLIGHT),
             ));
+        }
+    }
+    // 草稿自己的选区：反色铺满，盖在正文原有的颜色上——它是「即将被替换
+    // 掉的一段」，不是搜索命中那种一次性提示。搜索命中排在后面，仍然可见。
+    if let Some(selection) = selection {
+        let start = selection.start.clamp(range.start, range.end);
+        let end = selection.end.clamp(range.start, range.end);
+        if start < end {
+            marks.insert(
+                0,
+                (
+                    start - range.start..end - range.start,
+                    Style::new().add_modifier(Modifier::REVERSED),
+                ),
+            );
         }
     }
     marks.sort_by_key(|(range, _)| range.start);
@@ -667,6 +683,8 @@ fn render_composer(
     // While a Ctrl+R search previews a match, the query's occurrences in it
     // light up reversed+bold (codex's textarea highlight); otherwise the rows
     // render as single plain spans.
+    // 草稿的选区（拖动或全选留下的）：整段反色，等下一次编辑替换它。
+    let selection = app.editor.input.selection();
     let lines: Vec<Line> = bx
         .rows
         .iter()
@@ -687,7 +705,13 @@ fn render_composer(
                 (PROMPT, Style::new().fg(prompt_color()))
             };
             let mut spans = vec![Span::styled(prefix, style)];
-            spans.extend(input_row_spans(app, line, range, highlights));
+            spans.extend(input_row_spans(
+                app,
+                line,
+                range,
+                highlights,
+                selection.as_ref(),
+            ));
             Line::from(spans)
         })
         .collect();
@@ -780,6 +804,9 @@ fn composer_key(
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hasher = DefaultHasher::new();
     app.editor.input.revision().hash(&mut hasher);
+    // 选区不是正文的一部分（正文没变，revision 也不变），但它改变了画出来
+    // 的样式，所以必须进缓存键——否则拖动时画面上什么也不会动。
+    app.editor.input.selection().hash(&mut hasher);
     app.shell_mode.hash(&mut hasher);
     bx.scroll.hash(&mut hasher);
     bx.text.height.hash(&mut hasher);

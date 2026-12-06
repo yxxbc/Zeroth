@@ -1559,3 +1559,51 @@ fn the_jump_hint_is_a_right_aligned_localized_chip() {
     });
     assert!(zh.contains("跳到最新消息"), "{zh}");
 }
+
+#[test]
+fn a_selected_draft_paints_reversed_and_the_rest_does_not() {
+    // 输入框里的选区（Cmd+A / 拖动）与正文用同一种反色：它是「即将被替换掉的
+    // 一段」。这里选中间三个字，两端必须保持原样。
+    let mut app = App::new();
+    app.editor.input = TextArea::from_text("one two three");
+    app.editor.input.set_cursor(4);
+    app.editor.input.begin_selection();
+    app.editor.input.extend_selection_to(7);
+    let h = live_height(&app.editor.input, 60, 24, false, 0, 0, 0, 0, 0, 1, 0);
+    let mut buf = buffer(60, h);
+    render_live(buf.area, &mut buf, &app);
+    // "one two three" 从提示符后的第 2 列起：第 4..7 字节是 "two"。
+    let y = 1;
+    assert_eq!(row(&buf, y, 60).trim_end(), "❯ one two three");
+    for x in 6..9 {
+        assert!(
+            buf[(x, y)].modifier.contains(Modifier::REVERSED),
+            "selected cols reversed at x={x}"
+        );
+    }
+    assert!(
+        !buf[(2, y)].modifier.contains(Modifier::REVERSED),
+        "the prompt stays plain"
+    );
+    assert!(
+        !buf[(9, y)].modifier.contains(Modifier::REVERSED),
+        "the selection ends with its last character"
+    );
+}
+
+#[test]
+fn select_all_reverses_the_whole_draft() {
+    let mut app = App::new();
+    app.editor.input = TextArea::from_text("abc");
+    app.editor.input.select_all();
+    let h = live_height(&app.editor.input, 60, 24, false, 0, 0, 0, 0, 0, 1, 0);
+    let mut buf = buffer(60, h);
+    render_live(buf.area, &mut buf, &app);
+    let y = 1;
+    for x in 2..5 {
+        assert!(
+            buf[(x, y)].modifier.contains(Modifier::REVERSED),
+            "every character is selected at x={x}"
+        );
+    }
+}

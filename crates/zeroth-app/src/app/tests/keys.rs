@@ -1887,3 +1887,59 @@ fn edits_composer_leaves_navigation_and_modified_keys_ordinary() {
         "Cmd+S is not typed text"
     );
 }
+
+#[test]
+fn select_all_reaches_the_draft_through_cmd_or_ctrl_shift() {
+    // Cmd+A 只在终端转发 Super 时到达；Ctrl+Shift+A 是每个终端都能送出的同义
+    // 拼写。两条路都要落成同一个选区，而普通的 Ctrl+A 仍然是「行首」。
+    for (code, modifiers) in [
+        (KeyCode::Char('a'), KeyModifiers::SUPER),
+        (KeyCode::Char('A'), KeyModifiers::SUPER),
+        (
+            KeyCode::Char('a'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ),
+        (
+            KeyCode::Char('A'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ),
+    ] {
+        let mut app = App::new();
+        type_str(&mut app, "hello world");
+        app.on_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(code, modifiers));
+        assert_eq!(
+            app.editor.input.selection(),
+            Some(0..11),
+            "{code:?} {modifiers:?} did not select the whole draft"
+        );
+    }
+
+    // 没有 Shift 的 Ctrl+A 还是 readline 的行首，不选东西。
+    let mut app = App::new();
+    type_str(&mut app, "hello world");
+    app.on_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+    app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    assert_eq!(app.editor.input.selection(), None);
+    assert_eq!(app.editor.input.cursor(), 0);
+}
+
+#[test]
+fn typing_over_a_selection_replaces_the_whole_draft() {
+    let mut app = App::new();
+    type_str(&mut app, "old draft");
+    app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::SUPER));
+    type_str(&mut app, "new");
+    assert_eq!(app.editor.input.text(), "new");
+    assert_eq!(app.editor.input.selection(), None);
+}
+
+#[test]
+fn backspace_over_a_selection_clears_it_in_one_press() {
+    let mut app = App::new();
+    type_str(&mut app, "delete me");
+    app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::SUPER));
+    app.on_key(key(KeyCode::Backspace));
+    assert_eq!(app.editor.input.text(), "");
+    assert_eq!(app.editor.input.selection(), None);
+}

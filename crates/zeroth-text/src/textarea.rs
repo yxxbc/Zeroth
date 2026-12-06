@@ -42,6 +42,9 @@ pub struct TextArea {
     rows: RefCell<Option<Rows>>,
     /// 上下移动想保住的目标列；任何横向移动都把它清掉。
     preferred_col: Option<usize>,
+    /// 选区的锚点：按下鼠标或全选时的位置。`None` 表示没有选区；与 `cursor`
+    /// 相同也等于没有（空选区）。拖动时锚点不动，`cursor` 跟着走。
+    anchor: Option<usize>,
     /// 每次正文变化加一，给渲染方判断“我手里的行是不是过期的”。
     revision: u64,
 }
@@ -62,6 +65,7 @@ impl TextArea {
             cursor: 0,
             rows: RefCell::new(None),
             preferred_col: None,
+            anchor: None,
             revision: 0,
         }
     }
@@ -74,6 +78,7 @@ impl TextArea {
             cursor: text.len(),
             rows: RefCell::new(None),
             preferred_col: None,
+            anchor: None,
             revision: 0,
         }
     }
@@ -106,6 +111,7 @@ impl TextArea {
 
     /// 换掉整份草稿，光标落到末尾。
     pub fn set_text(&mut self, text: &str) {
+        self.anchor = None;
         self.text.clear();
         self.text.push_str(text);
         self.cursor = self.text.len();
@@ -116,6 +122,7 @@ impl TextArea {
     /// 该字素的起点）。给那些**不能**像 [`set_text`](Self::set_text) 那样把光标
     /// 甩到末尾的重写用——比如吸收开头 `!` 时正文少一个字节，光标该留在原地。
     pub fn set_text_with_cursor(&mut self, text: &str, cursor: usize) {
+        self.anchor = None;
         self.text.clear();
         self.text.push_str(text);
         self.cursor = snap(&self.text, cursor);
@@ -124,13 +131,73 @@ impl TextArea {
 
     /// 只把光标放到 `cursor`，**不动正文**——整屏模式下鼠标点击落点用。落在字素
     /// 中间就回退到字素起点；正文没变，所以换行缓存仍然有效。
+    ///
+    /// 落点也取消选区：单击就是把选中的东西放掉、把光标放在这里。
     pub fn set_cursor(&mut self, cursor: usize) {
         self.cursor = snap(&self.text, cursor);
         self.preferred_col = None;
+        self.anchor = None;
+    }
+
+    // ===== 选区 =====
+
+    /// 当前选区（`anchor..cursor`，已按方向排好），空选区返回 `None`。
+    #[must_use]
+    pub fn selection(&self) -> Option<Range<usize>> {
+        let anchor = self.anchor?;
+        if anchor == self.cursor {
+            return None;
+        }
+        Some(anchor.min(self.cursor)..anchor.max(self.cursor))
+    }
+
+    /// 全选：锚点在开头，光标在末尾——于是删除、输入都作用在整份草稿上。
+    pub fn select_all(&mut self) {
+        self.anchor = Some(0);
+        self.cursor = self.text.len();
+        self.preferred_col = None;
+        self.invalidate();
+    }
+
+    /// 从当前光标处开始拉一个选区（按下鼠标时调用）；之后再
+    /// [`extend_selection_to`](Self::extend_selection_to) 拖动。
+    pub fn begin_selection(&mut self) {
+        self.anchor = Some(self.cursor);
+    }
+
+    /// 把选区的另一端拖到 `focus`，锚点不动。没有锚点时从当前光标起算，
+    /// 所以它也能当作“从光标选到这里”。
+    pub fn extend_selection_to(&mut self, focus: usize) {
+        self.anchor.get_or_insert(self.cursor);
+        self.cursor = snap(&self.text, focus);
+        self.preferred_col = None;
+        self.invalidate();
+    }
+
+    /// 放掉选区，光标留在原处。
+    pub fn clear_selection(&mut self) {
+        if self.anchor.take().is_some() {
+            self.invalidate();
+        }
+    }
+
+    /// 如果有选区，删掉它并把光标放到选区开头。
+    fn drop_selection(&mut self) -> bool {
+        let Some(range) = self.selection() else {
+            self.anchor = None;
+            return false;
+        };
+        self.text.replace_range(range.clone(), "");
+        self.cursor = range.start;
+        self.anchor = None;
+        self.preferred_col = None;
+        self.invalidate();
+        true
     }
 
     /// 清空草稿（斜杠命令吃掉输入之后）。
     pub fn clear(&mut self) {
+        self.anchor = None;
         self.text.clear();
         self.cursor = 0;
         self.invalidate();
@@ -138,6 +205,7 @@ impl TextArea {
 
     /// 取走草稿并复位成空——提交时用。
     pub fn take(&mut self) -> String {
+        self.anchor = None;
         let text = std::mem::take(&mut self.text);
         self.cursor = 0;
         self.invalidate();
@@ -153,8 +221,10 @@ impl TextArea {
 
     // ===== 在光标处编辑 =====
 
-    /// 在光标处插入 `s`，光标落到它后面。
+    /// 在光标处插入 `s`，光标落到它后面。有选区时先替换掉选区——于是
+    /// 「全选 → 打字」就是整份重写。
     pub fn insert_str(&mut self, s: &str) {
+        self.drop_selection();
         self.text.insert_str(self.cursor, s);
         self.cursor += s.len();
         self.invalidate();
@@ -165,6 +235,7 @@ impl TextArea {
     /// [`insert_str`](Self::insert_str) 不同，它作用于任意一段，所以 `range` 必须
     /// 落在字符边界上（调用方直接给 `file_search::at_token` 的范围）。
     pub fn replace_range(&mut self, range: Range<usize>, with: &str) {
+        self.anchor = None;
         let start = range.start;
         self.text.replace_range(range, with);
         self.cursor = start + with.len();
@@ -183,9 +254,10 @@ impl TextArea {
         self.insert_char('\n');
     }
 
-    /// 删掉光标**前**一个字素（Backspace）。在开头时什么也不做。
+    /// 删掉光标**前**一个字素（Backspace）。有选区时删掉选区；在开头时什么
+    /// 也不做。
     pub fn delete_backward(&mut self) {
-        if self.cursor == 0 {
+        if self.drop_selection() || self.cursor == 0 {
             return;
         }
         let before = self.before(self.cursor);
@@ -194,8 +266,11 @@ impl TextArea {
         self.invalidate();
     }
 
-    /// 删掉光标**处**的字素（Delete）。在末尾时什么也不做。
+    /// 删掉光标**处**的字素（Delete）。有选区时删掉选区；在末尾时什么也不做。
     pub fn delete_forward(&mut self) {
+        if self.drop_selection() {
+            return;
+        }
         let after = self.after(self.cursor);
         if after == self.cursor {
             return;
@@ -208,24 +283,28 @@ impl TextArea {
 
     /// 左移一个字素。
     pub fn move_left(&mut self) {
+        self.anchor = None;
         self.cursor = self.before(self.cursor);
         self.preferred_col = None;
     }
 
     /// 右移一个字素。
     pub fn move_right(&mut self) {
+        self.anchor = None;
         self.cursor = self.after(self.cursor);
         self.preferred_col = None;
     }
 
     /// 移到当前**逻辑行**的开头（上一个 `'\n'` 之后，或者开头）。
     pub fn move_home(&mut self) {
+        self.anchor = None;
         self.cursor = self.line_start(self.cursor);
         self.preferred_col = None;
     }
 
     /// 移到当前**逻辑行**的末尾（下一个 `'\n'` 之前，或者末尾）。
     pub fn move_end(&mut self) {
+        self.anchor = None;
         self.cursor = self.line_end(self.cursor);
         self.preferred_col = None;
     }
@@ -233,6 +312,7 @@ impl TextArea {
     /// 移到上一个**词**的开头（[`prev_word_boundary`](Self::prev_word_boundary)）
     /// ——Alt+B / Ctrl+←。
     pub fn move_word_left(&mut self) {
+        self.anchor = None;
         self.cursor = self.prev_word_boundary();
         self.preferred_col = None;
     }
@@ -240,6 +320,7 @@ impl TextArea {
     /// 移到下一个**词**的末尾（[`next_word_boundary`](Self::next_word_boundary)）
     /// ——Alt+F / Ctrl+→。
     pub fn move_word_right(&mut self) {
+        self.anchor = None;
         self.cursor = self.next_word_boundary();
         self.preferred_col = None;
     }
@@ -346,6 +427,7 @@ impl TextArea {
     /// 上移一个**视觉**行（用渲染填好的换行缓存），保住目标列。缓存还没填时退回
     /// 逻辑行移动；已经在第一行则跳到开头。
     pub fn move_up(&mut self) {
+        self.anchor = None;
         let Some(spans) = self.cached_rows() else {
             self.up_logical();
             return;
@@ -373,6 +455,7 @@ impl TextArea {
     /// 下移一个**视觉**行（见 [`move_up`](Self::move_up)）；已经在最后一行则跳到
     /// 末尾。
     pub fn move_down(&mut self) {
+        self.anchor = None;
         let Some(spans) = self.cached_rows() else {
             self.down_logical();
             return;
@@ -1380,5 +1463,145 @@ mod tests {
         assert_eq!(area.revision(), start + 1);
         area.delete_backward();
         assert_eq!(area.revision(), start + 2);
+    }
+
+    /// 选区：拖动、全选，以及「输入或删除替换选区」。
+    mod selection {
+        use super::*;
+
+        #[test]
+        fn a_fresh_composer_has_no_selection() {
+            assert_eq!(TextArea::new().selection(), None);
+            assert_eq!(TextArea::from_text("hello").selection(), None);
+        }
+
+        #[test]
+        fn select_all_covers_the_whole_draft_whichever_way_it_was_reached() {
+            let mut area = TextArea::from_text("hello world");
+            area.select_all();
+            assert_eq!(area.selection(), Some(0..11));
+            assert_eq!(area.cursor(), 11, "the caret sits at the end");
+        }
+
+        #[test]
+        fn a_drag_anchors_where_it_started_and_follows_the_pointer() {
+            let mut area = TextArea::from_text("hello world");
+            area.set_cursor(6);
+            area.begin_selection();
+            area.extend_selection_to(11);
+            assert_eq!(area.selection(), Some(6..11));
+            // 往回拖给的是同一个区间，方向由两端决定，不靠调用顺序。
+            area.extend_selection_to(2);
+            assert_eq!(area.selection(), Some(2..6));
+        }
+
+        #[test]
+        fn extending_without_a_press_selects_from_the_caret() {
+            let mut area = TextArea::from_text("abcdef");
+            area.set_cursor(3);
+            area.extend_selection_to(5);
+            assert_eq!(area.selection(), Some(3..5));
+        }
+
+        #[test]
+        fn a_selection_never_splits_a_character() {
+            let mut area = TextArea::from_text("汉字");
+            area.select_all();
+            area.extend_selection_to(1);
+            // 1 落在「汉」的三字节中间：回退到该字的起点，区间仍然是 0..0。
+            assert_eq!(area.selection(), None);
+            assert_eq!(area.cursor(), 0);
+        }
+
+        #[test]
+        fn typing_replaces_the_selection() {
+            let mut area = TextArea::from_text("hello world");
+            area.select_all();
+            area.insert_str("bye");
+            assert_eq!(area.text(), "bye");
+            assert_eq!(area.cursor(), 3);
+            assert_eq!(area.selection(), None);
+        }
+
+        #[test]
+        fn backspace_deletes_the_whole_selection_not_one_character() {
+            let mut area = TextArea::from_text("hello world");
+            area.set_cursor(5);
+            area.begin_selection();
+            area.extend_selection_to(11);
+            area.delete_backward();
+            assert_eq!(area.text(), "hello");
+            assert_eq!(area.cursor(), 5);
+            assert_eq!(area.selection(), None);
+        }
+
+        #[test]
+        fn delete_does_the_same_from_the_other_side() {
+            let mut area = TextArea::from_text("hello world");
+            area.set_cursor(5);
+            area.begin_selection();
+            area.extend_selection_to(0);
+            area.delete_forward();
+            assert_eq!(area.text(), " world");
+            assert_eq!(area.cursor(), 0);
+        }
+
+        #[test]
+        fn a_press_with_no_drag_leaves_backspace_its_one_character_meaning() {
+            let mut area = TextArea::from_text("abc");
+            area.begin_selection();
+            assert_eq!(area.selection(), None, "an empty selection is no selection");
+            area.delete_backward();
+            assert_eq!(area.text(), "ab");
+            assert_eq!(area.selection(), None);
+        }
+
+        #[test]
+        fn moving_the_caret_drops_the_selection() {
+            for step in [
+                TextArea::move_left as fn(&mut TextArea),
+                TextArea::move_right,
+                TextArea::move_home,
+                TextArea::move_end,
+                TextArea::move_word_left,
+                TextArea::move_word_right,
+            ] {
+                let mut area = TextArea::from_text("one two");
+                area.select_all();
+                step(&mut area);
+                assert_eq!(area.selection(), None, "{step:?} kept the selection");
+            }
+        }
+
+        #[test]
+        fn replacing_the_whole_draft_drops_the_selection_too() {
+            let mut area = TextArea::from_text("one");
+            area.select_all();
+            area.set_text("two");
+            assert_eq!(area.selection(), None);
+            area.select_all();
+            area.clear();
+            assert_eq!(area.selection(), None);
+        }
+
+        #[test]
+        fn clearing_the_selection_keeps_the_caret_where_it_was() {
+            let mut area = TextArea::from_text("hello");
+            area.set_cursor(2);
+            area.begin_selection();
+            area.extend_selection_to(4);
+            area.clear_selection();
+            assert_eq!(area.selection(), None);
+            assert_eq!(area.cursor(), 4);
+            assert_eq!(area.text(), "hello");
+        }
+
+        #[test]
+        fn the_selection_bumps_the_revision_so_the_box_repaints() {
+            let mut area = TextArea::from_text("hello");
+            let start = area.revision();
+            area.select_all();
+            assert!(area.revision() > start);
+        }
     }
 }
