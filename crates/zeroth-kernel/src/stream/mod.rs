@@ -1,21 +1,22 @@
-//! The backend seam: the reply protocol and the [`ReplySource`] trait.
+//! The backend seam: the reply protocol itself, plus the [`ReplySource`] trait.
 //!
-//! A frontend depends on **this module's seam only** — never on a concrete
-//! backend — so swapping in a real model is one `let backend = …;` line (see
-//! `docs/design.md`). Everything a backend must speak is here; everything a
-//! backend *is* lives behind the trait, outside this crate.
+//! A frontend imports this module and nothing else — never a concrete backend —
+//! so replacing the dummy with a real model is a one-line change
+//! (`docs/design.md`). What a backend has to speak lives here; what a backend
+//! *is* stays behind the trait, in another crate.
 //!
-//! One module per area, like `app/` and `ui/` (see `docs/architecture/module-layout.md`):
+//! The seam is split by area, the way `app/` and `ui/` are
+//! (`docs/architecture/module-layout.md`):
 //!
-//! - `event`  — [`StreamEvent`] and its payloads: the whole wire format.
-//! - `source` — [`ReplySource`], the trait a backend implements.
-//! - `cancel` — [`CancelToken`], the shared stop flag a backend polls.
-//! - `stall`  — [`StallAi`], the wedged-backend test double
-//!   (`docs/input/interrupt.md`).
+//! - `event`  — [`StreamEvent`] and the payloads it carries: the wire format.
+//! - `source` — [`ReplySource`], the thing a backend implements.
+//! - `cancel` — [`CancelToken`], the flag a backend polls to stop early.
+//! - `stall`  — [`StallAi`], the deliberately wedged backend used by
+//!   `ZEROTH_STALL_MS` (`docs/input/interrupt.md`).
 //!
-//! The real backends live outside this crate (`zeroth-providers`), as does the
-//! offline demo (`zeroth::stream::dummy`); both implement the same trait and
-//! speak the same events.
+//! Neither real backend is here: `zeroth-providers` holds the networked ones and
+//! `zeroth::stream::dummy` the offline demo. Both implement this trait and emit
+//! these events, which is all a frontend ever sees.
 
 pub mod event;
 pub mod source;
