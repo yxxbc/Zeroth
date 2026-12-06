@@ -1,10 +1,39 @@
-//! The mid-turn message queue (`docs/input/queue.md`).
+//! Message handling while a turn is running (`docs/input/queue.md`).
 //!
-//! Two halves: what Enter hands to the **running** turn (steering — delivered
-//! at its next round boundary) and what Tab / a `!` command leave for a
-//! **follow-up** turn (the classic queue, drained at turn end).
+//! Enter feeds the **live** turn — the text is steered in at the next round
+//! boundary. Tab, and a `!` line, instead build **follow-up** batches that wait
+//! for the current turn to finish.
 
 use super::*;
+
+/// A fresh app with an AI turn already streaming.
+fn live_turn() -> App {
+    let mut app = App::new();
+    app.begin_stream();
+    app
+}
+
+/// Put `text` in the composer and press Enter.
+fn enter(app: &mut App, text: &str) {
+    app.editor.input = TextArea::from_text(text);
+    app.on_key(key(KeyCode::Enter));
+}
+
+/// Put `text` in the composer and press Tab.
+fn tab(app: &mut App, text: &str) {
+    app.editor.input = TextArea::from_text(text);
+    app.on_key(key(KeyCode::Tab));
+}
+
+/// A one-message follow-up batch.
+fn one(text: &str) -> QueuedTurn {
+    batch(&[text])
+}
+
+/// A local `!` command entry.
+fn shell(command: &str) -> QueuedTurn {
+    QueuedTurn::Shell(command.to_string())
+}
 
 #[test]
 fn record_queues_the_entry_for_persistence() {
@@ -14,11 +43,11 @@ fn record_queues_the_entry_for_persistence() {
     assert_eq!(
         history.take_unpersisted(),
         ["git status", "cargo test"],
-        "each genuine append queues its text for the boundary to flush"
+        "every real append is queued for the boundary to flush to disk"
     );
     assert!(
         history.take_unpersisted().is_empty(),
-        "draining twice yields nothing the second time"
+        "a second drain finds nothing left"
     );
 }
 
@@ -27,11 +56,11 @@ fn blank_and_duplicate_records_queue_nothing() {
     let mut history = InputHistory::default();
     history.record("");
     history.record("dup");
-    history.record("dup"); // adjacent duplicate, collapsed
+    history.record("dup"); // the neighbour repeats it, so it collapses
     assert_eq!(
         history.take_unpersisted(),
         ["dup"],
-        "only the one genuine append is queued (blanks + dups are not)"
+        "one real append queued; blank and repeated lines are skipped"
     );
 }
 
@@ -42,11 +71,11 @@ fn record_ephemeral_records_but_never_queues_for_disk() {
     assert_eq!(
         history.up(),
         Some("cleared draft".to_string()),
-        "an ephemerally-recorded draft still recalls this session"
+        "an ephemeral entry is still reachable through ↑ this session"
     );
     assert!(
         history.take_unpersisted().is_empty(),
-        "but it is never queued for the persistent file"
+        "yet it never reaches the persistent file"
     );
 }
 
@@ -57,20 +86,18 @@ fn submitted_and_queued_inputs_are_persisted() {
     assert_eq!(
         app.take_unpersisted_inputs(),
         ["sent message"],
-        "an idle submit persists its text"
+        "submitting while idle persists the text"
     );
 }
 
 #[test]
 fn interrupt_turn_keeps_the_notice_when_a_message_is_queued() {
-    // With follow-ups queued the user wants them sent, so Esc interrupts
-    // normally (notice committed) rather than undoing — even with no output.
+    // Queued follow-ups mean the user wants them delivered, so Esc must keep
+    // the turn (notice and all) instead of undoing it — even with no output.
     let mut app = App::new();
     app.record_user_message("Hi");
     app.begin_stream();
-    app.composer
-        .queued
-        .push_back(QueuedTurn::Shell("ls".to_string()));
+    app.composer.queued.push_back(shell("ls"));
     let outcome = app.interrupt_turn(0).expect("a turn was active");
     assert!(
         matches!(
@@ -80,42 +107,42 @@ fn interrupt_turn_keeps_the_notice_when_a_message_is_queued() {
                 ..
             }
         ),
-        "a non-empty queue opts out of the undo"
+        "a queued follow-up rules the undo out"
     );
     assert!(
         app.editor.input.text().is_empty(),
-        "the composer is untouched"
+        "nothing was put back into the composer"
     );
     assert!(
         roles(&app).contains(&Role::Error),
-        "the interrupt notice is recorded"
+        "the interruption notice is in history"
     );
 }
 
 #[test]
 fn a_full_batch_runs_in_order_leaving_three_history_tools_and_an_empty_queue() {
-    // Drive the whole batch: each call flips to Running then finishes, in
-    // order, committing three tools; the live queue ends empty.
+    // Run every call of the batch: each starts, then finishes, in order. The
+    // result is three committed tool cells and a drained queue.
     let mut app = App::new();
     app.start_tool_batch(&ping_batch());
-    for item in ping_batch() {
-        app.start_tool(&item.name, &item.args, None);
+    for call in ping_batch() {
+        app.start_tool(&call.name, &call.args, None);
         app.end_tool("done", true);
     }
-    assert!(app.tool_queue().is_empty(), "the batch fully drained");
-    let tool_args: Vec<&str> = app
+    assert!(app.tool_queue().is_empty(), "every call has left the queue");
+    let args: Vec<&str> = app
         .conversation
         .history
         .iter()
-        .filter_map(|i| match i {
-            HistoryItem::Tool(t) => Some(t.args.as_str()),
+        .filter_map(|item| match item {
+            HistoryItem::Tool(tool) => Some(tool.args.as_str()),
             _ => None,
         })
         .collect();
     assert_eq!(
-        tool_args,
+        args,
         vec!["ping google.com", "ping facebook.com", "ping x.com"],
-        "all three committed, in request order"
+        "the cells are committed in the order requested"
     );
 }
 
@@ -129,61 +156,49 @@ fn enter_when_idle_submits_and_never_queues() {
     );
     assert!(
         app.composer.queued.is_empty(),
-        "an idle submit doesn't touch the queue"
+        "submitting while idle leaves the queue empty"
     );
 }
 
 #[test]
 fn drain_next_batch_takes_the_front_batch_in_order_and_empties() {
-    // A batch flushes whole as the next turn. Three Enters against a turn
-    // that ended before reading any of them is how a multi-message batch
-    // forms now (the reclaim).
-    let mut app = App::new();
-    app.begin_stream();
+    // The next turn consumes a batch as a unit. Three Enters against a turn
+    // that ended without reading them form one multi-message batch on reclaim.
+    let mut app = live_turn();
     for text in ["a", "b", "c"] {
-        app.editor.input = TextArea::from_text(text);
-        app.on_key(key(KeyCode::Enter));
+        enter(&mut app, text);
     }
     app.reclaim_steered();
     assert_eq!(
         app.drain_next_batch(),
         Some(batch(&["a", "b", "c"])),
-        "the whole front batch, FIFO"
+        "the newest submission batch comes out whole, oldest message first"
     );
-    assert!(app.composer.queued.is_empty(), "the queue is emptied");
-    assert!(app.drain_next_batch().is_none(), "nothing left to flush");
+    assert!(app.composer.queued.is_empty(), "nothing remains queued");
+    assert!(app.drain_next_batch().is_none(), "a second drain is empty");
 }
 
 #[test]
 fn tab_mid_turn_opens_a_new_follow_up_batch() {
-    // Tab is the *other* mid-turn intent (Enter steers into the running
-    // turn): each Tab starts its own batch, so its message runs as a separate
-    // follow-up turn after the ones already queued.
-    let mut app = App::new();
-    app.begin_stream();
-    app.editor.input = TextArea::from_text("first");
-    assert_eq!(app.on_key(key(KeyCode::Tab)), Action::None);
+    // Tab means the *other* mid-turn intent: unlike Enter's steering, each
+    // Tab opens a batch of its own, run after everything already queued.
+    let mut app = live_turn();
+    tab(&mut app, "first");
     assert_eq!(
         app.editor.input.text(),
         "",
-        "Tab consumes the composer like Enter"
+        "Tab consumes the draft just as Enter does"
     );
-    app.editor.input = TextArea::from_text("follow");
-    app.on_key(key(KeyCode::Tab));
-    assert_eq!(
-        app.composer.queued.len(),
-        2,
-        "each Tab opened its own batch"
-    );
-    assert_eq!(app.composer.queued[0], batch(&["first"]));
-    assert_eq!(app.composer.queued[1], batch(&["follow"]));
-    assert!(app.steered.is_empty(), "Tab never steers the running turn");
+    tab(&mut app, "follow");
+    assert_eq!(app.composer.queued.len(), 2, "two separate batches");
+    assert_eq!(app.composer.queued[0], one("first"));
+    assert_eq!(app.composer.queued[1], one("follow"));
+    assert!(app.steered.is_empty(), "Tab never steers");
 }
 
 #[test]
 fn tab_when_idle_does_not_queue() {
-    // Tab only queues while a turn streams; idle it's a no-op (you queue
-    // follow-ups against a *running* turn).
+    // With no turn running there is nothing to queue behind; Tab does nothing.
     let mut app = App::new();
     app.editor.input = TextArea::from_text("hello");
     assert_eq!(app.on_key(key(KeyCode::Tab)), Action::None);
@@ -191,81 +206,70 @@ fn tab_when_idle_does_not_queue() {
     assert_eq!(
         app.editor.input.text(),
         "hello",
-        "and leaves the draft intact"
+        "the draft is left as it was"
     );
 }
 
 #[test]
 fn alt_up_pulls_only_the_last_batch_into_the_composer_for_editing() {
-    // Alt+Up edits the *last* turn-batch (edit_queued_message
-    // pop_back), not the whole backlog: with a reclaimed batch then a Tab
-    // batch, Alt+Up yanks back only the Tab batch — the earlier one stays
-    // queued, untouched.
-    let mut app = App::new();
-    app.begin_stream();
+    // Alt+Up (edit_queued_message's pop_back) retrieves the latest batch only:
+    // with a reclaimed batch followed by a Tab batch, just the Tab one comes
+    // back; the other stays queued.
+    let mut app = live_turn();
     for text in ["hello", "world"] {
-        app.editor.input = TextArea::from_text(text);
-        app.on_key(key(KeyCode::Enter));
+        enter(&mut app, text);
     }
     app.reclaim_steered(); // batch 1 = [hello, world]
-    app.editor.input = TextArea::from_text("deploy");
-    app.on_key(key(KeyCode::Tab)); // batch 2 = [deploy]
+    tab(&mut app, "deploy"); // batch 2 = [deploy]
     assert_eq!(app.on_key(alt(KeyCode::Up)), Action::None);
     assert_eq!(
         app.editor.input.text(),
         "deploy",
-        "only the last batch returns — not hello/world"
+        "the latest batch returns alone"
     );
     assert_eq!(
         app.editor.input.cursor(),
         "deploy".len(),
-        "the cursor lands at the end, ready to edit"
+        "the caret ends up ready for editing"
     );
-    assert_eq!(
-        app.composer.queued.len(),
-        1,
-        "the earlier batch stays queued"
-    );
+    assert_eq!(app.composer.queued.len(), 1, "the older batch remains");
     assert_eq!(
         app.composer.queued[0],
         batch(&["hello", "world"]),
-        "and is left untouched"
+        "and it is exactly as it was"
     );
 }
 
 #[test]
 fn alt_up_concats_the_last_batchs_messages() {
-    // A batch can itself hold several messages (a turn ended before reading
-    // the Enters steered into it): Alt+Up returns them newline-joined,
-    // oldest first.
-    let mut app = App::new();
-    app.begin_stream();
+    // A batch may hold several messages when a turn ended before reading the
+    // Enters steered at it; Alt+Up hands them back joined by newlines, oldest
+    // first.
+    let mut app = live_turn();
     for text in ["deploy", "rollback"] {
-        app.editor.input = TextArea::from_text(text);
-        app.on_key(key(KeyCode::Enter));
+        enter(&mut app, text);
     }
     app.reclaim_steered(); // batch 1 = [deploy, rollback]
     assert_eq!(app.on_key(alt(KeyCode::Up)), Action::None);
     assert_eq!(
         app.editor.input.text(),
         "deploy\nrollback",
-        "the last batch's messages return newline-joined, oldest first"
+        "messages are newline-joined in submission order"
     );
     assert_eq!(
         app.editor.input.cursor(),
         "deploy\nrollback".len(),
-        "the cursor lands at the end, ready to edit"
+        "the caret lands after the last character"
     );
     assert!(
         app.composer.queued.is_empty(),
-        "popping the only batch empties the queue"
+        "removing the sole batch leaves nothing behind"
     );
 }
 
 #[test]
 fn alt_up_on_an_empty_queue_is_harmless() {
-    let mut app = App::new();
-    app.begin_stream();
+    let mut app = live_turn();
     assert_eq!(app.on_key(alt(KeyCode::Up)), Action::None);
     assert_eq!(app.editor.input.text(), "");
     assert!(app.composer.queued.is_empty());
@@ -273,312 +277,273 @@ fn alt_up_on_an_empty_queue_is_harmless() {
 
 #[test]
 fn clear_mid_turn_drops_the_queued_backlog() {
-    // The backlog belonged to the conversation being wiped — flushing it
-    // as the next turn would resurrect what `/clear` just removed.
-    let mut app = App::new();
-    app.begin_stream();
-    app.editor.input = TextArea::from_text("queued follow-up");
-    app.on_key(key(KeyCode::Tab)); // a turn is in flight — this queues
-    assert_eq!(app.composer.queued.len(), 1, "the message queued");
+    // The backlog belonged to the conversation being wiped; flushing it later
+    // would bring back what `/clear` just discarded.
+    let mut app = live_turn();
+    tab(&mut app, "queued follow-up");
+    assert_eq!(app.composer.queued.len(), 1, "the follow-up is queued");
     type_str(&mut app, "/clear");
     assert_eq!(app.on_key(key(KeyCode::Enter)), Action::Clear);
-    assert!(app.drain_next_batch().is_none(), "the backlog was wiped");
+    assert!(app.drain_next_batch().is_none(), "the backlog is gone");
 }
 
 #[test]
 fn a_bang_command_mid_turn_queues_as_a_standalone_shell_entry() {
-    // parity (submit_queued_shell_prompt): a !command typed while a
-    // turn streams queues as its own Shell entry — run locally when its turn
-    // comes — NOT concatenated into a text batch and sent to the backend as
-    // literal text (the old v1 limitation). The full `!command` is recorded
-    // for ↑ recall, and submitting exits the mode.
-    let mut app = App::new();
-    app.begin_stream();
+    // submit_queued_shell_prompt's parity rule: a `!command` typed during a
+    // turn becomes its own Shell entry and runs locally when its turn comes.
+    // It is not concatenated into a text batch and shipped to the model as
+    // literal text. The whole line goes into ↑ recall and the mode exits.
+    let mut app = live_turn();
     type_query(&mut app, "!echo hi");
     assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
-    assert!(!app.shell_mode, "submitting exits shell mode");
+    assert!(!app.shell_mode, "submission leaves shell mode");
     assert_eq!(
         app.drain_next_batch(),
-        Some(QueuedTurn::Shell("echo hi".to_string())),
-        "queued as a local shell command, not literal text"
+        Some(shell("echo hi")),
+        "the entry is a local command, not a text message"
     );
     assert_eq!(
         app.composer.input_history.up(),
         Some("!echo hi".to_string()),
-        "the full !command is recorded for ↑ recall"
+        "↑ recalls the line with its bang"
     );
 }
 
 #[test]
 fn a_queued_shell_entry_is_never_merged_with_text() {
-    // A Shell entry stands alone: a Tab-text after it opens a *fresh*
-    // Messages batch (the back is a Shell, not a Messages), so the command
-    // never gets concatenated into a text turn — per-completion
-    // shell dispatch ("cannot be added to").
-    let mut app = App::new();
-    app.begin_stream();
-    app.editor.input = TextArea::from_text("hello");
-    app.on_key(key(KeyCode::Tab)); // Messages(["hello"])
+    // A Shell entry always stands alone. A later Tab-text opens a fresh
+    // Messages batch because the tail is a Shell, not a Messages batch — this
+    // is per-completion shell dispatch ("cannot be added to").
+    let mut app = live_turn();
+    tab(&mut app, "hello"); // Messages(["hello"])
     type_query(&mut app, "!ls");
-    app.on_key(key(KeyCode::Enter)); // Shell("ls") — standalone
-    app.editor.input = TextArea::from_text("world");
-    app.on_key(key(KeyCode::Tab)); // a NEW Messages(["world"]), not merged
+    app.on_key(key(KeyCode::Enter)); // Shell("ls")
+    tab(&mut app, "world"); // new Messages(["world"])
     assert_eq!(
         app.composer.queued,
-        VecDeque::from(vec![
-            batch(&["hello"]),
-            QueuedTurn::Shell("ls".to_string()),
-            batch(&["world"]),
-        ]),
-        "the shell entry stands alone between the two text batches"
+        VecDeque::from(vec![one("hello"), shell("ls"), one("world")]),
+        "the shell command sits alone between two text batches"
     );
 }
 
 #[test]
 fn two_mid_turn_shell_commands_queue_as_separate_entries() {
-    // Each !command is individual: two of them mid-turn become two Shell
-    // entries (each its own local run), never one merged blob.
-    let mut app = App::new();
-    app.begin_stream();
+    // Each `!` line runs on its own, so two of them mid-turn produce two
+    // entries rather than one merged blob.
+    let mut app = live_turn();
     type_query(&mut app, "!one");
     app.on_key(key(KeyCode::Enter));
     type_query(&mut app, "!two");
     app.on_key(key(KeyCode::Enter));
     assert_eq!(
         app.composer.queued,
-        VecDeque::from(vec![
-            QueuedTurn::Shell("one".to_string()),
-            QueuedTurn::Shell("two".to_string()),
-        ])
+        VecDeque::from(vec![shell("one"), shell("two")])
     );
 }
 
 #[test]
 fn alt_up_pulls_a_queued_shell_entry_back_into_shell_mode() {
-    // The user chose: Alt+Up over a queued !command yanks it back into the
-    // composer *re-entering shell mode* (the red `! ` prompt), ready to
-    // edit/re-run — recalling `!command` re-absorbs the bang.
-    let mut app = App::new();
-    app.begin_stream();
+    // Retrieving a queued `!command` puts the composer back into shell mode
+    // (the red `! ` prompt), with the bang absorbed into the mode, ready to
+    // edit or re-run.
+    let mut app = live_turn();
     type_query(&mut app, "!deploy --prod");
     app.on_key(key(KeyCode::Enter)); // Shell("deploy --prod")
     assert_eq!(app.composer.queued.len(), 1);
     assert_eq!(app.on_key(alt(KeyCode::Up)), Action::None);
-    assert!(app.shell_mode, "Alt+Up re-enters shell mode");
+    assert!(app.shell_mode, "Alt+Up turns shell mode back on");
     assert_eq!(
         app.editor.input.text(),
         "deploy --prod",
-        "the command returns with its bang absorbed into the mode"
+        "the command text returns without its bang"
     );
     assert!(
         app.composer.queued.is_empty(),
-        "the entry was pulled out of the queue"
+        "the entry has left the queue"
     );
 }
 
-// ===== steering: what Enter hands to the turn already running =====
+// --- steering: Enter's hand-off to the turn already running ---
 
 #[test]
 fn enter_mid_turn_hands_the_message_to_the_running_turn() {
-    // The mid-turn queue's whole point: a message submitted while the model
-    // works goes *into that turn* — the boundary pushes it onto the shared
-    // queue the agent loop drains at its next round boundary — instead of
-    // waiting for the turn to end.
-    let mut app = App::new();
-    app.begin_stream();
+    // The point of the mid-turn queue: text entered while the model is working
+    // joins *that* turn. The boundary puts it on the queue the agent loop
+    // drains at its next round boundary, rather than postponing it.
+    let mut app = live_turn();
     app.editor.input = TextArea::from_text("also check the tests");
     assert_eq!(
         app.on_key(key(KeyCode::Enter)),
         Action::Steer("also check the tests".to_string()),
-        "the boundary is handed the text to steer"
+        "the text is handed over for steering"
     );
     assert_eq!(
         app.steered,
         ["also check the tests"],
-        "and it shows above the box until the turn takes it"
+        "it is displayed above the box until taken"
     );
-    assert!(
-        app.composer.queued.is_empty(),
-        "it is not a follow-up turn — it belongs to the one running"
-    );
-    assert_eq!(app.editor.input.text(), "", "the composer is consumed");
+    assert!(app.composer.queued.is_empty(), "it is not a follow-up turn");
+    assert_eq!(app.editor.input.text(), "", "the draft is consumed");
 }
 
 #[test]
 fn consecutive_enters_steer_in_submission_order() {
-    let mut app = App::new();
-    app.begin_stream();
+    let mut app = live_turn();
     for text in ["first", "second"] {
-        app.editor.input = TextArea::from_text(text);
-        app.on_key(key(KeyCode::Enter));
+        enter(&mut app, text);
     }
     assert_eq!(app.steered, ["first", "second"]);
 }
 
 #[test]
 fn a_steered_message_is_recorded_for_recall() {
-    let mut app = App::new();
-    app.begin_stream();
-    app.editor.input = TextArea::from_text("and deploy it");
-    app.on_key(key(KeyCode::Enter));
+    let mut app = live_turn();
+    enter(&mut app, "and deploy it");
     assert_eq!(
         app.take_unpersisted_inputs(),
         ["and deploy it"],
-        "↑ recalls a steered message like any other submit"
+        "a steered line is recalled by ↑ like any submission"
     );
 }
 
 #[test]
 fn the_turn_taking_a_message_turns_it_into_a_user_bubble() {
-    // `StreamEvent::Steered`: the model genuinely has the text now, so the
-    // inset row above the box becomes a real user message in the conversation.
-    let mut app = App::new();
-    app.begin_stream();
-    app.editor.input = TextArea::from_text("also check the tests");
-    app.on_key(key(KeyCode::Enter));
+    // On `StreamEvent::Steered` the model really has the text, so the inset
+    // row above the box becomes an ordinary user message in the transcript.
+    let mut app = live_turn();
+    enter(&mut app, "also check the tests");
     assert!(
         app.deliver_steered("also check the tests"),
-        "the row was ours"
+        "the displayed row was the one taken"
     );
-    assert!(app.steered.is_empty(), "it stops waiting above the box");
+    assert!(
+        app.steered.is_empty(),
+        "the row stops waiting above the box"
+    );
     assert!(
         matches!(
             app.conversation.history.last(),
             Some(HistoryItem::Message(m))
                 if m.role == Role::User && m.text == "also check the tests"
         ),
-        "and lands in the transcript where the model read it"
+        "the taken text lands in history where the model read it"
     );
 }
 
 #[test]
 fn a_taken_message_finalises_the_reply_streamed_before_it() {
-    // Invariant 4's flush-before-you-interleave: the run of assistant text
-    // ahead of the user's message becomes its own history message, so the
-    // bubble slots *after* it and a repaint keeps that order.
-    let mut app = App::new();
-    app.begin_stream();
+    // Invariant 4, flush before interleaving: assistant text produced before
+    // the user's message is closed as its own history message, so the bubble
+    // comes after it and a repaint preserves that order.
+    let mut app = live_turn();
     app.push_chunk("Reading the file…");
     app.deliver_steered("wait, check the tests too");
-    let roles: Vec<Role> = app
+    let sequence: Vec<Role> = app
         .conversation
         .history
         .iter()
         .filter_map(|item| match item {
-            HistoryItem::Message(m) => Some(m.role),
+            HistoryItem::Message(message) => Some(message.role),
             _ => None,
         })
         .collect();
     assert_eq!(
-        roles,
+        sequence,
         vec![Role::Assistant, Role::User],
-        "the streamed segment is finalised in front of the interleaved message"
+        "the streamed segment is committed before the interleaved message"
     );
 }
 
 #[test]
 fn enter_during_a_shell_turn_still_queues_a_follow_up() {
-    // A `!` command has no model reading anything, so there is no round
-    // boundary to steer into: the draft waits for the turn to end, exactly as
-    // it always did.
+    // Nothing reads conversation during a `!` command, so there is no round
+    // boundary to steer into; the draft waits for the turn to end.
     let mut app = App::new();
     app.begin_shell("sleep 5");
-    app.editor.input = TextArea::from_text("next please");
+    enter(&mut app, "next please");
     assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
-    assert!(app.steered.is_empty(), "nothing to steer into");
-    assert_eq!(app.composer.queued, [batch(&["next please"])]);
+    assert!(app.steered.is_empty(), "a shell turn takes no steering");
+    assert_eq!(app.composer.queued, [one("next please")]);
 }
 
 #[test]
 fn a_draft_with_attachments_queues_instead_of_steering() {
-    // A round-boundary injection is text-only (`ChatMessage::user`), so a
-    // draft carrying Ctrl+V images keeps the follow-up path, where the typed
-    // image channel can carry them (docs/input/image-paste.md).
-    let mut app = App::new();
-    app.begin_stream();
+    // Steering is text-only at a round boundary (`ChatMessage::user`), so a
+    // draft with Ctrl+V images takes the follow-up path, where the typed image
+    // channel can carry them (docs/input/image-paste.md).
+    let mut app = live_turn();
     app.attach_image(std::path::PathBuf::from("/tmp/shot.png"));
-    app.editor.input = TextArea::from_text("what is in [Image #1]?");
+    enter(&mut app, "what is in [Image #1]?");
     assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
     assert!(
         app.steered.is_empty(),
-        "an attachment can't ride a round boundary"
+        "an attachment cannot ride a round boundary"
     );
     assert_eq!(
         app.composer.queued.len(),
         1,
-        "so it queues as a follow-up turn"
+        "so the draft queues for a later turn"
     );
 }
 
 #[test]
 fn an_undelivered_message_is_reclaimed_as_the_next_turn() {
-    // The turn ended before its next round boundary (the model just
-    // answered): what it never took becomes the next turn, batched.
-    let mut app = App::new();
-    app.begin_stream();
+    // The turn ended before its next round boundary (the model just answered):
+    // everything it did not take becomes the next turn, as one batch.
+    let mut app = live_turn();
     for text in ["first", "second"] {
-        app.editor.input = TextArea::from_text(text);
-        app.on_key(key(KeyCode::Enter));
+        enter(&mut app, text);
     }
     app.reclaim_steered();
     assert!(app.steered.is_empty());
     assert_eq!(
         app.composer.queued,
         [batch(&["first", "second"])],
-        "one turn, the messages in order"
+        "one turn carrying both messages in order"
     );
 }
 
 #[test]
 fn reclaimed_messages_lead_the_follow_ups_already_queued() {
-    // They were submitted into the *current* turn, so they run before a Tab
-    // follow-up that was always meant for later.
-    let mut app = App::new();
-    app.begin_stream();
-    app.editor.input = TextArea::from_text("later");
-    app.on_key(key(KeyCode::Tab)); // an explicit follow-up turn
-    app.editor.input = TextArea::from_text("now");
-    app.on_key(key(KeyCode::Enter)); // steered into the running turn
+    // They were submitted into the current turn, so they run ahead of a Tab
+    // follow-up that was always destined for later.
+    let mut app = live_turn();
+    tab(&mut app, "later");
+    enter(&mut app, "now"); // steered
     app.reclaim_steered();
-    assert_eq!(app.composer.queued, [batch(&["now"]), batch(&["later"])]);
+    assert_eq!(app.composer.queued, [one("now"), one("later")]);
 }
 
 #[test]
 fn reclaiming_nothing_leaves_the_queue_alone() {
-    let mut app = App::new();
-    app.begin_stream();
-    app.editor.input = TextArea::from_text("later");
-    app.on_key(key(KeyCode::Tab));
+    let mut app = live_turn();
+    tab(&mut app, "later");
     app.reclaim_steered();
     assert_eq!(
         app.composer.queued,
-        [batch(&["later"])],
-        "no empty batch is invented"
+        [one("later")],
+        "no phantom batch is created"
     );
 }
 
 #[test]
 fn alt_up_over_a_steered_message_asks_the_boundary_for_it_back() {
-    // Only the shared queue knows whether the turn has taken it yet, so the
-    // pull-back is the boundary's call (docs/input/queue.md).
-    let mut app = App::new();
-    app.begin_stream();
-    app.editor.input = TextArea::from_text("oops typo");
-    app.on_key(key(KeyCode::Enter));
+    // Only the shared queue knows whether the running turn has consumed the
+    // text, so retrieving it is the boundary's decision
+    // (docs/input/queue.md).
+    let mut app = live_turn();
+    enter(&mut app, "oops typo");
     assert_eq!(app.on_key(alt(KeyCode::Up)), Action::ReclaimSteered);
 }
 
 #[test]
 fn alt_up_edits_a_follow_up_turn_before_reaching_the_running_one() {
-    // The follow-up queue is the deliberate backlog and the one Alt+Up has
-    // always edited; a message already handed to the running turn is only
-    // reachable once nothing is left there.
-    let mut app = App::new();
-    app.begin_stream();
-    app.editor.input = TextArea::from_text("now");
-    app.on_key(key(KeyCode::Enter)); // steered
-    app.editor.input = TextArea::from_text("later");
-    app.on_key(key(KeyCode::Tab)); // a follow-up turn
+    // The follow-up queue is the deliberate backlog Alt+Up has always edited;
+    // a message already handed to the running turn is reachable only after
+    // that queue is empty.
+    let mut app = live_turn();
+    enter(&mut app, "now"); // steered
+    tab(&mut app, "later");
     assert_eq!(app.on_key(alt(KeyCode::Up)), Action::None);
     assert_eq!(app.editor.input.text(), "later");
     assert_eq!(app.steered, ["now"], "the running turn keeps its message");
@@ -586,25 +551,21 @@ fn alt_up_edits_a_follow_up_turn_before_reaching_the_running_one() {
 
 #[test]
 fn recall_steered_puts_the_message_back_in_the_composer() {
-    let mut app = App::new();
-    app.begin_stream();
-    app.editor.input = TextArea::from_text("oops typo");
-    app.on_key(key(KeyCode::Enter));
+    let mut app = live_turn();
+    enter(&mut app, "oops typo");
     app.recall_steered("oops typo");
     assert_eq!(
         app.editor.input.text(),
         "oops typo",
-        "back as an editable draft"
+        "the text is editable again"
     );
-    assert!(app.steered.is_empty(), "and off the strip");
+    assert!(app.steered.is_empty(), "and gone from the strip");
 }
 
 #[test]
 fn alt_up_falls_back_to_the_queue_with_nothing_in_flight() {
-    let mut app = App::new();
-    app.begin_stream();
-    app.editor.input = TextArea::from_text("later");
-    app.on_key(key(KeyCode::Tab));
+    let mut app = live_turn();
+    tab(&mut app, "later");
     assert_eq!(app.on_key(alt(KeyCode::Up)), Action::None);
     assert_eq!(app.editor.input.text(), "later");
     assert!(app.composer.queued.is_empty());
@@ -612,95 +573,87 @@ fn alt_up_falls_back_to_the_queue_with_nothing_in_flight() {
 
 #[test]
 fn clear_mid_turn_drops_the_steered_messages_too() {
-    let mut app = App::new();
-    app.begin_stream();
-    app.editor.input = TextArea::from_text("still going");
-    app.on_key(key(KeyCode::Enter));
+    let mut app = live_turn();
+    enter(&mut app, "still going");
     app.clear_conversation();
     assert!(app.steered.is_empty(), "/clear kills the whole turn");
 }
 
 #[test]
 fn a_message_handed_to_the_turn_blocks_the_interrupt_undo() {
-    // The undo rolls the submission back into the composer, which is only
-    // right when nothing is waiting behind it. A steered message is waiting
-    // behind it exactly like a queued follow-up, and the interrupt is what
-    // sends it (docs/input/interrupt.md).
+    // The undo puts the submission back in the composer, which is only right
+    // when nothing is waiting behind it. A steered message waits exactly like
+    // a queued follow-up, and the interrupt is what delivers it
+    // (docs/input/interrupt.md).
     let mut app = App::new();
     app.record_user_message("go");
     app.begin_stream();
-    app.editor.input = TextArea::from_text("wait, also this");
-    app.on_key(key(KeyCode::Enter));
+    enter(&mut app, "wait, also this");
     assert!(
         matches!(app.interrupt_turn(0), Some(InterruptedTurn::Kept { .. })),
-        "the turn is kept so the reclaim can send what it never read"
+        "the turn is kept so the reclaim can deliver the unread message"
     );
     assert_eq!(
         app.editor.input.text(),
         "",
-        "the submission is not pulled back"
+        "the submission is not pulled back into the composer"
     );
 }
 
 #[test]
 fn a_compact_turn_takes_no_queued_messages() {
-    // A summarization turn is not a conversation (docs/architecture/compact.md): its
-    // request is the fixed handoff prompt, and a user message folded into it
-    // would corrupt the summary. The draft queues as a follow-up turn, which
-    // is what it was always going to be.
+    // A summarization turn is not a conversation
+    // (docs/architecture/compact.md): its request is the fixed handoff prompt,
+    // and folding a user message into it would corrupt the summary. The draft
+    // simply becomes a follow-up turn.
     let mut app = App::new();
     app.record_user_message("go");
     app.begin_compact(false);
-    assert!(!app.turn_steerable(), "nothing to steer into");
-    app.editor.input = TextArea::from_text("meanwhile, check the tests");
+    assert!(!app.turn_steerable(), "there is nothing to steer into");
+    enter(&mut app, "meanwhile, check the tests");
     assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
     assert!(app.steered.is_empty());
-    assert_eq!(
-        app.composer.queued,
-        [batch(&["meanwhile, check the tests"])]
-    );
+    assert_eq!(app.composer.queued, [one("meanwhile, check the tests")]);
 }
 
 #[test]
 fn a_delivered_message_also_blocks_the_interrupt_undo() {
-    // The undo reads the history *tail* to decide whether the turn is an
-    // untouched submission — and a delivered message leaves a user message
-    // there even after the turn has committed a reply and a tool cell. Esc
-    // in the gap between the delivery and the next round's first token would
-    // then pull a message the model has already read back into the composer,
-    // drop it from history and commit no notice, leaving the turn's output
-    // on screen with nothing explaining it.
+    // The undo looks at the *tail* of history to decide whether the turn is an
+    // untouched submission. A delivered message leaves a user message there
+    // even after replies and tool cells were committed. Esc in the gap before
+    // the next round's first token would then pull text the model already read
+    // back into the composer, drop it from history, and record no notice —
+    // leaving the turn's output on screen with nothing to explain it.
     let mut app = App::new();
     app.record_user_message("go");
     app.begin_stream();
     app.push_chunk("reading the file");
     app.start_tool("Read", "about.py", None);
     app.end_tool("Read 16 lines", true);
-    app.editor.input = TextArea::from_text("also check the tests");
-    app.on_key(key(KeyCode::Enter));
+    enter(&mut app, "also check the tests");
     app.deliver_steered("also check the tests");
-    // The next round's request is in flight: nothing streamed, no tool live.
+    // The next round's request is in flight: no text streaming, no tool live.
     assert!(
         matches!(app.interrupt_turn(0), Some(InterruptedTurn::Kept { .. })),
-        "the turn produced output — Esc interrupts it, it does not undo it"
+        "with output already produced, Esc interrupts rather than undoes"
     );
     assert_eq!(
         app.editor.input.text(),
         "",
-        "the delivered message is not pulled back"
+        "the delivered text is not returned to the composer"
     );
     assert!(
         app.conversation.history.iter().any(|item| matches!(
             item,
             HistoryItem::Message(m) if m.text == "also check the tests"
         )),
-        "…nor dropped from the conversation the model read it in"
+        "…and it stays in the conversation the model read it in"
     );
 }
 
 #[test]
 fn a_fresh_turn_can_be_undone_again_after_one_that_was_steered() {
-    // The opt-out is per turn, not sticky: the next turn starts clean.
+    // The opt-out lasts one turn only; the next turn starts clean.
     let mut app = App::new();
     app.record_user_message("go");
     app.begin_stream();
@@ -710,15 +663,15 @@ fn a_fresh_turn_can_be_undone_again_after_one_that_was_steered() {
     app.begin_stream();
     assert!(
         matches!(app.interrupt_turn(0), Some(InterruptedTurn::Undone)),
-        "a turn that produced nothing still undoes"
+        "a turn that produced nothing can still be undone"
     );
 }
 
 #[test]
 fn ctrl_enter_queues_the_draft_and_interrupts_the_running_tool() {
-    // 立即发送 = 排成下一个回合 + 打断当前回合：消息要等一个完整的工具调用才被读到，
-    // 急性子不等，于是用中断换即时（`docs/ui/redesign.md` §1.13）。排队先做，
-    // 因为排队本身会把消息从输入框取走；中断之后由边界派发它。
+    // 立即发送 = 排成下一个回合 + 打断当前回合：消息若等一个完整工具调用才被读到就太慢，
+    // 于是中断换即时（`docs/ui/redesign.md` §1.13）。先排队——排队会把消息从输入框取走；
+    // 中断之后由边界负责派发。
     let mut app = App::new();
     app.record_user_message("go");
     app.begin_stream();
@@ -726,30 +679,27 @@ fn ctrl_enter_queues_the_draft_and_interrupts_the_running_tool() {
     assert_eq!(app.on_key(ctrl_enter()), Action::Interrupt);
     assert_eq!(
         app.composer.queued,
-        [batch(&["别等那个构建了，先看这个报错"])],
-        "it becomes the next turn, not a steer"
+        [one("别等那个构建了，先看这个报错")],
+        "the draft becomes the next turn, not a steer"
     );
     assert!(
         app.steered.is_empty(),
         "a steer would still wait for the boundary"
     );
-    assert_eq!(app.editor.input.text(), "", "the composer is consumed");
+    assert_eq!(app.editor.input.text(), "", "the draft is consumed");
 }
 
 #[test]
 fn ctrl_g_is_the_universal_send_now() {
-    // Apple Terminal 不实现扩展按键上报：Ctrl+Enter 被终端吞掉，pty 收不到任何
-    // 字节（`docs/ui/redesign.md` §1.13）。Ctrl+G 是普通控制字符，每个终端都送
-    // 得出来，所以它必须与 Ctrl+Enter 完全等价。
+    // Apple Terminal 不实现扩展按键上报：Ctrl+Enter 会被终端吞掉，pty 一个字节都收不到
+    //（`docs/ui/redesign.md` §1.13）。Ctrl+G 是普通控制字符，任何终端都送得出，因此必须与
+    // Ctrl+Enter 完全等价。
     let mut app = App::new();
     app.record_user_message("go");
     app.begin_stream();
     app.editor.input = TextArea::from_text("别等那个构建了，先看这个报错");
     assert_eq!(app.on_key(ctrl('g')), Action::Interrupt);
-    assert_eq!(
-        app.composer.queued,
-        [batch(&["别等那个构建了，先看这个报错"])]
-    );
+    assert_eq!(app.composer.queued, [one("别等那个构建了，先看这个报错")]);
     assert!(app.steered.is_empty());
     assert_eq!(app.editor.input.text(), "");
 }
@@ -772,15 +722,12 @@ fn ctrl_enter_is_a_plain_submit_when_nothing_runs() {
 
 #[test]
 fn ctrl_enter_cannot_steer_into_a_compact_turn() {
-    // 压缩回合不读对话：排队是唯一正确的去向，绝不借「立即发送」绕过去。
+    // 压缩回合不读对话，排队是唯一正确的去向——「立即发送」不能绕过去。
     let mut app = App::new();
     app.record_user_message("go");
     app.begin_compact(false);
     app.editor.input = TextArea::from_text("meanwhile, check the tests");
     assert_eq!(app.on_key(ctrl_enter()), Action::None);
     assert!(app.steered.is_empty());
-    assert_eq!(
-        app.composer.queued,
-        [batch(&["meanwhile, check the tests"])]
-    );
+    assert_eq!(app.composer.queued, [one("meanwhile, check the tests")]);
 }

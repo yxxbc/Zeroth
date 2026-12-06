@@ -1,23 +1,20 @@
-//! OpenAI's **Responses** API as a wire format — what the ChatGPT backend
-//! speaks, and the only format it speaks. See `docs/providers/chatgpt.md`.
+//! OpenAI **Responses** 接口的线上格式实现——ChatGPT 后端只讲这一种格式，
+//! 说明见 `docs/providers/chatgpt.md`。
 //!
-//! Like [`super::anthropic`], this module is a **translation**, in both
-//! directions, into and out of the Chat Completions currency the rest of the
-//! crate uses ([`ChatMessage`] in, `Delta` / `StreamOutcome` out). Nothing
-//! above [`crate::openai::OpenAiClient`] knows a second wire format exists:
-//! the agent loop, the transcript, the rollout and the derived context all
-//! stay as they were.
+//! 与 [`super::anthropic`] 一样，本模块只做双向翻译：进来的是 crate 其余
+//! 部分通用的 Chat Completions 货币（[`ChatMessage`]），出去的是 `Delta` /
+//! `StreamOutcome`。在 [`crate::openai::OpenAiClient`] 之上没有任何东西知道
+//! 还存在第二种线上格式：agent 循环、transcript、rollout 与派生上下文都照旧。
 //!
-//! Three differences reliably break a naive port:
+//! 有三处差异会让照搬的实现直接翻车：
 //!
-//! - **`messages` becomes `input`**, an array of *typed items* — and a tool
-//!   call is its own item, not a field on an assistant message.
-//! - **The system prompt is `instructions`**, a top-level string that must
-//!   be present even when empty.
-//! - **Content parts are `input_text` / `input_image`**, and an image's URL
-//!   is the value itself, not a nested `{url}` object.
+//! - **`messages` 换成 `input`**，一个带类型的条目数组——工具调用自成条目，
+//!   并不挂在助手消息的字段上。
+//! - **系统提示改叫 `instructions`**，顶层字符串，即便为空也必须出现。
+//! - **内容片段叫 `input_text` / `input_image`**，图片 URL 就是值本身，不是
+//!   再嵌一层的 `{url}` 对象。
 //!
-//! Pure and unit-tested; the HTTP lives in [`super::openai`].
+//! 全部是纯函数并有单元测试；HTTP 部分在 [`super::openai`]。
 
 use std::borrow::Cow;
 
@@ -29,78 +26,75 @@ use zeroth_model::events::{TokenUsage, ToolCallFragment};
 use zeroth_model::tools::ToolCallRequest;
 
 // ---------------------------------------------------------------------------
-// The request body
+// 请求体
 // ---------------------------------------------------------------------------
 
-/// Build the streamed request for `messages` as a JSON tree — the tests'
-/// view of the request. The wire streams a [`RequestSource`], which
-/// serializes the same request without copying the conversation.
+/// 把 `messages` 组装成流式请求的 JSON 树——也就是测试眼里的请求。
+/// 真正发出去时流式写出的是 [`RequestSource`]，序列化同一份请求而不复制
+/// 整段对话。
 ///
-/// Three fields are **mandatory** here rather than conventional, and each
-/// missing one is a 400 that does not name the culprit: `instructions`
-/// (present even when empty), `store: false` (this backend keeps nothing),
-/// and `stream: true`.
+/// 这里有三个字段是**硬性要求**而非惯例，缺任何一个都会换来 400，而且报错
+/// 不会点名：`instructions`（即使为空也得在）、`store: false`（后端不存
+/// 任何东西）、`stream: true`。
 #[must_use]
 pub fn build_payload(cfg: &ModelConfig, tools: &[Value], messages: &[ChatMessage]) -> Value {
-    serde_json::to_value(request(cfg, tools, messages)).unwrap_or(Value::Null)
+    match serde_json::to_value(request(cfg, tools, messages)) {
+        Ok(value) => value,
+        Err(_) => Value::Null,
+    }
 }
 
-/// The request as it is serialized: every scalar field flattened in beside
-/// the `input` items, which are **borrowed from the conversation** — a
-/// picture's URL is the session's one shared encoding, a slice of it, never
-/// a copy (`docs/architecture/memory.md`).
+/// 序列化时的请求形态：标量字段平铺在 `input` 条目旁边，而条目**借用**
+/// 对话——图片 URL 指向会话里唯一那份编码，最多是它的一段切片，绝不复制
+/// （`docs/architecture/memory.md`）。
 #[derive(serde::Serialize)]
 struct Request<'a> {
     #[serde(flatten)]
-    fields: serde_json::Map<String, Value>,
+    scalars: serde_json::Map<String, Value>,
     input: Vec<Item<'a>>,
 }
 
-/// The fixed fields, the translated conversation, and the provider's own
-/// overrides.
+/// 固定字段、翻译后的对话，以及供应商自己的覆盖项。
 fn request<'a>(cfg: &ModelConfig, tools: &[Value], messages: &'a [ChatMessage]) -> Request<'a> {
-    let (instructions, input) = split_input(messages);
-    let mut fields = serde_json::Map::new();
-    fields.insert("model".to_string(), json!(cfg.model));
-    fields.insert("instructions".to_string(), json!(instructions));
-    fields.insert("store".to_string(), json!(false));
-    fields.insert("stream".to_string(), json!(true));
+    let (instructions, input) = separate(messages);
+    let mut scalars = serde_json::Map::new();
+    scalars.insert("model".to_owned(), json!(cfg.model));
+    scalars.insert("instructions".to_owned(), json!(instructions));
+    scalars.insert("store".to_owned(), json!(false));
+    scalars.insert("stream".to_owned(), json!(true));
     // 输出上限的规则同 Chat Completions：模型声明的上界夹到保守默认值，
-    // 而 `extra_body` 仍可覆盖。
-    let cap = cfg.output_cap(zeroth_model::limits::DEFAULT_MAX_OUTPUT_TOKENS);
-    fields.insert("max_output_tokens".to_string(), json!(cap));
+    // `extra_body` 仍可覆盖。
+    let max_output = cfg.output_cap(zeroth_model::limits::DEFAULT_MAX_OUTPUT_TOKENS);
+    scalars.insert("max_output_tokens".to_owned(), json!(max_output));
     if !tools.is_empty() {
-        fields.insert("tools".to_string(), json!(responses_tools(tools)));
-        fields.insert("tool_choice".to_string(), json!("auto"));
-        fields.insert("parallel_tool_calls".to_string(), json!(true));
+        scalars.insert("tools".to_owned(), json!(responses_tools(tools)));
+        scalars.insert("tool_choice".to_owned(), json!("auto"));
+        scalars.insert("parallel_tool_calls".to_owned(), json!(true));
     }
-    if let Some(key) = cfg.cache_key.as_deref().filter(|key| !key.is_empty()) {
-        fields.insert("prompt_cache_key".to_string(), json!(key));
+    if let Some(cache_key) = cfg.cache_key.as_deref().filter(|key| !key.is_empty()) {
+        scalars.insert("prompt_cache_key".to_owned(), json!(cache_key));
     }
-    // Reasoning is an object with an `effort`, but there is no
-    // `enabled: false` here: `Off` sends no field at all rather than a
-    // disable the server would reject.
+    // 推理是一个带 `effort` 的对象；这里没有 `enabled: false`——`Off` 干脆
+    // 不发字段，免得服务端拒收。
     if let Some(effort) = cfg.thinking.and_then(super::reasoning::effort_label) {
-        fields.insert(
-            "reasoning".to_string(),
-            json!({"effort": effort, "summary": "auto"}),
+        scalars.insert(
+            "reasoning".to_owned(),
+            json!({ "effort": effort, "summary": "auto" }),
         );
     }
-    // fast mode (`docs/providers/fast-mode.md`): the tier's id rides
-    // top-level, and standard sends nothing — that is the backend's own
-    // default, not a value it needs told.
+    // fast mode（`docs/providers/fast-mode.md`）：档位 id 走顶层；standard
+    // 什么都不发——那本来就是后端的默认值，不需要被告诉。
     if let Some(tier) = cfg.service_tier.as_deref() {
-        fields.insert("service_tier".to_string(), json!(tier));
+        scalars.insert("service_tier".to_owned(), json!(tier));
     }
     for (key, value) in &cfg.extra_body {
-        fields.insert(key.clone(), value.clone());
+        scalars.insert(key.clone(), value.clone());
     }
-    cfg.drop_refused(&mut fields);
-    Request { fields, input }
+    cfg.drop_refused(&mut scalars);
+    Request { scalars, input }
 }
 
-/// The request as owned data the serializer thread writes from
-/// ([`super::body::BodySource`]).
+/// 请求的有主数据形态，交给序列化线程写出（[`super::body::BodySource`]）。
 pub struct RequestSource {
     cfg: ModelConfig,
     tools: Vec<Value>,
@@ -124,21 +118,20 @@ impl super::body::BodySource for RequestSource {
     }
 }
 
-/// Split `messages` into the `instructions` string and the `input` array as
-/// JSON trees — the tests' view of `split_input`.
+/// 把 `messages` 拆成 `instructions` 字符串和 `input` 数组的 JSON 树——
+/// 测试眼里的 `separate`。
 #[must_use]
 pub fn build_input(messages: &[ChatMessage]) -> (String, Vec<Value>) {
-    let (instructions, items) = split_input(messages);
-    let items = items
+    let (instructions, items) = separate(messages);
+    let rendered = items
         .iter()
         .map(|item| serde_json::to_value(item).unwrap_or(Value::Null))
         .collect();
-    (instructions, items)
+    (instructions, rendered)
 }
 
-/// One `input` item: a typed item built from the conversation, or a raw
-/// reasoning item replayed exactly as the server sent it (its
-/// `encrypted_content` must survive untouched).
+/// 一个 `input` 条目：由对话构建的类型化条目，或原样回放的 reasoning 条目
+/// （其中的 `encrypted_content` 必须一字不动地活下来）。
 #[derive(Debug, serde::Serialize)]
 #[serde(untagged)]
 enum Item<'a> {
@@ -146,7 +139,7 @@ enum Item<'a> {
     Reasoning(&'a Value),
 }
 
-/// One typed `input` item, borrowed from the conversation.
+/// 一个从对话借来的类型化 `input` 条目。
 #[derive(Debug, serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum TypedItem<'a> {
@@ -165,7 +158,7 @@ enum TypedItem<'a> {
     },
 }
 
-/// One content part of a `message` item.
+/// `message` 条目里的一段内容。
 #[derive(Debug, serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Part<'a> {
@@ -180,44 +173,43 @@ enum Part<'a> {
     },
 }
 
-/// The conversation split into `instructions` and `input`.
+/// 把对话分成 `instructions` 与 `input`。
 ///
-/// System messages are **hoisted** and joined with a blank line, in order:
-/// there is no system role in `input`, and a request without `instructions`
-/// is refused.
-fn split_input(messages: &[ChatMessage]) -> (String, Vec<Item<'_>>) {
+/// 系统消息会被**提到前面**并按顺序用空行连接：`input` 里没有 system 角色，
+/// 而缺少 `instructions` 的请求会被拒。
+fn separate(messages: &[ChatMessage]) -> (String, Vec<Item<'_>>) {
     let mut instructions: Vec<&str> = Vec::new();
-    let mut input = Vec::new();
+    let mut items: Vec<Item<'_>> = Vec::new();
     for message in messages {
         match message.role.as_str() {
             "system" | "developer" => {
-                if let MessageContent::Text(text) = &message.content
-                    && !text.is_empty()
+                if let MessageContent::Text(system) = &message.content
+                    && !system.is_empty()
                 {
-                    instructions.push(text);
+                    instructions.push(system);
                 }
             }
-            "tool" => input.push(Item::Typed(TypedItem::FunctionCallOutput {
-                call_id: message.tool_call_id.as_deref().unwrap_or(""),
-                output: plain_text(&message.content),
+            "tool" => items.push(Item::Typed(TypedItem::FunctionCallOutput {
+                call_id: message.tool_call_id.as_deref().unwrap_or_default(),
+                output: text_only(&message.content),
             })),
             "assistant" => {
-                // 工具轮的 reasoning item 必须排在最前，原样回传。
+                // 工具轮的 reasoning 条目必须排在最前，原样回传。
                 if let Some(crate::wire::ProviderReasoning {
-                    replay: crate::wire::ReasoningReplay::ResponsesItems(items),
+                    replay: crate::wire::ReasoningReplay::ResponsesItems(reasoning),
                     ..
                 }) = &message.provider_reasoning
                 {
-                    input.extend(items.iter().map(Item::Reasoning));
+                    items.extend(reasoning.iter().map(Item::Reasoning));
                 }
-                if let Some(content) = assistant_content(&message.content) {
-                    input.push(Item::Typed(TypedItem::Message {
+                if let Some(content) = assistant_parts(&message.content) {
+                    items.push(Item::Typed(TypedItem::Message {
                         role: "assistant",
                         content,
                     }));
                 }
-                // The calls ride after the text that introduced them.
-                input.extend(message.tool_calls.iter().map(|call| {
+                // 调用条目紧跟在引出它们的文本之后。
+                items.extend(message.tool_calls.iter().map(|call| {
                     Item::Typed(TypedItem::FunctionCall {
                         call_id: &call.id,
                         name: &call.function.name,
@@ -225,19 +217,19 @@ fn split_input(messages: &[ChatMessage]) -> (String, Vec<Item<'_>>) {
                     })
                 }));
             }
-            role => input.push(Item::Typed(TypedItem::Message {
-                role,
-                content: user_content(&message.content),
+            other => items.push(Item::Typed(TypedItem::Message {
+                role: other,
+                content: user_parts(&message.content),
             })),
         }
     }
-    (instructions.join("\n\n"), input)
+    (instructions.join("\n\n"), items)
 }
 
-/// A user-side message's content parts. Text is `input_text`; an image is
-/// `input_image` with the `data:` URL as the value — **not** the nested
-/// `image_url: {url}` object Chat Completions uses.
-fn user_content(content: &MessageContent) -> Vec<Part<'_>> {
+/// 用户侧消息的内容片段。文本是 `input_text`；图片是 `input_image`，值就是
+/// 那个 `data:` URL——**不是** Chat Completions 的 `image_url: {url}` 嵌套
+/// 对象。
+fn user_parts(content: &MessageContent) -> Vec<Part<'_>> {
     match content {
         MessageContent::Text(body) => vec![Part::InputText {
             text: Cow::Borrowed(body),
@@ -245,8 +237,8 @@ fn user_content(content: &MessageContent) -> Vec<Part<'_>> {
         MessageContent::Parts(parts) => parts
             .iter()
             .map(|part| match part {
-                ContentPart::Text { text: body, .. } => Part::InputText {
-                    text: Cow::Borrowed(body),
+                ContentPart::Text { text, .. } => Part::InputText {
+                    text: Cow::Borrowed(text),
                 },
                 ContentPart::ImageUrl { image_url } => Part::InputImage {
                     image_url: &image_url.url,
@@ -256,363 +248,379 @@ fn user_content(content: &MessageContent) -> Vec<Part<'_>> {
     }
 }
 
-/// An assistant message's content, or `None` when it said nothing (a round
-/// that was only tool calls): an empty content array is a 400 here, where
-/// Chat Completions tolerates `""`.
-fn assistant_content(content: &MessageContent) -> Option<Vec<Part<'_>>> {
-    let text = plain_text(content);
-    (!text.is_empty()).then(|| vec![Part::OutputText { text }])
+/// 助手消息的内容；一句话没说（整轮只有工具调用）时为 `None`：空的
+/// content 数组在这里是 400，而 Chat Completions 能容忍 `""`。
+fn assistant_parts(content: &MessageContent) -> Option<Vec<Part<'_>>> {
+    let text = text_only(content);
+    if text.is_empty() {
+        return None;
+    }
+    Some(vec![Part::OutputText { text }])
 }
 
-/// A message's text with any image parts dropped — what a
-/// `function_call_output` and an assistant echo need. Borrowed for string
-/// content, joined (and owned) for parts.
-fn plain_text(content: &MessageContent) -> Cow<'_, str> {
+/// 一条消息的纯文本，丢掉其中的图片片段——`function_call_output` 与助手
+/// 回显只需要这个。字符串内容直接借用，多片段则拼成有主字符串。
+fn text_only(content: &MessageContent) -> Cow<'_, str> {
     match content {
         MessageContent::Text(text) => Cow::Borrowed(text.as_str()),
-        MessageContent::Parts(parts) => Cow::Owned(
-            parts
+        MessageContent::Parts(parts) => {
+            let texts: Vec<&str> = parts
                 .iter()
                 .filter_map(|part| match part {
                     ContentPart::Text { text, .. } => Some(text.as_str()),
                     ContentPart::ImageUrl { .. } => None,
                 })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ),
+                .collect();
+            Cow::Owned(texts.join("\n"))
+        }
     }
 }
 
-/// Chat Completions tool specs flattened into this API's shape: the
-/// `function` object's fields lifted beside `type: "function"`, `strict`
-/// spelled out (every schema here has optional fields, so strict mode would
-/// refuse them all).
+/// 把 Chat Completions 的工具描述压成本 API 的形状：`function` 对象里的
+/// 字段提到 `type: "function"` 旁边，`strict` 明确写死（这里的 schema 个个
+/// 带可选字段，strict 模式会全部拒掉）。
 #[must_use]
 pub fn responses_tools(tools: &[Value]) -> Vec<Value> {
-    tools
-        .iter()
-        .filter_map(|spec| {
-            let function = spec.get("function")?;
-            let mut out = json!({
-                "type": "function",
-                "name": function.get("name")?.clone(),
-                "parameters": function.get("parameters").cloned().unwrap_or(json!({})),
-                "strict": false,
-            });
-            if let Some(description) = function.get("description") {
-                out["description"] = description.clone();
-            }
-            Some(out)
-        })
-        .collect()
+    let mut flattened = Vec::with_capacity(tools.len());
+    for spec in tools {
+        let Some(function) = spec.get("function") else {
+            continue;
+        };
+        let (Some(name), parameters) = (
+            function.get("name"),
+            function
+                .get("parameters")
+                .cloned()
+                .unwrap_or_else(|| json!({})),
+        ) else {
+            continue;
+        };
+        let mut tool = json!({
+            "type": "function",
+            "name": name.clone(),
+            "parameters": parameters,
+            "strict": false,
+        });
+        if let Some(description) = function.get("description") {
+            tool["description"] = description.clone();
+        }
+        flattened.push(tool);
+    }
+    flattened
 }
 
 // ---------------------------------------------------------------------------
-// The event stream
+// 事件流
 // ---------------------------------------------------------------------------
 
-/// What one `data:` frame means. This vocabulary is event-typed: the frame
-/// names what happened, rather than carrying an anonymous delta.
+/// 一帧 `data:` 的含义。这套词汇是按事件命名的：帧名说的是发生了什么，
+/// 而不是塞来一段匿名增量。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResponseEvent {
-    /// Reply text to show.
+    /// 要展示的回复文本。
     Text(String),
-    /// Reasoning summary text — the model's own summary of its thinking.
+    /// 推理摘要文本——模型对自己思考过程的概括。
     Reasoning(String),
-    /// A `function_call` item **opened**: the first moment its name is
-    /// known, so a call still being generated can be named and previewed
-    /// (`docs/ui/write-streaming.md`). `slot` is the item's `output_index`,
-    /// which its later frames repeat; `None` when this one left it out, for
-    /// [`ToolStreams`] to key by order.
+    /// 一个 `function_call` 条目**开始**：这是它的名字第一次可知，于是还在
+    /// 生成中的调用就能被命名并预览（`docs/ui/write-streaming.md`）。`slot`
+    /// 是条目的 `output_index`，后续帧会重复它；这一帧没带时为 `None`，由
+    /// [`ToolStreams`] 按顺序编号。
     ToolOpened { slot: Option<usize>, name: String },
-    /// A piece of a tool call's arguments being generated, under its item's
-    /// `output_index`.
+    /// 工具调用参数正在生成的一小段，归在条目的 `output_index` 下。
     ToolFragment { slot: Option<usize>, delta: String },
-    /// A tool call the model finished asking for.
+    /// 模型已经索要完毕的一次工具调用。
     ToolCall {
         slot: Option<usize>,
         call: ToolCallRequest,
     },
-    /// 一个完成的 reasoning item（含 `encrypted_content`），工具轮要原样回传。
+    /// 一个完成的 reasoning 条目（含 `encrypted_content`），工具轮要原样回传。
     ReasoningItem(Value),
-    /// The stream finished; the round's usage, when the frame carried one.
+    /// 流结束；帧里带了用量时一并给出。
     Completed {
         usage: Option<TokenUsage>,
         status: Option<String>,
-        /// Why an **incomplete** response stopped short —
-        /// `max_output_tokens` or `content_filter` — which the bare
-        /// `incomplete` status does not say
-        /// (`docs/architecture/unfinished-replies.md`).
+        /// **未完成**的响应为何提前停下——`max_output_tokens` 或
+        /// `content_filter`——光看 `incomplete` 状态是看不出来的
+        /// （`docs/architecture/unfinished-replies.md`）。
         reason: Option<String>,
-        /// The response's reasoning items, when the final frame carries them.
+        /// 响应里的 reasoning 条目，若最后一帧带着它们。
         reasoning_items: Option<Vec<Value>>,
     },
-    /// The server failed the response in-band.
+    /// 服务端在流内宣告本次响应失败。
     Failed(String),
-    /// A frame this client has no use for (there are many).
+    /// 本客户端用不上的帧（这种帧很多）。
     Ignored,
 }
 
-/// A frame's `delta` string, or `""`.
-fn delta_of(value: &Value) -> String {
-    value
+/// 帧的 `delta` 字符串，缺省为 `""`。
+fn delta_of(frame: &Value) -> String {
+    frame
         .get("delta")
         .and_then(Value::as_str)
         .unwrap_or_default()
-        .to_string()
+        .to_owned()
 }
 
-/// A frame's `output_index` as a slot; `None` when absent or unrepresentable.
-fn slot_of(value: &Value) -> Option<usize> {
-    value
-        .get("output_index")
-        .and_then(Value::as_u64)
-        .and_then(|index| usize::try_from(index).ok())
+/// 帧的 `output_index`，转成槽位；缺失或放不进 `usize` 时为 `None`。
+fn slot_of(frame: &Value) -> Option<usize> {
+    usize::try_from(frame.get("output_index").and_then(Value::as_u64)?).ok()
 }
 
-/// The `item` a frame names, when it is of `kind`.
-fn item_of<'v>(value: &'v Value, kind: &str) -> Option<&'v Value> {
-    value
-        .get("item")
-        .filter(|item| item.get("type").and_then(Value::as_str) == Some(kind))
+/// 帧点名的 `item`，且它确实是 `kind` 类型。
+fn item_named<'v>(frame: &'v Value, kind: &str) -> Option<&'v Value> {
+    let item = frame.get("item")?;
+    (item.get("type").and_then(Value::as_str) == Some(kind)).then_some(item)
 }
 
-/// Classify one `data:` payload.
+/// 分类一帧 `data:` 载荷。
 #[must_use]
 pub fn parse_event(data: &str) -> ResponseEvent {
-    let Ok(value) = serde_json::from_str::<Value>(data) else {
+    let Ok(frame) = serde_json::from_str::<Value>(data) else {
         return ResponseEvent::Ignored;
     };
-    match value
+    let kind = frame
         .get("type")
         .and_then(Value::as_str)
-        .unwrap_or_default()
-    {
-        "response.output_text.delta" => ResponseEvent::Text(delta_of(&value)),
-        // Both spellings occur: a model that streams a *summary* of its
-        // reasoning, and one that streams the reasoning text itself.
+        .unwrap_or_default();
+    match kind {
+        "response.output_text.delta" => ResponseEvent::Text(delta_of(&frame)),
+        // 两种拼写都会出现：有模型流式输出推理*摘要*，也有模型直接输出推理
+        // 正文。
         "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-            ResponseEvent::Reasoning(delta_of(&value))
+            ResponseEvent::Reasoning(delta_of(&frame))
         }
         "response.function_call_arguments.delta" => ResponseEvent::ToolFragment {
-            slot: slot_of(&value),
-            delta: delta_of(&value),
+            slot: slot_of(&frame),
+            delta: delta_of(&frame),
         },
-        "response.output_item.added" => item_of(&value, "function_call")
-            .and_then(|item| item.get("name").and_then(Value::as_str))
-            .map_or(ResponseEvent::Ignored, |name| ResponseEvent::ToolOpened {
-                slot: slot_of(&value),
-                name: name.to_string(),
-            }),
-        "response.output_item.done" => {
-            if let Some(item) = item_of(&value, "reasoning") {
-                return ResponseEvent::ReasoningItem(item.clone());
-            }
-            item_of(&value, "function_call").map_or(ResponseEvent::Ignored, |item| {
-                ResponseEvent::ToolCall {
-                    slot: slot_of(&value),
-                    call: as_tool_call(item),
-                }
-            })
-        }
-        "response.completed" | "response.incomplete" => completed(value.get("response")),
-        "response.failed" | "error" => ResponseEvent::Failed(failure_message(&value, data)),
+        "response.output_item.added" => tool_opening(&frame),
+        "response.output_item.done" => finished_item(&frame),
+        "response.completed" | "response.incomplete" => terminal_frame(frame.get("response")),
+        "response.failed" | "error" => ResponseEvent::Failed(failure_text(&frame, data)),
         _ => ResponseEvent::Ignored,
     }
 }
 
-/// The [`ResponseEvent::Completed`] for a terminal frame's `response`.
-fn completed(response: Option<&Value>) -> ResponseEvent {
-    let field = |key: &str| response.and_then(|r| r.get(key));
-    ResponseEvent::Completed {
-        usage: response.and_then(usage_of),
-        status: field("status").and_then(Value::as_str).map(str::to_string),
-        reason: field("incomplete_details")
-            .and_then(|details| details.get("reason"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        reasoning_items: response
-            .and_then(|r| r.get("output"))
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter(|item| item.get("type").and_then(Value::as_str) == Some("reasoning"))
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
-            .filter(|items| !items.is_empty()),
+/// `output_item.added` 帧：新开的 `function_call` 条目叫什么。
+fn tool_opening(frame: &Value) -> ResponseEvent {
+    let Some(name) = item_named(frame, "function_call")
+        .and_then(|item| item.get("name"))
+        .and_then(Value::as_str)
+    else {
+        return ResponseEvent::Ignored;
+    };
+    ResponseEvent::ToolOpened {
+        slot: slot_of(frame),
+        name: name.to_owned(),
     }
 }
 
-/// The calls one Responses round streams, and what each has already sent —
-/// so every [`ToolCallFragment`] names its call by one key, and a finished
-/// item streams only what no earlier frame did: its name when the item never
-/// announced its opening, its arguments when none of them arrived as deltas
-/// (`docs/ui/write-streaming.md`). The preview gets the whole call either
-/// way, and the tally counts each part exactly once.
-///
-/// Frames are keyed by their `output_index` when the server sends one. When
-/// it doesn't, items are produced one at a time, so a frame that *continues*
-/// a call belongs to the newest unfinished one, and one that starts a call
-/// gets a key past every other.
-#[derive(Debug, Default)]
-pub struct ToolStreams {
-    calls: Vec<StreamedCall>,
+/// `output_item.done` 帧：reasoning 条目原样收下，`function_call` 条目变成
+/// 一次完整的调用。
+fn finished_item(frame: &Value) -> ResponseEvent {
+    if let Some(reasoning) = item_named(frame, "reasoning") {
+        return ResponseEvent::ReasoningItem(reasoning.clone());
+    }
+    let Some(item) = item_named(frame, "function_call") else {
+        return ResponseEvent::Ignored;
+    };
+    ResponseEvent::ToolCall {
+        slot: slot_of(frame),
+        call: call_from_item(item),
+    }
 }
 
-/// What one call of a [`ToolStreams`] round has sent so far.
+/// 终止帧里 `response` 对应的 [`ResponseEvent::Completed`]。
+fn terminal_frame(response: Option<&Value>) -> ResponseEvent {
+    let field = |name: &str| response.and_then(|body| body.get(name));
+    let reason = field("incomplete_details")
+        .and_then(|details| details.get("reason"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let reasoning_items = field("output")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| item.get("type").and_then(Value::as_str) == Some("reasoning"))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .filter(|items: &Vec<Value>| !items.is_empty());
+    ResponseEvent::Completed {
+        usage: response.and_then(usage_from),
+        status: field("status").and_then(Value::as_str).map(str::to_owned),
+        reason,
+        reasoning_items,
+    }
+}
+
+/// 一轮 Responses 流式产生的调用，以及每个调用已经发过什么——这样每个
+/// [`ToolCallFragment`] 都用同一个键指向自己的调用，而已完成的条目只补发
+/// 先前帧没发过的部分：条目从未宣告开始时补名字，参数一段都没流式到达时
+/// 补参数（`docs/ui/write-streaming.md`）。无论哪种情况，预览都拿到完整
+/// 调用，而计数对每一部分恰好记一次。
+///
+/// 服务端给了 `output_index` 时按键归并。没给时，条目是逐个产生的：所以
+/// *续写*某个调用的帧属于最新的未完成调用，而*新开*调用的帧拿到一个比其
+/// 他调用都大的键。
+#[derive(Debug, Default)]
+pub struct ToolStreams {
+    tracks: Vec<Track>,
+}
+
+/// 一轮 [`ToolStreams`] 中某个调用目前发过的内容。
 #[derive(Debug)]
-struct StreamedCall {
-    /// The [`ToolCallFragment::index`] its pieces carry.
+struct Track {
+    /// 它的各片段携带的 [`ToolCallFragment::index`]。
     key: usize,
-    /// Its item's opening already sent the name.
-    named: bool,
-    /// At least one argument delta already streamed.
-    streamed: bool,
-    /// Its `output_item.done` landed.
-    finished: bool,
+    /// 条目开始时的名字已经发送。
+    announced: bool,
+    /// 至少一段参数增量已经流出。
+    streaming: bool,
+    /// 它的 `output_item.done` 已经落地。
+    done: bool,
 }
 
 impl ToolStreams {
-    /// A call's item opened, naming its tool: the piece naming it, or `None`
-    /// when the name is empty or was already sent.
+    /// 调用的条目开始了，报出工具名：返回点名的那一片；名字为空或已经发过
+    /// 时返回 `None`。
     pub fn opened(&mut self, slot: Option<usize>, name: &str) -> Option<ToolCallFragment> {
-        let at = self.position(slot, false);
-        let call = &mut self.calls[at];
-        if name.is_empty() || call.named {
+        let at = self.locate(slot, false);
+        let track = &mut self.tracks[at];
+        if name.is_empty() || track.announced {
             return None;
         }
-        call.named = true;
+        track.announced = true;
         Some(ToolCallFragment {
-            index: call.key,
-            name: name.to_string(),
+            index: track.key,
+            name: name.to_owned(),
             arguments: String::new(),
         })
     }
 
-    /// A piece of a call's arguments.
+    /// 调用参数的一小段。
     pub fn fragment(&mut self, slot: Option<usize>, delta: String) -> ToolCallFragment {
-        let at = self.position(slot, true);
-        let call = &mut self.calls[at];
-        call.streamed = true;
+        let at = self.locate(slot, true);
+        let track = &mut self.tracks[at];
+        track.streaming = true;
         ToolCallFragment {
-            index: call.key,
+            index: track.key,
             name: String::new(),
             arguments: delta,
         }
     }
 
-    /// A call finished: the piece carrying whatever of it no earlier frame
-    /// sent, or `None` when they all did.
+    /// 一个调用完成了：返回携带此前帧没发过的那些部分的一片；全都发过则
+    /// 返回 `None`。
     pub fn finished(
         &mut self,
         slot: Option<usize>,
         request: &ToolCallRequest,
     ) -> Option<ToolCallFragment> {
-        let at = self.position(slot, true);
-        let call = &mut self.calls[at];
-        let name = if call.named {
-            String::new()
-        } else {
-            request.name.clone()
+        let at = self.locate(slot, true);
+        let track = &mut self.tracks[at];
+        let owed = ToolCallFragment {
+            index: track.key,
+            name: if track.announced {
+                String::new()
+            } else {
+                request.name.clone()
+            },
+            arguments: if track.streaming {
+                String::new()
+            } else {
+                request.arguments.clone()
+            },
         };
-        let arguments = if call.streamed {
-            String::new()
-        } else {
-            request.arguments.clone()
-        };
-        call.named = true;
-        call.streamed = true;
-        call.finished = true;
-        (!name.is_empty() || !arguments.is_empty()).then_some(ToolCallFragment {
-            index: call.key,
-            name,
-            arguments,
-        })
+        track.announced = true;
+        track.streaming = true;
+        track.done = true;
+        if owed.name.is_empty() && owed.arguments.is_empty() {
+            return None;
+        }
+        Some(owed)
     }
 
-    /// The call a frame belongs to, created when new: the one its `slot`
-    /// names; with none, the unfinished call when the frame `continues` one,
-    /// else a fresh call keyed past every other.
-    fn position(&mut self, slot: Option<usize>, continues: bool) -> usize {
-        let found = match slot {
-            Some(key) => self.calls.iter().position(|call| call.key == key),
-            None if continues => self.calls.iter().rposition(|call| !call.finished),
+    /// 帧属于哪个调用，不存在就新建：有 `slot` 时找同键的；没有时，若该帧
+    /// `continues` 某个调用则取最新的未完成者，否则新建一个键更大的调用。
+    fn locate(&mut self, slot: Option<usize>, continues: bool) -> usize {
+        let existing = match slot {
+            Some(key) => self.tracks.iter().position(|track| track.key == key),
+            None if continues => self.tracks.iter().rposition(|track| !track.done),
             None => None,
         };
-        if let Some(at) = found {
+        if let Some(at) = existing {
             return at;
         }
         let key = slot.unwrap_or_else(|| {
-            self.calls
+            self.tracks
                 .iter()
-                .map(|call| call.key.saturating_add(1))
+                .map(|track| track.key.saturating_add(1))
                 .max()
                 .unwrap_or(0)
         });
-        self.calls.push(StreamedCall {
+        self.tracks.push(Track {
             key,
-            named: false,
-            streamed: false,
-            finished: false,
+            announced: false,
+            streaming: false,
+            done: false,
         });
-        self.calls.len() - 1
+        self.tracks.len() - 1
     }
 }
 
-/// A finished `function_call` item as a [`ToolCallRequest`].
-fn as_tool_call(item: &Value) -> ToolCallRequest {
-    let text = |key: &str, fallback: &str| {
-        item.get(key)
+/// 已完成的 `function_call` 条目转成 [`ToolCallRequest`]。
+fn call_from_item(item: &Value) -> ToolCallRequest {
+    let field = |name: &str, fallback: &str| {
+        item.get(name)
             .and_then(Value::as_str)
             .unwrap_or(fallback)
-            .to_string()
+            .to_owned()
     };
     ToolCallRequest {
-        // `call_id` is the key a `function_call_output` links back with; the
-        // item's own `id` is a different thing (and, with `store: false`,
-        // uninteresting).
-        id: text("call_id", ""),
-        name: text("name", ""),
-        arguments: text("arguments", "{}"),
+        // `call_id` 才是 `function_call_output` 回链用的键；条目自己的 `id`
+        // 是另一回事（在 `store: false` 下也不值得关心）。
+        id: field("call_id", ""),
+        name: field("name", ""),
+        arguments: field("arguments", "{}"),
     }
 }
 
-/// The message out of a failure frame, however it is nested. Falls back to
-/// the whole payload rather than reporting an empty reason.
-fn failure_message(value: &Value, data: &str) -> String {
-    let error = value
+/// 失败帧里的消息，无论嵌套几层。取不到就退回整个载荷，而不是给一个空的
+/// 原因。
+fn failure_text(frame: &Value, data: &str) -> String {
+    let error = frame
         .get("response")
-        .and_then(|response| response.get("error"))
-        .or_else(|| value.get("error"));
-    error
-        .and_then(|error| {
-            error
-                .get("message")
-                .and_then(Value::as_str)
-                .or_else(|| error.as_str())
-        })
-        .filter(|message| !message.trim().is_empty())
-        .map_or_else(|| data.to_string(), str::to_string)
+        .and_then(|body| body.get("error"))
+        .or_else(|| frame.get("error"));
+    let message = error.and_then(|error| {
+        error
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| error.as_str())
+    });
+    match message {
+        Some(text) if !text.trim().is_empty() => text.to_owned(),
+        _ => data.to_owned(),
+    }
 }
 
-/// The round's token usage out of a completed response. The counts are
-/// named differently from Chat Completions (`input_tokens` /
-/// `output_tokens`), with the cache and reasoning detail nested below.
-fn usage_of(response: &Value) -> Option<TokenUsage> {
+/// 从已完成的响应里取本轮 token 用量。各计数的名字与 Chat Completions 不同
+/// （`input_tokens` / `output_tokens`），缓存与推理明细嵌在下层。
+fn usage_from(response: &Value) -> Option<TokenUsage> {
     let usage = response.get("usage")?;
-    let count = |value: Option<&Value>| value.and_then(Value::as_u64).unwrap_or(0);
-    let detail =
-        |section: &str, key: &str| count(usage.get(section).and_then(|details| details.get(key)));
+    let plain = |field: Option<&Value>| field.and_then(Value::as_u64).unwrap_or(0);
+    let nested =
+        |section: &str, field: &str| plain(usage.get(section).and_then(|body| body.get(field)));
     Some(TokenUsage {
-        input: count(usage.get("input_tokens")),
-        output: count(usage.get("output_tokens")),
-        cached: detail("input_tokens_details", "cached_tokens"),
-        // Reported beside `cached_tokens` on this API, where chat
-        // completions leaves it to Anthropic-style aliases.
-        cache_write: detail("input_tokens_details", "cache_write_tokens"),
-        reasoning: detail("output_tokens_details", "reasoning_tokens"),
+        input: plain(usage.get("input_tokens")),
+        output: plain(usage.get("output_tokens")),
+        cached: nested("input_tokens_details", "cached_tokens"),
+        // 本 API 把它与 `cached_tokens` 并列上报，而 Chat Completions 留给
+        // Anthropic 风格的别名。
+        cache_write: nested("input_tokens_details", "cache_write_tokens"),
+        reasoning: nested("output_tokens_details", "reasoning_tokens"),
     })
 }
 
@@ -627,8 +635,8 @@ mod tests {
 
     fn assistant_saying(content: &str, calls: Vec<ToolCallSpec>) -> ChatMessage {
         ChatMessage {
-            role: "assistant".to_string(),
-            content: MessageContent::Text(content.to_string()),
+            role: "assistant".to_owned(),
+            content: MessageContent::Text(content.to_owned()),
             tool_calls: calls,
             provider_reasoning: None,
             tool_call_id: None,
@@ -641,23 +649,23 @@ mod tests {
     fn the_payload_carries_the_three_fields_this_backend_refuses_to_do_without() {
         let cfg = ModelConfig::fallback();
         let payload = build_payload(&cfg, &[], &[user("hi")]);
-        // Each of these is a 400 that does not say which one is missing.
-        assert_eq!(payload["store"], json!(false));
+        // 这几个缺任何一个都是 400，而报错不会说缺的是谁。
         assert_eq!(payload["stream"], json!(true));
+        assert_eq!(payload["store"], json!(false));
         assert!(payload.get("instructions").is_some(), "always present");
-        // And none of Chat Completions' own field names survive.
-        assert!(payload.get("messages").is_none());
+        // 另外，Chat Completions 自己的字段名一个都不许留下。
         assert!(payload.get("stream_options").is_none());
+        assert!(payload.get("messages").is_none());
     }
 
     #[test]
     fn the_system_prompt_is_hoisted_into_instructions() {
-        let messages = vec![
+        let conversation = [
             ChatMessage::system("be helpful"),
             user("hi"),
             ChatMessage::system("also be brief"),
         ];
-        let (instructions, input) = build_input(&messages);
+        let (instructions, input) = build_input(&conversation);
         assert_eq!(instructions, "be helpful\n\nalso be brief");
         assert_eq!(input.len(), 1, "no system item survives in the input array");
         assert_eq!(input[0]["role"], "user");
@@ -665,18 +673,19 @@ mod tests {
 
     #[test]
     fn user_text_is_an_input_text_part() {
-        // `text` (the Chat Completions spelling) is refused here.
+        // Chat Completions 的 `text` 拼写在这里会被拒。
         let (_, input) = build_input(&[user("hello")]);
+        let part = &input[0]["content"][0];
         assert_eq!(input[0]["type"], "message");
-        assert_eq!(input[0]["content"][0]["type"], "input_text");
-        assert_eq!(input[0]["content"][0]["text"], "hello");
+        assert_eq!(part["type"], "input_text");
+        assert_eq!(part["text"], "hello");
     }
 
     #[test]
     fn an_image_part_becomes_a_flat_input_image_url() {
-        // Chat Completions nests `image_url: {url}`; here the URL is the value.
-        let message = ChatMessage {
-            role: "user".to_string(),
+        // Chat Completions 把 URL 包在 `image_url: {url}` 里；这里 URL 就是值。
+        let image = ChatMessage {
+            role: "user".to_owned(),
             content: MessageContent::Parts(vec![
                 ContentPart::text("look"),
                 ContentPart::ImageUrl {
@@ -689,8 +698,9 @@ mod tests {
             provider_reasoning: None,
             tool_call_id: None,
         };
-        let (_, input) = build_input(&[message]);
+        let (_, input) = build_input(&[image]);
         let parts = input[0]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
         assert_eq!(parts[0]["type"], "input_text");
         assert_eq!(parts[1]["type"], "input_image");
         assert_eq!(parts[1]["image_url"], "data:image/png;base64,AAA");
@@ -698,28 +708,22 @@ mod tests {
 
     #[test]
     fn a_tool_round_becomes_a_function_call_item_and_its_output_item() {
-        let assistant = assistant_saying(
-            "running it",
-            vec![ToolCallSpec::function(
-                "call_1",
-                "bash",
-                r#"{"command":"ls"}"#,
-            )],
-        );
-        let result = ChatMessage {
-            role: "tool".to_string(),
-            content: MessageContent::Text("a.txt".to_string()),
+        let call = ToolCallSpec::function("call_1", "bash", r#"{"command":"ls"}"#);
+        let assistant = assistant_saying("running it", vec![call]);
+        let output = ChatMessage {
+            role: "tool".to_owned(),
+            content: MessageContent::Text("a.txt".to_owned()),
             tool_calls: Vec::new(),
             provider_reasoning: None,
-            tool_call_id: Some("call_1".to_string()),
+            tool_call_id: Some("call_1".to_owned()),
         };
-        let (_, input) = build_input(&[user("ls"), assistant, result]);
+        let (_, input) = build_input(&[user("ls"), assistant, output]);
         assert_eq!(input.len(), 4, "user, assistant text, the call, its output");
         assert_eq!(input[1]["type"], "message");
         assert_eq!(input[1]["content"][0]["type"], "output_text");
         assert_eq!(input[2]["type"], "function_call");
-        assert_eq!(input[2]["call_id"], "call_1");
         assert_eq!(input[2]["name"], "bash");
+        assert_eq!(input[2]["call_id"], "call_1");
         assert_eq!(input[2]["arguments"], r#"{"command":"ls"}"#);
         assert_eq!(input[3]["type"], "function_call_output");
         assert_eq!(input[3]["call_id"], "call_1");
@@ -728,10 +732,9 @@ mod tests {
 
     #[test]
     fn an_assistant_round_that_only_called_tools_carries_no_empty_message() {
-        // An empty `content` array is a 400 here, where Chat Completions
-        // tolerates `""`.
-        let message = assistant_saying("", vec![ToolCallSpec::function("c", "bash", "{}")]);
-        let (_, input) = build_input(&[message]);
+        // 空的 content 数组在这里是 400，而 Chat Completions 能容忍 `""`。
+        let only_call = assistant_saying("", vec![ToolCallSpec::function("c", "bash", "{}")]);
+        let (_, input) = build_input(&[only_call]);
         assert_eq!(input.len(), 1);
         assert_eq!(input[0]["type"], "function_call");
     }
@@ -741,20 +744,21 @@ mod tests {
         let specs = zeroth_tools::tool_specs();
         let flat = responses_tools(&specs);
         assert_eq!(flat.len(), specs.len());
-        assert_eq!(flat[0]["type"], "function");
-        assert_eq!(flat[0]["name"], "bash", "the name is top-level now");
-        assert!(flat[0].get("function").is_none(), "and never nested");
-        assert!(flat[0]["parameters"].is_object());
-        assert_eq!(flat[0]["strict"], json!(false));
+        let first = &flat[0];
+        assert_eq!(first["type"], "function");
+        assert_eq!(first["name"], "bash", "the name is top-level now");
+        assert!(first.get("function").is_none(), "and never nested");
+        assert!(first["parameters"].is_object());
+        assert_eq!(first["strict"], json!(false));
     }
 
     #[test]
     fn a_provider_drops_the_fields_its_server_refuses_here_too() {
-        // `drop_params` is the provider's, whatever its wire
-        // (docs/providers/user-providers.md).
+        // `drop_params` 属于供应商，与线上格式无关
+        // （docs/providers/user-providers.md）。
         let mut cfg = ModelConfig::fallback();
-        cfg.cache_key = Some("k".to_string());
-        cfg.drop_params = vec!["prompt_cache_key".to_string(), "model".to_string()];
+        cfg.cache_key = Some("k".to_owned());
+        cfg.drop_params = vec!["prompt_cache_key".to_owned(), "model".to_owned()];
         let payload = build_payload(&cfg, &[], &[user("hi")]);
         assert!(payload.get("prompt_cache_key").is_none(), "{payload}");
         assert_eq!(payload["model"], json!("gpt-4o-mini"), "never dropped");
@@ -763,46 +767,46 @@ mod tests {
     #[test]
     fn offering_tools_asks_for_parallel_calls_and_omitting_them_sends_neither_field() {
         let cfg = ModelConfig::fallback();
-        let with = build_payload(&cfg, &zeroth_tools::tool_specs(), &[user("hi")]);
-        assert_eq!(with["tool_choice"], "auto");
-        assert_eq!(with["parallel_tool_calls"], json!(true));
-        let without = build_payload(&cfg, &[], &[user("hi")]);
-        assert!(without.get("tools").is_none());
-        assert!(without.get("tool_choice").is_none());
+        let payload = build_payload(&cfg, &zeroth_tools::tool_specs(), &[user("hi")]);
+        assert_eq!(payload["parallel_tool_calls"], json!(true));
+        assert_eq!(payload["tool_choice"], "auto");
+        let bare = build_payload(&cfg, &[], &[user("hi")]);
+        assert!(bare.get("tools").is_none());
+        assert!(bare.get("tool_choice").is_none());
     }
 
     #[test]
     fn the_payload_carries_a_conservative_output_cap() {
         let cfg = ModelConfig::fallback();
-        let payload = build_payload(&cfg, &[], &[user("hi")]);
+        let default_cap = build_payload(&cfg, &[], &[user("hi")]);
         assert_eq!(
-            payload["max_output_tokens"],
+            default_cap["max_output_tokens"],
             json!(zeroth_model::limits::DEFAULT_MAX_OUTPUT_TOKENS)
         );
 
-        let mut small = ModelConfig::fallback();
-        small.max_output = Some(8_000);
-        let payload = build_payload(&small, &[], &[user("hi")]);
-        assert_eq!(payload["max_output_tokens"], json!(8_000));
+        let mut tiny = ModelConfig::fallback();
+        tiny.max_output = Some(8_000);
+        let capped = build_payload(&tiny, &[], &[user("hi")]);
+        assert_eq!(capped["max_output_tokens"], json!(8_000));
     }
 
     #[test]
     fn a_reasoning_item_is_captured_and_replayed_before_the_call() {
-        let item = json!({
+        let reasoning = json!({
             "type": "reasoning",
             "id": "rs_1",
             "summary": [],
             "encrypted_content": "opaque-fixture"
         });
-        let frame = json!({
+        let done = json!({
             "type": "response.output_item.done",
             "output_index": 0,
-            "item": item
+            "item": reasoning
         })
         .to_string();
         assert_eq!(
-            parse_event(&frame),
-            ResponseEvent::ReasoningItem(item.clone())
+            parse_event(&done),
+            ResponseEvent::ReasoningItem(reasoning.clone())
         );
 
         let mut assistant = ChatMessage::assistant_tool_calls(
@@ -815,7 +819,7 @@ mod tests {
                 api_base: "b".into(),
                 model: "m".into(),
             }),
-            replay: crate::wire::ReasoningReplay::ResponsesItems(vec![item].into()),
+            replay: crate::wire::ReasoningReplay::ResponsesItems(vec![reasoning].into()),
         });
         let (_, input) = build_input(&[assistant]);
         assert_eq!(input[0]["type"], "reasoning");
@@ -830,38 +834,34 @@ mod tests {
         let mut cfg = ModelConfig::fallback();
         cfg.thinking = Some(ThinkingMode::Effort(ReasoningEffort::High));
         let payload = build_payload(&cfg, &[], &[user("hi")]);
-        assert_eq!(payload["reasoning"]["effort"], "high");
         assert_eq!(payload["reasoning"]["summary"], "auto");
-        // `Off` sends no reasoning field at all: this API has no
-        // `enabled: false`, and inventing one is a 400.
+        assert_eq!(payload["reasoning"]["effort"], "high");
+        // `Off` 完全不发 reasoning 字段：本 API 没有 `enabled: false`，
+        // 凭空造一个就是 400。
         cfg.thinking = Some(ThinkingMode::Off);
-        assert!(
-            build_payload(&cfg, &[], &[user("hi")])
-                .get("reasoning")
-                .is_none()
-        );
+        let off = build_payload(&cfg, &[], &[user("hi")]);
+        assert!(off.get("reasoning").is_none());
     }
 
     // --- 事件流 -----------------------------------------------------------
 
     #[test]
     fn a_text_delta_is_reply_text() {
-        assert_eq!(
-            parse_event(r#"{"type":"response.output_text.delta","delta":"Hi"}"#),
-            ResponseEvent::Text("Hi".to_string())
-        );
+        let frame = r#"{"type":"response.output_text.delta","delta":"Hi"}"#;
+        assert_eq!(parse_event(frame), ResponseEvent::Text("Hi".to_owned()));
     }
 
     #[test]
     fn both_reasoning_deltas_are_reasoning() {
-        for kind in [
+        let kinds = [
             "response.reasoning_summary_text.delta",
             "response.reasoning_text.delta",
-        ] {
+        ];
+        for kind in kinds {
             let frame = format!(r#"{{"type":"{kind}","delta":"why"}}"#);
             assert_eq!(
                 parse_event(&frame),
-                ResponseEvent::Reasoning("why".to_string()),
+                ResponseEvent::Reasoning("why".to_owned()),
                 "{kind}"
             );
         }
@@ -874,12 +874,11 @@ mod tests {
         let ResponseEvent::ToolCall { slot, call } = parse_event(frame) else {
             panic!("expected a tool call");
         };
-        // A frame that names no `output_index` says so, for the drain to key
-        // it by order.
+        // 帧里没有 `output_index`，排空时按顺序编号。
         assert_eq!(slot, None);
-        // `call_id` links the result back, not the item's own `id`.
-        assert_eq!(call.id, "call_abc");
+        // 回链靠 `call_id`，不是条目自己的 `id`。
         assert_eq!(call.name, "bash");
+        assert_eq!(call.id, "call_abc");
         assert_eq!(call.arguments, r#"{"command":"ls"}"#);
     }
 
@@ -891,51 +890,52 @@ mod tests {
 
     #[test]
     fn argument_fragments_surface_under_their_output_index() {
-        assert_eq!(
-            parse_event(
-                r#"{"type":"response.function_call_arguments.delta","output_index":3,"delta":"{\"c"}"#
-            ),
-            ResponseEvent::ToolFragment {
-                slot: Some(3),
-                delta: "{\"c".to_string(),
-            }
-        );
+        let frame =
+            r#"{"type":"response.function_call_arguments.delta","output_index":3,"delta":"{\"c"}"#;
+        let expected = ResponseEvent::ToolFragment {
+            slot: Some(3),
+            delta: "{\"c".to_owned(),
+        };
+        assert_eq!(parse_event(frame), expected);
     }
 
     #[test]
     fn an_opening_function_call_item_names_its_call() {
-        // The name used to arrive only with the finished item, too late to
-        // preview a call being generated (docs/ui/write-streaming.md).
-        assert_eq!(
-            parse_event(
-                r#"{"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","id":"fc_1","call_id":"call_a","name":"write","arguments":""}}"#
-            ),
-            ResponseEvent::ToolOpened {
-                slot: Some(2),
-                name: "write".to_string(),
-            }
-        );
+        // 名字过去只在完成的条目里才出现，来不及预览正在生成的调用
+        // （docs/ui/write-streaming.md）。
+        let frame = r#"{"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","id":"fc_1","call_id":"call_a","name":"write","arguments":""}}"#;
+        let expected = ResponseEvent::ToolOpened {
+            slot: Some(2),
+            name: "write".to_owned(),
+        };
+        assert_eq!(parse_event(frame), expected);
     }
 
-    fn request(name: &str, arguments: &str) -> ToolCallRequest {
+    fn call(name: &str, arguments: &str) -> ToolCallRequest {
         ToolCallRequest {
-            id: "call_1".to_string(),
-            name: name.to_string(),
-            arguments: arguments.to_string(),
+            id: "call_1".into(),
+            name: name.into(),
+            arguments: arguments.into(),
         }
     }
 
     #[test]
     fn a_call_is_named_once_however_often_its_item_says_so() {
         let mut streams = ToolStreams::default();
-        assert!(streams.opened(Some(4), "write").is_some());
-        assert_eq!(streams.opened(Some(4), "write"), None);
+        let named = streams.opened(Some(4), "write");
         assert_eq!(
-            streams.finished(Some(4), &request("write", "{}")),
+            named.map(|piece| piece.name),
+            Some("write".to_owned()),
+            "the opening names the call"
+        );
+        assert_eq!(streams.opened(Some(4), "write"), None);
+        let done = streams.finished(Some(4), &call("write", "{}"));
+        assert_eq!(
+            done,
             Some(ToolCallFragment {
                 index: 4,
                 name: String::new(),
-                arguments: "{}".to_string(),
+                arguments: "{}".to_owned(),
             }),
             "the finished item still owes its arguments, never the name"
         );
@@ -943,27 +943,27 @@ mod tests {
 
     #[test]
     fn a_piece_with_no_output_index_never_joins_a_call_that_finished() {
-        // A server sending neither the index nor the opening item: once a
-        // call's item is done, the next piece is the next call's — and its
-        // finished item then owes the name alone, not the arguments again.
+        // 服务端既不给索引也不给开始条目：调用的条目一旦完成，下一片就属于
+        // 下一个调用——它的完成条目只补名字，不再补参数。
         let mut streams = ToolStreams::default();
-        let first = streams.fragment(None, "{}".to_string());
-        streams.finished(None, &request("read", "{}"));
-        let second = streams.fragment(None, "{\"a\"".to_string());
+        let first = streams.fragment(None, "{}".to_owned());
+        streams.finished(None, &call("read", "{}"));
+        let second = streams.fragment(None, "{\"a\"".to_owned());
         assert_ne!(first.index, second.index);
+        let expected = ToolCallFragment {
+            index: second.index,
+            name: "bash".to_owned(),
+            arguments: String::new(),
+        };
         assert_eq!(
-            streams.finished(None, &request("bash", "{\"a\"}")),
-            Some(ToolCallFragment {
-                index: second.index,
-                name: "bash".to_string(),
-                arguments: String::new(),
-            })
+            streams.finished(None, &call("bash", "{\"a\"}")),
+            Some(expected)
         );
     }
 
     #[test]
     fn a_completed_response_carries_the_rounds_usage() {
-        // The shape a live `response.completed` actually carries.
+        // 线上 `response.completed` 的真实形状。
         let frame = r#"{"type":"response.completed","response":{"status":"completed","usage":{
             "input_tokens":100,"input_tokens_details":{"cached_tokens":40,"cache_write_tokens":7},
             "output_tokens":20,"output_tokens_details":{"reasoning_tokens":12},
@@ -972,9 +972,8 @@ mod tests {
             panic!("expected completion");
         };
         let usage = usage.expect("usage present");
-        // The names differ from Chat Completions; the meaning does not.
-        assert_eq!(usage.input, 100);
-        assert_eq!(usage.output, 20);
+        // 名字与 Chat Completions 不同，含义相同。
+        assert_eq!((usage.input, usage.output), (100, 20));
         assert_eq!(usage.cached, 40);
         assert_eq!(usage.cache_write, 7);
         assert_eq!(usage.reasoning, 12);
@@ -996,12 +995,11 @@ mod tests {
             panic!("an incomplete response still ends the stream");
         };
         assert_eq!(usage.map(|u| u.output), Some(4096));
-        assert_eq!(status.as_deref(), Some("incomplete"));
         assert_eq!(reason.as_deref(), Some("max_output_tokens"));
-        // A finished response has no reason to give.
-        let ResponseEvent::Completed { reason, .. } =
-            parse_event(r#"{"type":"response.completed","response":{"status":"completed"}}"#)
-        else {
+        assert_eq!(status.as_deref(), Some("incomplete"));
+        // 正常结束的响应没有原因可给。
+        let done = r#"{"type":"response.completed","response":{"status":"completed"}}"#;
+        let ResponseEvent::Completed { reason, .. } = parse_event(done) else {
             panic!("expected completion");
         };
         assert_eq!(reason, None);
@@ -1009,9 +1007,8 @@ mod tests {
 
     #[test]
     fn a_completion_without_usage_still_ends_the_stream() {
-        let ResponseEvent::Completed { usage, .. } =
-            parse_event(r#"{"type":"response.completed","response":{}}"#)
-        else {
+        let frame = r#"{"type":"response.completed","response":{}}"#;
+        let ResponseEvent::Completed { usage, .. } = parse_event(frame) else {
             panic!("expected completion");
         };
         assert!(usage.is_none());
@@ -1023,44 +1020,42 @@ mod tests {
             r#"{"type":"response.failed","response":{"error":{"message":"rate limited"}}}"#,
             r#"{"type":"error","error":{"message":"rate limited"}}"#,
         ] {
-            assert_eq!(
-                parse_event(frame),
-                ResponseEvent::Failed("rate limited".to_string()),
-                "{frame}"
-            );
+            let expected = ResponseEvent::Failed("rate limited".to_owned());
+            assert_eq!(parse_event(frame), expected, "{frame}");
         }
     }
 
     #[test]
     fn a_failure_with_no_message_reports_the_payload_rather_than_nothing() {
         let frame = r#"{"type":"response.failed","response":{}}"#;
-        assert_eq!(parse_event(frame), ResponseEvent::Failed(frame.to_string()));
+        assert_eq!(parse_event(frame), ResponseEvent::Failed(frame.to_owned()));
     }
 
     #[test]
     fn the_many_frames_this_client_has_no_use_for_are_skipped() {
-        for frame in [
+        let frames = [
             r#"{"type":"response.created","response":{}}"#,
             r#"{"type":"response.in_progress"}"#,
             r#"{"type":"response.output_item.added","item":{"type":"message"}}"#,
             r#"{"type":"response.content_part.added"}"#,
             "not json",
             "",
-        ] {
+        ];
+        for frame in frames {
             assert_eq!(parse_event(frame), ResponseEvent::Ignored, "{frame}");
         }
     }
 
     #[test]
     fn the_request_borrows_a_pictures_bytes_rather_than_copying_them() {
-        // The whole point of the typed request (`docs/architecture/memory.md`): an
-        // `input_image` part's URL is the session's one shared encoding.
+        // 类型化请求的意义所在（`docs/architecture/memory.md`）：`input_image`
+        // 片段的 URL 就是会话里唯一那份共享编码。
         let url = zeroth_model::types::AttachmentUrl::from("data:image/png;base64,AAAA");
-        let messages_in = [ChatMessage::with_parts(
+        let conversation = [ChatMessage::with_parts(
             "user",
             vec![ContentPart::text("look"), ContentPart::image(url.clone())],
         )];
-        let (_, input) = split_input(&messages_in);
+        let (_, input) = separate(&conversation);
         let Item::Typed(TypedItem::Message { content, .. }) = &input[0] else {
             panic!("a message item: {input:?}");
         };
@@ -1075,19 +1070,15 @@ mod tests {
 
     #[test]
     fn the_selected_speed_tier_rides_as_the_top_level_service_tier() {
-        // fast mode on the wire (docs/providers/fast-mode.md): the tier's id,
-        // top-level, beside `reasoning` — and nothing at all for standard,
-        // the backend's own default, rather than a `"default"` it would
-        // have to know.
+        // 线上的 fast mode（docs/providers/fast-mode.md）：档位 id 放顶层，
+        // 与 `reasoning` 并列；standard 则什么都不发——那是后端自己的默认
+        // 值，而不是一个还得被告知的 `"default"`。
         let mut cfg = ModelConfig::fallback();
-        cfg.service_tier = Some("priority".to_string());
-        let payload = build_payload(&cfg, &[], &[user("hi")]);
-        assert_eq!(payload["service_tier"], "priority");
+        cfg.service_tier = Some("priority".to_owned());
+        let fast = build_payload(&cfg, &[], &[user("hi")]);
+        assert_eq!(fast["service_tier"], "priority");
         cfg.service_tier = None;
-        assert!(
-            build_payload(&cfg, &[], &[user("hi")])
-                .get("service_tier")
-                .is_none()
-        );
+        let standard = build_payload(&cfg, &[], &[user("hi")]);
+        assert!(standard.get("service_tier").is_none());
     }
 }

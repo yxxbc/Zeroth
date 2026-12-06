@@ -1,7 +1,7 @@
-//! The collapsed read/search group's two looks and where they show
-//! (`docs/ui/tool-groups.md`): the live `● Reading 1 file…` cell over its `⎿`
-//! hint in the strip, the settled bullet-less `Read 1 file (ctrl+o to
-//! expand)` line in scrollback, and a rebuild that agrees with both.
+//! The read/search group has a live costume and a settled one, and both must
+//! agree with what Ctrl+O rebuilds (`docs/ui/tool-groups.md`): the blink-
+//! bulleted `● Reading 1 file…` cell with its `⎿` hint in the strip, and the
+//! dim `Read 1 file (ctrl+o to expand)` line once it reaches scrollback.
 
 use super::*;
 use crate::ui::live::preview_lines;
@@ -10,13 +10,16 @@ use crate::ui::theme::{
 };
 use crate::ui::tool_group::{live_group_lines, tool_group_lines};
 use crate::ui::wrap::cols;
+use zeroth_model::events::{ToolCallFragment, ToolCallSummary};
 use zeroth_model::types::Reasoning;
 
-fn ok(name: &str, args: &str) -> HistoryItem {
+/// A finished tool cell.
+fn finished(name: &str, args: &str) -> HistoryItem {
     HistoryItem::Tool(tool(name, args, ToolStatus::Ok, "out"))
 }
 
-fn thought(secs: u64) -> HistoryItem {
+/// A settled thought cell of `secs`.
+fn spent_thinking(secs: u64) -> HistoryItem {
     HistoryItem::Reasoning(Reasoning {
         text: "hmm".to_string(),
         secs,
@@ -25,14 +28,21 @@ fn thought(secs: u64) -> HistoryItem {
     })
 }
 
-fn texts(lines: &[Line]) -> Vec<String> {
+/// Rendered rows of a line slice.
+fn plain_rows(lines: &[Line]) -> Vec<String> {
     lines.iter().map(plain).collect()
 }
 
-/// An app mid-turn whose open group holds a resolved read of `path`.
-fn holding_a_read(path: &str) -> App {
+/// An app whose stream is running.
+fn in_turn() -> App {
     let mut app = App::new();
     app.begin_stream();
+    app
+}
+
+/// A one-row app whose open group has already settled a read of `path`.
+fn group_holding(path: &str) -> App {
+    let mut app = in_turn();
     app.start_tool("Read", path, None);
     app.end_tool("1 x", true);
     assert_eq!(
@@ -42,43 +52,56 @@ fn holding_a_read(path: &str) -> App {
     app
 }
 
+/// Build the batch announcement for `(name, args)` pairs.
+fn announce(pairs: &[(&str, &str)]) -> Vec<ToolCallSummary> {
+    pairs
+        .iter()
+        .map(|(name, args)| ToolCallSummary {
+            call_id: None,
+            name: (*name).to_string(),
+            args: (*args).to_string(),
+        })
+        .collect()
+}
+
 #[test]
 fn a_settled_group_is_one_dim_bullet_less_line_in_the_references_clause_order() {
-    let items = [
-        ok("Read", "mathutil.py"),
-        ok("Bash", "grep -rn add ."),
-        ok("Bash", "ls -la"),
+    let group = [
+        finished("Read", "mathutil.py"),
+        finished("Bash", "grep -rn add ."),
+        finished("Bash", "ls -la"),
     ];
-    let lines = tool_group_lines(&items, 100, &PathDisplay::VERBATIM);
+    let lines = tool_group_lines(&group, 100, &PathDisplay::VERBATIM);
     assert_eq!(
-        texts(&lines),
+        plain_rows(&lines),
         [
             "Ran 1 search, read 1 file, listed 1 directory (ctrl+o to expand)",
             "  Search \"add\" · ."
         ]
     );
+    let first = &lines[0];
+    let all_dim = first
+        .spans
+        .iter()
+        .all(|span| span.style.fg == Some(reasoning_label_color()));
     assert!(
-        lines[0]
-            .spans
-            .iter()
-            .all(|span| span.style.fg == Some(reasoning_label_color())),
-        "dim throughout, the settled thought's dress: {:?}",
-        lines[0]
+        all_dim,
+        "the whole line wears the settled thought's dim: {first:?}"
     );
 }
 
 #[test]
 fn the_clauses_count_in_the_plural_and_the_counts_stand_out() {
-    let items = [
-        ok("Read", "a.py"),
-        ok("Read", "b.py"),
-        ok("Bash", "cat c.py"),
-        ok("Bash", "ls"),
-        ok("Bash", "ls src"),
+    let group = [
+        finished("Read", "a.py"),
+        finished("Read", "b.py"),
+        finished("Bash", "cat c.py"),
+        finished("Bash", "ls"),
+        finished("Bash", "ls src"),
     ];
-    let lines = tool_group_lines(&items, 100, &PathDisplay::VERBATIM);
+    let lines = tool_group_lines(&group, 100, &PathDisplay::VERBATIM);
     assert_eq!(
-        texts(&lines),
+        plain_rows(&lines),
         [
             "Read 3 files, listed 2 directories (ctrl+o to expand)",
             "  ⎿  a.py, b.py (+3)",
@@ -94,18 +117,18 @@ fn the_clauses_count_in_the_plural_and_the_counts_stand_out() {
 
 #[test]
 fn the_thoughts_a_group_held_leave_only_its_line() {
-    // A thought that settled while the group was open shows nowhere inline:
-    // the group's line is all the conversation shows of the run, and Ctrl+O
-    // has every thought (docs/ui/tool-groups.md *Thoughts*).
-    let items = [
-        ok("Read", "a.py"),
-        thought(2),
-        ok("Bash", "ls -la"),
-        thought(1),
+    // Thoughts that settled while the group was open leave nothing inline:
+    // scrollback shows only the group's line, while Ctrl+O still has every
+    // thought (docs/ui/tool-groups.md *Thoughts*).
+    let group = [
+        finished("Read", "a.py"),
+        spent_thinking(2),
+        finished("Bash", "ls -la"),
+        spent_thinking(1),
     ];
-    let lines = tool_group_lines(&items, 100, &PathDisplay::VERBATIM);
+    let lines = tool_group_lines(&group, 100, &PathDisplay::VERBATIM);
     assert_eq!(
-        texts(&lines),
+        plain_rows(&lines),
         [
             "Read 1 file, listed 1 directory (ctrl+o to expand)",
             "  ⎿  a.py, $ ls -la",
@@ -115,20 +138,20 @@ fn the_thoughts_a_group_held_leave_only_its_line() {
 
 #[test]
 fn only_a_thought_outside_the_group_keeps_its_line() {
-    // The thought before the first read is no part of the group; the ones
-    // between and after its calls are, and stay out of the conversation —
-    // until Verbose output gives every call and every thought a cell again.
+    // A thought before the first read is not part of the group; those between
+    // and after the calls are, and stay out of the conversation. Verbose
+    // output gives every call and thought a cell again.
     let history = vec![
         msg(Role::User, "look around"),
-        thought(3),
-        ok("Bash", "ls -la"),
-        thought(2),
-        ok("Read", "a.py"),
-        thought(1),
+        spent_thinking(3),
+        finished("Bash", "ls -la"),
+        spent_thinking(2),
+        finished("Read", "a.py"),
+        spent_thinking(1),
         msg(Role::Assistant, "Done."),
     ];
-    let thoughts = |verbose: bool| -> Vec<String> {
-        texts(&conversation_lines(
+    let thought_rows = |verbose: bool| -> Vec<String> {
+        plain_rows(&conversation_lines(
             &history,
             80,
             &PathDisplay::VERBATIM,
@@ -139,42 +162,40 @@ fn only_a_thought_outside_the_group_keeps_its_line() {
         .map(|row| row.trim_start().to_string())
         .collect()
     };
-    // 提示只挂在同一回合最后一张折叠卡上（`docs/ui/redesign.md` §1.12），
-    // 思考行本身仍然保留——它是这一段的第一项，只是不再重复那句提示。
-    assert_eq!(thoughts(false), ["Thought for 3s"]);
-    let rows = texts(&conversation_lines(
+    // 提示只挂在同一回合最后一张折叠卡上（`docs/ui/redesign.md` §1.12）；
+    // 思考行仍在，只是不再重复那句提示。
+    assert_eq!(thought_rows(false), ["Thought for 3s"]);
+    let rows = plain_rows(&conversation_lines(
         &history,
         80,
         &PathDisplay::VERBATIM,
         false,
     ));
-    assert_eq!(
-        rows.iter().filter(|row| row.contains("(ctrl+o")).count(),
-        1,
-        "{rows:#?}"
-    );
-    assert_eq!(thoughts(true).len(), 3, "{:#?}", thoughts(true));
+    let hints = rows.iter().filter(|row| row.contains("(ctrl+o")).count();
+    assert_eq!(hints, 1, "{rows:#?}");
+    assert_eq!(thought_rows(true).len(), 3, "{:#?}", thought_rows(true));
 }
 
 #[test]
 fn a_narrow_terminal_drops_the_hint_before_it_cuts_the_clauses() {
-    let items = [ok("Read", "a.py"), ok("Bash", "ls -la")];
-    let line = &tool_group_lines(&items, 34, &PathDisplay::VERBATIM)[0];
-    assert_eq!(plain(line), "Read 1 file, listed 1 directory");
-    let line = &tool_group_lines(&items, 20, &PathDisplay::VERBATIM)[0];
-    assert!(cols(&plain(line)) <= 20, "{:?}", plain(line));
-    assert!(plain(line).ends_with('…'), "{:?}", plain(line));
+    let group = [finished("Read", "a.py"), finished("Bash", "ls -la")];
+    let wide = &tool_group_lines(&group, 34, &PathDisplay::VERBATIM)[0];
+    assert_eq!(plain(wide), "Read 1 file, listed 1 directory");
+    let squeezed = &tool_group_lines(&group, 20, &PathDisplay::VERBATIM)[0];
+    let text = plain(squeezed);
+    assert!(cols(&text) <= 20, "{text:?}");
+    assert!(text.ends_with('…'), "{text:?}");
 }
 
 #[test]
 fn the_conversation_collapses_a_run_of_reads_unless_verbose() {
     let history = vec![
         msg(Role::User, "what does mathutil do?"),
-        ok("Read", "mathutil.py"),
-        ok("Bash", "ls -la"),
+        finished("Read", "mathutil.py"),
+        finished("Bash", "ls -la"),
         msg(Role::Assistant, "It adds numbers."),
     ];
-    let collapsed = texts(&conversation_lines(
+    let collapsed = plain_rows(&conversation_lines(
         &history,
         80,
         &PathDisplay::VERBATIM,
@@ -190,7 +211,7 @@ fn the_conversation_collapses_a_run_of_reads_unless_verbose() {
         !collapsed.iter().any(|row| row.starts_with("● Read(")),
         "{collapsed:#?}"
     );
-    let verbose = texts(&conversation_lines(
+    let verbose = plain_rows(&conversation_lines(
         &history,
         80,
         &PathDisplay::VERBATIM,
@@ -213,32 +234,28 @@ fn the_conversation_collapses_a_run_of_reads_unless_verbose() {
 #[test]
 fn a_call_that_is_not_a_read_keeps_its_cell_between_two_groups() {
     let history = vec![
-        ok("Read", "a.py"),
+        finished("Read", "a.py"),
         HistoryItem::Tool(tool("Edit", "a.py", ToolStatus::Ok, "Updated a.py")),
-        ok("Read", "a.py"),
+        finished("Read", "a.py"),
     ];
-    let rows = texts(&conversation_lines(
+    let rows = plain_rows(&conversation_lines(
         &history,
         80,
         &PathDisplay::VERBATIM,
         false,
     ));
-    // 同一回合里的折叠单元格共用一条提示，只挂在最后一张上
+    // 同一回合里各张折叠卡共用一句提示，只挂在最后一张上
     // （`docs/ui/redesign.md` §1.12）。
-    assert_eq!(
-        rows.iter()
-            .filter(|row| row.contains("(ctrl+o to expand)"))
-            .count(),
-        1,
-        "{rows:#?}"
-    );
-    assert!(
-        rows.iter()
-            .filter(|row| row.contains("Read 1 file"))
-            .count()
-            == 2,
-        "both read groups are still drawn: {rows:#?}"
-    );
+    let hints = rows
+        .iter()
+        .filter(|row| row.contains("(ctrl+o to expand)"))
+        .count();
+    assert_eq!(hints, 1, "{rows:#?}");
+    let groups = rows
+        .iter()
+        .filter(|row| row.contains("Read 1 file"))
+        .count();
+    assert_eq!(groups, 2, "both read groups are still drawn: {rows:#?}");
     assert!(
         rows.iter().any(|row| row.contains("Edit(a.py)")),
         "{rows:#?}"
@@ -247,65 +264,60 @@ fn a_call_that_is_not_a_read_keeps_its_cell_between_two_groups() {
 
 #[test]
 fn a_rebuild_leaves_out_the_group_still_open() {
-    let history = vec![msg(Role::User, "look"), ok("Read", "a.py")];
+    let history = vec![msg(Role::User, "look"), finished("Read", "a.py")];
     assert_eq!(
         committed_history(&history, &VecDeque::new(), Some(1)).len(),
         1,
-        "the held read is the strip's, not scrollback's"
+        "the held read belongs to the strip, not to scrollback"
     );
     assert_eq!(committed_history(&history, &VecDeque::new(), None).len(), 2);
 }
 
 #[test]
 fn the_live_cell_counts_the_held_and_the_running_reads_under_a_blinking_bullet() {
-    let mut app = holding_a_read("mathutil.py");
-    // The read has had the row for its hold when the listing starts, so the
-    // listing's value is on the row at the next tick (docs/ui/tool-groups.md).
+    let mut app = group_holding("mathutil.py");
+    // The read's value has had its hold by the time the listing starts, so
+    // the next tick shows the listing (docs/ui/tool-groups.md).
     app.advance_group_hint(Duration::ZERO);
     app.start_tool("Bash", "ls -la", None);
     app.advance_group_hint(zeroth_app::app::GROUP_HINT_HOLD);
-    let lines = live_group_lines(&app, 80, Some(Duration::ZERO), true);
+    let shown = live_group_lines(&app, 80, Some(Duration::ZERO), true);
     assert_eq!(
-        texts(&lines),
+        plain_rows(&shown),
         [
             "● Reading 1 file, listing 1 directory… (ctrl+o to expand)",
             "  ⎿  $ ls -la",
         ]
     );
-    assert_eq!(lines[0].spans[0].style.fg, Some(tool_running_color()));
-    let hidden = live_group_lines(&app, 80, Some(TOOL_PULSE_PERIOD / 2), true);
     assert_eq!(
-        hidden[0].spans[0].content, "  ",
-        "the hidden half blanks the bullet, of its own width"
+        shown[0].spans[0].style.fg,
+        Some(tool_running_color()),
+        "the live bullet is the running colour"
+    );
+    let blink_off = live_group_lines(&app, 80, Some(TOOL_PULSE_PERIOD / 2), true);
+    assert_eq!(
+        blink_off[0].spans[0].content, "  ",
+        "the off phase blanks the bullet with spaces of the same width"
     );
     assert!(
-        plain(&hidden[0]).starts_with("  Reading 1 file"),
-        "the text holds its column behind the blanks: {:?}",
-        plain(&hidden[0])
+        plain(&blink_off[0]).starts_with("  Reading 1 file"),
+        "the wording keeps its column: {:?}",
+        plain(&blink_off[0])
     );
     assert_eq!(
-        hidden[0].spans[0].style.fg,
+        blink_off[0].spans[0].style.fg,
         Some(tool_running_color()),
-        "the blank keeps the one grey, not a second shade"
+        "the blank keeps the same grey rather than a second shade"
     );
 }
 
 #[test]
 fn a_parallel_batch_shows_its_first_calls_value_first_then_the_next() {
-    // docs/ui/tool-groups.md *The hint row*: a read and a listing in one round,
-    // both resolved before a frame was drawn. The row used to jump straight
-    // to the listing; each value now holds it for GROUP_HINT_HOLD in turn.
-    let mut app = App::new();
-    app.begin_stream();
-    let batch: Vec<zeroth_model::events::ToolCallSummary> =
-        [("Read", "README.md"), ("Bash", "ls -la")]
-            .iter()
-            .map(|(name, args)| zeroth_model::events::ToolCallSummary {
-                call_id: None,
-                name: (*name).to_string(),
-                args: (*args).to_string(),
-            })
-            .collect();
+    // docs/ui/tool-groups.md *The hint row*: a read and a listing in one
+    // round, both resolved before any frame. Each value now holds the row for
+    // GROUP_HINT_HOLD instead of the row jumping straight to the last one.
+    let mut app = in_turn();
+    let batch = announce(&[("Read", "README.md"), ("Bash", "ls -la")]);
     app.start_tool_batch(&batch);
     for (name, args) in [("Read", "README.md"), ("Bash", "ls -la")] {
         app.start_tool(name, args, None);
@@ -315,7 +327,7 @@ fn a_parallel_batch_shows_its_first_calls_value_first_then_the_next() {
     let t0 = Duration::from_secs(5);
     app.advance_group_hint(t0);
     assert_eq!(
-        texts(&live_group_lines(&app, 80, None, true)),
+        plain_rows(&live_group_lines(&app, 80, None, true)),
         [
             "● Reading 1 file, listing 1 directory… (ctrl+o to expand)",
             "  ⎿  README.md",
@@ -323,7 +335,7 @@ fn a_parallel_batch_shows_its_first_calls_value_first_then_the_next() {
     );
     app.advance_group_hint(t0 + zeroth_app::app::GROUP_HINT_HOLD);
     assert_eq!(
-        texts(&live_group_lines(&app, 80, None, true)),
+        plain_rows(&live_group_lines(&app, 80, None, true)),
         [
             "● Reading 1 file, listing 1 directory… (ctrl+o to expand)",
             "  ⎿  $ ls -la",
@@ -333,60 +345,58 @@ fn a_parallel_batch_shows_its_first_calls_value_first_then_the_next() {
 
 #[test]
 fn a_command_running_two_seconds_shows_its_clock_on_the_hint_row() {
-    // The reference's collapsed group does the same, so a long search does
-    // not look frozen: the command's own clock, then how much it has printed.
-    let mut app = App::new();
-    app.begin_stream();
+    // The reference's collapsed group does the same, so a long search never
+    // looks frozen: its own clock first, then how much it has printed.
+    let mut app = in_turn();
     app.start_tool("Bash", "grep -rn todo .", None);
     app.set_command_elapsed(Some(Duration::from_millis(1900)));
-    let row = |app: &App| texts(&live_group_lines(app, 80, None, true))[1].clone();
-    assert_eq!(row(&app), "  ⎿  $ grep -rn todo .");
+    let hint = |app: &App| plain_rows(&live_group_lines(app, 80, None, true))[1].clone();
+    assert_eq!(hint(&app), "  ⎿  $ grep -rn todo .");
     app.set_command_elapsed(Some(Duration::from_secs(12)));
-    assert_eq!(row(&app), "  ⎿  $ grep -rn todo . (12s)");
+    assert_eq!(hint(&app), "  ⎿  $ grep -rn todo . (12s)");
     app.push_tool_output("a.rs:1: todo\n");
-    assert_eq!(row(&app), "  ⎿  $ grep -rn todo . (12s · 1 line)");
+    assert_eq!(hint(&app), "  ⎿  $ grep -rn todo . (12s · 1 line)");
     app.push_tool_output("b.rs:2: todo\n");
     app.set_command_elapsed(Some(Duration::from_secs(65)));
-    assert_eq!(row(&app), "  ⎿  $ grep -rn todo . (1m 5s · 2 lines)");
-    // A row too narrow for both keeps the whole command and moves the clock,
-    // whole, under it.
+    assert_eq!(hint(&app), "  ⎿  $ grep -rn todo . (1m 5s · 2 lines)");
+    // Too narrow for both: the command stays whole and the clock moves,
+    // intact, to the row beneath.
     assert_eq!(
-        texts(&live_group_lines(&app, 34, None, true))[1..],
+        plain_rows(&live_group_lines(&app, 34, None, true))[1..],
         ["  ⎿  $ grep -rn todo .", "       (1m 5s · 2 lines)"]
     );
 }
 
 #[test]
 fn the_clock_rides_only_the_running_commands_own_value() {
-    // A row still showing an earlier call's value never wears the clock of
+    // A row still displaying an earlier call's value never shows the clock of
     // the command running behind it.
-    let mut app = holding_a_read("mathutil.py");
+    let mut app = group_holding("mathutil.py");
     app.start_tool("Bash", "grep -rn todo .", None);
     app.set_command_elapsed(Some(Duration::from_secs(12)));
     let t0 = Duration::from_secs(5);
     app.advance_group_hint(t0);
-    let row = |app: &App| texts(&live_group_lines(app, 80, None, true))[1].clone();
-    assert_eq!(row(&app), "  ⎿  mathutil.py");
+    let hint = |app: &App| plain_rows(&live_group_lines(app, 80, None, true))[1].clone();
+    assert_eq!(hint(&app), "  ⎿  mathutil.py");
     app.advance_group_hint(t0 + zeroth_app::app::GROUP_HINT_HOLD);
-    assert_eq!(row(&app), "  ⎿  $ grep -rn todo . (12s)");
+    assert_eq!(hint(&app), "  ⎿  $ grep -rn todo . (12s)");
 }
 
 #[test]
 fn between_calls_the_open_group_keeps_its_last_read_as_the_hint() {
-    let app = holding_a_read("mathutil.py");
+    let app = group_holding("mathutil.py");
     let lines = live_group_lines(&app, 80, Some(Duration::ZERO), true);
     assert_eq!(
-        texts(&lines),
+        plain_rows(&lines),
         ["● Reading 1 file… (ctrl+o to expand)", "  ⎿  mathutil.py",]
     );
 }
 
 #[test]
 fn a_command_hint_shows_every_line_of_the_command() {
-    // Nothing on the row is hidden: each line of the command on a row of its
-    // own, its spacing as typed, hanging under the text after the `$ `.
-    let mut app = App::new();
-    app.begin_stream();
+    // Nothing is hidden: every line of the command gets its own row, keeps
+    // its typed spacing, and hangs under the text after the `$ `.
+    let mut app = in_turn();
     app.start_tool(
         "Bash",
         "grep -rn  \"def add\"   src\ngrep -rn \"def sub\" src",
@@ -394,7 +404,7 @@ fn a_command_hint_shows_every_line_of_the_command() {
     );
     let lines = live_group_lines(&app, 80, None, true);
     assert_eq!(
-        texts(&lines),
+        plain_rows(&lines),
         [
             "● Running 1 search… (ctrl+o to expand)",
             "  ⎿  $ grep -rn  \"def add\"   src",
@@ -405,15 +415,14 @@ fn a_command_hint_shows_every_line_of_the_command() {
 
 #[test]
 fn a_long_command_wraps_under_the_hint_instead_of_being_cut() {
-    let mut app = App::new();
-    app.begin_stream();
+    let mut app = in_turn();
     app.start_tool(
         "Bash",
         "grep -rn \"fn render\" src/ui src/app src/tui",
         None,
     );
     assert_eq!(
-        texts(&live_group_lines(&app, 34, None, true))[1..],
+        plain_rows(&live_group_lines(&app, 34, None, true))[1..],
         [
             "  ⎿  $ grep -rn \"fn render\" src/ui",
             "       src/app src/tui",
@@ -423,42 +432,35 @@ fn a_long_command_wraps_under_the_hint_instead_of_being_cut() {
 
 #[test]
 fn verbose_output_has_no_live_group() {
-    let mut app = holding_a_read("a.py");
+    let mut app = group_holding("a.py");
     app.settings_mut().verbose = true;
     assert!(live_group_lines(&app, 80, None, true).is_empty());
 }
 
 #[test]
 fn the_strip_shows_the_open_group_between_rounds() {
-    // The read resolved and the model is writing its next call: the cell
-    // stays up, its bullet still blinking, until something else arrives.
-    let app = holding_a_read("mathutil.py");
+    // The read resolved and the model is composing its next call: the cell
+    // remains, bullet still blinking, until something replaces it.
+    let app = group_holding("mathutil.py");
     let rows = preview_rows(&app, 80);
     let preview = preview_lines(&app, 80, None, rows);
     assert_eq!(usize::from(rows), preview.len());
     assert_eq!(
-        texts(&preview),
+        plain_rows(&preview),
         ["● Reading 1 file… (ctrl+o to expand)", "  ⎿  mathutil.py",]
     );
 }
 
 #[test]
 fn the_strip_shows_the_group_over_the_rest_of_its_batch() {
-    let mut app = holding_a_read("a.py");
-    let batch: Vec<zeroth_model::events::ToolCallSummary> = [("Bash", "ls -la"), ("Write", "b.py")]
-        .iter()
-        .map(|(name, args)| zeroth_model::events::ToolCallSummary {
-            call_id: None,
-            name: (*name).to_string(),
-            args: (*args).to_string(),
-        })
-        .collect();
+    let mut app = group_holding("a.py");
+    let batch = announce(&[("Bash", "ls -la"), ("Write", "b.py")]);
     app.advance_group_hint(Duration::ZERO);
     app.start_tool_batch(&batch);
     app.start_tool("Bash", "ls -la", None);
     app.advance_group_hint(zeroth_app::app::GROUP_HINT_HOLD);
     let rows = preview_rows(&app, 80);
-    let preview = texts(&preview_lines(&app, 80, None, rows));
+    let preview = plain_rows(&preview_lines(&app, 80, None, rows));
     assert_eq!(usize::from(rows), preview.len());
     assert_eq!(
         preview[..4],
@@ -478,14 +480,14 @@ fn the_strip_shows_the_group_over_the_rest_of_its_batch() {
 
 #[test]
 fn a_thinking_phase_inside_the_group_leaves_the_strip_to_its_cell() {
-    // No `● Thinking…` block while the group is open: the status line says
-    // the model is thinking and Ctrl+O shows the thought
+    // While the group is open there is no `● Thinking…` block: the status
+    // line carries the thinking state and Ctrl+O has the thought
     // (docs/ui/tool-groups.md *Thoughts*).
-    let mut app = holding_a_read("a.py");
+    let mut app = group_holding("a.py");
     app.begin_reasoning();
     app.push_thinking("Now the tests.");
     let rows = preview_rows(&app, 80);
-    let preview = texts(&preview_lines(&app, 80, None, rows));
+    let preview = plain_rows(&preview_lines(&app, 80, None, rows));
     assert_eq!(usize::from(rows), preview.len());
     assert_eq!(
         preview,
@@ -495,31 +497,31 @@ fn a_thinking_phase_inside_the_group_leaves_the_strip_to_its_cell() {
 
 #[test]
 fn a_thought_with_no_group_open_keeps_its_own_block() {
-    let mut app = App::new();
-    app.begin_stream();
+    let mut app = in_turn();
     app.begin_reasoning();
     app.push_thinking("Before anything is read.");
     let rows = preview_rows(&app, 80);
-    let preview = texts(&preview_lines(&app, 80, None, rows));
+    let preview = plain_rows(&preview_lines(&app, 80, None, rows));
     assert_eq!(usize::from(rows), preview.len());
-    // The live block's header carries the phase's token count now
-    // (`docs/ui/thinking-stream.md`); the tile's own `Thinking…` label does not.
-    assert_eq!(preview.len(), 1, "the header alone — the body is Ctrl+O's");
+    // The live header now carries the phase's token count
+    // (`docs/ui/thinking-stream.md`); the tile's own `Thinking…` label does
+    // not.
+    assert_eq!(
+        preview.len(),
+        1,
+        "only the header shows; the body is Ctrl+O's"
+    );
     assert!(
         preview[0].starts_with("● Thinking… · ") && preview[0].ends_with(" toks"),
-        "the thought header carries its tokens: {:?}",
+        "the thought header names its tokens: {:?}",
         preview[0]
     );
 }
 
 #[test]
 fn the_permission_prompt_keeps_the_open_group_above_the_call_it_asks_about() {
-    let mut app = holding_a_read("a.py");
-    app.start_tool_batch(&[zeroth_model::events::ToolCallSummary {
-        call_id: None,
-        name: "Bash".to_string(),
-        args: "ls -la".to_string(),
-    }]);
+    let mut app = group_holding("a.py");
+    app.start_tool_batch(&announce(&[("Bash", "ls -la")]));
     app.open_permission(zeroth_model::permission::PermissionRequest {
         call_id: None,
         id: "p1".to_string(),
@@ -530,7 +532,7 @@ fn the_permission_prompt_keeps_the_open_group_above_the_call_it_asks_about() {
         agent: None,
         agent_id: None,
     });
-    let page = texts(&permission_lines(&app, 80, 40));
+    let page = plain_rows(&permission_lines(&app, 80, 40));
     assert_eq!(page[0], "● Reading 1 file… (ctrl+o to expand)", "{page:#?}");
     assert!(
         page.iter().any(|row| row.starts_with("● Bash(ls -la)")),
@@ -540,20 +542,22 @@ fn the_permission_prompt_keeps_the_open_group_above_the_call_it_asks_about() {
 
 // ===== scratchpad edits (docs/ui/tool-groups.md *Scratchpad edits*) =====
 
-/// A session's scratchpad by the layout, so the verbatim policy knows it.
+/// The session scratchpad directory the verbatim path policy knows about.
 const PAD: &str = "/tmp/zeroth-0/s1/scratchpad";
 
+/// A file inside the scratchpad.
 fn pad(name: &str) -> String {
     format!("{PAD}/{name}")
 }
 
+/// A finished edit-style tool cell.
 fn edited(name: &str, path: &str, output: &str) -> HistoryItem {
     HistoryItem::Tool(tool(name, path, ToolStatus::Ok, output))
 }
 
-/// One streamed piece of a `write` under slot 0.
-fn write_piece(name: &str, arguments: &str) -> zeroth_model::events::ToolCallFragment {
-    zeroth_model::events::ToolCallFragment {
+/// One streamed fragment of a `write`, under slot 0.
+fn write_fragment(name: &str, arguments: &str) -> ToolCallFragment {
+    ToolCallFragment {
         index: 0,
         name: name.to_string(),
         arguments: arguments.to_string(),
@@ -562,7 +566,7 @@ fn write_piece(name: &str, arguments: &str) -> zeroth_model::events::ToolCallFra
 
 #[test]
 fn scratchpad_edits_settle_as_made_with_the_lines_they_changed() {
-    let items = [
+    let group = [
         edited(
             "Write",
             &pad("guess.py"),
@@ -574,52 +578,56 @@ fn scratchpad_edits_settle_as_made_with_the_lines_they_changed() {
             "Updated guess.py (+2 -1)\n3 -a\n3 +b",
         ),
     ];
-    let lines = tool_group_lines(&items, 100, &PathDisplay::VERBATIM);
+    let lines = tool_group_lines(&group, 100, &PathDisplay::VERBATIM);
     assert_eq!(
-        texts(&lines),
+        plain_rows(&lines),
         [
             "Made 2 scratchpad edits +57 -1 (ctrl+o to expand)",
             "  ⎿  /tmp/zeroth-0/s1/scratchpad/guess.py",
         ]
     );
     let spans = &lines[0].spans;
-    let span = |text: &str| {
+    let find = |text: &str| {
         spans
             .iter()
             .find(|span| span.content == text)
             .unwrap_or_else(|| panic!("no {text:?} span in {spans:?}"))
     };
-    assert!(span("2").style.add_modifier.contains(Modifier::BOLD));
-    // The lines changed are dim, like the rest of the settled line — never
-    // the diff colours, and never bold like the count.
+    assert!(find("2").style.add_modifier.contains(Modifier::BOLD));
+    // The changed-line counts are dim like the rest of the settled line —
+    // never diff-coloured, never bold the way the number is.
     for count in ["+57", "-1"] {
+        let span = find(count);
         assert_eq!(
-            span(count).style.fg,
+            span.style.fg,
             Some(reasoning_label_color()),
-            "{count}"
+            "colour of {count}"
         );
-        assert!(!span(count).style.add_modifier.contains(Modifier::BOLD));
+        assert!(
+            !span.style.add_modifier.contains(Modifier::BOLD),
+            "{count} must not be bold"
+        );
     }
 }
 
 #[test]
 fn a_scratchpad_edit_leads_the_reads_on_their_line() {
-    // The reference's order: what the group changed, then what it read.
-    let items = [
-        ok("Read", "a.py"),
+    // The reference's order: first what the group changed, then what it read.
+    let group = [
+        finished("Read", "a.py"),
         edited("Write", &pad("guess.py"), "Wrote 55 lines to guess.py"),
     ];
     assert_eq!(
-        texts(&tool_group_lines(&items, 100, &PathDisplay::VERBATIM)),
+        plain_rows(&tool_group_lines(&group, 100, &PathDisplay::VERBATIM)),
         [
             "Made 1 scratchpad edit +55, read 1 file (ctrl+o to expand)",
             "  ⎿  a.py, /tmp/zeroth-0/s1/scratchpad/guess.py",
         ]
     );
-    // An edit that changed nothing names no lines at all.
-    let items = [edited("Write", &pad("guess.py"), "No changes to guess.py")];
+    // An edit that changed no lines names none.
+    let untouched = [edited("Write", &pad("guess.py"), "No changes to guess.py")];
     assert_eq!(
-        texts(&tool_group_lines(&items, 100, &PathDisplay::VERBATIM)),
+        plain_rows(&tool_group_lines(&untouched, 100, &PathDisplay::VERBATIM)),
         [
             "Made 1 scratchpad edit (ctrl+o to expand)",
             "  ⎿  /tmp/zeroth-0/s1/scratchpad/guess.py",
@@ -629,38 +637,37 @@ fn a_scratchpad_edit_leads_the_reads_on_their_line() {
 
 #[test]
 fn an_open_scratchpad_edit_is_making_over_its_whole_path() {
-    let mut app = App::new();
-    app.begin_stream();
+    let mut app = in_turn();
     app.start_tool("Write", &pad("guess_the_number.py"), None);
     app.end_tool("Wrote 55 lines to guess_the_number.py", true);
     app.place_resolved_tool();
     let lines = live_group_lines(&app, 100, None, true);
     assert_eq!(
-        texts(&lines),
+        plain_rows(&lines),
         [
             "● Making 1 scratchpad edit +55… (ctrl+o to expand)",
             "  ⎿  /tmp/zeroth-0/s1/scratchpad/guess_the_number.py",
         ]
     );
-    // Its lines are dim, in the `(ctrl+o to expand)` hint's colour.
+    // Its counts are dim, matching the `(ctrl+o to expand)` hint.
     let added = lines[0]
         .spans
         .iter()
         .find(|span| span.content == "+55")
         .expect("a +55 span");
     assert_eq!(added.style.fg, Some(tool_dim_color()));
-    // Too wide for the row, the path wraps under the corner instead of
+    // Too wide for the row, the path wraps beneath the corner rather than
     // losing its file name to a cut…
     assert_eq!(
-        texts(&live_group_lines(&app, 40, None, true))[1..],
+        plain_rows(&live_group_lines(&app, 40, None, true))[1..],
         [
             "  ⎿  /tmp/zeroth-0/s1/scratchpad/guess_t",
             "     he_number.py",
         ]
     );
-    // …over as many rows as it takes.
+    // …across as many rows as it needs.
     assert_eq!(
-        texts(&live_group_lines(&app, 20, None, true))[1..],
+        plain_rows(&live_group_lines(&app, 20, None, true))[1..],
         [
             "  ⎿  /tmp/zeroth-0/s",
             "     1/scratchpad/gu",
@@ -672,10 +679,9 @@ fn an_open_scratchpad_edit_is_making_over_its_whole_path() {
 
 #[test]
 fn a_write_streaming_into_the_scratchpad_is_the_group_counting_its_lines() {
-    // No cell of its own: the group's line counts the lines as they arrive.
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_tool_call_fragment(&write_piece(
+    // No cell of its own: the group's line counts the lines as they stream.
+    let mut app = in_turn();
+    app.push_tool_call_fragment(&write_fragment(
         "write",
         &format!(r#"{{"path":"{}","content":"a\nb\nc"#, pad("g.py")),
     ));
@@ -683,7 +689,7 @@ fn a_write_streaming_into_the_scratchpad_is_the_group_counting_its_lines() {
     let lines = preview_lines(&app, 80, None, rows);
     assert_eq!(usize::from(rows), lines.len(), "the count is the paint");
     assert_eq!(
-        texts(&lines),
+        plain_rows(&lines),
         [
             "● Making 1 scratchpad edit +3… (ctrl+o to expand)",
             "  ⎿  /tmp/zeroth-0/s1/scratchpad/g.py",
@@ -693,34 +699,34 @@ fn a_write_streaming_into_the_scratchpad_is_the_group_counting_its_lines() {
 
 #[test]
 fn a_scratchpad_write_joins_the_reads_while_it_streams() {
-    let mut app = holding_a_read("mathutil.py");
-    app.push_tool_call_fragment(&write_piece(
+    let mut app = group_holding("mathutil.py");
+    app.push_tool_call_fragment(&write_fragment(
         "write",
         &format!(r#"{{"path":"{}","content":"a\nb"#, pad("g.py")),
     ));
     let rows = preview_rows(&app, 80);
     let lines = preview_lines(&app, 80, None, rows);
     assert_eq!(usize::from(rows), lines.len());
+    let rendered = plain_rows(&lines);
     assert_eq!(
-        texts(&lines)[0],
+        rendered[0],
         "● Making 1 scratchpad edit +2, reading 1 file… (ctrl+o to expand)"
     );
     assert!(
-        !texts(&lines).iter().any(|row| row.contains("Write(")),
-        "{:#?}",
-        texts(&lines)
+        !rendered.iter().any(|row| row.contains("Write(")),
+        "{rendered:#?}"
     );
 }
 
 #[test]
 fn a_write_whose_path_is_not_out_yet_keeps_the_group_over_its_cell() {
-    let mut app = holding_a_read("mathutil.py");
-    app.push_tool_call_fragment(&write_piece("write", r#"{"pa"#));
+    let mut app = group_holding("mathutil.py");
+    app.push_tool_call_fragment(&write_fragment("write", r#"{"pa"#));
     let rows = preview_rows(&app, 80);
     let lines = preview_lines(&app, 80, None, rows);
     assert_eq!(usize::from(rows), lines.len());
     assert_eq!(
-        texts(&lines),
+        plain_rows(&lines),
         [
             "● Reading 1 file… (ctrl+o to expand)",
             "  ⎿  mathutil.py",
@@ -733,20 +739,15 @@ fn a_write_whose_path_is_not_out_yet_keeps_the_group_over_its_cell() {
 
 #[test]
 fn a_queued_scratchpad_write_stays_the_group_with_the_lines_it_streamed() {
-    let mut app = App::new();
-    app.begin_stream();
-    app.push_tool_call_fragment(&write_piece(
+    let mut app = in_turn();
+    app.push_tool_call_fragment(&write_fragment(
         "write",
         &format!(r#"{{"path":"{}","content":"a\nb\n"}}"#, pad("g.py")),
     ));
-    app.start_tool_batch(&[zeroth_model::events::ToolCallSummary {
-        call_id: None,
-        name: "Write".to_string(),
-        args: pad("g.py"),
-    }]);
+    app.start_tool_batch(&announce(&[("Write", &pad("g.py"))]));
     let lines = crate::ui::live::preview_tool_lines(&app, 80);
     assert_eq!(
-        texts(&lines),
+        plain_rows(&lines),
         [
             "● Making 1 scratchpad edit +2… (ctrl+o to expand)",
             "  ⎿  /tmp/zeroth-0/s1/scratchpad/g.py",
@@ -756,15 +757,15 @@ fn a_queued_scratchpad_write_stays_the_group_with_the_lines_it_streamed() {
 
 #[test]
 fn a_group_with_failed_calls_highlights_the_error_count() {
-    let items = [
-        ok("Read", "a.py"),
+    let group = [
+        finished("Read", "a.py"),
         HistoryItem::Tool(tool("Read", "missing.py", ToolStatus::Failed, "not found")),
     ];
-    let lines = tool_group_lines(&items, 100, &PathDisplay::VERBATIM);
+    let lines = tool_group_lines(&group, 100, &PathDisplay::VERBATIM);
+    let header = plain(&lines[0]);
     assert!(
-        plain(&lines[0]).contains(" · 1 err"),
-        "expected error tally in {:?}",
-        plain(&lines[0])
+        header.contains(" · 1 err"),
+        "the line should tally the failure: {header:?}"
     );
     let err_span = lines[0]
         .spans
