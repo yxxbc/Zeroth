@@ -1,70 +1,76 @@
-//! `zeroth -p` against the **real built binary** with no terminal
-//! anywhere (`docs/cli/headless.md`): every stream a pipe, the way a cron job, a
-//! CI step or an n8n node runs it — the reported failure was the binary
-//! dying on exactly that (`Device not configured`) before it read a prompt.
+//! Drives `zeroth -p` as the real built binary with no terminal attached
+//! (`docs/cli/headless.md`): standard input, output and error are all pipes,
+//! exactly how cron, a CI runner or an n8n node invokes it. The regression
+//! behind this suite is the binary dying with `Device not configured` before it
+//! ever read a prompt.
 //!
-//! Two backends. The offline demo (`ZEROTH_DUMMY=1`) drives the output
-//! formats, the prompt's sources and `--continue`. A stand-in provider on the
-//! loopback — a few lines of `std::net` answering Chat Completions — drives
-//! what only a real backend has: a `bash` call the permission mode decides,
-//! and the `--max-turns` budget. Hermetic: every run gets its own config
-//! home, sessions dir, `HOME` and working directory, and nothing reaches the
-//! network beyond the loopback.
+//! There are two backends. The offline demo (`ZEROTH_DUMMY=1`) covers output
+//! formats, prompt sources and `--continue`. What a real backend adds — the
+//! permission decision around a `bash` call and the `--max-turns` budget — is
+//! covered by a stand-in provider on the loopback interface: a handful of
+//! `std::net` lines that answer Chat Completions. Isolation is complete; each
+//! run gets its own config home, session store, `HOME` and working directory,
+//! and no packet leaves the loopback.
+
+use std::time::{Duration, Instant};
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
-/// The binary this test run built.
-fn bin() -> PathBuf {
+/// Path of the binary compiled for this test run.
+fn binary_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_zeroth"))
 }
 
-/// A run's private world: config home, sessions, `HOME`, working directory.
-struct World {
-    root: tempdir::Dir,
+/// A run's hermetic tree: config home, sessions, `HOME`, skills, agents and a
+/// working directory.
+struct Sandbox {
+    root: scratch::Dir,
 }
 
-/// A scratch directory removed with the test — `std` only.
-mod tempdir {
+/// A `std`-only temporary directory that deletes itself when the test ends.
+mod scratch {
     use std::path::{Path, PathBuf};
 
-    pub struct Dir(PathBuf);
+    pub struct Dir {
+        owner: PathBuf,
+    }
 
     impl Dir {
         pub fn new(tag: &str) -> Self {
-            let nanos = std::time::SystemTime::now()
+            let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            let path = std::env::temp_dir().join(format!(
-                "zeroth-headless-{tag}-{}-{nanos}",
-                std::process::id()
-            ));
-            std::fs::create_dir_all(&path).expect("a scratch dir");
-            Self(path)
+                .map_or(0, |elapsed| elapsed.as_nanos());
+            let unique = format!("zeroth-headless-{tag}-{}-{stamp}", std::process::id());
+            let owner = std::env::temp_dir().join(unique);
+            std::fs::create_dir_all(&owner).expect("a scratch dir");
+            Self { owner }
         }
 
         pub fn path(&self) -> &Path {
-            &self.0
+            self.owner.as_path()
         }
     }
 
     impl Drop for Dir {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            std::fs::remove_dir_all(&self.owner).ok();
         }
     }
 }
 
-impl World {
+impl Sandbox {
+    const SUBDIRS: [&str; 6] = ["cfg", "sessions", "home", "skills", "agents", "work"];
+
     fn new(tag: &str) -> Self {
-        let root = tempdir::Dir::new(tag);
-        for dir in ["cfg", "sessions", "home", "skills", "agents", "work"] {
-            std::fs::create_dir_all(root.path().join(dir)).expect("a world dir");
-        }
+        let root = scratch::Dir::new(tag);
+        Self::SUBDIRS
+            .into_iter()
+            .map(|leaf| root.path().join(leaf))
+            .for_each(|leaf| std::fs::create_dir_all(leaf).expect("a sandbox dir"));
         Self { root }
     }
 
@@ -72,21 +78,15 @@ impl World {
         self.root.path().join(name)
     }
 
-    fn work(&self) -> PathBuf {
-        self.dir("work")
-    }
-
-    /// `zeroth …` in this world, its environment scrubbed of anything
-    /// that would reach the developer's own config, a real provider, or a
-    /// proxy that cannot see the loopback.
-    fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(bin());
-        command
-            .args(args)
-            .current_dir(self.work())
+    /// A `zeroth …` invocation in this sandbox. The environment is scrubbed so
+    /// the developer's config, a real provider or an unaware proxy cannot leak
+    /// in.
+    fn command<S: AsRef<str>>(&self, args: &[S]) -> Command {
+        let mut cmd = Command::new(binary_path());
+        cmd.env("HOME", self.dir("home"))
+            .args(args.iter().map(AsRef::as_ref))
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", self.dir("home"))
             .env("ZEROTH_CONFIG_DIR", self.dir("cfg"))
             .env("ZEROTH_SESSIONS_DIR", self.dir("sessions"))
             .env("ZEROTH_SKILLS_DIR", self.dir("skills"))
@@ -98,199 +98,200 @@ impl World {
             .env("ZEROTH_STARTUP_DELAY_MS", "0")
             .env("ZEROTH_CHUNK_DELAY_MS", "0")
             .env("NO_PROXY", "127.0.0.1,localhost")
-            .env("no_proxy", "127.0.0.1,localhost");
-        command
+            .env("no_proxy", "127.0.0.1,localhost")
+            .current_dir(self.dir("work"));
+        cmd
     }
 
-    /// A run of the offline demo, stdin closed.
+    /// One offline-demo run with stdin closed.
     fn demo(&self, args: &[&str]) -> Output {
+        self.demo_with(args, Stdio::null())
+    }
+
+    /// An offline-demo run reading `stdin`.
+    fn demo_with(&self, args: &[&str], stdin: Stdio) -> Output {
         self.command(args)
             .env("ZEROTH_DUMMY", "1")
-            .stdin(Stdio::null())
+            .stdin(stdin)
+            .output()
+            .expect("the binary runs")
+    }
+
+    /// A demo run with piped streams, for tests that write the prompt slowly.
+    fn spawn_demo(&self, args: &[&str]) -> std::process::Child {
+        self.command(args)
+            .env("ZEROTH_DUMMY", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the binary runs")
+    }
+
+    /// A non-demo run reading `stdin`; these are refused before a backend is
+    /// chosen, so no provider has to be configured.
+    fn refuse_with<S: AsRef<str>>(&self, args: &[S], stdin: Stdio) -> Output {
+        self.command(args)
+            .stdin(stdin)
             .output()
             .expect("the binary runs")
     }
 }
 
-fn stdout(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stdout).to_string()
+fn stdout_text(finished: &Output) -> String {
+    String::from_utf8_lossy(finished.stdout.as_slice()).into_owned()
 }
 
-fn stderr(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stderr).to_string()
+fn stderr_text(finished: &Output) -> String {
+    String::from_utf8_lossy(finished.stderr.as_slice()).into_owned()
 }
 
-fn events(out: &Output) -> Vec<serde_json::Value> {
-    stdout(out)
+fn json_events(finished: &Output) -> Vec<serde_json::Value> {
+    stdout_text(finished)
         .lines()
-        .map(|line| serde_json::from_str(line).unwrap_or_else(|err| panic!("{err}: {line}")))
+        .map(|row| serde_json::from_str(row).unwrap_or_else(|err| panic!("{err}: {row}")))
         .collect()
 }
 
-/// The closing sentence every demo reply ends on (`docs/architecture/dummy-backend.md`).
+/// The closing line of every offline-demo reply
+/// (`docs/architecture/dummy-backend.md`).
 const DEMO_HANDOFF: &str = "`/login` signs you in";
 
-// ===== the offline demo: formats, prompts, sessions =====
+// ===== offline demo: wire formats, prompt sources, sessions =====
 
 #[test]
-fn text_prints_the_answer_alone_and_nothing_on_stderr() {
-    let world = World::new("text");
-    let out = world.demo(&["-p", "hello there"]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    let answer = stdout(&out);
+fn text_output_is_the_answer_and_stderr_stays_empty() {
+    let finished = Sandbox::new("text").demo(&["-p", "hello there"]);
+    assert!(finished.status.success(), "{}", stderr_text(&finished));
+    let answer = stdout_text(&finished);
     assert!(answer.contains(DEMO_HANDOFF), "{answer}");
-    assert!(
-        !answer.contains('\x1b'),
-        "no escape ever reaches stdout: {answer:?}"
-    );
-    // Quiet unless asked: nothing went wrong, so stderr says nothing.
-    assert_eq!(stderr(&out), "");
+    assert!(!answer.contains('\x1b'), "stdout carried an escape: {answer:?}");
+    // A successful run is quiet: stderr carries only diagnostics.
+    assert_eq!(stderr_text(&finished), "");
 }
 
 #[test]
-fn verbose_logs_the_run_to_stderr_and_leaves_stdout_alone() {
-    let world = World::new("verbose");
-    let quiet = world.demo(&["-p", "hello there"]);
-    let out = world.demo(&["-p", "--verbose", "hello there"]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(stdout(&out), stdout(&quiet));
-    let log = stderr(&out);
+fn verbose_moves_the_log_to_stderr_and_keeps_stdout_clean() {
+    let sandbox = Sandbox::new("verbose");
+    let plain = sandbox.demo(&["-p", "hello there"]);
+    let chatty = sandbox.demo(&["-p", "--verbose", "hello there"]);
+    assert!(chatty.status.success(), "{}", stderr_text(&chatty));
+    assert_eq!(stdout_text(&chatty), stdout_text(&plain));
+    let log = stderr_text(&chatty);
     assert!(log.starts_with("zeroth "), "{log}");
     assert!(log.contains("● Read(about.py)"), "{log}");
     assert!(log.contains("● Bash(python3 about.py)"), "{log}");
     assert!(log.contains("\nDone in "), "{log}");
-    assert!(!log.contains('\x1b'), "nor stderr: {log:?}");
+    assert!(!log.contains('\x1b'), "stderr carried an escape: {log:?}");
 }
 
 #[test]
-fn stream_json_is_one_event_per_line_from_session_to_result() {
-    let world = World::new("stream");
-    let out = world.demo(&["-p", "--output-format", "stream-json", "hello there"]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    let events = events(&out);
-    assert_eq!(events[0]["type"], "session.started");
-    let session = events[0]["session_id"].as_str().expect("a session id");
-    assert_eq!(events[1]["type"], "item.completed");
-    assert_eq!(events[1]["item"]["type"], "user_message");
-    assert_eq!(events[1]["item"]["text"], "hello there");
-    // Every tool call opens and completes under one id.
-    let started: Vec<&str> = events
+fn stream_json_emits_one_event_per_line_from_session_to_result() {
+    let finished =
+        Sandbox::new("stream").demo(&["-p", "--output-format", "stream-json", "hello there"]);
+    assert!(finished.status.success(), "{}", stderr_text(&finished));
+    let wire = json_events(&finished);
+    assert_eq!(wire[0]["type"], "session.started");
+    let session = wire[0]["session_id"].as_str().expect("a session id");
+    assert_eq!(wire[1]["type"], "item.completed");
+    assert_eq!(wire[1]["item"]["type"], "user_message");
+    assert_eq!(wire[1]["item"]["text"], "hello there");
+    // Each call opens and closes under a single id.
+    let opened: Vec<&str> = wire
         .iter()
-        .filter(|e| e["type"] == "item.started")
-        .map(|e| e["item"]["id"].as_str().unwrap())
+        .filter(|event| event["type"] == "item.started")
+        .map(|event| event["item"]["id"].as_str().unwrap())
         .collect();
-    assert!(!started.is_empty(), "{events:?}");
-    for id in &started {
-        assert!(
-            events
-                .iter()
-                .any(|e| e["type"] == "item.completed" && e["item"]["id"] == *id),
-            "{id} never completed"
-        );
+    assert!(!opened.is_empty(), "{wire:?}");
+    for id in &opened {
+        let closed = wire
+            .iter()
+            .any(|event| event["type"] == "item.completed" && event["item"]["id"] == *id);
+        assert!(closed, "{id} never completed");
     }
-    let result = events.last().expect("a result");
-    assert_eq!(result["type"], "result");
-    assert_eq!(result["subtype"], "success");
-    assert_eq!(result["session_id"], session);
-    assert!(result["result"].as_str().unwrap().contains(DEMO_HANDOFF));
+    let closing = wire.last().expect("a result");
+    assert_eq!(closing["type"], "result");
+    assert_eq!(closing["subtype"], "success");
+    assert_eq!(closing["session_id"], session);
+    assert!(closing["result"].as_str().unwrap().contains(DEMO_HANDOFF));
 }
 
 #[test]
-fn json_prints_one_result_object() {
-    let world = World::new("json");
-    let out = world.demo(&["-p", "--output-format", "json", "hello there"]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    let events = events(&out);
-    assert_eq!(events.len(), 1, "{events:?}");
-    assert_eq!(events[0]["type"], "result");
-    assert_eq!(events[0]["is_error"], false);
-    assert_eq!(events[0]["permission_denials"], serde_json::json!([]));
+fn json_emits_a_single_result_object() {
+    let finished = Sandbox::new("json").demo(&["-p", "--output-format", "json", "hello there"]);
+    assert!(finished.status.success(), "{}", stderr_text(&finished));
+    let wire = json_events(&finished);
+    assert_eq!(wire.len(), 1, "{wire:?}");
+    assert_eq!(wire[0]["type"], "result");
+    assert_eq!(wire[0]["is_error"], false);
+    assert_eq!(wire[0]["permission_denials"], serde_json::json!([]));
 }
 
 #[test]
-fn a_piped_prompt_needs_no_argument() {
-    let world = World::new("stdin");
-    let mut child = world
-        .command(&["-p", "--output-format", "stream-json"])
-        .env("ZEROTH_DUMMY", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the binary runs");
+fn a_piped_prompt_needs_no_positional_argument() {
+    let sandbox = Sandbox::new("stdin");
+    let mut child = sandbox.spawn_demo(&["-p", "--output-format", "stream-json"]);
     child
         .stdin
-        .take()
+        .as_mut()
         .expect("stdin")
         .write_all(b"hello there\n")
         .expect("the prompt goes in");
-    let out = child.wait_with_output().expect("the run ends");
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(events(&out)[1]["item"]["text"], "hello there");
+    let finished = child.wait_with_output().expect("the run ends");
+    assert!(finished.status.success(), "{}", stderr_text(&finished));
+    assert_eq!(json_events(&finished)[1]["item"]["text"], "hello there");
 }
 
 #[test]
-fn a_file_on_stdin_rides_beside_the_argument_in_a_tagged_block() {
-    let world = World::new("stdinfile");
-    let input = world.dir("diff.txt");
+fn stdin_file_travels_beside_the_argument_in_a_tagged_block() {
+    let sandbox = Sandbox::new("stdinfile");
+    let input = sandbox.dir("diff.txt");
     std::fs::write(&input, "+added line\n").expect("the input file");
-    let out = world
-        .command(&["-p", "--output-format", "stream-json", "Review this"])
-        .env("ZEROTH_DUMMY", "1")
-        .stdin(std::fs::File::open(&input).expect("the input opens"))
-        .output()
-        .expect("the binary runs");
-    assert!(out.status.success(), "{}", stderr(&out));
+    let finished = sandbox.demo_with(
+        &["-p", "--output-format", "stream-json", "Review this"],
+        Stdio::from(std::fs::File::open(&input).expect("the input opens")),
+    );
+    assert!(finished.status.success(), "{}", stderr_text(&finished));
     assert_eq!(
-        events(&out)[1]["item"]["text"],
+        json_events(&finished)[1]["item"]["text"],
         "Review this\n\n<stdin>\n+added line\n</stdin>"
     );
 }
 
 #[test]
-fn an_open_socket_that_says_nothing_is_left_alone() {
-    // n8n's command node: Node starts a command with a socket on its stdin,
-    // and a parent that never writes to it or closes it.
-    let world = World::new("opensocket");
-    let (held_open, theirs) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+fn an_open_socket_with_silence_is_not_awaited() {
+    // What n8n's command node does: hand the child a socket on stdin and never
+    // write to or close it.
+    let sandbox = Sandbox::new("opensocket");
+    let (held, child_end) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
     let began = Instant::now();
-    let out = world
-        .command(&["-p", "--output-format", "json", "hello there"])
-        .env("ZEROTH_DUMMY", "1")
-        .stdin(Stdio::from(std::os::fd::OwnedFd::from(theirs)))
-        .output()
-        .expect("the binary runs");
-    drop(held_open);
-    assert!(out.status.success(), "{}", stderr(&out));
+    let finished = sandbox.demo_with(
+        &["-p", "--output-format", "json", "hello there"],
+        Stdio::from(std::os::fd::OwnedFd::from(child_end)),
+    );
+    drop(held);
+    assert!(finished.status.success(), "{}", stderr_text(&finished));
     assert!(
-        stderr(&out).contains("stdin said nothing"),
+        stderr_text(&finished).contains("stdin said nothing"),
         "{}",
-        stderr(&out)
+        stderr_text(&finished)
     );
     assert!(began.elapsed() < Duration::from_secs(60));
 }
 
 #[test]
-fn a_slow_pipe_is_waited_for_and_what_it_sends_is_used() {
-    // `slow-command | zeroth -p "summarize"`: a shell pipe ends when
-    // its writer does, so the run waits for it rather than lose its data.
-    let world = World::new("slowpipe");
-    let mut child = world
-        .command(&["-p", "--output-format", "stream-json", "summarize"])
-        .env("ZEROTH_DUMMY", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the binary runs");
+fn a_slow_writer_is_awaited_and_its_bytes_used() {
+    // In `slow-command | zeroth -p summarize` the pipe closes only when the
+    // writer exits, so the run must wait instead of losing the input.
+    let sandbox = Sandbox::new("slowpipe");
+    let mut child = sandbox.spawn_demo(&["-p", "--output-format", "stream-json", "summarize"]);
     let mut pipe = child.stdin.take().expect("the pipe");
-    // Silent past the cut a socket would get, then the data, then the end.
     std::thread::sleep(Duration::from_secs(4));
     pipe.write_all(b"LATE_DATA\n").expect("written");
     drop(pipe);
-    let out = child.wait_with_output().expect("the run ends");
-    assert!(out.status.success(), "{}", stderr(&out));
-    let prompt = events(&out)
+    let finished = child.wait_with_output().expect("the run ends");
+    assert!(finished.status.success(), "{}", stderr_text(&finished));
+    let prompt = json_events(&finished)
         .into_iter()
         .find(|event| event["item"]["type"] == "user_message")
         .expect("the prompt's item");
@@ -298,47 +299,49 @@ fn a_slow_pipe_is_waited_for_and_what_it_sends_is_used() {
         prompt["item"]["text"],
         "summarize\n\n<stdin>\nLATE_DATA\n</stdin>"
     );
-    assert_eq!(stderr(&out), "", "nothing went wrong");
+    assert_eq!(stderr_text(&finished), "", "nothing went wrong");
 }
 
 #[test]
-fn nothing_to_answer_is_a_usage_error() {
-    let world = World::new("empty");
-    let out = world.demo(&["-p"]);
-    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+fn an_empty_prompt_is_a_usage_error() {
+    let finished = Sandbox::new("empty").demo(&["-p"]);
+    assert_eq!(finished.status.code(), Some(2), "{}", stderr_text(&finished));
     assert!(
-        stderr(&out).contains("the prompt is empty"),
+        stderr_text(&finished).contains("the prompt is empty"),
         "{}",
-        stderr(&out)
+        stderr_text(&finished)
     );
-    assert!(stdout(&out).is_empty());
+    assert!(stdout_text(&finished).is_empty());
 }
 
 #[test]
-fn a_headless_flag_without_print_is_a_usage_error() {
-    let world = World::new("usage");
-    let out = world.demo(&["--output-format", "json", "x"]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(stderr(&out).contains("needs --print"), "{}", stderr(&out));
+fn a_headless_flag_without_print_is_rejected() {
+    let finished = Sandbox::new("usage").demo(&["--output-format", "json", "x"]);
+    assert_eq!(finished.status.code(), Some(2));
+    assert!(
+        stderr_text(&finished).contains("needs --print"),
+        "{}",
+        stderr_text(&finished)
+    );
 }
 
 #[test]
-fn continue_sends_the_prompt_into_the_last_run() {
-    let world = World::new("continue");
-    let first = world.demo(&["-p", "--output-format", "json", "hello there"]);
-    assert!(first.status.success(), "{}", stderr(&first));
-    let first_id = events(&first)[0]["session_id"].clone();
-    let second = world.demo(&["-p", "-c", "--output-format", "json", "hello again"]);
-    assert!(second.status.success(), "{}", stderr(&second));
-    assert_eq!(events(&second)[0]["session_id"], first_id);
+fn continue_feeds_the_prompt_to_the_previous_run() {
+    let sandbox = Sandbox::new("continue");
+    let opening = sandbox.demo(&["-p", "--output-format", "json", "hello there"]);
+    assert!(opening.status.success(), "{}", stderr_text(&opening));
+    let session = json_events(&opening)[0]["session_id"].clone();
+    let resumed = sandbox.demo(&["-p", "-c", "--output-format", "json", "hello again"]);
+    assert!(resumed.status.success(), "{}", stderr_text(&resumed));
+    assert_eq!(json_events(&resumed)[0]["session_id"], session);
 }
 
 #[test]
-fn cwd_runs_the_session_in_that_directory() {
-    let world = World::new("cwd");
-    let elsewhere = world.dir("elsewhere");
+fn cwd_selects_the_session_directory() {
+    let sandbox = Sandbox::new("cwd");
+    let elsewhere = sandbox.dir("elsewhere");
     std::fs::create_dir_all(&elsewhere).expect("the other dir");
-    let out = world.demo(&[
+    let finished = sandbox.demo(&[
         "-p",
         "--output-format",
         "stream-json",
@@ -346,73 +349,72 @@ fn cwd_runs_the_session_in_that_directory() {
         elsewhere.to_str().unwrap(),
         "hello there",
     ]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    let real = std::fs::canonicalize(&elsewhere).expect("the dir resolves");
-    assert_eq!(events(&out)[0]["cwd"], real.display().to_string());
+    assert!(finished.status.success(), "{}", stderr_text(&finished));
+    let resolved = std::fs::canonicalize(&elsewhere).expect("the dir resolves");
+    assert_eq!(json_events(&finished)[0]["cwd"], resolved.display().to_string());
 }
 
 #[test]
-fn no_model_configured_is_refused_rather_than_answered_by_the_demo() {
-    let world = World::new("nomodel");
-    let out = world
-        .command(&["-p", "hello there"])
-        .stdin(Stdio::null())
-        .output()
-        .expect("the binary runs");
-    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+fn an_unconfigured_model_is_refused_not_demoed() {
+    let finished = Sandbox::new("nomodel").refuse_with(&["-p", "hello there"], Stdio::null());
+    assert_eq!(finished.status.code(), Some(1), "{}", stderr_text(&finished));
     assert!(
-        stderr(&out).contains("no model is configured"),
+        stderr_text(&finished).contains("no model is configured"),
         "{}",
-        stderr(&out)
+        stderr_text(&finished)
     );
-    assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+    assert!(
+        stdout_text(&finished).is_empty(),
+        "{}",
+        stdout_text(&finished)
+    );
 }
 
 #[test]
-fn a_run_that_cannot_start_still_hands_a_json_reader_its_result() {
-    let world = World::new("notstarted");
-    let cases: [(&[&str], &str); 3] = [
+fn a_failed_start_still_yields_a_json_result() {
+    let sandbox = Sandbox::new("notstarted");
+    let attempts: [(Vec<String>, &str); 3] = [
         (
-            &["-p", "--output-format", "json", "hello"],
+            invocation(Some("json"), &[], "hello"),
             "no model is configured",
         ),
         (
-            &["-p", "-c", "--output-format", "stream-json", "hello"],
+            invocation(Some("stream-json"), &["-c"], "hello"),
             "No conversation found to continue",
         ),
         (
-            &[
-                "-p",
-                "--resume",
-                "no-such-session",
-                "--output-format",
-                "json",
+            invocation(
+                Some("json"),
+                &["--resume", "no-such-session"],
                 "hello",
-            ],
+            ),
             "No session found for id: no-such-session",
         ),
     ];
-    for (args, error) in cases {
-        let out = world
-            .command(args)
-            .stdin(Stdio::null())
-            .output()
-            .expect("the binary runs");
-        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr(&out));
-        let lines = events(&out);
-        assert_eq!(lines.len(), 1, "{args:?}: {lines:?}");
-        let result = &lines[0];
-        assert_eq!(result["type"], "result", "{args:?}");
-        assert_eq!(result["subtype"], "error_during_execution", "{args:?}");
-        assert_eq!(result["is_error"], true, "{args:?}");
-        assert!(
-            result["error"]
-                .as_str()
-                .is_some_and(|text| text.contains(error)),
-            "{args:?}: {result}"
+    for (args, reason) in attempts {
+        let finished = sandbox.refuse_with(&args, Stdio::null());
+        assert_eq!(
+            finished.status.code(),
+            Some(1),
+            "{args:?}: {}",
+            stderr_text(&finished)
         );
-        // …and why, on stderr, as every failure is.
-        assert!(stderr(&out).contains(error), "{args:?}: {}", stderr(&out));
+        let wire = json_events(&finished);
+        assert_eq!(wire.len(), 1, "{args:?}: {wire:?}");
+        let closing = &wire[0];
+        assert_eq!(closing["type"], "result", "{args:?}");
+        assert_eq!(closing["subtype"], "error_during_execution", "{args:?}");
+        assert_eq!(closing["is_error"], true, "{args:?}");
+        assert!(
+            closing["error"].as_str().is_some_and(|text| text.contains(reason)),
+            "{args:?}: {closing}"
+        );
+        // Stderr repeats the reason, as it does for every failure.
+        assert!(
+            stderr_text(&finished).contains(reason),
+            "{args:?}: {}",
+            stderr_text(&finished)
+        );
     }
 }
 
@@ -425,27 +427,27 @@ const MARKER: &str = "headless-marker";
 /// A stand-in Chat Completions provider: its "model" answers a user message
 /// with one `bash` call making the marker, and anything after a tool result
 /// with `Done.` It keeps every chat request's body.
-struct StandIn {
+struct StubProvider {
     base: String,
-    chats: Arc<Mutex<Vec<String>>>,
+    transcripts: Arc<Mutex<Vec<String>>>,
 }
 
-impl StandIn {
+impl StubProvider {
     fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
         let base = format!("http://{}/v1", listener.local_addr().expect("an address"));
-        let chats = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&chats);
+        let transcripts = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&transcripts);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
                 // A connection of its own: a held reply (`STALL`) must not
                 // hold up the lead's next request.
                 let log = Arc::clone(&log);
-                std::thread::spawn(move || serve(stream, &log));
+                std::thread::spawn(move || answer_request(stream, &log));
             }
         });
-        Self { base, chats }
+        Self { base, transcripts }
     }
 
     /// The CONVERSATION requests, oldest first. A finished turn also asks the
@@ -454,18 +456,18 @@ impl StandIn {
     /// conversation these tests count or index, so it is filtered out here
     /// rather than in each caller.
     fn chat_requests(&self) -> Vec<String> {
-        self.chats
+        self.transcripts
             .lock()
             .expect("the log")
             .iter()
-            .filter(|body| !is_title_request(body))
+            .filter(|payload| !is_title_probe(payload))
             .cloned()
             .collect()
     }
 
     /// Point a world's runs at this provider.
-    fn configure(&self, world: &World, command: &mut Command) {
-        let file = world.dir("providers.toml");
+    fn configure(&self, sandbox: &Sandbox, command: &mut Command) {
+        let file = sandbox.dir("providers.toml");
         std::fs::write(
             &file,
             format!(
@@ -482,8 +484,8 @@ impl StandIn {
     }
 }
 
-fn serve(mut stream: TcpStream, log: &Mutex<Vec<String>>) {
-    let Some((head, body)) = read_request(&mut stream) else {
+fn answer_request(mut stream: TcpStream, log: &Mutex<Vec<String>>) {
+    let Some((head, payload)) = read_http_request(&mut stream) else {
         return;
     };
     let (kind, reply) = if head.starts_with("GET") {
@@ -492,8 +494,8 @@ fn serve(mut stream: TcpStream, log: &Mutex<Vec<String>>) {
             r#"{"object":"list","data":[{"id":"stub-model"}]}"#.to_string(),
         )
     } else {
-        log.lock().expect("the log").push(body.clone());
-        ("text/event-stream", chat_reply(&body))
+        log.lock().expect("the log").push(payload.clone());
+        ("text/event-stream", model_reply(&payload))
     };
     let response = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
@@ -518,12 +520,12 @@ const RECORD: &str = "HEADLESS_RECORD";
 const NO_SCRATCHPAD: &str = "HEADLESS_NO_SCRATCHPAD";
 
 #[test]
-fn sessions_do_not_create_or_advertise_an_agent_scratchpad() {
+fn sessions_create_no_agent_scratchpad() {
     for kind in ["main", "subagent", "batch"] {
-        let world = World::new("no-scratchpad");
-        let provider = StandIn::start();
-        let retired = world.dir("retired-scratchpad");
-        let jobs = world.dir("jobs.jsonl");
+        let sandbox = Sandbox::new("no-scratchpad");
+        let upstream = StubProvider::start();
+        let retired = sandbox.dir("retired-scratchpad");
+        let jobs = sandbox.dir("jobs.jsonl");
         std::fs::write(
             &jobs,
             format!("{{\"prompt\":\"{NO_SCRATCHPAD}\"}}\n{{\"prompt\":\"{NO_SCRATCHPAD}\"}}\n"),
@@ -551,22 +553,22 @@ fn sessions_do_not_create_or_advertise_an_agent_scratchpad() {
                 },
             ]
         };
-        let mut command = world.command(&args);
-        provider.configure(&world, &mut command);
-        let out = command
+        let mut command = sandbox.command(&args);
+        upstream.configure(&sandbox, &mut command);
+        let finished = command
             .env("ZEROTH_SCRATCHPAD", "1")
             .env("ZEROTH_SCRATCHPAD_DIR", &retired)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(finished.status.success(), "{}", stderr_text(&finished));
         assert!(
             !retired.exists(),
             "the retired directory must not be created"
         );
-        let requests = provider.chat_requests();
-        for body in &requests {
-            let request: serde_json::Value = serde_json::from_str(body).unwrap();
-            for message in request["messages"].as_array().unwrap() {
+        let probes = upstream.chat_requests();
+        for payload in &probes {
+            let probe: serde_json::Value = serde_json::from_str(payload).unwrap();
+            for message in probe["messages"].as_array().unwrap() {
                 if message["role"] == "system" {
                     let system = message["content"].as_str().unwrap();
                     assert!(!system.contains("## Scratchpad"), "{system}");
@@ -577,16 +579,16 @@ fn sessions_do_not_create_or_advertise_an_agent_scratchpad() {
         }
         if kind == "subagent" {
             assert!(
-                world.work().join(MARKER).exists(),
+                sandbox.dir("work").join(MARKER).exists(),
                 "the subagent must actually execute its task"
             );
         }
         if kind != "subagent" {
             assert!(
-                requests
+                probes
                     .iter()
-                    .any(|body| body.contains("NO_SCRATCHPAD_ENV")),
-                "the shell must not inherit the removed scratchpad variables: {requests:?}"
+                    .any(|payload| payload.contains("NO_SCRATCHPAD_ENV")),
+                "the shell must not inherit the removed scratchpad variables: {probes:?}"
             );
         }
     }
@@ -595,12 +597,12 @@ fn sessions_do_not_create_or_advertise_an_agent_scratchpad() {
 /// Whether a body is the session-title side request rather than a
 /// conversation turn: its single system message is the title instruction, and
 /// it is asked once a turn has finished to name the session.
-fn is_title_request(body: &str) -> bool {
+fn is_title_probe(payload: &str) -> bool {
     const TITLE_INSTRUCTION: &str = "Summarize the conversation topic into a concise title";
-    let Ok(request) = serde_json::from_str::<serde_json::Value>(body) else {
+    let Ok(probe) = serde_json::from_str::<serde_json::Value>(payload) else {
         return false;
     };
-    request["messages"]
+    probe["messages"]
         .as_array()
         .and_then(|messages| messages.first())
         .filter(|message| message["role"] == "system")
@@ -612,16 +614,16 @@ fn is_title_request(body: &str) -> bool {
 /// user message it makes one call, chosen by what the message says:
 /// [`DELEGATE`] launches a background subagent with the task, [`OUTLIVE`]
 /// starts a command that outlives the run, anything else makes the marker.
-fn chat_reply(body: &str) -> String {
-    let request: serde_json::Value = serde_json::from_str(body).expect("a JSON request");
-    let last = request["messages"]
+fn model_reply(payload: &str) -> String {
+    let probe: serde_json::Value = serde_json::from_str(payload).expect("a JSON request");
+    let tail = probe["messages"]
         .as_array()
         .and_then(|messages| messages.last())
         .cloned()
         .unwrap_or_default();
-    let said = last["content"].to_string();
+    let utterance = tail["content"].to_string();
     // The stalled subagent's task: answered long after any run waits for it.
-    if last["role"] == "user" && said.contains(STALL) && !said.contains(DELEGATE) {
+    if tail["role"] == "user" && utterance.contains(STALL) && !utterance.contains(DELEGATE) {
         std::thread::sleep(Duration::from_secs(30));
     }
     let call = |name: &str, arguments: serde_json::Value| {
@@ -635,23 +637,23 @@ fn chat_reply(body: &str) -> String {
     };
     // A request offering no tools is a `/compact` summarization: it is
     // answered in text, never with a call it could not make.
-    let offers_tools = request["tools"]
+    let offers_tools = probe["tools"]
         .as_array()
         .is_some_and(|tools| !tools.is_empty());
-    let frames = if !offers_tools {
+    let chunks = if !offers_tools {
         vec![
             serde_json::json!({"choices": [{"delta": {"content": "The user ran a command."}}]}),
             serde_json::json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
         ]
-    } else if last["role"] == "tool" {
+    } else if tail["role"] == "tool" {
         vec![
             serde_json::json!({"choices": [{"delta": {"content": "Done."}}]}),
             serde_json::json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
         ]
-    } else if said.contains(DELEGATE) {
-        let task = if said.contains(STALL) {
+    } else if utterance.contains(DELEGATE) {
+        let task = if utterance.contains(STALL) {
             format!("{STALL} make the marker")
-        } else if said.contains(RECORD) {
+        } else if utterance.contains(RECORD) {
             // A recorded conversation's subagent is recorded too.
             format!("{RECORD} make the marker")
         } else {
@@ -666,23 +668,23 @@ fn chat_reply(body: &str) -> String {
                 "run_in_background": true,
             }),
         )
-    } else if said.contains(NO_SCRATCHPAD) {
+    } else if utterance.contains(NO_SCRATCHPAD) {
         call(
             "bash",
             serde_json::json!({"command":
             "test -z \"${ZEROTH_SCRATCHPAD+x}\" && test -z \"${ZEROTH_SCRATCHPAD_DIR+x}\" && printf NO_SCRATCHPAD_ENV"}),
         )
-    } else if said.contains(OUTLIVE) {
+    } else if utterance.contains(OUTLIVE) {
         call(
             "bash",
             serde_json::json!({"command": "sleep 300", "wait": 0}),
         )
-    } else if said.contains(SIGNAL_TOOL) {
+    } else if utterance.contains(SIGNAL_TOOL) {
         call(
             "bash",
             serde_json::json!({"command": "sleep 30; touch headless-after-signal"}),
         )
-    } else if said.contains(RECORD) {
+    } else if utterance.contains(RECORD) {
         call(
             "bash",
             serde_json::json!({"command": "sleep 0.2; echo recorded; exit 3"}),
@@ -696,21 +698,21 @@ fn chat_reply(body: &str) -> String {
             }),
         )
     };
-    let mut sse: String = frames
+    let mut sse: String = chunks
         .iter()
         .map(|frame| format!("data: {frame}\n\n"))
         .collect();
     // A recorded conversation's every reply ends on its usage frame — the
     // one that read the tool result told apart by its counts.
-    if body.contains(RECORD) {
-        let usage = if last["role"] == "tool" {
+    if payload.contains(RECORD) {
+        let spend = if tail["role"] == "tool" {
             serde_json::json!({"prompt_tokens": 2400, "completion_tokens": 12,
                 "prompt_tokens_details": {"cached_tokens": 2000}})
         } else {
             serde_json::json!({"prompt_tokens": 1800, "completion_tokens": 40,
                 "completion_tokens_details": {"reasoning_tokens": 16}})
         };
-        let frame = serde_json::json!({"choices": [], "usage": usage});
+        let frame = serde_json::json!({"choices": [], "usage": spend});
         sse.push_str(&format!("data: {frame}\n\n"));
     }
     sse.push_str("data: [DONE]\n\n");
@@ -719,103 +721,120 @@ fn chat_reply(body: &str) -> String {
 
 /// One request: its head and its sized body. `None` for a connection that
 /// closed without one.
-fn read_request(stream: &mut TcpStream) -> Option<(String, String)> {
-    let mut bytes = Vec::new();
-    let mut chunk = [0u8; 8192];
-    let header_end = loop {
-        let n = stream.read(&mut chunk).ok()?;
-        if n == 0 {
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, String)> {
+    let mut taken = Vec::new();
+    let mut buf = [0u8; 8192];
+    let split = loop {
+        let got = stream.read(&mut buf).ok()?;
+        if got == 0 {
             return None;
         }
-        bytes.extend_from_slice(&chunk[..n]);
-        if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-            break end + 4;
+        taken.extend_from_slice(&buf[..got]);
+        if let Some(at) = window_start(&taken, b"\r\n\r\n") {
+            break at + 4;
         }
     };
-    let head = String::from_utf8_lossy(&bytes[..header_end]).to_string();
-    let length: usize = head
-        .to_ascii_lowercase()
+    let head = String::from_utf8_lossy(taken.get(..split)?).to_string();
+    let expected = split + announced_length(&head);
+    while taken.len() < expected {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(got) => taken.extend_from_slice(&buf[..got]),
+        }
+    }
+    let payload = String::from_utf8_lossy(taken.get(split..)?).to_string();
+    Some((head, payload))
+}
+
+fn window_start(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+fn announced_length(head: &str) -> usize {
+    head.to_ascii_lowercase()
         .lines()
         .find_map(|line| line.strip_prefix("content-length:"))
         .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(0);
-    while bytes.len() < header_end + length {
-        let n = stream.read(&mut chunk).ok()?;
-        if n == 0 {
-            break;
-        }
-        bytes.extend_from_slice(&chunk[..n]);
-    }
-    let body = String::from_utf8_lossy(&bytes[header_end..]).to_string();
-    Some((head, body))
+        .unwrap_or(0)
 }
 
 /// A headless run against the stand-in, stdin closed.
-fn real_run(world: &World, stand_in: &StandIn, args: &[&str]) -> Output {
-    let mut command = world.command(args);
-    stand_in.configure(world, &mut command);
+fn backend_run<S: AsRef<str>>(sandbox: &Sandbox, stub: &StubProvider, args: &[S]) -> Output {
+    let mut command = sandbox.command(args);
+    stub.configure(sandbox, &mut command);
     command
         .stdin(Stdio::null())
         .output()
         .expect("the binary runs")
 }
 
-fn marker_made(world: &World) -> bool {
-    Path::new(&world.work()).join(MARKER).exists()
+/// Build a headless argument list. `format` is omitted when `None`; `flags`
+/// follow it so each test names only what it varies.
+fn invocation(format: Option<&str>, flags: &[&str], prompt: &str) -> Vec<String> {
+    let mut argv = vec!["-p".to_owned()];
+    if let Some(format) = format {
+        argv.push("--output-format".to_owned());
+        argv.push(format.to_owned());
+    }
+    argv.extend(flags.iter().map(|flag| flag.to_string()));
+    argv.push(prompt.to_owned());
+    argv
+}
+
+fn marker_exists(sandbox: &Sandbox) -> bool {
+    Path::new(&sandbox.dir("work")).join(MARKER).exists()
 }
 
 #[test]
-fn continuing_keeps_the_project_reminder_in_the_original_request_prefix() {
-    let world = World::new("reminder-prefix");
-    let stand_in = StandIn::start();
-    let rule = "Keep the prefix fixture inside its isolated directory.";
+fn continuing_keeps_the_project_reminder_at_the_front() {
+    let sandbox = Sandbox::new("reminder-prefix");
+    let stub = StubProvider::start();
+    let guidance = "Keep the prefix fixture inside its isolated directory.";
     std::fs::write(
-        world.work().join("AGENTS.md"),
-        format!("# Guide\n\n{rule}\n"),
+        sandbox.dir("work").join("AGENTS.md"),
+        format!("# Guide\n\n{guidance}\n"),
     )
     .expect("the project guide");
-    let first = real_run(
-        &world,
-        &stand_in,
-        &["-p", "--permission-mode", "master", "first request"],
+    let initial = backend_run(
+        &sandbox,
+        &stub,
+        &invocation(None, &["--permission-mode", "master"], "first request"),
     );
-    assert!(first.status.success(), "{}", stderr(&first));
-    let before = stand_in.chat_requests();
-    assert_eq!(before.len(), 2, "the fixture makes one shell call");
-    let second = real_run(
-        &world,
-        &stand_in,
-        &[
-            "-p",
-            "--continue",
-            "--permission-mode",
-            "master",
+    assert!(initial.status.success(), "{}", stderr_text(&initial));
+    let earlier = stub.chat_requests();
+    assert_eq!(earlier.len(), 2, "the fixture makes one shell call");
+    let follow_up = backend_run(
+        &sandbox,
+        &stub,
+        &invocation(
+            None,
+            &["--continue", "--permission-mode", "master"],
             "next request",
-        ],
+        ),
     );
-    assert!(second.status.success(), "{}", stderr(&second));
-    let chats = stand_in.chat_requests();
+    assert!(follow_up.status.success(), "{}", stderr_text(&follow_up));
+    let transcripts = stub.chat_requests();
     assert_eq!(
-        chats.len(),
+        transcripts.len(),
         4,
         "the continued run also makes one shell call"
     );
 
-    let before: serde_json::Value = serde_json::from_str(&before[1]).expect("initial request");
-    let after: serde_json::Value = serde_json::from_str(&chats[2]).expect("continued request");
-    let prefix = before["messages"].as_array().expect("original messages");
-    let next = after["messages"].as_array().expect("continued messages");
+    let earlier: serde_json::Value = serde_json::from_str(&earlier[1]).expect("initial request");
+    let later: serde_json::Value = serde_json::from_str(&transcripts[2]).expect("continued request");
+    let prefix = earlier["messages"].as_array().expect("original messages");
+    let next = later["messages"].as_array().expect("continued messages");
     let original_user = prefix
         .iter()
         .find(|m| m["role"] == "user")
         .expect("first user message");
     let opening = original_user["content"].as_str().expect("text prompt");
     assert!(
-        opening.contains(rule) && opening.ends_with("first request"),
+        opening.contains(guidance) && opening.ends_with("first request"),
         "{opening}"
     );
     assert_eq!(
-        after["tools"], before["tools"],
+        later["tools"], earlier["tools"],
         "tool schemas stay unchanged"
     );
     assert!(
@@ -823,28 +842,21 @@ fn continuing_keeps_the_project_reminder_in_the_original_request_prefix() {
         "the continued request rewrote its cached prefix: {next:?}"
     );
     assert_eq!(next.last().expect("new prompt")["content"], "next request");
-    assert_eq!(chats[2].matches("<system-reminder>").count(), 1);
+    assert_eq!(transcripts[2].matches("<system-reminder>").count(), 1);
 }
 
 #[test]
-fn a_call_that_needs_approval_is_refused_and_the_model_is_told() {
-    let world = World::new("manual");
-    let stand_in = StandIn::start();
-    let out = real_run(
-        &world,
-        &stand_in,
-        &[
-            "-p",
-            "--permission-mode",
-            "manual",
-            "--output-format",
-            "json",
-            "make it",
-        ],
+fn approval_required_is_refused_and_reported_to_the_model() {
+    let sandbox = Sandbox::new("manual");
+    let stub = StubProvider::start();
+    let finished = backend_run(
+        &sandbox,
+        &stub,
+        &invocation(Some("json"), &["--permission-mode", "manual"], "make it"),
     );
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert!(!marker_made(&world), "the refused command never ran");
-    let result = &events(&out)[0];
+    assert!(finished.status.success(), "{}", stderr_text(&finished));
+    assert!(!marker_exists(&sandbox), "the refused command never ran");
+    let result = &json_events(&finished)[0];
     assert_eq!(result["result"], "Done.");
     assert_eq!(result["num_turns"], 2);
     // Claude Code's entry: the tool as the model called it, and its input.
@@ -856,65 +868,60 @@ fn a_call_that_needs_approval_is_refused_and_the_model_is_told() {
         format!("touch {MARKER} && echo made")
     );
     // The model read why, in the tool result of its second request.
-    let chats = stand_in.chat_requests();
-    assert_eq!(chats.len(), 2, "{chats:?}");
-    assert!(chats[1].contains("non-interactive"), "{}", chats[1]);
+    let transcripts = stub.chat_requests();
+    assert_eq!(transcripts.len(), 2, "{transcripts:?}");
+    assert!(transcripts[1].contains("non-interactive"), "{}", transcripts[1]);
     // …and it is said on stderr, beside the flag that decides it.
-    assert!(stderr(&out).contains("needed approval"), "{}", stderr(&out));
+    assert!(stderr_text(&finished).contains("needed approval"), "{}", stderr_text(&finished));
     // AskUserQuestion is never offered to a run nobody can answer. Check the
     // tool definitions, not the raw body: the system prompt may *mention* the
     // tool's name while explaining the tool groups.
-    let first: serde_json::Value = serde_json::from_str(&chats[0]).expect("the request body");
-    let offers_ask = first["tools"].as_array().is_some_and(|tools| {
-        tools.iter().any(|tool| {
-            tool.get("function")
+    let initial: serde_json::Value = serde_json::from_str(&transcripts[0]).expect("the request body");
+    let offers_ask = initial["tools"].as_array().is_some_and(|tools| {
+        tools.iter().any(|call_line| {
+            call_line.get("function")
                 .and_then(|function| function.get("name"))
                 .and_then(serde_json::Value::as_str)
                 == Some("askuserquestion")
         })
     });
-    assert!(!offers_ask, "{}", chats[0]);
+    assert!(!offers_ask, "{}", transcripts[0]);
 }
 
 #[test]
-fn master_mode_runs_the_call_and_reports_success() {
-    let world = World::new("master");
-    let stand_in = StandIn::start();
-    let out = real_run(
-        &world,
-        &stand_in,
-        &["-p", "--verbose", "--permission-mode", "master", "make it"],
+fn master_mode_executes_the_call_successfully() {
+    let sandbox = Sandbox::new("master");
+    let stub = StubProvider::start();
+    let finished = backend_run(
+        &sandbox,
+        &stub,
+        &invocation(None, &["--verbose", "--permission-mode", "master"], "make it"),
     );
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert!(marker_made(&world), "the command ran");
-    assert_eq!(stdout(&out), "Done.\n");
+    assert!(finished.status.success(), "{}", stderr_text(&finished));
+    assert!(marker_exists(&sandbox), "the command ran");
+    assert_eq!(stdout_text(&finished), "Done.\n");
     assert!(
-        stderr(&out).contains("● Bash(touch headless-marker && echo made)"),
+        stderr_text(&finished).contains("● Bash(touch headless-marker && echo made)"),
         "{}",
-        stderr(&out)
+        stderr_text(&finished)
     );
 }
 
 #[test]
-fn max_turns_stops_before_the_reply_it_cannot_pay_for() {
-    let world = World::new("maxturns");
-    let stand_in = StandIn::start();
-    let out = real_run(
-        &world,
-        &stand_in,
-        &[
-            "-p",
-            "--permission-mode",
-            "master",
-            "--max-turns",
-            "1",
-            "--output-format",
-            "json",
+fn max_turns_stops_before_the_unaffordable_reply() {
+    let sandbox = Sandbox::new("maxturns");
+    let stub = StubProvider::start();
+    let finished = backend_run(
+        &sandbox,
+        &stub,
+        &invocation(
+            Some("json"),
+            &["--permission-mode", "master", "--max-turns", "1"],
             "make it",
-        ],
+        ),
     );
-    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
-    let result = &events(&out)[0];
+    assert_eq!(finished.status.code(), Some(1), "{}", stderr_text(&finished));
+    let result = &json_events(&finished)[0];
     assert_eq!(result["subtype"], "error_max_turns");
     assert_eq!(result["is_error"], true);
     assert_eq!(result["num_turns"], 1);
@@ -924,39 +931,38 @@ fn max_turns_stops_before_the_reply_it_cannot_pay_for() {
         "{result}"
     );
     assert_eq!(
-        stand_in.chat_requests().len(),
+        stub.chat_requests().len(),
         1,
         "the second reply was never asked for"
     );
 }
 
 #[test]
-fn the_system_prompt_tells_the_model_it_runs_headless() {
-    let world = World::new("prompt");
-    let stand_in = StandIn::start();
-    let out = real_run(
-        &world,
-        &stand_in,
-        &["-p", "--permission-mode", "master", "make it"],
+fn the_system_prompt_declares_headless_execution() {
+    let sandbox = Sandbox::new("prompt");
+    let stub = StubProvider::start();
+    let finished = backend_run(
+        &sandbox,
+        &stub,
+        &invocation(None, &["--permission-mode", "master"], "make it"),
     );
-    assert!(out.status.success(), "{}", stderr(&out));
-    let chats = stand_in.chat_requests();
-    assert!(chats[0].contains("## Headless"), "{}", chats[0]);
+    assert!(finished.status.success(), "{}", stderr_text(&finished));
+    let transcripts = stub.chat_requests();
+    assert!(transcripts[0].contains("## Headless"), "{}", transcripts[0]);
 }
 
 #[test]
-fn the_wait_on_a_background_agent_that_never_finishes_is_bounded() {
-    let world = World::new("stuckagent");
-    let stand_in = StandIn::start();
-    let mut command = world.command(&[
-        "-p",
-        "--permission-mode",
-        "master",
+fn a_never_finishing_background_agent_is_bounded() {
+    let sandbox = Sandbox::new("stuckagent");
+    let stub = StubProvider::start();
+    let mut command = sandbox.command(&invocation(
+        None,
+        &["--permission-mode", "master"],
         &format!("{DELEGATE} {STALL}"),
-    ]);
-    stand_in.configure(&world, &mut command);
+    ));
+    stub.configure(&sandbox, &mut command);
     let began = Instant::now();
-    let out = command
+    let finished = command
         .env("ZEROTH_HEADLESS_AGENT_WAIT_SECS", "1")
         .stdin(Stdio::null())
         .output()
@@ -967,101 +973,94 @@ fn the_wait_on_a_background_agent_that_never_finishes_is_bounded() {
         began.elapsed()
     );
     // It ends on the lead's last reply, and says what it stopped.
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(stdout(&out), "Done.\n");
+    assert!(finished.status.success(), "{}", stderr_text(&finished));
+    assert_eq!(stdout_text(&finished), "Done.\n");
     assert!(
-        stderr(&out).contains("stopped 1 background agent still running: Make the marker"),
+        stderr_text(&finished).contains("stopped 1 background agent still running: Make the marker"),
         "{}",
-        stderr(&out)
+        stderr_text(&finished)
     );
     assert!(
-        !marker_made(&world),
+        !marker_exists(&sandbox),
         "the stalled agent never ran its command"
     );
 }
 
 #[test]
-fn the_run_waits_for_a_background_agent_and_answers_on_its_result() {
+fn a_background_agent_completion_produces_the_answer() {
     // "Launch the critic agent, write a report": the lead's turn ends with
     // the agent still working in the background; the run waits for it and
     // the turn its completion starts is the one that answers.
-    let world = World::new("agent");
-    let stand_in = StandIn::start();
-    let out = real_run(
-        &world,
-        &stand_in,
-        &[
-            "-p",
-            "--permission-mode",
-            "master",
-            "--output-format",
-            "stream-json",
+    let sandbox = Sandbox::new("agent");
+    let stub = StubProvider::start();
+    let finished = backend_run(
+        &sandbox,
+        &stub,
+        &invocation(
+            Some("stream-json"),
+            &["--permission-mode", "master"],
             &format!("{DELEGATE} the marker"),
-        ],
+        ),
     );
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert!(marker_made(&world), "the subagent ran its command");
-    let events = events(&out);
-    let kinds: Vec<&str> = events
+    assert!(finished.status.success(), "{}", stderr_text(&finished));
+    assert!(marker_exists(&sandbox), "the subagent ran its command");
+    let json_events = json_events(&finished);
+    let categories: Vec<&str> = json_events
         .iter()
         .filter_map(|e| e["item"]["type"].as_str())
         .collect();
-    assert!(kinds.contains(&"subagents"), "{kinds:?}");
-    assert!(kinds.contains(&"agent_notice"), "{kinds:?}");
+    assert!(categories.contains(&"subagents"), "{categories:?}");
+    assert!(categories.contains(&"agent_notice"), "{categories:?}");
     // The lead's turn, then the one the agent's completion started.
-    let turns = events
+    let turns = json_events
         .iter()
         .filter(|e| e["type"] == "turn.completed")
         .count();
-    assert_eq!(turns, 2, "{events:?}");
-    let result = events.last().expect("a result");
+    assert_eq!(turns, 2, "{json_events:?}");
+    let result = json_events.last().expect("a result");
     assert_eq!(result["subtype"], "success");
     assert_eq!(result["result"], "Done.");
-    assert!(!stderr(&out).contains("stopped"), "{}", stderr(&out));
+    assert!(!stderr_text(&finished).contains("stopped"), "{}", stderr_text(&finished));
 }
 
 #[test]
-fn a_command_still_running_at_the_end_is_stopped_and_named() {
-    let world = World::new("shell");
-    let stand_in = StandIn::start();
+fn a_command_alive_at_exit_is_stopped_and_named() {
+    let sandbox = Sandbox::new("shell");
+    let stub = StubProvider::start();
     let began = Instant::now();
-    let out = real_run(
-        &world,
-        &stand_in,
-        &[
-            "-p",
-            "--permission-mode",
-            "master",
+    let finished = backend_run(
+        &sandbox,
+        &stub,
+        &invocation(
+            None,
+            &["--permission-mode", "master"],
             &format!("{OUTLIVE} please"),
-        ],
+        ),
     );
-    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(finished.status.success(), "{}", stderr_text(&finished));
     assert!(
         began.elapsed() < Duration::from_secs(60),
         "the run never waits on a command that does not end"
     );
     assert!(
-        stderr(&out).contains("stopped 1 background command still running: sleep 300"),
+        stderr_text(&finished).contains("stopped 1 background command still running: sleep 300"),
         "{}",
-        stderr(&out)
+        stderr_text(&finished)
     );
 }
 
 #[test]
-fn a_signal_settles_and_records_an_open_tool_call() {
+fn a_signal_finalises_an_open_tool_call() {
     use std::io::{BufRead, BufReader};
 
-    let world = World::new("signal-tool");
-    let provider = StandIn::start();
-    let mut command = world.command(&[
-        "-p",
-        "--output-format",
-        "stream-json",
-        "--permission-mode",
-        "master",
+    let sandbox = Sandbox::new("signal-tool");
+    let upstream = StubProvider::start();
+    let mut command = sandbox.command(&invocation(
+        Some("stream-json"),
+        &["--permission-mode", "master"],
         SIGNAL_TOOL,
-    ]);
-    provider.configure(&world, &mut command);
+    ));
+    upstream.configure(&sandbox, &mut command);
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1069,8 +1068,8 @@ fn a_signal_settles_and_records_an_open_tool_call() {
         .spawn()
         .expect("the binary runs");
 
-    let stdout = child.stdout.take().expect("stdout is piped");
-    let mut reader = BufReader::new(stdout);
+    let stdout_text = child.stdout.take().expect("stdout is piped");
+    let mut reader = BufReader::new(stdout_text);
     let mut captured = String::new();
     let mut started_id = None;
     loop {
@@ -1100,11 +1099,11 @@ fn a_signal_settles_and_records_an_open_tool_call() {
         .expect("remaining events read");
     captured.push_str(&rest);
     let status = child.wait().expect("the run ends");
-    let events: Vec<_> = captured
+    let json_events: Vec<_> = captured
         .lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("a JSON event"))
         .collect();
-    let completed = events
+    let completed = json_events
         .iter()
         .find(|event| event["type"] == "item.completed" && event["item"]["id"] == id)
         .expect("the started tool gets a persisted completion");
@@ -1117,19 +1116,19 @@ fn a_signal_settles_and_records_an_open_tool_call() {
     );
     assert_eq!(status.code(), Some(143));
 
-    let recorded = rollout(&world);
-    let tool = recorded
+    let recorded = read_rollout(&sandbox);
+    let call_line = recorded
         .iter()
         .find(|line| line["type"] == "tool")
         .expect("the interrupted tool is present in the rollout");
-    assert_eq!(tool["payload"]["ok"], false, "{tool}");
+    assert_eq!(call_line["payload"]["ok"], false, "{call_line}");
 }
 
 #[test]
-fn a_signal_stops_the_run_and_still_reports() {
-    let world = World::new("signal");
-    let child = world
-        .command(&["-p", "--output-format", "stream-json", "hello there"])
+fn a_signal_halts_the_run_but_still_reports() {
+    let sandbox = Sandbox::new("signal");
+    let child = sandbox
+        .command(&invocation(Some("stream-json"), &[], "hello there"))
         .env("ZEROTH_DUMMY", "1")
         // The demo waits before its first word: long enough to be stopped.
         .env("ZEROTH_STARTUP_DELAY_MS", "30000")
@@ -1145,14 +1144,14 @@ fn a_signal_stops_the_run_and_still_reports() {
         .status()
         .expect("kill runs");
     assert!(sent.success());
-    let out = child.wait_with_output().expect("the run ends");
-    assert_eq!(out.status.code(), Some(143), "{}", stderr(&out));
-    let events = events(&out);
-    let result = events.last().expect("a result, even interrupted");
+    let finished = child.wait_with_output().expect("the run ends");
+    assert_eq!(finished.status.code(), Some(143), "{}", stderr_text(&finished));
+    let json_events = json_events(&finished);
+    let result = json_events.last().expect("a result, even interrupted");
     assert_eq!(result["type"], "result");
     assert_eq!(result["subtype"], "error_interrupted");
     assert_eq!(result["error"], "interrupted by SIGTERM");
-    let recorded = rollout(&world);
+    let recorded = read_rollout(&sandbox);
     assert!(
         recorded.iter().any(|line| line["type"] == "message"
             && line["payload"]["role"] == "user"
@@ -1164,21 +1163,24 @@ fn a_signal_stops_the_run_and_still_reports() {
 // ===== what the rollout records (docs/state/rollout-records.md) =====
 
 /// Every line of the one rollout file a world's runs wrote, parsed.
-fn rollout(world: &World) -> Vec<serde_json::Value> {
-    fn files(dir: &Path, found: &mut Vec<PathBuf>) {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+fn read_rollout(sandbox: &Sandbox) -> Vec<serde_json::Value> {
+    let mut pending = vec![sandbox.dir("sessions")];
+    let mut found = Vec::new();
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                files(&path, found);
+                pending.push(path);
             } else if path.extension().is_some_and(|ext| ext == "jsonl") {
                 found.push(path);
             }
         }
     }
-    let mut found = Vec::new();
-    files(&world.dir("sessions"), &mut found);
     let [file] = found.as_slice() else {
-        panic!("one rollout: {found:?}");
+        panic!("expected exactly one rollout, found {found:?}");
     };
     std::fs::read_to_string(file)
         .expect("the rollout reads")
@@ -1188,23 +1190,22 @@ fn rollout(world: &World) -> Vec<serde_json::Value> {
 }
 
 #[test]
-fn the_rollout_records_each_request_and_how_each_call_ran() {
-    let world = World::new("records");
-    let stand_in = StandIn::start();
-    let out = real_run(
-        &world,
-        &stand_in,
-        &[
-            "-p",
-            "--permission-mode",
-            "master",
+fn the_rollout_logs_requests_and_call_outcomes() {
+    let sandbox = Sandbox::new("records");
+    let stub = StubProvider::start();
+    let finished = backend_run(
+        &sandbox,
+        &stub,
+        &invocation(
+            None,
+            &["--permission-mode", "master"],
             &format!("{RECORD} run it"),
-        ],
+        ),
     );
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(stand_in.chat_requests().len(), 2);
-    let lines = rollout(&world);
-    let kinds: Vec<&str> = lines
+    assert!(finished.status.success(), "{}", stderr_text(&finished));
+    assert_eq!(stub.chat_requests().len(), 2);
+    let lines = read_rollout(&sandbox);
+    let categories: Vec<&str> = lines
         .iter()
         .filter_map(|line| line["type"].as_str())
         .filter(|kind| ["message", "tool", "usage", "summary"].contains(kind))
@@ -1212,102 +1213,102 @@ fn the_rollout_records_each_request_and_how_each_call_ran() {
     // The request that asked for the call heads it, the one that read its
     // result follows it: a step's cost reads off file order.
     assert_eq!(
-        kinds,
+        categories,
         ["message", "usage", "tool", "usage", "message", "summary"],
         "{lines:#?}"
     );
-    let usage: Vec<&serde_json::Value> = lines
+    let spend: Vec<&serde_json::Value> = lines
         .iter()
         .filter(|line| line["type"] == "usage")
         .map(|line| &line["payload"])
         .collect();
     assert_eq!(
         (
-            &usage[0]["input"],
-            &usage[0]["output"],
-            &usage[0]["reasoning"]
+            &spend[0]["input"],
+            &spend[0]["output"],
+            &spend[0]["reasoning"]
         ),
         (&1800.into(), &40.into(), &16.into())
     );
     assert_eq!(
-        (&usage[1]["input"], &usage[1]["output"], &usage[1]["cached"]),
+        (&spend[1]["input"], &spend[1]["output"], &spend[1]["cached"]),
         (&2400.into(), &12.into(), &2000.into())
     );
-    assert!(usage.iter().all(|line| line.get("agent").is_none()));
+    assert!(spend.iter().all(|line| line.get("agent").is_none()));
     // The call ran and failed: its exit code, its runtime and why, as data.
-    let tool = &lines
+    let call_line = &lines
         .iter()
         .find(|line| line["type"] == "tool")
         .expect("the call")["payload"];
-    assert_eq!(tool["ok"], false);
-    assert_eq!(tool["exit_code"], 3);
-    assert_eq!(tool["error_kind"], "tool_error");
+    assert_eq!(call_line["ok"], false);
+    assert_eq!(call_line["exit_code"], 3);
+    assert_eq!(call_line["error_kind"], "tool_error");
     assert!(
-        tool["duration_ms"].as_u64().is_some_and(|ms| ms >= 200),
-        "{tool}"
+        call_line["duration_ms"].as_u64().is_some_and(|ms| ms >= 200),
+        "{call_line}"
     );
     assert!(
-        tool["output"]
+        call_line["output"]
             .as_str()
-            .is_some_and(|out| out.contains("Exit code: 3")),
-        "the text the model read is unchanged: {tool}"
+            .is_some_and(|finished| finished.contains("Exit code: 3")),
+        "the text the model read is unchanged: {call_line}"
     );
     // …and the turn's summary is still the sum of its requests.
-    let summary = &lines
+    let totals = &lines
         .iter()
         .find(|line| line["type"] == "summary")
         .expect("the summary")["payload"];
-    assert_eq!(summary["tokens"], 1800 + 40 + 2400 + 12);
-    assert_eq!(summary["cached"], 2000);
+    assert_eq!(totals["tokens"], 1800 + 40 + 2400 + 12);
+    assert_eq!(totals["cached"], 2000);
 
     // A continued conversation keeps the file's lines where they were and
     // appends its own the same way.
-    let out = real_run(
-        &world,
-        &stand_in,
-        &[
-            "-p",
-            "-c",
-            "--permission-mode",
-            "master",
+    let finished = backend_run(
+        &sandbox,
+        &stub,
+        &invocation(
+            None,
+            &["-c", "--permission-mode", "master"],
             &format!("{RECORD} again"),
-        ],
+        ),
     );
-    assert!(out.status.success(), "{}", stderr(&out));
-    let kinds: Vec<String> = rollout(&world)
+    assert!(finished.status.success(), "{}", stderr_text(&finished));
+    let categories: Vec<String> = read_rollout(&sandbox)
         .iter()
         .filter_map(|line| line["type"].as_str().map(str::to_string))
         .filter(|kind| ["message", "tool", "usage", "summary"].contains(&kind.as_str()))
         .collect();
     let turn = ["message", "usage", "tool", "usage", "message", "summary"];
-    assert_eq!(kinds, [turn, turn].concat());
+    assert_eq!(categories, [turn, turn].concat());
 }
 
 #[test]
-fn a_subagents_requests_are_recorded_under_its_id() {
+fn a_subagents_requests_carry_its_id() {
     // A subagent's requests are paid for by the conversation that launched
     // it: their lines land in its rollout, tagged with the id its
     // `agent_group` entry carries (docs/state/rollout-records.md).
-    let world = World::new("agent-usage");
-    let stand_in = StandIn::start();
-    let out = real_run(
-        &world,
-        &stand_in,
-        &[
-            "-p",
-            "--permission-mode",
-            "master",
+    let sandbox = Sandbox::new("agent-usage");
+    let stub = StubProvider::start();
+    let finished = backend_run(
+        &sandbox,
+        &stub,
+        &invocation(
+            None,
+            &["--permission-mode", "master"],
             &format!("{DELEGATE} {RECORD} go"),
-        ],
+        ),
     );
-    assert!(out.status.success(), "{}", stderr(&out));
-    let lines = rollout(&world);
-    let group: Vec<&str> = lines
-        .iter()
-        .filter(|line| line["type"] == "agent_group")
-        .flat_map(|line| line["payload"]["agents"].as_array().expect("agents").iter())
-        .filter_map(|agent| agent["id"].as_str())
-        .collect();
+    assert!(finished.status.success(), "{}", stderr_text(&finished));
+    let lines = read_rollout(&sandbox);
+    let mut group = Vec::new();
+    for line in &lines {
+        if line["type"] != "agent_group" {
+            continue;
+        }
+        for agent in line["payload"]["agents"].as_array().expect("agents") {
+            group.push(agent["id"].as_str().expect("an agent id"));
+        }
+    }
     let tagged: Vec<&str> = lines
         .iter()
         .filter(|line| line["type"] == "usage")
@@ -1322,37 +1323,34 @@ fn a_subagents_requests_are_recorded_under_its_id() {
 }
 
 #[test]
-fn a_compactions_request_is_recorded_as_one() {
+fn a_compaction_request_is_marked_as_such() {
     // A conversation continued past its window compacts before the prompt
     // goes out; that summarization's usage line says so and sits right
     // ahead of the compaction it made (docs/state/rollout-records.md).
-    let world = World::new("compact-usage");
-    let stand_in = StandIn::start();
-    let run = |args: &[&str]| {
-        let mut command = world.command(args);
-        stand_in.configure(&world, &mut command);
+    let sandbox = Sandbox::new("compact-usage");
+    let stub = StubProvider::start();
+    let run = |args: &[String]| {
+        let mut command = sandbox.command(args);
+        stub.configure(&sandbox, &mut command);
         command
             .env("ZEROTH_CONTEXT_WINDOW", "2000")
             .stdin(Stdio::null())
             .output()
             .expect("the binary runs")
     };
-    let first = run(&[
-        "-p",
-        "--permission-mode",
-        "master",
+    let initial = run(&invocation(
+        None,
+        &["--permission-mode", "master"],
         &format!("{RECORD} run it"),
-    ]);
-    assert!(first.status.success(), "{}", stderr(&first));
-    let second = run(&[
-        "-p",
-        "-c",
-        "--permission-mode",
-        "master",
+    ));
+    assert!(initial.status.success(), "{}", stderr_text(&initial));
+    let follow_up = run(&invocation(
+        None,
+        &["-c", "--permission-mode", "master"],
         &format!("{RECORD} again"),
-    ]);
-    assert!(second.status.success(), "{}", stderr(&second));
-    let lines = rollout(&world);
+    ));
+    assert!(follow_up.status.success(), "{}", stderr_text(&follow_up));
+    let lines = read_rollout(&sandbox);
     let compaction = lines
         .iter()
         .position(|line| line["type"] == "compaction")
@@ -1368,19 +1366,19 @@ fn a_compactions_request_is_recorded_as_one() {
 }
 
 #[test]
-fn the_rollout_says_why_a_call_never_ran() {
+fn the_rollout_explains_why_a_call_was_skipped() {
     // A headless run refuses what needs an approval nobody can give: the
     // call's line says so, with no exit status and no time — it never ran
     // (docs/state/rollout-records.md).
-    let world = World::new("refusal-kind");
-    let stand_in = StandIn::start();
-    let out = real_run(
-        &world,
-        &stand_in,
-        &["-p", "--permission-mode", "manual", "make it"],
+    let sandbox = Sandbox::new("refusal-kind");
+    let stub = StubProvider::start();
+    let finished = backend_run(
+        &sandbox,
+        &stub,
+        &invocation(None, &["--permission-mode", "manual"], "make it"),
     );
-    assert!(out.status.success(), "{}", stderr(&out));
-    let lines = rollout(&world);
+    assert!(finished.status.success(), "{}", stderr_text(&finished));
+    let lines = read_rollout(&sandbox);
     let call = &lines
         .iter()
         .find(|line| line["type"] == "tool")
