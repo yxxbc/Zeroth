@@ -1,21 +1,27 @@
-//! [`CancelToken`]：被克隆共享的停止标志。
+//! [`CancelToken`]: a stop flag shared by cloning.
 
 use super::*;
 
-#[test]
-fn cancel_token_starts_uncancelled_and_latches() {
-    // 新建时未取消；取消一旦发生就锁住，不会自行回退。
-    let token = CancelToken::new();
-    assert!(!token.is_cancelled());
-    token.cancel();
-    assert!(token.is_cancelled());
+/// Whether the token has been told to stop.
+fn stopped(token: &CancelToken) -> bool {
+    token.is_cancelled()
 }
 
 #[test]
-fn cancel_token_clone_shares_the_same_flag() {
-    // 克隆与原值共享同一个标志位，任一端取消，另一端都能看见。
+fn a_new_token_is_live_and_cancelling_latches() {
+    // Fresh is live; once cancelled it stays cancelled — there is no reset.
+    let token = CancelToken::new();
+    assert!(!stopped(&token), "a fresh token has not been stopped");
+    token.cancel();
+    assert!(stopped(&token), "cancel() latches");
+}
+
+#[test]
+fn clones_see_one_flag() {
+    // A clone holds the same flag, so cancelling either side is visible on the
+    // other.
     let original = CancelToken::new();
     let mirror = original.clone();
     original.cancel();
-    assert!(mirror.is_cancelled(), "a clone observes the cancellation");
+    assert!(stopped(&mirror), "a clone observes the cancellation");
 }

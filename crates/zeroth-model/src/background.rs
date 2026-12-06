@@ -1,13 +1,15 @@
-//! Where a background shell was launched from, when not the main
-//! conversation (`docs/tools/background.md`).
+//! Provenance for a background shell that a subagent, not the main
+//! conversation, started (`docs/tools/background.md`).
 
-/// The launching subagent's registry id and type label: the boundary routes
-/// the completion note back into that agent's running loop, and the manager's
-/// `From:` field names the type.
+/// Which agent started the shell, and of what type.
+///
+/// The boundary uses `agent_id` to steer the completion note back into that
+/// agent's loop; the manager's `From:` line and the notice cell's
+/// `· from the {type} agent` suffix use `agent_type`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BgOrigin {
-    /// The launching subagent's registry id (`a7k2m9x4q`).
+    /// Registry id of the launching subagent, e.g. `a7k2m9x4q`.
     pub agent_id: String,
-    /// Its subagent type (`general-purpose`, `explore`).
+    /// That subagent's type — `general-purpose`, `explore`, …
     pub agent_type: String,
 }

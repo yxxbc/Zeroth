@@ -1,4 +1,4 @@
-//! [`ReplySource`] 接缝本身：每个后端都必须遵守的契约。
+//! The [`ReplySource`] seam itself: the contract every backend keeps.
 
 use std::path::PathBuf;
 use std::thread::{self, JoinHandle};
@@ -9,7 +9,8 @@ use crate::context::ContextMessage;
 
 use super::*;
 
-/// 带一个固定系统提示的后端，用来检验 trait 的默认实现。
+/// A backend with one fixed system prompt, for exercising the trait's default
+/// methods.
 struct Fixed;
 
 impl ReplySource for Fixed {
@@ -33,7 +34,8 @@ impl ReplySource for Fixed {
     }
 }
 
-/// 启动后立即报错的后端，用来检验错误事件能穿过接缝。
+/// A backend that fails the moment it starts, for proving an error event
+/// crosses the seam.
 struct Failing;
 
 impl ReplySource for Failing {
@@ -56,31 +58,23 @@ impl ReplySource for Failing {
 }
 
 #[test]
-fn agent_system_prompt_defaults_to_the_backends_own_prompt() {
-    // 没有独立子代理提示的后端，会把自己的提示原样交给被启动的代理：
-    // trait 默认如此，dummy 的 None 也不例外。只有 `LlmBackend` 会覆盖
-    // 成带 note 后缀的版本。
-    assert_eq!(
-        Fixed.agent_system_prompt("general-purpose").as_deref(),
-        Some("base")
-    );
-    assert!(
-        DummyAi::new()
-            .agent_system_prompt("general-purpose")
-            .is_none()
-    );
+fn an_agents_prompt_falls_back_to_the_backends_own() {
+    // A backend with no separate subagent prompt hands its own over untouched —
+    // that is the trait default, and the dummy's `None` is no exception. Only
+    // `LlmBackend` overrides it, appending the note.
+    let inherited = Fixed.agent_system_prompt("general-purpose");
+    assert_eq!(inherited.as_deref(), Some("base"));
+    let dummy = DummyAi::new().agent_system_prompt("general-purpose");
+    assert!(dummy.is_none());
 }
 
 #[test]
-fn a_reply_source_can_report_an_error() {
-    // 后端故障由 trait 与协议本身承载，不需要 dummy 的任何专属机制。
+fn a_backend_can_report_an_error() {
+    // A failing backend is just an event on the seam; nothing about it is
+    // dummy-specific.
     let (tx, mut rx) = unbounded_channel();
-    Failing
-        .spawn("x".to_string(), vec![], vec![], tx, CancelToken::new())
-        .join()
-        .unwrap();
-    assert_eq!(
-        rx.blocking_recv().unwrap(),
-        StreamEvent::Error("backend exploded".to_string())
-    );
+    let handle = Failing.spawn("x".to_string(), vec![], vec![], tx, CancelToken::new());
+    handle.join().unwrap();
+    let received = rx.blocking_recv().unwrap();
+    assert_eq!(received, StreamEvent::Error("backend exploded".to_string()));
 }

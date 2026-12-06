@@ -1,4 +1,5 @@
-//! [`StallAi`] 的测试：一个卡在阻塞读取里的后端（`docs/input/interrupt.md`）。
+//! Tests for [`StallAi`]: a backend parked in a blocking read
+//! (`docs/input/interrupt.md`).
 
 use std::time::Duration;
 
@@ -6,43 +7,58 @@ use tokio::sync::mpsc::unbounded_channel;
 
 use super::*;
 
-/// 取消不能把它从阻塞里拽出来——这正是循环必须绕开的“中断延迟”冻结。
+/// Short enough to keep the suite quick, long enough that a join cannot return
+/// early by accident.
 const STALL: Duration = Duration::from_millis(200);
 
 #[test]
-fn a_cancelled_stall_still_pays_its_whole_wait_when_joined() {
+fn joining_a_cancelled_stall_waits_out_the_whole_stall() {
     let (tx, mut rx) = unbounded_channel();
     let cancel = CancelToken::new();
     let started = std::time::Instant::now();
     let handle = StallAi::new(STALL).spawn("hi".to_string(), vec![], vec![], tx, cancel.clone());
 
-    // 立刻中断：卡住的后端不理它，join 只能等满整段卡顿。
+    // Cancelled at once, and the wedged backend does not care: joining it costs
+    // the full stall, which is exactly why the loop detaches instead.
     cancel.cancel();
     handle.join().unwrap();
 
+    let waited = started.elapsed();
     assert!(
-        started.elapsed() >= STALL,
-        "join 一个已取消的卡顿后端，必须等满整段卡顿——这正是循环要改用 detached 的原因"
+        waited >= STALL,
+        "joining a cancelled stall must cost the whole stall — this is why the loop detaches"
     );
     assert!(
         rx.try_recv().is_err(),
-        "阻塞中途被取消的卡顿后端，一个字节都不该流出来"
+        "a stall cancelled while asleep must emit nothing at all"
     );
 }
 
-#[test]
-fn an_uncancelled_stall_completes_an_ordinary_turn() {
-    // 放着不管时它就是一个正常回合，冒烟脚本靠它演练“卡住但没被打断”的回合。
+/// Runs one turn through a stall of `how_long` and hands back what it emitted,
+/// in order.
+fn turn_events(how_long: Duration, prompt: &str) -> Vec<StreamEvent> {
     let (tx, mut rx) = unbounded_channel();
-    let handle = StallAi::new(Duration::from_millis(10)).spawn(
-        "ping".to_string(),
+    let handle = StallAi::new(how_long).spawn(
+        prompt.to_string(),
         vec![],
         vec![],
         tx,
         CancelToken::new(),
     );
-
-    assert!(matches!(rx.blocking_recv(), Some(StreamEvent::Chunk(_)),));
-    assert_eq!(rx.blocking_recv(), Some(StreamEvent::StreamDone));
     handle.join().unwrap();
+    let mut seen = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        seen.push(event);
+    }
+    seen
+}
+
+#[test]
+fn an_undisturbed_stall_runs_an_ordinary_turn() {
+    // Left alone it is a normal turn; the smoke suite leans on this to rehearse
+    // a turn that hangs without being interrupted.
+    let events = turn_events(Duration::from_millis(10), "ping");
+    assert_eq!(events.len(), 2, "one chunk, then the done marker: {events:?}");
+    assert!(matches!(events[0], StreamEvent::Chunk(_)));
+    assert_eq!(events[1], StreamEvent::StreamDone);
 }
