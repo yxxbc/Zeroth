@@ -1,18 +1,18 @@
-//! The read-only `/export` page, and the plain-text export it produces.
+//! The read-only `/export` page and the plain-text export it hands back.
 //! See `docs/ui/export.md`.
 //!
-//! The `/donate` page's frame — the family's rules and two-column inset,
-//! the `❯` marker on the highlighted row, the dim hint — over the two
-//! export targets, with the highlighted row's description under the list
-//! (the `/settings` shape: the rows stay one glance wide, and what each one
-//! does is said once, for the one that is about to be chosen).
-//! [`export_view_lines`] builds the whole framed body line by line, so the
-//! height is content-driven and falls out as `lines.len()`.
+//! Presentation follows the `/donate` page: family rules, a two-column inset,
+//! the `❯` marker on the highlighted row and a dim hint. The two export
+//! targets sit in a list; the one about to be chosen gets its description
+//! underneath, `/settings`-style, so rows stay readable in a glance and each
+//! row's effect is explained exactly once.
+//! [`export_view_lines`] assembles the framed body one line at a time, which
+//! makes the height fall out naturally as `lines.len()`.
 //!
-//! [`export_text`] is the other half: the transcript **on screen** — the
-//! Ctrl+O view's own rows, built by the same walk — as plain text, at the
-//! width it is asked for. The styles are dropped and nothing else is
-//! touched, so a file reads exactly as the terminal did.
+//! [`export_text`] covers the other direction: whatever the Ctrl+O view shows
+//! on screen (built by the same walk) becomes plain text at the requested
+//! width. Styles are stripped and nothing else changes, so the result matches
+//! what the terminal displayed.
 
 use super::model_view::{model_placeholder_row, model_rule, model_wrapped_rows};
 use super::theme::*;
@@ -22,173 +22,175 @@ use super::*;
 
 use zeroth_app::app::ExportTarget;
 
-/// The title row: `Export conversation`, in the pages' title dress
-/// ([`page_title_line`](super::header::page_title_line)).
+/// The page title (`Export conversation`) drawn in the usual title dress.
 fn title_line(width: u16) -> Line<'static> {
     super::header::page_title_line(EXPORT_TITLE, width)
 }
 
-/// One target's row: `{marker}{n}. {label}` — the `❯` marker, number and
-/// label in the accent on the highlighted row (the palette's whole-row
-/// rule), the muted ink and a blank marker on the other. Nothing follows the
-/// label: what the row does is the description under the list.
-fn target_line(index: usize, target: ExportTarget, selected: bool, width: u16) -> Line<'static> {
-    let accent = Style::new().fg(model_selected_color());
-    let (marker, marker_style, number_style, label_style) = if selected {
-        (
-            HOOKS_MARKER,
-            accent,
-            accent,
-            accent.add_modifier(Modifier::BOLD),
-        )
-    } else {
-        (
-            "  ",
-            Style::default(),
-            Style::new().fg(model_meta_color()),
-            Style::new().fg(model_id_color()),
-        )
-    };
-    let number = format!("{}. ", index + 1);
-    let used = cols(MODEL_INDENT) + cols(marker) + cols(&number);
-    let room = (width as usize).saturating_sub(used);
-    clamp_spans(
-        vec![
-            Span::raw(MODEL_INDENT),
-            Span::styled(marker.to_string(), marker_style),
-            Span::styled(number, number_style),
-            Span::styled(ellipsize(target.label(), room), label_style),
-        ],
-        width as usize,
-    )
+/// The four styles a target row can use, chosen by whether it is current.
+struct RowDress {
+    marker: &'static str,
+    marker_style: Style,
+    number_style: Style,
+    label_style: Style,
 }
 
-/// The highlighted target's description: where the clipboard row sends the
-/// text, or the file's shape and the directory it lands in — the session's
-/// cwd as the footer shows it, so the user knows where to look before the
-/// file exists ([`EXPORT_FILE_DESC_DIR_FALLBACK`] until the boundary has
-/// injected one).
-fn description(app: &App, target: ExportTarget) -> String {
-    match target {
-        ExportTarget::Clipboard => EXPORT_CLIPBOARD_DESC.to_string(),
-        ExportTarget::File => {
-            let dir = app
-                .host
-                .session
-                .as_ref()
-                .map_or(EXPORT_FILE_DESC_DIR_FALLBACK, |s| s.cwd.as_str());
-            format!("{EXPORT_FILE_DESC_PREFIX}{dir}.")
-        }
+fn row_dress(selected: bool) -> RowDress {
+    if !selected {
+        return RowDress {
+            marker: "  ",
+            marker_style: Style::default(),
+            number_style: Style::new().fg(model_meta_color()),
+            label_style: Style::new().fg(model_id_color()),
+        };
+    }
+    let accent = Style::new().fg(model_selected_color());
+    RowDress {
+        marker: HOOKS_MARKER,
+        marker_style: accent,
+        number_style: accent,
+        label_style: accent.add_modifier(Modifier::BOLD),
     }
 }
 
-/// The whole framed page as lines: a top rule, the title, the dim blurb,
-/// the two target rows, the highlighted row's description, the key hint,
-/// and a bottom rule — built as **blocks** joined by exactly one blank row
-/// (the `/login` page rule), so no two blank rows ever stack and none hugs
-/// either rule (`docs/ui/view-flow.md` *The frame hugs its content*). What
-/// [`render_export_picker`] paints (bottom-anchored) and `export_menu_rows`
-/// counts, so the reserved height and the painted rows can never disagree
-/// (`docs/ui/view-flow.md`). Empty when the page is closed.
+/// One row of the target list: `{marker}{n}. {label}`. The marker, number and
+/// label all take the accent while the row is highlighted; otherwise the
+/// marker is blank and the rest uses muted ink. No trailing text: the row's
+/// effect is described below the list.
+fn target_line(index: usize, target: ExportTarget, selected: bool, width: u16) -> Line<'static> {
+    let dress = row_dress(selected);
+    let number = format!("{}. ", index + 1);
+    let prefix_width = cols(MODEL_INDENT) + cols(dress.marker) + cols(&number);
+    let label_room = (width as usize).saturating_sub(prefix_width);
+    let cells = [
+        Span::raw(MODEL_INDENT),
+        Span::styled(dress.marker.to_string(), dress.marker_style),
+        Span::styled(number, dress.number_style),
+        Span::styled(ellipsize(target.label(), label_room), dress.label_style),
+    ];
+    clamp_spans(cells.to_vec(), width as usize)
+}
+
+/// Text for the highlighted target: for the clipboard, where the text lands;
+/// for the file, its shape and destination directory. The directory is the
+/// session cwd that the footer already shows, so the destination is known
+/// before the file exists. Falls back to [`EXPORT_FILE_DESC_DIR_FALLBACK`]
+/// while the boundary has not supplied one yet.
+fn description(app: &App, target: ExportTarget) -> String {
+    if target == ExportTarget::Clipboard {
+        return EXPORT_CLIPBOARD_DESC.to_string();
+    }
+    let session = app.host.session.as_ref();
+    let dir = session.map_or(EXPORT_FILE_DESC_DIR_FALLBACK, |s| s.cwd.as_str());
+    format!("{EXPORT_FILE_DESC_PREFIX}{dir}.")
+}
+
+/// Assemble the whole framed page: top rule, title, dim blurb, the target
+/// rows, the description of the highlighted target, the key hint and a
+/// closing rule. Blocks are joined with exactly one blank line, following the
+/// `/login` page rule: blank rows never stack and never touch a rule
+/// (`docs/ui/view-flow.md`, *The frame hugs its content*). Both
+/// [`render_export_picker`] (which paints bottom-anchored) and
+/// `export_menu_rows` derive their answer from this list, so the reserved
+/// height always equals the painted rows. An empty vector means the page is
+/// closed.
 #[must_use]
 pub fn export_view_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     let Some(picker) = app.menus.export_picker.as_ref() else {
         return Vec::new();
     };
     let selected = picker.selected;
-    let rows: Vec<Line<'static>> = ExportTarget::ALL
-        .iter()
-        .enumerate()
-        .map(|(i, target)| target_line(i, *target, i == selected, width))
-        .collect();
+    let mut rows: Vec<Line<'static>> = Vec::with_capacity(ExportTarget::ALL.len());
+    for (index, target) in ExportTarget::ALL.iter().enumerate() {
+        rows.push(target_line(index, *target, index == selected, width));
+    }
     let highlighted = ExportTarget::ALL
         .get(selected)
         .copied()
         .unwrap_or(ExportTarget::Clipboard);
-    let blocks: Vec<Vec<Line<'static>>> = vec![
+    let hint = model_placeholder_row(EXPORT_HINT, model_meta_color(), width);
+    let blocks = [
         vec![title_line(width)],
         model_wrapped_rows(EXPORT_BLURB, model_meta_color(), width),
         rows,
         model_wrapped_rows(&description(app, highlighted), model_meta_color(), width),
-        vec![model_placeholder_row(
-            EXPORT_HINT,
-            model_meta_color(),
-            width,
-        )],
+        vec![hint],
     ];
 
-    let mut lines = vec![model_rule(width)];
-    for (i, block) in blocks.into_iter().filter(|b| !b.is_empty()).enumerate() {
-        if i > 0 {
-            lines.push(Line::default());
+    let mut page = vec![model_rule(width)];
+    let mut opened = false;
+    for block in blocks {
+        if block.is_empty() {
+            continue;
         }
-        lines.extend(block);
+        if opened {
+            page.push(Line::default());
+        }
+        page.extend(block);
+        opened = true;
     }
-    lines.push(model_rule(width));
-    lines
+    page.push(model_rule(width));
+    page
 }
 
-/// The rows the page's own frame occupies — the built page's line count
-/// ([`export_view_lines`]). What [`export_picker_height`] reserves under the
-/// strip, and what [`render_live`] hands [`render_export_picker`].
+/// How many rows the page's own frame takes: the line count of
+/// [`export_view_lines`]. Used by [`export_picker_height`] for the space
+/// reserved under the strip, and by [`render_live`] for
+/// [`render_export_picker`].
 pub(super) fn export_menu_rows(app: &App, width: u16) -> u16 {
     u16::try_from(export_view_lines(app, width).len()).unwrap_or(u16::MAX)
 }
 
-/// The inline live-region height when the `/export` page is open, or `None`
-/// when it isn't (the caller then falls back to [`live_height`]). Like every
-/// sibling picker it **replaces** the composer — and only the composer: the
-/// streaming strip keeps its rows above it, so opening `/export` mid-turn
-/// never hides the running turn. Clamped to the terminal height.
+/// Inline live-region height while `/export` is open; `None` when it is not,
+/// letting the caller fall back to [`live_height`]. As with the sibling
+/// pickers it takes the composer's place and nothing else's: the streaming
+/// strip above keeps its rows, so opening `/export` mid-turn does not hide
+/// the running turn. Limited by the terminal height.
 #[must_use]
 pub fn export_picker_height(app: &App, width: u16, term_height: u16) -> Option<u16> {
-    app.menus.export_picker.as_ref()?;
-    Some(super::layout::view_height(
-        app,
-        width,
-        export_menu_rows(app, width),
-        term_height,
-    ))
+    if app.menus.export_picker.is_none() {
+        return None;
+    }
+    let rows = export_menu_rows(app, width);
+    Some(super::layout::view_height(app, width, rows, term_height))
 }
 
-/// Render the **inline** `/export` page into the live region, in place of
-/// the composer: the title, the blurb, the two rows, the description, the
-/// hint, between the family's rules — bottom-anchored, so a squeezed area
-/// keeps the rows, the hint and the closing rule on screen while the
-/// skipped top flows into scrollback (`docs/ui/view-flow.md`). Pure —
-/// `render_live` paints this. See `docs/ui/export.md`.
+/// Paint the inline `/export` page into the live region in the composer's
+/// place: title, blurb, both rows, description and hint between the family's
+/// rules, anchored at the bottom. If the area is squeezed, the rows, hint and
+/// closing rule stay visible while the skipped top scrolls into scrollback
+/// (`docs/ui/view-flow.md`). Pure; `render_live` does the painting. See
+/// `docs/ui/export.md`.
 pub fn render_export_picker(area: Rect, buf: &mut Buffer, app: &App) {
     super::view_flow::render_framed_tail(area, buf, export_view_lines(app, area.width));
 }
 
-/// The conversation **on screen** as plain text, at `width` columns: the
-/// Ctrl+O page's own rows, top to bottom — the startup banner it opens
-/// with (the mascot beside `Zeroth (v…)`, the cwd, the
-/// `/ commands   @ files   ? shortcuts` hint), then every message and every tool
-/// call's full output, in order, plus the live tail mid-turn — inside a
-/// subagent's session view that agent's transcript, else the main one
-/// (the `/copy` rule). The styles are dropped; each row loses the padding
-/// a cell carries on screen (a full-width user bubble, a right-aligned
-/// stamp, the banner's padded rows); trailing blank rows go and the text
-/// closes on exactly one newline. The command never exports an empty
-/// conversation, so the pager's `Nothing here yet.` placeholder is never
-/// reached.
+/// The conversation currently on screen as plain text, `width` columns wide:
+/// the Ctrl+O page's own rows from top to bottom. That starts with the
+/// startup banner (mascot beside `Zeroth (v…)`, the cwd, and the
+/// `/ commands   @ files   ? shortcuts` hint) and continues with every
+/// message and every tool call's full output in order, including the live
+/// tail mid-turn. Inside a subagent session view it is that agent's
+/// transcript, otherwise the main one (the `/copy` rule). Styles are dropped;
+/// each row loses any padding it carries on screen (a full-width user bubble,
+/// a right-aligned stamp, the banner's padded rows). Trailing blank rows are
+/// discarded and the text ends with exactly one newline. An empty
+/// conversation is never exported, so the pager's `Nothing here yet.`
+/// placeholder is unreachable.
 #[must_use]
 pub fn export_text(app: &App, width: u16) -> String {
-    let lines = agent_transcript_lines(app, width).unwrap_or_else(|| transcript_lines(app, width));
-    let mut rows: Vec<String> = lines
+    let shown = agent_transcript_lines(app, width).unwrap_or_else(|| transcript_lines(app, width));
+    let rows: Vec<String> = shown
         .iter()
         .map(|line| {
-            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-            text.trim_end().to_string()
+            let joined: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            joined.trim_end().to_string()
         })
         .collect();
-    while rows.last().is_some_and(String::is_empty) {
-        rows.pop();
-    }
-    let mut text = rows.join("\n");
-    if !text.is_empty() {
-        text.push('\n');
-    }
+    let Some(last) = rows.iter().rposition(|row| !row.is_empty()) else {
+        return String::new();
+    };
+    let mut text = rows[..=last].join("\n");
+    text.push('\n');
     text
 }

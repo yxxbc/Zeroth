@@ -14,9 +14,8 @@ use crate::ui::tool::tool_status_color;
 use crate::ui::tool::{live_tool_lines, running_command_lines, tool_full_lines};
 use crate::ui::wrap::{cols, contrast_ratio};
 
-/// A theme colour, seen as the `Color` a span is painted with.
-/// What a `⎿` row carries — the corner (or a wrapped row's
-/// matching indent) removed, so tests can name a row's text.
+/// What a `⎿` row carries: the corner (or a wrapped row's matching
+/// indent) removed, so tests can name a row's text.
 fn payload_after_marker(row: &str) -> &str {
     row.trim_start().trim_start_matches('⎿').trim_start()
 }
@@ -3588,7 +3587,11 @@ mod diff_and_syntax {
             &PathDisplay::VERBATIM,
         );
         let added: Vec<&Line> = rendered.iter().filter(|l| plain(l).contains('z')).collect();
-        assert_eq!(added.len(), FILE_PEEK_LINES, "the added line spans ten rows");
+        assert_eq!(
+            added.len(),
+            FILE_PEEK_LINES,
+            "the added line spans ten rows"
+        );
         let cut = added.last().unwrap();
         let marker = cut
             .spans
