@@ -538,9 +538,9 @@ mod tests {
 
     #[test]
     fn roots_put_the_project_ahead_of_personal() {
-        // The personal `.zeroth/skills` hangs off the **config home**, not
-        // raw $HOME, so it follows ZEROTH_CONFIG_DIR like every other
-        // per-user file here (hooks.json, permissions.json, settings.json).
+        // Personal skills live under the **config home**, not raw `$HOME`, and
+        // therefore honour `ZEROTH_CONFIG_DIR` alongside the other per-user
+        // files (hooks.json, permissions.json, settings.json).
         let search_roots = skill_roots(
             Path::new("/work"),
             None,
@@ -565,10 +565,10 @@ mod tests {
 
     #[test]
     fn a_home_cwd_contributes_no_project_root() {
-        // The persona-skill incident: launched in `~`, the cwd rule used to
-        // walk `~/.zeroth/skills` — the personal root — so a SKILL.md there
-        // could hijack an unrelated question. Personal skills come from
-        // `config_home` only.
+        // The persona-skill bug: with cwd at `~`, the cwd rule used to scan
+        // `~/.zeroth/skills` (the personal root), letting a SKILL.md there
+        // seize an unrelated question. Personal skills must come from
+        // `config_home` alone.
         let user_home = Path::new("/home/u");
         let search_roots = skill_roots(
             user_home,
@@ -586,10 +586,9 @@ mod tests {
 
     #[test]
     fn the_env_override_supplants_all_default_roots() {
-        // `*_DIR` overrides REPLACE here (ZEROTH_CHECKPOINTS_DIR,
-        // ZEROTH_HOOKS_FILE) — and only a replacing override gives the
-        // smoke suite a hermetic run, since a merely-prepended one still
-        // leaves the developer's own ~/.zeroth/skills in every session.
+        // Overrides here REPLACE the defaults, as `ZEROTH_CHECKPOINTS_DIR` and
+        // `ZEROTH_HOOKS_FILE` do. Only replacement is hermetic: prepending
+        // would still expose the developer's `~/.zeroth/skills` every run.
         let search_roots = skill_roots(
             Path::new("/work"),
             Some(Path::new("/work/..")),
@@ -608,10 +607,9 @@ mod tests {
 
     #[test]
     fn a_nested_cwd_finds_the_repo_root() {
-        // Launched in `repo/src`, the repo's own `.zeroth/skills` is still
-        // the project's — the same walk-up `project_doc` does to the nearest
-        // `.git`. The cwd's root stays in front so a more specific root
-        // shadows a more general one.
+        // From `repo/src`, the repository's `.zeroth/skills` is still the
+        // project root, found by the same walk up to `.git` that `project_doc`
+        // performs. The cwd root stays first so the narrower root wins.
         let search_roots = skill_roots(
             Path::new("/work/repo/src"),
             Some(Path::new("/work/repo")),
@@ -630,8 +628,8 @@ mod tests {
 
     #[test]
     fn cwd_equal_to_project_root_is_not_duplicated() {
-        // The common case — launched at the repo root — must read its own
-        // `.zeroth/skills` once, not twice.
+        // The ordinary case, launched at the repository root, must scan its
+        // own `.zeroth/skills` exactly once.
         let search_roots = skill_roots(
             Path::new("/work"),
             Some(Path::new("/work")),
@@ -649,9 +647,9 @@ mod tests {
             !main_prompt.contains("Black Cat"),
             "main coding prompt should stay lean without persona noise"
         );
-        // The site URL belongs to the attribution templates the prompt asks the
-        // agent to append, not to the prompt's own voice: it may appear only on
-        // a "Generated with [Zeroth]" line.
+        // The site URL belongs to the attribution line the prompt appends, not
+        // to the prompt's own voice, so it may occur only on a
+        // "Generated with [Zeroth]" line.
         for line in main_prompt.lines() {
             if line.contains("https://zeroth.yxxbc.bid") {
                 assert!(
@@ -662,9 +660,9 @@ mod tests {
         }
         assert!(main_prompt.contains("zeroth-project"));
 
-        // `remember` can be turned off (`Settings::project_memory`,
-        // `docs/state/agent-memory.md`), so the prompt must not order a call to
-        // a tool the request may not offer: the instruction is conditional.
+        // `remember` is optional (`Settings::project_memory`,
+        // `docs/state/agent-memory.md`), so the prompt cannot command a tool the
+        // request may omit; the instruction has to be conditional.
         for line in main_prompt.lines().filter(|l| l.contains("`remember`")) {
             assert!(
                 line.contains("If a `remember` tool is offered")
@@ -697,9 +695,13 @@ mod tests {
     #[test]
     fn every_skill_md_in_a_root_is_discovered() {
         let scratch = tempfile::tempdir().expect("tempdir");
-        seed_skill(scratch.path(), "commit", &skill_doc("Make a commit.", "Do it."));
+        seed_skill(
+            scratch.path(),
+            "commit",
+            &skill_doc("Make a commit.", "Do it."),
+        );
         seed_skill(scratch.path(), "pdf", &skill_doc("Read PDFs.", "Open it."));
-        // A directory with no SKILL.md is not a skill — skipped in silence.
+        // A directory lacking SKILL.md is not a skill and is skipped quietly.
         std::fs::create_dir_all(scratch.path().join("not-a-skill")).expect("mkdir");
 
         let (skills, faults) = discover_skills(&[scratch.path().to_path_buf()]);
@@ -764,7 +766,11 @@ mod tests {
                 .contains("Use the palette.")
         );
         std::fs::remove_file(scratch.path().join("dataviz/SKILL.md")).expect("rm");
-        let repeated = run_skill_tool(&catalogue, &mut seen, &tool_req(r#"{"skill":" /DATAVIZ "}"#));
+        let repeated = run_skill_tool(
+            &catalogue,
+            &mut seen,
+            &tool_req(r#"{"skill":" /DATAVIZ "}"#),
+        );
         assert!(
             repeated.ok,
             "a duplicate must not reread the file: {}",
@@ -793,7 +799,11 @@ mod tests {
         assert!(!run_skill_tool(&catalogue, &mut seen, &req).ok);
         seed_skill(scratch.path(), "x", "broken frontmatter");
         assert!(!run_skill_tool(&catalogue, &mut seen, &req).ok);
-        seed_skill(scratch.path(), "x", &skill_doc("X.", "repaired instructions"));
+        seed_skill(
+            scratch.path(),
+            "x",
+            &skill_doc("X.", "repaired instructions"),
+        );
         let repaired = run_skill_tool(&catalogue, &mut seen, &req);
         assert!(repaired.ok);
         assert!(
@@ -893,8 +903,8 @@ mod tests {
             repeated.ok && repeated.context.is_none(),
             "a masked path must not cause a reload"
         );
-        // A secret added since the first load must not hide an earlier raw
-        // header from the same reconstruction either.
+        // A secret registered after the first load must not mask an earlier
+        // raw header in the same reconstruction.
         let unmasked_body =
             render_skill_body(&catalogue.find("x").expect("skill").dir, "instructions");
         let unmasked = vec![
@@ -929,11 +939,7 @@ mod tests {
                 .is_some()
         );
         let mut child = LoadedSkills::from_history(&shared, std::iter::empty(), None);
-        assert!(
-            run_skill_tool(&shared, &mut child, &req)
-                .context
-                .is_some()
-        );
+        assert!(run_skill_tool(&shared, &mut child, &req).context.is_some());
         catalogue.replace(catalogue.snapshot());
         assert!(
             run_skill_tool(&catalogue, &mut lead, &req)
@@ -978,9 +984,9 @@ mod tests {
 
     #[test]
     fn dollar_signs_in_bodies_survive_rendering() {
-        // The executor renders the body with no substitution pass at all
-        // (docs/tools/skills.md), so a skill whose instructions *talk about*
-        // `$ARGUMENTS` hands the model those words rather than a blank.
+        // The executor renders bodies without any substitution pass
+        // (docs/tools/skills.md), so instructions that *mention* `$ARGUMENTS`
+        // reach the model as those words, not as an empty string.
         let scratch = tempfile::tempdir().expect("tempdir");
         seed_skill(
             scratch.path(),
@@ -1004,9 +1010,9 @@ mod tests {
 
     #[test]
     fn legacy_args_field_is_tolerated() {
-        // The parameter is gone from the schema, but a resumed rollout can
-        // still replay a call recorded when it existed. Ignoring the field
-        // keeps that load working; refusing it would break `/resume`.
+        // The schema no longer offers the parameter, yet a resumed rollout may
+        // replay an old call carrying it. Accepting the stray field keeps that
+        // load alive; rejecting it would break `/resume`.
         let scratch = tempfile::tempdir().expect("tempdir");
         seed_skill(scratch.path(), "dataviz", &skill_doc("Charts.", "# Charts"));
         let (skills, _) = discover_skills(&[scratch.path().to_path_buf()]);
@@ -1026,8 +1032,8 @@ mod tests {
 
     #[test]
     fn unknown_names_fail_red_but_recoverable() {
-        // Red, with the names listed — so the model can correct itself in the
-        // same turn rather than ending the round on an error.
+        // Red, with the available names attached, so the model can retry within
+        // the same turn instead of ending the round on an error.
         let catalogue = SkillRegistry::new(Vec::new());
         let result = run_skill_tool(
             &catalogue,
@@ -1100,8 +1106,8 @@ mod tests {
 
     #[test]
     fn edits_after_discovery_are_read_at_load_time() {
-        // Discovery does not freeze the body: an edit before this context
-        // first loads the skill must reach the model.
+        // Discovery does not freeze a body: an edit made before this context
+        // first loads the skill must be what the model sees.
         let scratch = tempfile::tempdir().expect("tempdir");
         seed_skill(scratch.path(), "x", &skill_doc("X.", "old body"));
         let (skills, _) = discover_skills(&[scratch.path().to_path_buf()]);
@@ -1116,7 +1122,7 @@ mod tests {
         assert!(result.context.expect("body").contains("new body"));
     }
 
-    // ===== built-in skills (docs/tools/skills.md) =====
+    // ===== shipped skills (docs/tools/skills.md) =====
 
     #[test]
     fn sync_retains_edits_and_rewrites_missing_files() {
@@ -1136,8 +1142,8 @@ mod tests {
         );
         std::fs::write(&reference, "custom license").expect("edit license");
         assert!(sync_builtin_skills(&base).is_empty());
-        // An edited built-in is the user's to keep (Phase 102's contract, and
-        // `docs/tools/skills.md`): a release never clobbers an edit.
+        // An edited built-in belongs to the user (Phase 102's contract,
+        // `docs/tools/skills.md`); a release never overwrites an edit.
         assert_eq!(
             std::fs::read_to_string(&skill).expect("read"),
             skill_doc("Mine.", "custom design workflow")
@@ -1162,9 +1168,8 @@ mod tests {
 
     #[test]
     fn stale_builtins_are_removed_on_sync() {
-        // The manifest names what an earlier sync wrote; a name it lists that
-        // this binary no longer ships is a retired built-in, and the directory
-        // goes with it.
+        // The manifest records what an earlier sync wrote. A listed name this
+        // binary no longer ships is retired, and its directory is removed.
         let scratch = tempfile::tempdir().expect("tempdir");
         let base = scratch.path().join("skills");
         assert!(sync_builtin_skills(&base).is_empty());
@@ -1174,8 +1179,8 @@ mod tests {
         std::fs::write(retired.join(SKILL_FILE_NAME), body).expect("write");
         let manifest = base.join(BUILTIN_MANIFEST);
         let mut names = std::fs::read_to_string(&manifest).expect("manifest");
-        // Record the retired file **as we wrote it** (its fingerprint), so the
-        // sync recognises the copy as ours and removes it.
+        // Record the retired file exactly as we wrote it, fingerprint and all,
+        // so the next sync identifies the copy as ours and deletes it.
         names.push_str(&format!(
             "retired-skill/SKILL.md\t{}\n",
             zeroth_model::trust::fingerprint(body.as_bytes())
@@ -1191,8 +1196,8 @@ mod tests {
 
     #[test]
     fn unlisted_skills_survive_sync() {
-        // The whole reason the manifest exists: `~/.zeroth/skills` is where a
-        // user writes their own skills too, and a mirror would delete them.
+        // This is why the manifest exists: users also write their own skills in
+        // `~/.zeroth/skills`, and a mirroring sync would delete them.
         let scratch = tempfile::tempdir().expect("tempdir");
         let base = scratch.path().join("skills");
         assert!(sync_builtin_skills(&base).is_empty());
@@ -1209,8 +1214,8 @@ mod tests {
 
     #[test]
     fn builtin_names_are_reclaimed_by_sync() {
-        // A directory we ship *is* ours, whatever was there before: the sync
-        // owns that name. Turning it off is `/skills`, not a local edit.
+        // A directory we ship is ours regardless of its prior contents; the
+        // sync owns that name. Disable it via `/skills`, not a local edit.
         let scratch = tempfile::tempdir().expect("tempdir");
         let base = scratch.path().to_path_buf();
         seed_skill(&base, "zeroth-project", &skill_doc("Mine.", "my own body"));
@@ -1303,14 +1308,14 @@ mod tests {
 
     #[test]
     fn builtin_skills_parse_with_this_crates_loader() {
-        // The seeded bytes are what a session then discovers, so a built-in
-        // that will not parse ships a startup toast to every user.
+        // Sessions discover exactly the seeded bytes, so a built-in that fails
+        // to parse would show every user a startup toast.
         let mut skills = 0;
         for (path, text_bytes) in BUILTIN_SKILL_FILES {
             let (dir, file) = path.split_once('/').expect("a <name>/<file> path");
             if file != SKILL_FILE_NAME {
-                // A skill's other files (references, templates, scripts) ride
-                // along; only the SKILL.md is parsed frontmatter.
+                // Companion files (references, templates, scripts) are seeded
+                // too; only SKILL.md carries parseable frontmatter.
                 assert!(
                     BUILTIN_SKILL_FILES
                         .iter()
@@ -1334,11 +1339,10 @@ mod tests {
 
     #[test]
     fn each_authored_builtin_file_is_embedded() {
-        // A file authored under `prompts/skills/` ships only when it is
-        // listed in `BUILTIN_SKILL_FILES`: one added there and forgotten here
-        // passes every other test and is missing from every install. The
-        // scripts' unit tests (`test_*`) stay in the repository on purpose,
-        // and a bytecode cache is a local leftover of running them.
+        // A file under `prompts/skills/` ships only if `BUILTIN_SKILL_FILES`
+        // lists it; omitting one here passes every other test yet leaves it out
+        // of every install. Script unit tests (`test_*`) intentionally stay in
+        // the repository, and bytecode caches are local run leftovers.
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../prompts/skills");
         let mut authored = Vec::new();
         let mut dirs = vec![base.clone()];
@@ -1378,11 +1382,10 @@ mod tests {
 
     #[test]
     fn every_extra_file_is_referenced_by_its_skill() {
-        // A skill is a directory, so a built-in may seed reference files
-        // beside its SKILL.md — but only the body can send the model to one.
-        // A file nothing names is a file nothing reads, and the pointer's
-        // other direction (the named file is really written) is
-        // `seeded_files_are_discoverable_by_the_walk`.
+        // Skills are directories, so a built-in may seed references beside its
+        // SKILL.md; only the body can direct the model to one. A file nobody
+        // names is a file nobody reads. The reverse check, that a named file is
+        // actually written, is `seeded_files_are_discoverable_by_the_walk`.
         for (path, _) in BUILTIN_SKILL_FILES {
             let (dir, file) = path.split_once('/').expect("a <name>/<file> path");
             if file == SKILL_FILE_NAME {
@@ -1403,15 +1406,13 @@ mod tests {
 
     #[test]
     fn builtin_bodies_have_no_expandable_placeholders() {
-        // A skill body is rendered through the `${…SKILL_DIR}` expansion
-        // before the model ever sees it, so a body that *documents* those
-        // tokens has them rewritten out from under it: a live run read the
-        // sentence naming both spellings as the same path twice, explaining
-        // nothing. Detail that has to survive verbatim belongs in a sibling
-        // file the model *reads* — which is also the multi-file pattern this
-        // skill teaches. (`$ARGUMENTS` used to be the other half of this trap;
-        // the `args` parameter that fed it is gone, so that token is ordinary
-        // prose now.)
+        // Bodies pass through `${…SKILL_DIR}` expansion before reaching the
+        // model, so a body that documents those tokens sees them substituted: a
+        // live run got the same path twice from a sentence naming both
+        // spellings, which explained nothing. Text that must survive verbatim
+        // belongs in a sibling file the model reads, the multi-file pattern
+        // this skill teaches. (`$ARGUMENTS` was the other half of the trap; with
+        // the `args` parameter removed it is now plain prose.)
         for (path, text_bytes) in BUILTIN_SKILL_FILES {
             if !path.ends_with(SKILL_FILE_NAME) {
                 continue;
@@ -1420,8 +1421,8 @@ mod tests {
             let text = std::str::from_utf8(text_bytes).expect("a text skill");
             let body = parse_skill(text, dir).expect("the built-in parses").body;
             let rendered = render_skill_body(Path::new("/seeded"), &body);
-            // The body has to survive the render **verbatim** — a rewrite
-            // anywhere inside it breaks this equality.
+            // The render must preserve the entire body verbatim; any rewrite
+            // inside it breaks this equality.
             assert_eq!(
                 rendered,
                 format!(
@@ -1443,10 +1444,9 @@ mod tests {
 
     #[test]
     fn env_override_disables_builtin_seeding() {
-        // ZEROTH_SKILLS_DIR means "these are the skills, and only these":
-        // writing one of ours into it would both edit a directory the user
-        // curates and un-hermetic every run that points the variable at an
-        // empty temp dir.
+        // `ZEROTH_SKILLS_DIR` means these skills and no others. Seeding one of
+        // ours there would modify a curated directory and break hermetic runs
+        // that point the variable at an empty temp directory.
         assert_eq!(
             builtin_skills_dir(
                 Some(Path::new("/cfg/.zeroth")),
@@ -1469,9 +1469,8 @@ mod tests {
             skills.iter().any(|skill| skill.name == "frontend-design"),
             "the first launch's walk finds the seeded skill: {skills:?}"
         );
-        // Every file of the skill, not just its SKILL.md: the body sends the
-        // model to its sibling reference, and a pointer at a file the seed
-        // skipped is worse than no pointer.
+        // Every file of the skill matters, not just SKILL.md: the body points
+        // at a sibling reference, and a dangling pointer is worse than none.
         for (relative, _) in BUILTIN_SKILL_FILES {
             assert!(
                 base.join(relative).is_file(),

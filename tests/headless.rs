@@ -165,7 +165,10 @@ fn text_output_is_the_answer_and_stderr_stays_empty() {
     assert!(finished.status.success(), "{}", stderr_text(&finished));
     let answer = stdout_text(&finished);
     assert!(answer.contains(DEMO_HANDOFF), "{answer}");
-    assert!(!answer.contains('\x1b'), "stdout carried an escape: {answer:?}");
+    assert!(
+        !answer.contains('\x1b'),
+        "stdout carried an escape: {answer:?}"
+    );
     // A successful run is quiet: stderr carries only diagnostics.
     assert_eq!(stderr_text(&finished), "");
 }
@@ -305,7 +308,12 @@ fn a_slow_writer_is_awaited_and_its_bytes_used() {
 #[test]
 fn an_empty_prompt_is_a_usage_error() {
     let finished = Sandbox::new("empty").demo(&["-p"]);
-    assert_eq!(finished.status.code(), Some(2), "{}", stderr_text(&finished));
+    assert_eq!(
+        finished.status.code(),
+        Some(2),
+        "{}",
+        stderr_text(&finished)
+    );
     assert!(
         stderr_text(&finished).contains("the prompt is empty"),
         "{}",
@@ -351,13 +359,21 @@ fn cwd_selects_the_session_directory() {
     ]);
     assert!(finished.status.success(), "{}", stderr_text(&finished));
     let resolved = std::fs::canonicalize(&elsewhere).expect("the dir resolves");
-    assert_eq!(json_events(&finished)[0]["cwd"], resolved.display().to_string());
+    assert_eq!(
+        json_events(&finished)[0]["cwd"],
+        resolved.display().to_string()
+    );
 }
 
 #[test]
 fn an_unconfigured_model_is_refused_not_demoed() {
     let finished = Sandbox::new("nomodel").refuse_with(&["-p", "hello there"], Stdio::null());
-    assert_eq!(finished.status.code(), Some(1), "{}", stderr_text(&finished));
+    assert_eq!(
+        finished.status.code(),
+        Some(1),
+        "{}",
+        stderr_text(&finished)
+    );
     assert!(
         stderr_text(&finished).contains("no model is configured"),
         "{}",
@@ -383,11 +399,7 @@ fn a_failed_start_still_yields_a_json_result() {
             "No conversation found to continue",
         ),
         (
-            invocation(
-                Some("json"),
-                &["--resume", "no-such-session"],
-                "hello",
-            ),
+            invocation(Some("json"), &["--resume", "no-such-session"], "hello"),
             "No session found for id: no-such-session",
         ),
     ];
@@ -406,7 +418,9 @@ fn a_failed_start_still_yields_a_json_result() {
         assert_eq!(closing["subtype"], "error_during_execution", "{args:?}");
         assert_eq!(closing["is_error"], true, "{args:?}");
         assert!(
-            closing["error"].as_str().is_some_and(|text| text.contains(reason)),
+            closing["error"]
+                .as_str()
+                .is_some_and(|text| text.contains(reason)),
             "{args:?}: {closing}"
         );
         // Stderr repeats the reason, as it does for every failure.
@@ -747,7 +761,9 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String)> {
 }
 
 fn window_start(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|window| window == needle)
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 fn announced_length(head: &str) -> usize {
@@ -821,7 +837,8 @@ fn continuing_keeps_the_project_reminder_at_the_front() {
     );
 
     let earlier: serde_json::Value = serde_json::from_str(&earlier[1]).expect("initial request");
-    let later: serde_json::Value = serde_json::from_str(&transcripts[2]).expect("continued request");
+    let later: serde_json::Value =
+        serde_json::from_str(&transcripts[2]).expect("continued request");
     let prefix = earlier["messages"].as_array().expect("original messages");
     let next = later["messages"].as_array().expect("continued messages");
     let original_user = prefix
@@ -870,16 +887,26 @@ fn approval_required_is_refused_and_reported_to_the_model() {
     // The model read why, in the tool result of its second request.
     let transcripts = stub.chat_requests();
     assert_eq!(transcripts.len(), 2, "{transcripts:?}");
-    assert!(transcripts[1].contains("non-interactive"), "{}", transcripts[1]);
+    assert!(
+        transcripts[1].contains("non-interactive"),
+        "{}",
+        transcripts[1]
+    );
     // …and it is said on stderr, beside the flag that decides it.
-    assert!(stderr_text(&finished).contains("needed approval"), "{}", stderr_text(&finished));
+    assert!(
+        stderr_text(&finished).contains("needed approval"),
+        "{}",
+        stderr_text(&finished)
+    );
     // AskUserQuestion is never offered to a run nobody can answer. Check the
     // tool definitions, not the raw body: the system prompt may *mention* the
     // tool's name while explaining the tool groups.
-    let initial: serde_json::Value = serde_json::from_str(&transcripts[0]).expect("the request body");
+    let initial: serde_json::Value =
+        serde_json::from_str(&transcripts[0]).expect("the request body");
     let offers_ask = initial["tools"].as_array().is_some_and(|tools| {
         tools.iter().any(|call_line| {
-            call_line.get("function")
+            call_line
+                .get("function")
                 .and_then(|function| function.get("name"))
                 .and_then(serde_json::Value::as_str)
                 == Some("askuserquestion")
@@ -895,7 +922,11 @@ fn master_mode_executes_the_call_successfully() {
     let finished = backend_run(
         &sandbox,
         &stub,
-        &invocation(None, &["--verbose", "--permission-mode", "master"], "make it"),
+        &invocation(
+            None,
+            &["--verbose", "--permission-mode", "master"],
+            "make it",
+        ),
     );
     assert!(finished.status.success(), "{}", stderr_text(&finished));
     assert!(marker_exists(&sandbox), "the command ran");
@@ -920,7 +951,12 @@ fn max_turns_stops_before_the_unaffordable_reply() {
             "make it",
         ),
     );
-    assert_eq!(finished.status.code(), Some(1), "{}", stderr_text(&finished));
+    assert_eq!(
+        finished.status.code(),
+        Some(1),
+        "{}",
+        stderr_text(&finished)
+    );
     let result = &json_events(&finished)[0];
     assert_eq!(result["subtype"], "error_max_turns");
     assert_eq!(result["is_error"], true);
@@ -976,7 +1012,8 @@ fn a_never_finishing_background_agent_is_bounded() {
     assert!(finished.status.success(), "{}", stderr_text(&finished));
     assert_eq!(stdout_text(&finished), "Done.\n");
     assert!(
-        stderr_text(&finished).contains("stopped 1 background agent still running: Make the marker"),
+        stderr_text(&finished)
+            .contains("stopped 1 background agent still running: Make the marker"),
         "{}",
         stderr_text(&finished)
     );
@@ -1020,7 +1057,11 @@ fn a_background_agent_completion_produces_the_answer() {
     let result = json_events.last().expect("a result");
     assert_eq!(result["subtype"], "success");
     assert_eq!(result["result"], "Done.");
-    assert!(!stderr_text(&finished).contains("stopped"), "{}", stderr_text(&finished));
+    assert!(
+        !stderr_text(&finished).contains("stopped"),
+        "{}",
+        stderr_text(&finished)
+    );
 }
 
 #[test]
@@ -1145,7 +1186,12 @@ fn a_signal_halts_the_run_but_still_reports() {
         .expect("kill runs");
     assert!(sent.success());
     let finished = child.wait_with_output().expect("the run ends");
-    assert_eq!(finished.status.code(), Some(143), "{}", stderr_text(&finished));
+    assert_eq!(
+        finished.status.code(),
+        Some(143),
+        "{}",
+        stderr_text(&finished)
+    );
     let json_events = json_events(&finished);
     let result = json_events.last().expect("a result, even interrupted");
     assert_eq!(result["type"], "result");
@@ -1244,7 +1290,9 @@ fn the_rollout_logs_requests_and_call_outcomes() {
     assert_eq!(call_line["exit_code"], 3);
     assert_eq!(call_line["error_kind"], "tool_error");
     assert!(
-        call_line["duration_ms"].as_u64().is_some_and(|ms| ms >= 200),
+        call_line["duration_ms"]
+            .as_u64()
+            .is_some_and(|ms| ms >= 200),
         "{call_line}"
     );
     assert!(
