@@ -375,9 +375,11 @@ impl InputQueue {
 #[cfg(unix)]
 #[must_use]
 pub fn foreground_program(master: &std::fs::File) -> Option<String> {
+    // Linux reads the group name out of /proc; everywhere else there is no
+    // process table to ask.
     #[cfg(target_os = "linux")]
     {
-        return crate::pty::probe::group_program(foreground_group(master)?);
+        crate::pty::probe::group_program(foreground_group(master)?)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -404,7 +406,7 @@ fn foreground_group(master: &std::fs::File) -> Option<u32> {
 pub fn foreground_node_repl(master: &std::fs::File) -> bool {
     #[cfg(target_os = "linux")]
     {
-        return foreground_group(master).is_some_and(crate::pty::probe::group_runs_node_repl);
+        foreground_group(master).is_some_and(crate::pty::probe::group_runs_node_repl)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -458,7 +460,7 @@ fn open_master() -> std::io::Result<std::os::fd::OwnedFd> {
         // `rustix::io::Errno` while the caller wants `std::io::Error`; `From`
         // bridges them, but the conversion has to be spelled out.
         let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
-        return rustix::pty::openpt(flags).map_err(std::io::Error::from);
+        rustix::pty::openpt(flags).map_err(std::io::Error::from)
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {

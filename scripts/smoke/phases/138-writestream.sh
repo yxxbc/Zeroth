@@ -181,9 +181,12 @@ count_samples() { awk -F'\t' "$1" "$samples" | wc -l | tr -d ' '; }
 past_ten="$(count_samples '$1 ~ /^⎿  Writing [0-9]+ lines…$/ && $3 > 10')"
 bottom_from_one="$(count_samples '$1 ~ /^⎿  Writing/ && $3 > 10 && $2 == 1')"
 distinct_bottoms="$(awk -F'\t' '$1 ~ /^⎿  Writing/ && $3 > 10 { print $3 }' "$samples" | sort -un | wc -l | tr -d ' ')"
-head_shown="$(count_samples '$2 == 1 && $3 == 10')"
+# The committed head is read off the settled pane, not the samples: the sampler
+# stops at `Done.`, and on a loaded machine the commit can land just after it.
+head_shown=0
+printf '%s\n' "$live" | grep -qE '^ *1 row 01 = 1$' && head_shown=1
 
-note "$past_ten samples past ten lines, $distinct_bottoms distinct bottom rows, $head_shown head samples"
+note "$past_ten samples past ten lines, $distinct_bottoms distinct bottom rows, committed head=$head_shown"
 [ "$past_ten" -ge 5 ] || fail "the live write never streamed past ten lines on screen"
 [ "$distinct_bottoms" -ge 5 ] || fail "the window's bottom row never moved down the file"
 expect_eq "$bottom_from_one" "0" "a window past ten lines still showed line 1"

@@ -1248,10 +1248,11 @@ fn is_node_repl_process(pid: u32) -> bool {
 pub fn group_program(group: u32) -> Option<String> {
     let mut pid = group;
     for _ in 0..PROBE_MAX_DEPTH {
+        // The LAST candidate, which is the one the kernel listed most
+        // recently — the shell's newest child.
         let next = children_of(pid)
             .into_iter()
-            .filter(|&candidate| runs_in_group(candidate, group))
-            .next_back();
+            .rfind(|&candidate| runs_in_group(candidate, group));
         match next {
             Some(child) => pid = child,
             None => break,

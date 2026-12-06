@@ -77,6 +77,12 @@ PALETTE_ENTRY="${PALETTE_ROW}[a-z0-9-]+ {2,}[^ /]"
 # The dummy's pre-stream pause. The default is 3s; the suite shortens it so
 # turns arrive quickly, and a phase that needs a visible pause overrides it.
 SMOKE_STARTUP_MS="${SMOKE_STARTUP_MS:-50}"
+# How long `launch` and `trust_hooks` wait for the first frame. A CAP, not a
+# sleep: the wait returns the instant the frame matches, so a fast machine pays
+# nothing. It is generous because a CI runner sharing four cores between four
+# phases takes many times a laptop's first-frame time, and a too-tight cap
+# fails every phase that phase 144's `-j 4` run collides with.
+SMOKE_STARTUP_WAIT="${SMOKE_STARTUP_WAIT:-30}"
 # Sampling cadence for every poll loop below.
 SMOKE_POLL_INTERVAL="${SMOKE_POLL_INTERVAL:-0.03}"
 # Gap between typed text and the Enter that submits it. Keys arriving in one
@@ -529,8 +535,8 @@ launch() {
 		tmux new-session -d -s "$sess" -x "$cols" -y "$rows" "$cmd"
 	fi
 	if [ -n "$needle" ]; then
-		if ! wait_for 10 "$sess" -E "$needle"; then
-			fail "the app never came up in session $sess (no '$needle' within 10s)"
+		if ! wait_for "$SMOKE_STARTUP_WAIT" "$sess" -E "$needle"; then
+			fail "the app never came up in session $sess (no '$needle' within ${SMOKE_STARTUP_WAIT}s)"
 			return 1
 		fi
 	fi
@@ -544,12 +550,12 @@ launch() {
 # next. A phase whose config home already trusts its hooks never sees it.
 trust_hooks() {
 	local sess="$1"
-	if ! wait_for 10 "$sess" -F "Esc to continue without trusting"; then
+	if ! wait_for "$SMOKE_STARTUP_WAIT" "$sess" -F "Esc to continue without trusting"; then
 		fail "the startup review never asked about the hooks in session $sess"
 		return 1
 	fi
 	tmux send-keys -t "$sess" Enter
-	if ! wait_for 10 "$sess" -E '^❯'; then
+	if ! wait_for "$SMOKE_STARTUP_WAIT" "$sess" -E '^❯'; then
 		fail "the composer never came back after the hooks review in session $sess"
 		return 1
 	fi
