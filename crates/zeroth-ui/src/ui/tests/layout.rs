@@ -15,6 +15,102 @@ use crate::ui::wrap::cols;
 use zeroth_model::hooks::{HooksFile, HooksOverview};
 use zeroth_model::input::{KeyCode, KeyEvent, KeyModifiers};
 
+/// 空闲状态下、没有任何附加行的实时区高度。
+fn idle_height(input: &TextArea, width: u16, terminal: u16) -> u16 {
+    live_height(input, width, terminal, false, 0, 0, 0, 0, 0, 0, 0)
+}
+
+/// 流式进行中、预览占 `preview` 行的高度。
+fn strip_height(input: &TextArea, width: u16, terminal: u16, preview: u16) -> u16 {
+    live_height(input, width, terminal, true, preview, 0, 0, 0, 0, 0, 0)
+}
+
+/// 一个重钉结果。
+fn pinned(scroll_up: u16, top: u16, clear_below: u16) -> Repin {
+    Repin {
+        scroll_up,
+        top,
+        clear_below,
+    }
+}
+
+/// 后台管理器页面的纯文本行。
+fn background_text(state: &App, width: u16) -> Vec<String> {
+    background_view_lines(state, width)
+        .iter()
+        .map(|line| plain(line).trim_end().to_string())
+        .collect()
+}
+
+/// 空闲输入框再加一个 `band` 行的命令带区。
+fn height_with_band(input: &TextArea, width: u16, terminal: u16, band: u16) -> u16 {
+    live_height(input, width, terminal, false, 0, 0, 0, 0, band, 0, 0)
+}
+
+/// 空闲输入框再加一个页脚行。
+fn height_with_footer(input: &TextArea, width: u16, terminal: u16) -> u16 {
+    live_height(input, width, terminal, false, 0, 0, 0, 0, 0, 1, 0)
+}
+
+/// 空闲输入框再加提示条的行。
+fn height_with_toast(input: &TextArea, width: u16, terminal: u16, toast: u16) -> u16 {
+    live_height(input, width, terminal, false, 0, 0, 0, toast, 0, 0, 0)
+}
+
+/// 按 `main.rs::draw` 的同一批计数求实时区高度。
+fn pipeline_height(app: &App, width: u16, height: u16) -> u16 {
+    let band = band_rows(app, width);
+    live_height(
+        &app.editor.input,
+        width,
+        height,
+        strip_has_status(app),
+        preview_rows(app, width),
+        0,
+        queued_rows(app, width),
+        0,
+        band,
+        footer_rows(app, band),
+        0,
+    )
+}
+
+/// 一条文件搜索命中。
+fn matched(path: &str, score: i32) -> FileMatch {
+    FileMatch {
+        path: path.into(),
+        score,
+    }
+}
+
+/// 该行是否带着 hooks 的选中标记。
+fn has_hooks_marker(line: &Line<'_>) -> bool {
+    line.spans
+        .iter()
+        .any(|span| span.content.as_ref() == crate::ui::theme::HOOKS_MARKER)
+}
+
+/// 选中标记所在的页面行。
+fn hooks_marker_row(lines: &[Line<'_>]) -> usize {
+    lines
+        .iter()
+        .position(|line| has_hooks_marker(line))
+        .expect("an action row carries the ❯")
+}
+
+/// 画一幅覆盖层，返回画面与其光标座位。
+fn overlay_seat(
+    width: u16,
+    height: u16,
+    draw: impl FnOnce(Rect, &mut Buffer),
+) -> (Buffer, (u16, u16)) {
+    let area = Rect::new(0, 0, width, height);
+    let mut buf = Buffer::empty(area);
+    draw(area, &mut buf);
+    let seat = overlay_cursor_seat(&buf);
+    (buf, seat)
+}
+
 #[test]
 fn preview_rows_reports_the_injected_stream_preview_height() {
     // 只有边界的 StreamRender 知道多行预览的高度，所以由它注入行数
@@ -78,23 +174,11 @@ fn live_height_is_minimal_for_short_input() {
     // 条）= LIVE_MIN_HEIGHT (3)。
     assert_eq!(LIVE_MIN_HEIGHT, 3);
     assert_eq!(
-        live_height(&TextArea::from_text(""), 40, 24, false, 0, 0, 0, 0, 0, 0, 0),
+        idle_height(&TextArea::from_text(""), 40, 24),
         LIVE_MIN_HEIGHT
     );
     assert_eq!(
-        live_height(
-            &TextArea::from_text("hi"),
-            40,
-            24,
-            false,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0
-        ),
+        idle_height(&TextArea::from_text("hi"), 40, 24),
         LIVE_MIN_HEIGHT
     );
 }
@@ -107,8 +191,8 @@ fn live_height_adds_the_streaming_strip_above_the_box() {
     for input in ["", "hi", "a\nb\nc"] {
         let ta = TextArea::from_text(input);
         assert_eq!(
-            live_height(&ta, 40, 24, true, 1, 0, 0, 0, 0, 0, 0),
-            live_height(&ta, 40, 24, false, 0, 0, 0, 0, 0, 0, 0) + 4,
+            strip_height(&ta, 40, 24, 1),
+            idle_height(&ta, 40, 24) + 4,
             "streaming adds the preview + gap + status + gap rows for {input:?}"
         );
     }
@@ -118,22 +202,7 @@ fn live_height_adds_the_streaming_strip_above_the_box() {
 fn live_height_grows_one_row_per_wrapped_input_line() {
     // 空闲、显式三行 → 输入框有三行文本，所以实时区高 2（两条横线）+ 3
     // = 5 行。
-    assert_eq!(
-        live_height(
-            &TextArea::from_text("a\nb\nc"),
-            40,
-            24,
-            false,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0
-        ),
-        5
-    );
+    assert_eq!(idle_height(&TextArea::from_text("a\nb\nc"), 40, 24), 5);
 }
 
 #[test]
@@ -142,19 +211,7 @@ fn live_height_grows_when_a_long_line_soft_wraps() {
     // 输入区宽度 = 10 - 2（提示符）- 1（光标列，docs/input/textarea.md）
     // = 7，因此 16 列占三行 → 高度 5。
     assert_eq!(
-        live_height(
-            &TextArea::from_text("abcdefghijklmnop"),
-            10,
-            24,
-            false,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0
-        ),
+        idle_height(&TextArea::from_text("abcdefghijklmnop"), 10, 24),
         5
     );
 }
@@ -163,7 +220,7 @@ fn live_height_grows_when_a_long_line_soft_wraps() {
 fn live_height_is_clamped_to_the_terminal_height() {
     let many = TextArea::from_text(&"a\n".repeat(50));
     assert_eq!(
-        live_height(&many, 40, 10, false, 0, 0, 0, 0, 0, 0, 0),
+        idle_height(&many, 40, 10),
         10,
         "never taller than the screen"
     );
@@ -192,49 +249,21 @@ fn a_scroll_anchor_is_the_tail_exactly_at_the_bottom() {
 #[test]
 fn repin_keeps_the_box_top_anchored_growing_downward() {
     // 下方还有空间：原地长高，顶部不动，不滚动，也无需清理。
-    assert_eq!(
-        repin(3, 4, 6, 24),
-        Repin {
-            scroll_up: 0,
-            top: 3,
-            clear_below: 0
-        }
-    );
+    assert_eq!(repin(3, 4, 6, 24), pinned(0, 3, 0));
     // 高度未变且本就放得下时，什么也不做。
-    assert_eq!(
-        repin(10, 5, 5, 24),
-        Repin {
-            scroll_up: 0,
-            top: 10,
-            clear_below: 0
-        }
-    );
+    assert_eq!(repin(10, 5, 5, 24), pinned(0, 10, 0));
 }
 
 #[test]
 fn repin_clears_below_on_a_shrink_and_leaves_the_top_put() {
     // 收缩会把底边上提；让出来的两行需要擦成空白。
-    assert_eq!(
-        repin(3, 6, 4, 24),
-        Repin {
-            scroll_up: 0,
-            top: 3,
-            clear_below: 2
-        }
-    );
+    assert_eq!(repin(3, 6, 4, 24), pinned(0, 3, 2));
 }
 
 #[test]
 fn repin_scrolls_up_only_when_the_box_overflows_the_bottom() {
     // 已经贴底（顶部 20 + 新高度 6 = 26 > 24）：向上滚 2 行再钉住。
-    assert_eq!(
-        repin(20, 4, 6, 24),
-        Repin {
-            scroll_up: 2,
-            top: 18,
-            clear_below: 0
-        }
-    );
+    assert_eq!(repin(20, 4, 6, 24), pinned(2, 18, 0));
 }
 
 #[test]
@@ -356,32 +385,8 @@ fn cursor_row_sits_on_the_prompt_row_while_a_turn_streams() {
 
 #[test]
 fn live_height_adds_the_command_menu_band() {
-    let closed = live_height(
-        &TextArea::from_text("hi"),
-        40,
-        24,
-        false,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-    );
-    let open = live_height(
-        &TextArea::from_text("/"),
-        40,
-        24,
-        false,
-        0,
-        0,
-        0,
-        0,
-        MENU_MAX_ROWS,
-        0,
-        0,
-    );
+    let closed = idle_height(&TextArea::from_text("hi"), 40, 24);
+    let open = height_with_band(&TextArea::from_text("/"), 40, 24, MENU_MAX_ROWS);
     assert_eq!(open, closed + MENU_MAX_ROWS, "the menu band adds its rows");
 }
 
@@ -401,8 +406,8 @@ fn live_height_grows_with_the_queue() {
 fn live_height_adds_the_footer_row() {
     let ta = TextArea::from_text("hi");
     assert_eq!(
-        live_height(&ta, 40, 24, false, 0, 0, 0, 0, 0, 1, 0),
-        live_height(&ta, 40, 24, false, 0, 0, 0, 0, 0, 0, 0) + 1,
+        height_with_footer(&ta, 40, 24),
+        idle_height(&ta, 40, 24) + 1,
         "the footer adds its row at the very bottom"
     );
 }
@@ -410,21 +415,9 @@ fn live_height_adds_the_footer_row() {
 #[test]
 fn live_height_reserves_exactly_one_row_for_the_toast() {
     let mut state = App::new();
-    let without = live_height(&state.editor.input, 60, 24, false, 0, 0, 0, 0, 0, 0, 0);
+    let without = idle_height(&state.editor.input, 60, 24);
     state.show_toast("hi", ToastKind::Info);
-    let with = live_height(
-        &state.editor.input,
-        60,
-        24,
-        false,
-        0,
-        0,
-        0,
-        toast_rows(&state),
-        0,
-        0,
-        0,
-    );
+    let with = height_with_toast(&state.editor.input, 60, 24, toast_rows(&state));
     assert_eq!(with, without + 1, "the toast adds exactly one row");
 }
 
@@ -442,20 +435,7 @@ fn render_pipeline_survives_extreme_terminal_sizes() {
             for &h in &heights {
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // 对应 main.rs::draw
-                    let band = band_rows(app, w);
-                    let lh = live_height(
-                        &app.editor.input,
-                        w,
-                        h,
-                        strip_has_status(app),
-                        preview_rows(app, w),
-                        0,
-                        queued_rows(app, w),
-                        0,
-                        band,
-                        footer_rows(app, band),
-                        0,
-                    );
+                    let lh = pipeline_height(app, w, h);
                     let area = Rect::new(0, 0, w, lh.clamp(1, h.max(1)));
                     let mut buf = Buffer::empty(area);
                     render_live(area, &mut buf, app);
@@ -492,7 +472,7 @@ fn render_pipeline_survives_extreme_terminal_sizes() {
 #[test]
 fn the_search_cursor_clamps_inside_a_narrow_terminal() {
     let state = searching(&["git status"], "a very very long query indeed");
-    let h = live_height(&state.editor.input, 20, 24, false, 0, 0, 0, 0, 0, 1, 0);
+    let h = height_with_footer(&state.editor.input, 20, 24);
     let area = Rect::new(0, 0, 20, h);
     let (x, _) = cursor_position(area, &state);
     assert!(x < 20, "clamped inside the width");
@@ -709,24 +689,13 @@ fn the_manager_list_shows_title_count_rows_and_hints() {
         state.bg_started(&format!("bash_{}", i + 1), cmd, None, true, None);
     }
     state.open_background_view();
-    let texts: Vec<String> = background_view_lines(&state, 74)
-        .iter()
-        .map(|l| plain(l).trim_end().to_string())
-        .collect();
-    assert_eq!(texts[0], "─".repeat(74), "top rule");
-    assert_eq!(texts[1], "  Background");
-    assert_eq!(texts[2], "  3 active shells");
-    assert_eq!(texts[3], "");
-    assert_eq!(texts[4], "  ❯ ping -c 100 x.com (running)");
-    assert_eq!(texts[5], "    ping -c 100 facebook.com (running)");
-    assert_eq!(texts[6], "    ping -c 100 google.com (running)");
-    assert_eq!(texts[7], "");
-    assert_eq!(
-        texts[8],
-        "  ↑/↓ to select · Enter to view · x to stop · Esc to close"
+    let texts = background_text(&state, 74);
+    let rule = "─".repeat(74);
+    let expected = format!(
+        "{rule}\n  Background\n  3 active shells\n\n  ❯ ping -c 100 x.com (running)\n    ping -c 100 facebook.com (running)\n    ping -c 100 google.com (running)\n\n  ↑/↓ to select · Enter to view · x to stop · Esc to close\n{rule}"
     );
-    assert_eq!(texts[9], "─".repeat(74), "bottom rule");
-    assert_eq!(texts.len(), 10);
+    assert_eq!(texts.join("\n"), expected);
+    assert_eq!(texts.len(), 10, "ten rows in all");
     // 高度辅助函数预留的行数恰好等于实际绘制的行数。
     assert_eq!(background_view_height(&state, 74, 40), Some(10));
 }
@@ -742,23 +711,23 @@ fn the_manager_details_page_shows_fields_and_the_output_box() {
     state.panels.background_view = Some(BackgroundView::Details {
         id: "bash_1".to_string(),
     });
-    let texts: Vec<String> = background_view_lines(&state, 74)
-        .iter()
-        .map(|l| plain(l).trim_end().to_string())
-        .collect();
-    assert_eq!(texts[1], "  Shell details");
-    assert_eq!(texts[3], "  Status:   running");
-    assert_eq!(texts[4], "  Runtime:  3s");
-    assert_eq!(texts[5], "  Command:  ping -c 120 x.com");
-    assert_eq!(texts[7], "  Output:");
+    let texts = background_text(&state, 74);
+    assert_eq!(
+        texts[1..6].join("\n"),
+        "  Shell details\n\n  Status:   running\n  Runtime:  3s\n  Command:  ping -c 120 x.com"
+    );
+    assert_eq!(texts[7], "  Output:", "the output box follows a gap");
     assert!(texts[8].starts_with("  ╭") && texts[8].ends_with('╮'));
     // 输入框贴住最后几行：seq=3..=12 填满它内部的 10 行。
     assert!(
         texts[9].contains("seq=3"),
-        "tails the newest lines: {texts:?}"
+        "the newest lines are at the tail: {texts:?}"
     );
-    assert!(texts[18].contains("seq=12"));
-    assert!(texts[19].starts_with("  ╰") && texts[19].ends_with('╯'));
+    assert!(
+        texts[18].contains("seq=12") && texts[19].starts_with("  ╰"),
+        "{texts:?}"
+    );
+    assert!(texts[19].ends_with('╯'), "the output box closes: {texts:?}");
     assert_eq!(texts[20], "  Showing 10 lines");
     assert_eq!(texts[21], "");
     assert_eq!(
@@ -785,19 +754,16 @@ fn the_details_page_humanizes_the_runtime_and_wraps_the_command() {
     state.panels.background_view = Some(BackgroundView::Details {
         id: "b1".to_string(),
     });
-    let texts: Vec<String> = background_view_lines(&state, 60)
-        .iter()
-        .map(|l| plain(l).trim_end().to_string())
-        .collect();
+    let texts = background_text(&state, 60);
     assert!(texts.iter().any(|t| t == "  Runtime:  2m 3s"), "{texts:?}");
-    let cmd_row = texts
+    let lead = texts
         .iter()
         .position(|t| t.starts_with("  Command:  for i in"))
         .expect("the command field leads its first row");
+    let follow = &texts[lead + 1];
     assert!(
-        texts[cmd_row + 1].starts_with("            "),
-        "continuations align under the value column: {:?}",
-        texts[cmd_row + 1]
+        follow.starts_with("            "),
+        "continuations align under the value column: {follow:?}"
     );
     let joined: String = texts.join(" ");
     assert!(
@@ -829,15 +795,12 @@ fn the_details_page_names_a_subagent_launcher() {
     state.panels.background_view = Some(BackgroundView::Details {
         id: "b1".to_string(),
     });
-    let texts: Vec<String> = background_view_lines(&state, 74)
-        .iter()
-        .map(|l| plain(l).trim_end().to_string())
-        .collect();
+    let texts = background_text(&state, 74);
     assert!(
         texts
             .iter()
             .any(|t| t == "  From:     general-purpose agent"),
-        "{texts:?}"
+        "the launcher names its origin: {texts:?}"
     );
 }
 
@@ -951,30 +914,21 @@ fn sweep_apps() -> Vec<(&'static str, App)> {
         state.overlays.file_search = Some(FileSearch {
             selected: 0,
             query: "src世界🎉al".into(),
-            matches: vec![
-                FileMatch {
-                    path: "src/app.rs".into(),
-                    score: 10,
-                },
-                FileMatch {
-                    path: long.into(),
-                    score: 5,
-                },
-            ],
+            matches: vec![matched("src/app.rs", 10), matched(long, 5)],
             waiting: false,
             truncated: false,
         });
         state
     };
     vec![
+        ("menu", menu),
         ("idle", base()),
+        ("file_picker", file_picker),
         ("streaming", streaming()),
+        ("shortcuts", shortcuts),
         ("tool", tool),
         ("queued", queued),
-        ("menu", menu),
-        ("shortcuts", shortcuts),
         ("draft", draft),
-        ("file_picker", file_picker),
     ]
 }
 
@@ -1000,20 +954,14 @@ fn the_menu_cursor_seat_follows_a_bottom_anchored_body() {
     let lines = crate::ui::hooks_view_lines(&state, width);
     let skip = lines.len() - usize::from(height);
     assert!(skip > 0, "the review overflows the region");
-    let marker_at = lines
-        .iter()
-        .position(|l| {
-            l.spans
-                .iter()
-                .any(|s| s.content.as_ref() == crate::ui::theme::HOOKS_MARKER)
-        })
-        .expect("an action row carries the ❯");
+    let marker_at = hooks_marker_row(&lines);
     assert!(marker_at >= skip, "the marker sits inside the painted tail");
     let area = Rect::new(0, 0, width, height);
     let (x, y) = cursor_position(area, &state);
+    let expected_row = (marker_at - skip) as u16;
     assert_eq!(
         (x, y),
-        (2, (marker_at - skip) as u16),
+        (2, expected_row),
         "the seat lands on the painted ❯ row"
     );
 }
@@ -1031,9 +979,8 @@ fn a_marker_less_menu_page_seats_the_cursor_after_its_closing_hint() {
         (0..height).all(|y| !row(&buf, y, width).trim_start().starts_with('❯')),
         "nothing configured, nothing highlighted"
     );
-    let hint_row = (0..height)
-        .find(|&y| row(&buf, y, width).contains(HOOKS_DETAIL_HINT))
-        .expect("the hookless page closes on its Esc hint");
+    let closing = (0..height).find(|&y| row(&buf, y, width).contains(HOOKS_DETAIL_HINT));
+    let hint_row = closing.expect("the hookless page closes on its Esc hint");
     let after_hint = (cols(MODEL_INDENT) + cols(HOOKS_DETAIL_HINT)) as u16;
     assert_eq!(cursor_position(buf.area, &state), (after_hint, hint_row));
 }
@@ -1046,14 +993,7 @@ fn a_menu_whose_marker_scrolled_off_seats_on_the_painted_hint_before_the_corner(
     let state = hooks_overflow_app();
     let width = 60u16;
     let lines = crate::ui::hooks_view_lines(&state, width);
-    let marker_at = lines
-        .iter()
-        .position(|l| {
-            l.spans
-                .iter()
-                .any(|s| s.content.as_ref() == crate::ui::theme::HOOKS_MARKER)
-        })
-        .expect("an action row carries the ❯");
+    let marker_at = hooks_marker_row(&lines);
     let hint_at = lines
         .iter()
         .rposition(|l| plain(l).contains(HOOKS_HINT))
@@ -1086,8 +1026,8 @@ fn overlay_cursor_seat_sits_just_after_the_last_glyph() {
     // 做动画——而整屏单元格绘制过去会把它留在空白的右下角。现在座位定在
     // 画面最后一个非空白字符之后，跳转因此落在文字上。
     let mut buf = buffer(20, 4);
-    buf.set_string(0, 0, "title", Style::default());
     buf.set_string(0, 2, " q/esc to quit", Style::default());
+    buf.set_string(0, 0, "title", Style::default());
     assert_eq!(overlay_cursor_seat(&buf), (14, 2));
 }
 
@@ -1106,7 +1046,7 @@ fn overlay_cursor_seat_steps_over_a_wide_glyph() {
     // 结尾的 emoji 占两列；座位落在两列之后，绝不落在影子格上。
     let mut buf = buffer(10, 1);
     buf.set_string(0, 0, "a🔥", Style::default());
-    assert_eq!(overlay_cursor_seat(&buf), (3, 0));
+    assert_eq!(overlay_cursor_seat(&buf), (3, 0), "columns, not bytes");
 }
 
 #[test]
@@ -1115,16 +1055,15 @@ fn the_transcript_overlay_seats_the_cursor_after_its_quit_hint() {
     // 就在 "quit" 之后（用户可见的修复：光标动画跳进那段文字，而不是
     // 跳向虚无）。
     let state = App::new();
-    let area = Rect::new(0, 0, 60, 12);
-    let mut buf = Buffer::empty(area);
     let lines = transcript_lines(&state, 60);
-    render_tool_view(area, &mut buf, &state, &lines);
-    let (x, y) = overlay_cursor_seat(&buf);
+    let (buf, (x, y)) = overlay_seat(60, 12, |area, buf| {
+        render_tool_view(area, buf, &state, &lines);
+    });
     let hint = " q/esc/ctrl+o to quit";
+    let seat_line = row(&buf, y, 60);
     assert!(
-        row(&buf, y, 60).starts_with(hint),
-        "the seat row is the closing hint: {:?}",
-        row(&buf, y, 60)
+        seat_line.starts_with(hint),
+        "the seat row is the closing hint: {seat_line:?}"
     );
     assert_eq!(usize::from(x), hint.len(), "the seat sits right after it");
 }
@@ -1135,10 +1074,10 @@ fn the_context_overlay_seats_the_cursor_after_its_quit_hint() {
     // 翻页提示，因为 Tab 是分类器页面唯一的发现途径
     // （`docs/state/permissions.md`）。
     let state = App::new();
-    let area = Rect::new(0, 0, 60, 12);
-    let mut buf = Buffer::empty(area);
-    render_context_view(area, &mut buf, &state, &context_body(&state, 60));
-    let (x, y) = overlay_cursor_seat(&buf);
+    let body = context_body(&state, 60);
+    let (buf, (x, y)) = overlay_seat(60, 12, |area, buf| {
+        render_context_view(area, buf, &state, &body);
+    });
     let hint = " q/esc/ctrl+d to quit   tab for classifier context";
     assert_eq!(
         row(&buf, y, 60).trim_end(),
@@ -1226,16 +1165,16 @@ fn a_forming_table_under_the_palette_keeps_the_composer() {
     assert_eq!(
         input.height,
         INPUT_CHROME_ROWS + 1,
-        "the box keeps its two rules and its text row"
+        "the box keeps its rules and text row"
     );
     assert_eq!(
         band_area.height, band,
         "the palette shows every row it built"
     );
     assert!(preview > 0, "the table still previews: {preview}");
+    let strip_rows = preview + GAP_ROWS + STATUS_ROWS + STATUS_GAP_ROWS;
     assert_eq!(
-        strip.height,
-        preview + GAP_ROWS + STATUS_ROWS + STATUS_GAP_ROWS,
+        strip.height, strip_rows,
         "the strip took exactly the rows left over"
     );
     assert_eq!(
@@ -1281,7 +1220,7 @@ fn a_tall_tool_queue_yields_to_the_composer_too() {
     assert_eq!(
         input.height,
         INPUT_CHROME_ROWS + 1,
-        "the box survives a batch taller than the screen"
+        "the box survives a tall batch"
     );
 }
 
@@ -1296,13 +1235,10 @@ fn live_layout_never_evicts_the_box() {
             live_layout(Rect::new(0, 0, 51, height), true, 40, 3, 5, 1, 8, 1, 2);
         assert_eq!(
             input.height, LIVE_MIN_HEIGHT,
-            "the box keeps its floor at height {height}"
+            "box floor at height {height}"
         );
-        assert_eq!(
-            strip.height + input.height + band.height + footer.height + agent.height,
-            height,
-            "and the rows still add up at height {height}"
-        );
+        let total = strip.height + input.height + band.height + footer.height + agent.height;
+        assert_eq!(total, height, "rows still add up at height {height}");
     }
 }
 
