@@ -175,14 +175,18 @@ impl TrustState {
         for (source, file, scope) in self.layers() {
             let mut items = Vec::new();
             for review in self.ledger.review_hooks(&source, file) {
+                // Trusted hooks are settled and never asked again. A NEW one is
+                // exactly what this page exists for, so it is listed with no
+                // change badge; a CHANGED one is listed with what it used to be.
                 let change = match review.trust {
-                    HookTrust::Trusted | HookTrust::New => continue,
-                    HookTrust::Changed { previous } => ItemChange::Was(previous),
+                    HookTrust::Trusted => continue,
+                    HookTrust::New => None,
+                    HookTrust::Changed { previous } => Some(ItemChange::Was(previous)),
                 };
                 items.push(ReviewItem {
                     title: review.identity.label(),
                     detail: vec![review.identity.command.clone()],
-                    change: Some(change),
+                    change,
                     checked: true,
                     key: ReviewKey::Hook {
                         source: source.clone(),
@@ -431,5 +435,100 @@ impl Session<'_> {
             Ok(()) => self.toast(zeroth::i18n::tui::hook_untrusted(), ToastKind::Info),
         }
         self.frame.schedule_frame();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A one-hook file, parsed — what a project's `.zeroth/hooks.json`
+    /// looks like on its first launch.
+    fn stopped_hook() -> hooks::HooksFile {
+        hooks::HooksFile::parse(
+            r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "./a.sh"}]}]}}"#,
+        )
+        .expect("the fixture parses")
+    }
+
+    fn state_with(text: &str) -> (TrustState, String) {
+        let path = PathBuf::from("/tmp/trust-test/.zeroth/hooks.json");
+        let source = path.display().to_string();
+        let file = hooks::HooksFile::parse(text).expect("the fixture parses");
+        (
+            TrustState {
+                user_file: Some((path, file)),
+                ..TrustState::default()
+            },
+            source,
+        )
+    }
+
+    #[test]
+    fn a_new_hook_is_what_the_review_asks_about() {
+        // The whole point of the startup review: a hook nobody has decided on
+        // yet must appear, with no "changed" badge. Dropping it from the page
+        // makes the review silently never open, which is how this regressed
+        // once already.
+        let (state, _source) = state_with(
+            r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "./a.sh"}]}]}}"#,
+        );
+        let page = state.hooks_page(None).expect("a new hook opens the review");
+        assert_eq!(page.sections.len(), 1, "one file, one section");
+        let items = &page.sections[0].items;
+        assert_eq!(items.len(), 1, "the one configured hook");
+        assert!(items[0].change.is_none(), "a new hook carries no change badge");
+        assert!(items[0].checked, "it starts selected");
+    }
+
+    #[test]
+    fn a_trusted_hook_is_not_asked_again() {
+        let (mut state, source) = state_with(
+            r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "./a.sh"}]}]}}"#,
+        );
+        let (_, file) = state.user_file.clone().expect("the fixture file");
+        let identities: Vec<HookIdentity> = state
+            .ledger
+            .review_hooks(&source, &file)
+            .into_iter()
+            .map(|review| review.identity)
+            .collect();
+        assert_eq!(identities.len(), 1, "the fixture holds one hook");
+        state.ledger.record_hooks(&source, &file, &identities, &[]);
+
+        assert!(
+            state.hooks_page(None).is_none(),
+            "a hook already trusted must not be asked about again"
+        );
+    }
+
+    #[test]
+    fn a_changed_hook_is_asked_again_with_what_it_was() {
+        let (mut state, source) = state_with(
+            r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "./a.sh"}]}]}}"#,
+        );
+        let old = stopped_hook();
+        let identities: Vec<HookIdentity> = state
+            .ledger
+            .review_hooks(&source, &old)
+            .into_iter()
+            .map(|review| review.identity)
+            .collect();
+        state.ledger.record_hooks(&source, &old, &identities, &[]);
+
+        // The file now runs something else, so its identity differs.
+        let changed = hooks::HooksFile::parse(
+            r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "./b.sh"}]}]}}"#,
+        )
+        .expect("the fixture parses");
+        state.user_file = Some((PathBuf::from(&source), changed));
+
+        let page = state.hooks_page(None).expect("a changed hook opens the review");
+        let items = &page.sections[0].items;
+        assert_eq!(items.len(), 1, "the changed hook");
+        assert!(
+            matches!(items[0].change, Some(ItemChange::Was(_))),
+            "a changed hook says what it used to be"
+        );
     }
 }
