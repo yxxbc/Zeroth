@@ -5,68 +5,58 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# Ctrl+C clears a typed draft (codex's composer-clear step) and
-# the /quit command exits the app. A first Ctrl+C with text in the box must
-# only empty it — the app keeps running — and typing "/quit" + Enter (the
-# palette runs the highlighted command) must terminate the process, which ends
-# the tmux session.
-S6="${S}_quit"
-launch "$S6" 80 24
-tmux send-keys -t "$S6" -l "a draft the user wants gone"
+# Two behaviours, both about leaving the composer:
+#
+#   clear  Ctrl+C with text in the box empties it and keeps the app running —
+#          it is the first rung of the interrupt ladder, not a quit;
+#   quit   `/quit` (and its `/exit` alias) exits. The alias resolves to the
+#          same registry row, so the palette still lists ONE entry: the counter
+#          under the list reads `(1/N)`.
+S9="${S}_quit"
+
+# exited SESSION — true once the app has taken the tmux session down, waiting up
+# to ~2s for it.
+exited() {
+	poll 2 eval '! tmux has-session -t "$1" 2>/dev/null'
+}
+
+# --- clear, then quit -------------------------------------------------------
+launch "$S9" 80 24
+type_text "$S9" "a draft the user wants gone"
 sleep 0.3
-tmux send-keys -t "$S6" C-c
+keys "$S9" C-c
 sleep 0.4
-after_clear="$(tmux capture-pane -t "$S6" -p)"
-echo "==== captured pane (draft cleared by Ctrl+C) ===="
-printf '%s\n' "$after_clear"
-quit_alive=0
-tmux has-session -t "$S6" 2>/dev/null && quit_alive=1
-tmux send-keys -t "$S6" -l "/quit"
+cleared="$(pane "$S9")"
+dump "draft cleared by Ctrl+C" "$cleared"
+alive=0
+tmux has-session -t "$S9" 2>/dev/null && alive=1
+
+type_text "$S9" "/quit"
 sleep 0.3
-tmux send-keys -t "$S6" Enter
+keys "$S9" Enter
 quit_exited=0
-for _ in $(seq 1 20); do # up to ~2s for the process to exit
-	if ! tmux has-session -t "$S6" 2>/dev/null; then
-		quit_exited=1
-		break
-	fi
-	sleep 0.1
-done
-echo "==== Phase 9: alive after Ctrl+C clear=$quit_alive, exited after /quit=$quit_exited ===="
-tmux kill-session -t "$S6" 2>/dev/null
+exited "$S9" && quit_exited=1
+echo "==== Phase 9: alive after the Ctrl+C clear=$alive, exited after /quit=$quit_exited ===="
+tmux kill-session -t "$S9" 2>/dev/null
 
-# Phase 9: Ctrl+C clears a non-empty draft (the app keeps running); /quit exits.
-expect_lacks "$after_clear" -F "a draft the user" "Ctrl+C did not clear the typed draft from the input box"
-if [ "$quit_alive" -ne 1 ]; then
-	fail "the app quit on the first Ctrl+C instead of clearing the non-empty input"
-fi
-if [ "$quit_exited" -ne 1 ]; then
-	fail "running /quit did not exit the app"
-fi
+expect_lacks "$cleared" -F "a draft the user" "Ctrl+C did not clear the typed draft from the input box"
+[ "$alive" = 1 ] || fail "the app quit on the first Ctrl+C instead of clearing the non-empty input"
+[ "$quit_exited" = 1 ] || fail "running /quit did not exit the app"
 
-# (b) The alias: /exit selects the same row and exits the same way. The palette
-# still lists ONE row — /quit — so this is the alias lookup, not a second entry.
-S9b="${S}_exit"
-launch "$S9b" 80 24
-tmux send-keys -t "$S9b" -l "/exit"
+# --- the alias --------------------------------------------------------------
+S9B="${S}_exit"
+launch "$S9B" 80 24
+type_text "$S9B" "/exit"
 sleep 0.3
-exit_pane="$(tmux capture-pane -t "$S9b" -p)"
-echo "==== Phase 9: the palette for /exit ===="
-printf '%s\n' "$exit_pane" | tail -12
-expect_has "$exit_pane" -F "/quit" "typing /exit did not highlight the /quit row (the alias is the row)"
-# Exactly one row matched: the alias lookup, not a second registry entry. The
-# counter under the list reads `(1/N)` — a second `/exit` row would read 2.
-expect_has "$exit_pane" -E "^\(1/[0-9]+\)| *\(1/[0-9]+\)" "the /exit query did not match exactly one command"
-tmux send-keys -t "$S9b" Enter
+palette="$(pane "$S9B")"
+dump "the palette for /exit" "$(printf '%s\n' "$palette" | tail -12)"
+expect_has "$palette" -F "/quit" "typing /exit did not highlight the /quit row (the alias IS the row)"
+# One row matched, so the counter reads 1 of N: the alias lookup, not a second
+# registry entry (which would read 2).
+expect_has "$palette" -E "^\(1/[0-9]+\)| *\(1/[0-9]+\)" "the /exit query did not match exactly one command"
+
+keys "$S9B" Enter
 exit_exited=0
-for _ in $(seq 1 20); do
-	if ! tmux has-session -t "$S9b" 2>/dev/null; then
-		exit_exited=1
-		break
-	fi
-	sleep 0.1
-done
-tmux kill-session -t "$S9b" 2>/dev/null
-if [ "$exit_exited" -ne 1 ]; then
-	fail "running /exit did not exit the app"
-fi
+exited "$S9B" && exit_exited=1
+tmux kill-session -t "$S9B" 2>/dev/null
+[ "$exit_exited" = 1 ] || fail "running /exit did not exit the app"

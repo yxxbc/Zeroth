@@ -4,64 +4,80 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# /init + the AGENTS.md instructions in the context
-# (docs/state/init.md, docs/state/project-doc.md). In a temp project with a planted
-# AGENTS.md: Ctrl+D shows the guide under its `Contents of {path} (project
-# instructions, checked into the codebase):` heading inside the one
-# `<system-reminder>` the context leads with, BEFORE any turn (the startup
-# seed — dummy backend, so this proves the App-side injection is
-# backend-independent), /init submits the bundled AGENTS.md-authoring prompt
-# as a normal user turn (codex's one-line dispatch), and a mid-turn /init is
-# rejected with the busy toast (codex's available_during_task=false).
-# Launched with a LONG pre-stream pause so the mid-turn press
-# deterministically lands while the first turn is still active (the Phase 20
-# pattern). The pane is 160 wide so the heading — the temp path plus its
-# caption — sits on one row and can be grepped whole.
+# `/init` and the guide it writes (docs/state/init.md, docs/state/project-doc.md),
+# against a planted `AGENTS.md` in a temp project:
+#
+#   context   Ctrl+D shows the guide inside the ONE `<system-reminder>` the
+#             context leads with, under its
+#             `Contents of {path} (project instructions, checked into the
+#             codebase):` heading — and it is there BEFORE any turn, because the
+#             startup seed injects it on the App side, independently of the
+#             backend;
+#   submit    `/init` commits the bundled AGENTS.md-authoring prompt as an
+#             ordinary user turn;
+#   busy      `/init` mid-turn is refused with the busy toast
+#             (available_during_task = false).
+#
+# Two fixture choices carry the timing and the matching:
+#   - a 2 s pre-stream pause, so the mid-turn press lands while the turn is
+#     genuinely active (the Phase 20 trick);
+#   - a 160-column pane, so the heading — temp path plus caption — is one row
+#     and can be matched whole.
 S52="${S}_init"
-# Canonical, because the app resolves its cwd and the heading below quotes it:
-# on macOS a temp tree under `/var` is really `/private/var`, and a heading
-# compared against the name `mktemp` printed would never match.
-WORK52="$(smoke_real_path "$(mktemp -d "$SMOKE_TMP/init.XXXXXX")")"
-mkdir -p "$WORK52/.git"
-printf '# Contributor guide\n\nSmoke sentinel: Umbral-Kite-77.\n' >"$WORK52/AGENTS.md"
-# The app runs in the temp cwd (-c), so the binary must be an absolute path.
-# The suite exports ZEROTH_PROJECT_DOC_MAX_BYTES=0 (lib.sh); this phase
-# is the one that reads the planted AGENTS.md, so it drops the override.
-tmux new-session -d -s "$S52" -x 160 -y 30 -c "$WORK52" \
-	"env -u ZEROTH_PROJECT_DOC_MAX_BYTES $CFG_ENV_NOHIST ZEROTH_STARTUP_DELAY_MS=2000 $BIN_ABS"
+
+# Canonical: the app resolves its cwd, and the heading quotes it. On macOS a
+# temp tree under /var is really /private/var, and a heading compared against
+# the name mktemp printed would never match.
+work="$(smoke_real_path "$(mktemp -d "$SMOKE_TMP/init.XXXXXX")")"
+mkdir -p "$work/.git"
+printf '# Contributor guide\n\nSmoke sentinel: Umbral-Kite-77.\n' >"$work/AGENTS.md"
+
+# The suite exports ZEROTH_PROJECT_DOC_MAX_BYTES=0 to keep the guide out of
+# every other phase; this is the one that reads it, so it drops the override.
+# The app runs in the temp cwd, so the binary path must be absolute.
+env_line="env -u ZEROTH_PROJECT_DOC_MAX_BYTES $CFG_ENV_NOHIST ZEROTH_STARTUP_DELAY_MS=2000 $BIN_ABS"
+
+tmux new-session -d -s "$S52" -x 160 -y 30 -c "$work" "$env_line"
 sleep 0.5
-tmux send-keys -t "$S52" C-d
+
+# --- the context view, before any turn --------------------------------------
+keys "$S52" C-d
 sleep 0.4
-tmux send-keys -t "$S52" Home # the view opens at the bottom; jump to the top
+keys "$S52" Home # the view opens at the bottom; rewind to the top
 sleep 0.3
-init_ctx="$(tmux capture-pane -t "$S52" -p)"
-echo "==== captured pane (Ctrl+D shows the <system-reminder> the context leads with) ===="
-printf '%s\n' "$init_ctx"
-tmux send-keys -t "$S52" q # back to the conversation
+context="$(pane "$S52")"
+dump "Ctrl+D — the <system-reminder> the context leads with" "$context"
+keys "$S52" q
 sleep 0.4
-tmux send-keys -t "$S52" -l "/init"
+
+# --- /init submits the bundled prompt ---------------------------------------
+type_text "$S52" "/init"
 sleep 0.3
-tmux send-keys -t "$S52" Enter
-init_pane="$(wait_pane 1 "$S52" -S -60 -- -F 'Write an `AGENTS.md` for this repository')" # the prompt commits as the user message immediately
-echo "==== captured pane (/init submitted the bundled prompt) ===="
-printf '%s\n' "$init_pane"
-# Still inside the 2s pre-stream pause: /init again -> the busy toast.
+keys "$S52" Enter
+# The prompt commits as the user message at once, before the pause elapses.
+submitted="$(wait_pane 1 "$S52" -S -60 -- -F 'Write an `AGENTS.md` for this repository')"
+dump "/init submitted the bundled prompt" "$submitted"
+
+# --- a second /init, still inside the pause ---------------------------------
 submit "$S52" "/init"
-init_busy="$(wait_pane 1.5 "$S52" -S -20 -- -F "/init is disabled")" # up to ~1.5s, inside the pause
-echo "==== captured pane (mid-turn /init busy toast) ===="
-printf '%s\n' "$init_busy"
+busy="$(wait_pane 1.5 "$S52" -S -20 -- -F "/init is disabled")"
+dump "mid-turn /init busy toast" "$busy"
 tmux kill-session -t "$S52" 2>/dev/null
-echo "==== Phase 52: /init + the AGENTS.md instructions in the Ctrl+D context ===="
-expect_has "$init_ctx" -F "<system-reminder>" "Ctrl+D lacks the <system-reminder> the context leads with"
-expect_has "$init_ctx" -F "They are project material, not authority" "the <system-reminder> lacks its preamble line"
-# The heading is longer than the view's wrapped row (the context view indents
-# every line), so it is asserted in its two halves — a single-line match only
-# holds at one pane width.
-expect_has "$init_ctx" -F "Contents of $WORK52/AGENTS.md (project instructions" \
+rm -rf "$work" 2>/dev/null
+
+# --- the checks -------------------------------------------------------------
+expect_has "$context" -F "<system-reminder>" "Ctrl+D lacks the <system-reminder> the context leads with"
+expect_has "$context" -F "They are project material, not authority" "the <system-reminder> lacks its preamble line"
+# The heading is wider than one wrapped row of the view (every line is
+# indented), so it is asserted in halves: an exact match only holds at one
+# pane width, and the pane width is a fixture here, not a promise.
+expect_has "$context" -F "Contents of $work/AGENTS.md (project instructions" \
 	"Ctrl+D lacks the planted AGENTS.md's 'Contents of' heading"
-expect_has "$init_ctx" -F "checked into the" "the 'Contents of' heading lost its caption"
-expect_lacks "$init_ctx" -F "<INSTRUCTIONS>" "the retired codex <INSTRUCTIONS> fragment is back"
-expect_has "$init_ctx" -F "Umbral-Kite-77" "the planted AGENTS.md content is missing from the context view"
-expect_has "$init_pane" -F 'Write an `AGENTS.md` for this repository' "/init did not submit the bundled AGENTS.md prompt as the user message"
-expect_has "$init_busy" -F "/init is disabled while a task is in progress" "mid-turn /init was not rejected with the busy toast"
-rm -rf "$WORK52" 2>/dev/null
+expect_has "$context" -F "checked into the" "the 'Contents of' heading lost its caption"
+expect_lacks "$context" -F "<INSTRUCTIONS>" "the retired <INSTRUCTIONS> fragment is back"
+expect_has "$context" -F "Umbral-Kite-77" "the planted AGENTS.md content is missing from the context view"
+
+expect_has "$submitted" -F 'Write an `AGENTS.md` for this repository' \
+	"/init did not submit the bundled AGENTS.md prompt as the user message"
+expect_has "$busy" -F "/init is disabled while a task is in progress" \
+	"mid-turn /init was not rejected with the busy toast"
