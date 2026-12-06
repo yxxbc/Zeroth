@@ -448,8 +448,19 @@ impl StandIn {
         Self { base, chats }
     }
 
+    /// The CONVERSATION requests, oldest first. A finished turn also asks the
+    /// model for a session title (`session::summarize_session_title`), a side
+    /// request with its own one-shot system prompt; it is not part of the
+    /// conversation these tests count or index, so it is filtered out here
+    /// rather than in each caller.
     fn chat_requests(&self) -> Vec<String> {
-        self.chats.lock().expect("the log").clone()
+        self.chats
+            .lock()
+            .expect("the log")
+            .iter()
+            .filter(|body| !is_title_request(body))
+            .cloned()
+            .collect()
     }
 
     /// Point a world's runs at this provider.
@@ -579,6 +590,22 @@ fn sessions_do_not_create_or_advertise_an_agent_scratchpad() {
             );
         }
     }
+}
+
+/// Whether a body is the session-title side request rather than a
+/// conversation turn: its single system message is the title instruction, and
+/// it is asked once a turn has finished to name the session.
+fn is_title_request(body: &str) -> bool {
+    const TITLE_INSTRUCTION: &str = "Summarize the conversation topic into a concise title";
+    let Ok(request) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    request["messages"]
+        .as_array()
+        .and_then(|messages| messages.first())
+        .filter(|message| message["role"] == "system")
+        .and_then(|message| message["content"].as_str())
+        .is_some_and(|system| system.starts_with(TITLE_INSTRUCTION))
 }
 
 /// The stand-in model's turn. After a tool result it answers `Done.`; to a
