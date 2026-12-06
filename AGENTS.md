@@ -95,6 +95,25 @@ cargo clippy -p <crate> --all-targets --target x86_64-unknown-linux-gnu -- -D wa
 `export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/opt/homebrew/opt/util-linux/bin:$PATH"`。
 `target/` 是指向 mbx 缓存的符号链接，永远不要 `rm -rf target`；坏了用 `cargo clean -p zeroth`。`mbx` 只是缓存包装器。
 
+### 1.1 冒烟套件的五个坑（都踩过）
+
+写或改 `scripts/smoke/phases/*.sh` 之前先看这几条，它们都表现为"偶发失败"，
+而根因是脚本自己：
+
+1. **`status` 是 lib.sh 的变量。** 冒烟允许相位 `status=1` 来失败本次运行，
+   `smoke_finish` 拿它和 0 比较。用 `status="$(pane …)"` 之类捕获会把一个文本
+   塞进去，于是运行时冒 `integer expected`——而且只在文本非空时炸。
+2. **`pane_has` 的 capture 选项后面必须跟 `--`。** `pane_has "$s" -S -40 -F x`
+   会把 `-S -40` 当成 grep 的参数，grep 报 `invalid option -- S`、退出非零，
+   断言就静默变成"没有匹配"。lib.sh 现在会拒绝这种写法。
+3. **等待用 `wait_*`，不要 `sleep`。** 首帧、选择器、回合结束都有对应 helper；
+   固定 `sleep` 在 CI runner 上一定太短。`SMOKE_STARTUP_WAIT`（默认 30s）是
+   `launch` 等的首帧上限，不是延迟。
+4. **全屏下没有 scrollback。** 一切都在备用屏上，`capture-pane -S` 拿不到
+   覆盖层下面的东西；要断言覆盖层下发生的事，先关掉覆盖层再断言。
+5. **`launch -c` 的 cwd 决定路径怎么显示。** 断言 footer 尾部（`· N shells`、
+   上下文条）的相位必须跑在 `work_dir` 里，否则深路径会把那一段挤出 40 列。
+
 ## 2. 变更 → 最小检查
 
 先跑能失败的那一个，不要一上来跑全套。

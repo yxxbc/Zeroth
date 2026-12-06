@@ -104,10 +104,22 @@ fn workspace_main_only_and_inline_have_distinct_focus_paths() {
     app.on_key(key(KeyCode::Down));
     assert!(app.background_focused());
     assert_eq!(app.session_bar_focused(), None);
+    // Full screen with shells but no agent tabs: the bar holds only
+    // `● main · 1 shell`, whose count is the one thing worth acting on, so ↓
+    // lights it rather than focusing a bar with nothing to switch to. Enter
+    // then opens the manager (docs/ui/redesign.md §1.11).
     let mut app = App::new();
     app.set_fullscreen(true);
     app.bg_started("shell", "sleep 99", None, false, None);
     app.on_key(key(KeyCode::Down));
-    assert_eq!(app.session_bar_focused(), Some(0));
+    assert!(app.background_focused(), "↓ lights the shell count");
+    assert_eq!(app.session_bar_focused(), None);
+
+    // With an agent tab the bar has somewhere to go, so ↓ focuses the bar and
+    // leaves the shell count alone.
+    let mut app = workspace();
+    app.bg_started("shell", "sleep 99", None, false, None);
+    app.on_key(key(KeyCode::Down));
+    assert_eq!(app.session_bar_focused(), Some(0), "↓ focuses the roster");
     assert!(!app.background_focused());
 }
