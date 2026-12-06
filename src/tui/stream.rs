@@ -1,34 +1,34 @@
-//! Folding one streamed reply event into `App` and the terminal's scrollback.
+//! This module folds one event of a streamed reply into `App` plus the
+//! terminal's scrollback.
 //!
-//! [`Session::on_stream_event`] is the counterpart to `App::on_key`: where that
-//! turns a key press into a decision, this turns a backend event into committed
-//! rows. It returns whether the stream just **ended**, so the loop knows to run
-//! the turn-end dispatch.
+//! It is the mirror of `App::on_key`: a key press becomes a decision, while a
+//! backend event becomes committed rows. The return value says whether the
+//! stream has just **finished**, which tells the event loop to run the
+//! turn-end dispatch.
 //!
-//! Three shapes repeat through the match, and they are the invariants:
+//! Three rules recur in the match below:
 //!
-//! - **Flush before you interleave.** Anything that isn't text — a tool batch, a
-//!   tool start, an agent group — first finalises the run of assistant text
-//!   before it (`App::flush_streaming_segment`), so it slots *after* that text in
-//!   scrollback and history alike (invariant 4).
-//! - **Reseat before you commit.** A resolution collapses the streaming strip, so
-//!   the viewport is reseated to the height the next draw will use *before* the
-//!   lines are queued — otherwise the box rises off the bottom and leaves blank
-//!   rows beneath it (invariant 3).
-//! - **A notice settles where the model read it.** A background completion's
-//!   cell is held until the agent announces it took the note
-//!   (`StreamEvent::NoticeDelivered`, [`Session::settle_delivered_notice`]) —
-//!   the next round boundary, right after the round's tool results — so a shell
-//!   a command just killed reports right after that command's cell, and a note
-//!   that landed while the model was generating a call reports *after* that
-//!   call, where the model heard it. Tool boundaries are no settle points:
-//!   settling there put such a note in front of the call it never informed
-//!   (`docs/tools/background.md`).
+//! - **Interleaving starts with a flush.** Every non-text item — a tool
+//!   batch, a tool start, an agent group — first closes the assistant text
+//!   that precedes it (`App::flush_streaming_segment`). Scrollback and
+//!   history then both keep the new item after that text (invariant 4).
+//! - **A commit is preceded by a reseat.** Resolving a tool shrinks the
+//!   streaming strip, so the viewport is moved to the height of the next
+//!   draw before its lines are queued. Otherwise the input box climbs and
+//!   leaves empty rows under it (invariant 3).
+//! - **A notice lands where the model heard it.** A background completion's
+//!   cell waits for `StreamEvent::NoticeDelivered`
+//!   ([`Session::settle_delivered_notice`]), which arrives at the next round
+//!   boundary just after that round's tool results. A shell killed by a
+//!   command therefore reports right after that command's cell, and a note
+//!   that arrived while the model was writing a call reports after that call.
+//!   Tool boundaries never settle a note: doing so placed it before the call
+//!   it never informed (`docs/tools/background.md`).
 //!
-//! Committing is gated throughout on [`Session::commits_allowed`]: `App`
-//! records regardless. Under an alternate-screen overlay the commits merely
-//! queue (the return's draw flushes them); only an open agent session view
-//! defers to a history rebuild (invariant 4).
+//! Every commit is gated by [`Session::commits_allowed`]; `App` records even
+//! when no terminal takes the output. An alternate-screen overlay only queues
+//! the commits (its return draw flushes them), and an open agent view defers
+//! to a history rebuild (invariant 4).
 
 use ratatui::text::Line;
 
@@ -41,8 +41,8 @@ use zeroth::ui;
 
 use super::Session;
 
-/// A backend tool result. The model-facing text can differ from what the
-/// tool cell displays, so keep both values through the recorder.
+/// One backend tool result. What the model sees and what the cell shows are
+/// not always the same string, so both survive until recording.
 enum ToolResolution<'a> {
     Finished { output: &'a str, ok: bool },
     Rejected { display: &'a str, result: &'a str },
@@ -58,9 +58,9 @@ struct ToolSettlement<'a> {
 }
 
 impl ToolSettlement<'_> {
-    /// Update the conversation and decide where the settled record belongs,
-    /// even when no terminal is attached. A stale or duplicate result must
-    /// not re-place the last recorded tool.
+    /// Fold the result into the conversation and report where the recorded
+    /// tool belongs, with or without a terminal. A duplicate or stale result
+    /// must never move a previously placed tool again.
     fn record(self, app: &mut App) -> Option<ToolPlacement> {
         if self.truncated {
             app.set_tool_truncated_for(self.id);
@@ -81,50 +81,51 @@ impl ToolSettlement<'_> {
 }
 
 impl Session<'_> {
-    /// Apply one streamed reply event, committing finished lines to scrollback in
-    /// the conversation view. Returns whether the stream just **ended**
-    /// (`StreamDone`/`Error`), so the caller can run the turn-end dispatch. The
-    /// commit work mirrors how a resize repaints the same items from history.
+    /// Fold a single reply event in and, in the conversation view, commit the
+    /// lines it finished. `true` means the stream has just **ended**
+    /// (`StreamDone`/`Error`) and the caller owes the turn-end dispatch. What
+    /// is committed here matches what a resize repaints from history.
     pub(crate) fn on_stream_event(&mut self, event: StreamEvent) -> bool {
-        // Where the reply attempt now streaming began — what a `Retrying`
-        // withdraws back to (docs/providers/offline.md *A connection lost mid-reply*).
-        // Every event, before it is folded.
+        // Mark where this reply attempt started. A later `Retrying` rewinds to
+        // this point (docs/providers/offline.md *A connection lost mid-reply*).
+        // This happens for every event, before any folding.
         self.conversation.app.track_attempt(&event);
         let width = self.screen.screen().width;
-        let committing = self.commits_allowed();
+        let can_commit = self.commits_allowed();
         match event {
             StreamEvent::AgentBatch { background, agents } => {
-                // The model launched a group of subagents: finalise the text
-                // before them (the ToolBatch dance), then seed the roster + the
-                // live group cell. No scrollback commit — the cell is live
-                // until the group resolves. See docs/agents/agent-tool.md. A launch
-                // is no read: the open read/search group closes ahead of it
+                // A subagent group was launched. As with a tool batch, the
+                // preceding text is finalised first, then the roster and the
+                // live group cell are seeded. Nothing goes to scrollback yet:
+                // the cell stays live until the group resolves
+                // (docs/agents/agent-tool.md). A launch is not a read, so an
+                // open read/search group closes before it
                 // (docs/ui/tool-groups.md).
-                self.close_tool_group(committing, width);
-                self.flush_segment(committing, width);
+                self.close_tool_group(can_commit, width);
+                self.flush_segment(can_commit, width);
                 self.view.render.reset();
                 self.conversation.app.start_agent_group(background, &agents);
-                // The delayed Ctrl+B hint clock — a foreground group can be moved
-                // to the background like a running command (docs/tools/background.md).
+                // Start the clock behind the delayed Ctrl+B hint: a foreground
+                // group can be backgrounded just like a running command
+                // (docs/tools/background.md).
                 if !background {
                     self.conversation.clocks.command_start = Some(std::time::Instant::now());
                 }
                 false
             }
             StreamEvent::AgentGroupDone { background, agents } => {
-                // The group resolved: record the tree cell and commit it — a tool
-                // resolution boundary like ToolEnd (the caller drained the agent
-                // channel first, so the roster snapshots are final). See
-                // docs/agents/agent-tool.md.
-                // Its launch closed any open read/search group already; this
-                // close keeps the tree cell's record and commit together even
-                // so (docs/ui/tool-groups.md).
-                self.close_tool_group(committing, width);
+                // The group is done: record its tree cell and commit it, the
+                // same boundary as a ToolEnd. The caller has already drained
+                // the agent channel, so every roster snapshot is final
+                // (docs/agents/agent-tool.md). The launch closed any open
+                // read/search group, but closing again keeps this tree cell's
+                // record and commit adjacent (docs/ui/tool-groups.md).
+                self.close_tool_group(can_commit, width);
                 let group = self
                     .conversation
                     .app
                     .finish_agent_group(background, &agents);
-                if committing {
+                if can_commit {
                     let height = self.live_region_height();
                     self.screen.set_view_height(height);
                     self.screen
@@ -135,27 +136,27 @@ impl Session<'_> {
                 false
             }
             StreamEvent::Chunk(chunk) => {
-                // A chunk with no newline cannot complete a source line, so it
-                // cannot commit anything to scrollback: the incremental
-                // renderer has only the growing tail to look at, and the draw
-                // path previews that. Skip its per-chunk `commit` scan; a
-                // chunk that does carry a newline still flushes the lines it
-                // completed. (`flush_segment` commits the final tail.)
-                let may_commit = chunk.contains('\n');
+                // No newline means no source line is complete, so there is
+                // nothing to commit: the incremental renderer sees only the
+                // growing tail, which the draw path previews. Such a chunk
+                // skips the per-chunk `commit` scan. With a newline, the lines
+                // it completed are still flushed; `flush_segment` handles the
+                // final tail.
+                let newline_seen = chunk.contains('\n');
                 self.conversation.app.push_chunk(&chunk);
-                // A reply that says something ends the open read/search group
-                // — its line lands above the reply's first row. Whitespace
-                // records nothing, so it ends nothing (docs/ui/tool-groups.md).
+                // Real reply text closes an open read/search group, placing
+                // its line above the reply's first row. Whitespace records
+                // nothing, so it closes nothing (docs/ui/tool-groups.md).
                 if self
                     .conversation
                     .app
                     .streaming_text()
                     .is_some_and(|text| !text.trim().is_empty())
                 {
-                    self.close_tool_group(committing, width);
+                    self.close_tool_group(can_commit, width);
                 }
-                if may_commit
-                    && committing
+                if newline_seen
+                    && can_commit
                     && let Some(text) = self.conversation.app.streaming_text()
                 {
                     let lines = self.view.render.commit(text, width);
@@ -164,28 +165,29 @@ impl Session<'_> {
                 false
             }
             StreamEvent::RoundCalls(calls) => {
-                // The round's wire identity (docs/providers/prompt-caching.md): opened
-                // before its cells arrive, so each record they resolve into
-                // is stamped with the provider's id. No paint of its own.
+                // Round identity on the wire
+                // (docs/providers/prompt-caching.md): opened before the
+                // round's cells, so every record they produce carries the
+                // provider's id. Nothing is painted here.
                 self.conversation.app.open_round(calls);
                 false
             }
             StreamEvent::ToolBatch(items) => {
-                // The model requested a batch of tool calls. Finalise the
-                // assistant text before them (so they slot after it in
-                // scrollback), then register the whole batch as `Waiting` in the
-                // live region — every call shows at once, the ones not yet
-                // running as `⎿ Waiting…`. No scrollback commit: the batch is
-                // live-only until each call ends. The subsequent per-call
-                // ToolStart flips its front `Waiting` to `Running`. See
-                // `docs/tools/parallel-tools.md`.
-                self.flush_segment(committing, width);
+                // A batch of tool calls arrived. Close the preceding assistant
+                // text first so the cells land after it in scrollback, then
+                // register the batch as `Waiting` in the live region: all
+                // calls appear together, the queued ones as `⎿ Waiting…`.
+                // Nothing is committed — the batch stays live until its calls
+                // end. Each per-call ToolStart later turns the front entry
+                // from `Waiting` into `Running`
+                // (`docs/tools/parallel-tools.md`).
+                self.flush_segment(can_commit, width);
                 self.view.render.reset();
                 self.conversation.app.start_tool_batch(&items);
-                // A batch led by a call that is no read closes the open
-                // read/search group; one led by a read joins it
+                // If the batch starts with a non-read call, close the open
+                // read/search group; a leading read joins it instead
                 // (docs/ui/tool-groups.md).
-                self.close_group_unless_the_front_reads(committing, width);
+                self.close_group_unless_the_front_reads(can_commit, width);
                 false
             }
             StreamEvent::ToolStart {
@@ -195,15 +197,15 @@ impl Session<'_> {
                 arguments,
                 ..
             } => {
-                // Finalise the current run of assistant text so the tool slots
-                // after it in scrollback, then show the tool running (pulsing
-                // grey) in the live region until its ToolEnd arrives. The flush
-                // always runs (it records history); only the commit is
-                // view-gated. For a batched call the flush already ran on
-                // ToolBatch (the buffer is empty, so this is a no-op) and
-                // `start_tool` flips the front `Waiting` to `Running`; a lone
-                // call (dummy/shell, no batch) pushes a fresh running call.
-                self.flush_segment(committing, width);
+                // Close the assistant text so the tool follows it in
+                // scrollback, then show the call as running (pulsing grey) in
+                // the live region until its ToolEnd. The flush always happens
+                // and records history; only its commit depends on the view.
+                // For a batched call the buffer is empty (ToolBatch already
+                // flushed), so this is a no-op and `start_tool` promotes the
+                // front `Waiting`; a lone call (dummy or shell, no batch)
+                // pushes a new running entry.
+                self.flush_segment(can_commit, width);
                 self.view.render.reset();
                 self.conversation.app.start_tool_for(
                     call_id.as_deref(),
@@ -211,15 +213,15 @@ impl Session<'_> {
                     &args,
                     arguments.as_deref(),
                 );
-                // A call that is no read closes the open read/search group
-                // before it runs, so the group's line sits above its cell
+                // A non-read call closes the open read/search group before
+                // running, keeping the group's line above this cell
                 // (docs/ui/tool-groups.md).
-                self.close_group_unless_the_front_reads(committing, width);
-                // Start this command's own clock — the delayed Ctrl+B hint waits
-                // on it, so a fast command never flashes the hint (a model tool
-                // that starts deep into a turn can't inherit the turn's elapsed).
-                // A batch's second worker does not restart it: its calls began
-                // together, and the clock is the batch's own elapsed.
+                self.close_group_unless_the_front_reads(can_commit, width);
+                // Give this command its own clock, which the delayed Ctrl+B
+                // hint reads: a quick command never flashes the hint, and a
+                // tool starting late in a turn cannot borrow the turn's
+                // elapsed time. A second worker in the same batch leaves it
+                // alone — the batch's calls began together and share elapsed.
                 self.conversation
                     .clocks
                     .command_start
@@ -242,7 +244,7 @@ impl Session<'_> {
                         ok,
                     },
                 },
-                committing,
+                can_commit,
                 width,
             ),
             StreamEvent::ToolRejected {
@@ -261,7 +263,7 @@ impl Session<'_> {
                         result: &result,
                     },
                 },
-                committing,
+                can_commit,
                 width,
             ),
             StreamEvent::ToolAnswered {
@@ -280,7 +282,7 @@ impl Session<'_> {
                         result: &result,
                     },
                 },
-                committing,
+                can_commit,
                 width,
             ),
             StreamEvent::ToolBackgrounded {
@@ -295,7 +297,7 @@ impl Session<'_> {
                     run,
                     resolution: ToolResolution::Backgrounded { output: &output },
                 },
-                committing,
+                can_commit,
                 width,
             ),
             StreamEvent::TaskCall {
@@ -306,14 +308,14 @@ impl Session<'_> {
                 ok,
                 tasks,
             } => {
-                // A task tool call resolved (docs/tools/task-tools.md): finalise
-                // the text before it — each round's narration becomes its own
-                // `●` bullet, the ToolBatch dance. Then record: the hidden
-                // history record appends, the checklist snapshot installs,
-                // and the strip re-renders on the scheduled frame. **No
-                // scrollback commit** — the call has no cell; the checklist
-                // under the status line is its whole display.
-                self.flush_segment(committing, width);
+                // A task tool resolved (docs/tools/task-tools.md). Close the
+                // preceding text first, the way ToolBatch does, so each
+                // round's narration is its own `●` bullet. Recording appends
+                // the hidden history entry and installs the checklist
+                // snapshot; the strip repaints on the scheduled frame.
+                // **Nothing is committed**: this call has no cell, and the
+                // checklist below the status line is all it shows.
+                self.flush_segment(can_commit, width);
                 self.view.render.reset();
                 self.conversation
                     .app
@@ -321,10 +323,11 @@ impl Session<'_> {
                 false
             }
             StreamEvent::ToolOutput { call_id, chunk } => {
-                // Live tool output: append it to the running call so the live cell
-                // tails it (docs/ui/tool-streaming.md). No scrollback commit — the
-                // tail is live-only until the ToolEnd commits the finished cell;
-                // the next draw tick repaints the preview with the grown output.
+                // Running tool output: append it to the live call so the cell
+                // tails it (docs/ui/tool-streaming.md). Nothing is committed;
+                // the tail stays live until ToolEnd commits the final cell,
+                // and the next draw tick repaints the preview with the new
+                // text.
                 self.conversation
                     .app
                     .push_tool_output_for(call_id.as_deref(), &chunk);
@@ -335,18 +338,18 @@ impl Session<'_> {
                 settled,
                 live,
             } => {
-                // A command's output as it builds up: settled text appends,
-                // the live rows replace the last ones — a progress bar
-                // redraws in place (docs/tools/interactive-shell.md). Live-only,
-                // like ToolOutput.
+                // Interactive command output: settled lines append while live
+                // rows replace the previous ones, so a progress bar redraws
+                // in place (docs/tools/interactive-shell.md). Like
+                // ToolOutput, this stays live.
                 self.conversation
                     .app
                     .push_tool_screen_for(call_id.as_deref(), &settled, &live);
                 false
             }
             StreamEvent::ToolTitle { call_id, title } => {
-                // The executor's refined header — a `bash_session` call's
-                // session command beside its keys.
+                // The executor refined the header, e.g. a `bash_session`
+                // call's session command next to its keys.
                 self.conversation
                     .app
                     .set_tool_title_for(call_id.as_deref(), &title);
@@ -357,47 +360,47 @@ impl Session<'_> {
                 text,
                 report,
             } => {
-                // A lifecycle hook injected conversation text mid-turn, or
-                // said something its cell shows (docs/tools/hooks.md *The hook-run
-                // cell*): finalise the assistant run before it — invariant
-                // 4's flush-before-you-interleave, so the continuation that
-                // may follow streams as its own message — then record the
-                // note and commit its cell, the `● Ran 1 Stop hook` under
-                // the reply. A compact turn's notes (PreCompact's
-                // instructions) are ephemeral like its chunks: they reached
-                // the summarization request, and their text must not enter
-                // the conversation's own record — their cell alone does, the
-                // compact hooks' trace above the `Context compacted` line.
+                // A lifecycle hook added conversation text mid-turn, or
+                // reported something shown in its cell
+                // (docs/tools/hooks.md *The hook-run cell*). Close the
+                // assistant run first (invariant 4), letting any continuation
+                // stream as a separate message, then record the note and
+                // commit its cell — the `● Ran 1 Stop hook` under the reply.
+                // Notes from a compact turn (PreCompact's instructions) are
+                // ephemeral like its chunks: they went into the summarization
+                // request, so their text must stay out of the conversation's
+                // record. Only their cell enters it, as the compact hook
+                // trace above `Context compacted`.
                 if self.conversation.app.is_compacting() {
                     if report.is_some() {
-                        self.commit_hook_note(&label, "", report, committing, width);
+                        self.commit_hook_note(&label, "", report, can_commit, width);
                     }
                 } else {
-                    self.flush_segment(committing, width);
+                    self.flush_segment(can_commit, width);
                     self.view.render.reset();
-                    self.commit_hook_note(&label, &text, report, committing, width);
+                    self.commit_hook_note(&label, &text, report, can_commit, width);
                 }
                 false
             }
             StreamEvent::Steered { text } => {
-                // The running turn reached a round boundary and took a message
-                // the user queued into it (docs/input/queue.md). The model has it
-                // now, so it stops being a pending row above the box and
-                // becomes a real user bubble: `deliver_steered` finalises the
-                // assistant run ahead of it — invariant 4's
-                // flush-before-you-interleave — records the message and counts
-                // it into the turn's `↑` tally.
+                // A queued message reached the running turn at a round
+                // boundary and was taken (docs/input/queue.md). The model has
+                // it now, so the pending row above the box becomes a real
+                // user bubble. `deliver_steered` closes the assistant run in
+                // front of it (invariant 4), records the message and adds it
+                // to the turn's `↑` count.
                 //
-                // Never a compact turn: `App::turn_steerable` refuses one, so
-                // nothing was ever queued against it to take. The bubble ends
-                // the open read/search group (docs/ui/tool-groups.md).
-                self.flush_segment(committing, width);
-                self.close_tool_group(committing, width);
+                // Compact turns never get here: `App::turn_steerable`
+                // rejects them, so nothing was ever queued to take. The
+                // bubble also closes the open read/search group
+                // (docs/ui/tool-groups.md).
+                self.flush_segment(can_commit, width);
+                self.close_tool_group(can_commit, width);
                 self.view.render.reset();
                 self.conversation.app.deliver_steered(&text);
-                if committing {
-                    // The strip loses the pending row as the bubble lands, so
-                    // reseat before committing (invariant 3).
+                if can_commit {
+                    // The bubble removes the strip's pending row, so reseat
+                    // before committing (invariant 3).
                     let height = self.live_region_height();
                     self.screen.set_view_height(height);
                     self.screen
@@ -407,218 +410,219 @@ impl Session<'_> {
                 false
             }
             StreamEvent::NoticeDelivered { seq } => {
-                // The running turn took a background notice off the board at
-                // a round boundary (docs/tools/background.md): the model reads it in
-                // the request now going out, right after the previous round's
-                // tool results — so its held cell settles here, and history,
-                // scrollback and every later turn's context agree with the
-                // wire. `Steered`'s dance: finalise the assistant run ahead of
-                // it first (invariant 4's flush-before-you-interleave — a
-                // no-op at a round top, which a tool resolution already
-                // flushed, but a Stop hook's continuation round opens on the
-                // reply it just streamed).
+                // At a round boundary the turn took a background notice off
+                // the board (docs/tools/background.md). The model reads it in
+                // the outgoing request, just after the previous round's tool
+                // results, so the held cell settles here and history,
+                // scrollback and later contexts all agree with the wire. The
+                // `Steered` dance applies: close the assistant run first
+                // (invariant 4). That is a no-op at a round top, where a tool
+                // resolution already flushed, but a Stop hook continuation
+                // opens on the reply it streamed.
                 //
-                // Never inside a `/compact` turn's record: settled now, the
-                // cell would sit in front of the marker and be compacted away
-                // with everything else. It stays held and settles after the
-                // marker at the turn's end, so the next context still carries
-                // it (the HookNote rule).
+                // A `/compact` turn must not record it now: the cell would sit
+                // before the marker and vanish with everything else. It stays
+                // held until after the marker at turn end, so the next context
+                // still has it (the HookNote rule).
                 if !self.conversation.app.is_compacting() {
-                    self.flush_segment(committing, width);
+                    self.flush_segment(can_commit, width);
                     self.view.render.reset();
                     self.settle_delivered_notice(seq);
                 }
                 false
             }
             StreamEvent::PromptBlocked { reason } => {
-                // A UserPromptSubmit hook refused the prompt before the first
-                // request (docs/tools/hooks.md): the turn is over. Tear it down and
-                // roll the submission back out of history with a red notice —
-                // "erased from context, shown to the user".
-                self.prompt_blocked(&reason);
+                // A UserPromptSubmit hook rejected the prompt before the
+                // first request (docs/tools/hooks.md), ending the turn. Tear
+                // it down, remove the submission from history, and show the
+                // red notice: erased from context, still visible to the user.
+                self.halt_for_block(&reason);
                 true
             }
             StreamEvent::ToolNote { call_id, note } => {
-                // The auto mode classifier allowed the running call: keep the
-                // provenance note on it so the resolved cell appends the dim
-                // `⎿ Allowed by auto mode classifier` row (docs/state/permissions.md).
-                // No commit — the note rides the call into its ToolEnd.
+                // The auto-mode classifier allowed the running call. Attach
+                // the provenance note so the resolved cell gains the dim
+                // `⎿ Allowed by auto mode classifier` row
+                // (docs/state/permissions.md). Nothing commits now; the note
+                // travels with the call until its ToolEnd.
                 self.conversation
                     .app
                     .set_tool_note_for(call_id.as_deref(), &note);
                 false
             }
             StreamEvent::Permission(request) => {
-                // A tool is waiting on the user: raise the inline prompt (which
-                // stashes the composer draft) — the backend thread is parked on
-                // the gate until an `Action::ResolvePermission` answers it.
-                // Nothing is committed: the prompt is live-only, and no call has
-                // started. See docs/state/permissions.md. A main-turn call that is
-                // no read will close the open read/search group when it
-                // resolves either way, so the group's line commits now, above
-                // the question; a read being asked about keeps it open, shown
-                // at rest over the prompt (docs/ui/tool-groups.md).
+                // A tool needs the user's answer. Raise the inline prompt,
+                // which stashes the composer draft; the backend thread stays
+                // parked on the gate until `Action::ResolvePermission`
+                // answers (docs/state/permissions.md). The prompt is live-only
+                // and no call has started, so nothing commits. A main-turn
+                // non-read call will close the read/search group on
+                // resolution regardless, so its line commits now above the
+                // question. A read under question keeps the group open, at
+                // rest over the prompt (docs/ui/tool-groups.md).
                 if request.agent_id.is_none() {
-                    self.close_group_unless_the_front_reads(committing, width);
+                    self.close_group_unless_the_front_reads(can_commit, width);
                 }
                 self.conversation.app.open_permission(request);
                 false
             }
             StreamEvent::AskUser(request) => {
-                // The model is asking the user questions: raise the inline
-                // modal (which stashes the composer draft) — the backend
-                // thread is parked on the ask gate until an
-                // `Action::ResolveAsk` answers it — or, with the user away,
-                // the idle clock the next draw starts runs out and resolves
-                // it unanswered. See docs/tools/ask.md.
+                // The model asked the user something. Raise the inline
+                // modal, stashing the composer draft; the backend thread waits
+                // on the ask gate until `Action::ResolveAsk` answers
+                // (docs/tools/ask.md). If the user is away, the idle clock
+                // started by the next draw expires and resolves it unanswered.
                 self.conversation.app.open_ask(request);
                 false
             }
             StreamEvent::ThinkingStart => {
-                // Phase boundary: start the thinking clock so the status line
-                // shows `Thinking for Ns`. The thought itself never commits
-                // (it is live-only) — but with the display on, open the
-                // reasoning buffer so the strip previews the chain-of-thought
-                // as it streams (docs/ui/thinking-stream.md).
+                // A new phase begins: start its clock so the status line can
+                // read `Thinking for Ns`. Thoughts themselves never commit
+                // (they are live-only). When display is on, the reasoning
+                // buffer opens so the strip can preview the chain of thought
+                // as it arrives (docs/ui/thinking-stream.md).
                 self.conversation.clocks.thinking_start = Some(std::time::Instant::now());
-                // The `/settings` **Hide thinking** knob, read per phase — so
-                // flipping it mid-session takes effect on the very next one
-                // (docs/state/settings.md).
+                // The `/settings` **Hide thinking** knob is read once per
+                // phase, so toggling it mid-session affects the next phase
+                // immediately (docs/state/settings.md).
                 if self.conversation.app.settings().show_thinking() {
-                    // Flush before you interleave (the module's first rule):
-                    // the live block is a cell like a tool's, so the run of
-                    // assistant text before it is finalised **here**, as the
-                    // block goes up. That spacer is the blank row the
-                    // `● Thinking…` header sits under — without it the header
-                    // butted against the paragraph that was still streaming
-                    // (the reported bug) and then jolted down a row when the
-                    // phase collapsed and `settle_reasoning` flushed instead.
-                    // Gated on the display: a hidden phase shows nothing, so
-                    // it must not split the reply. A shown phase that ends up
-                    // with no text still leaves the split — but the header was
-                    // on screen, so the break is honest, and the real backend
-                    // only ever opens a phase holding a reasoning delta
-                    // (`llm::backend`).
-                    self.flush_segment(committing, width);
+                    // First rule: flush before interleaving. The live block
+                    // is a cell like a tool's, so the preceding assistant
+                    // text is closed **here**, as the block appears. The
+                    // flush's blank spacer is what the `● Thinking…` header
+                    // sits beneath; without it the header crowded the
+                    // paragraph still streaming (the reported bug) and then
+                    // jumped when the phase collapsed and `settle_reasoning`
+                    // flushed later. Gated on the display: a hidden phase
+                    // shows nothing, so it must not split the reply. A shown
+                    // phase that turns out empty still leaves the split, but
+                    // the header was visible, so the break is honest — and a
+                    // real backend only opens a phase that holds a reasoning
+                    // delta (`llm::backend`).
+                    self.flush_segment(can_commit, width);
                     self.view.render.reset();
                     self.conversation.app.begin_reasoning();
                 }
                 false
             }
             StreamEvent::ThinkingChunk(chunk) => {
-                // Reasoning delta: counted into the token tally, and — while a
-                // phase is open — accumulated for the live block. Never
-                // committed: only the collapsed cell at the phase's end is.
+                // A reasoning delta counts toward the token tally and, while
+                // a phase is open, accumulates into the live block. It never
+                // commits; only the collapsed cell at phase end does.
                 self.conversation.app.push_thinking(&chunk);
                 false
             }
             StreamEvent::ToolCallDelta(piece) => {
-                // The model is generating a tool call: counted into the token
-                // tally (like reasoning) so the status ticks while it
-                // generates, and — for a `write` — previewed, the file
-                // streaming into its live cell (docs/ui/write-streaming.md).
-                // Never committed: the cell commits when the call resolves.
+                // A tool call is being generated. Count it into the token
+                // tally like reasoning so the status ticks, and for a `write`
+                // preview the file as it streams into the live cell
+                // (docs/ui/write-streaming.md). The cell commits only when the
+                // call resolves.
                 //
-                // Flush before you interleave (the module's first rule): the
-                // piece that opens a previewed call puts a cell up, so the
-                // run of text before it is finalised **now** — committed with
-                // its withheld last line — and the cell sits under it, under
-                // the blank spacer the committed cell will keep.
+                // First rule again: the piece that opens a preview cell means
+                // the text before it is finalised **now**, with its withheld
+                // last line, and the new cell sits under the blank spacer the
+                // committed cell will keep.
                 if self.conversation.app.push_tool_call_fragment(&piece) {
-                    self.flush_segment(committing, width);
+                    self.flush_segment(can_commit, width);
                     self.view.render.reset();
                 }
-                // A `write` is no read — but one into the scratchpad is part
-                // of the group (docs/ui/tool-groups.md *Scratchpad edits*), so
-                // the group closes above the write's cell only once its path
-                // says it writes somewhere else.
+                // A `write` is not a read, but a scratchpad write belongs to
+                // the group (docs/ui/tool-groups.md *Scratchpad edits*).
+                // Close the group above the write's cell only once the target
+                // path says it writes elsewhere.
                 if self.conversation.app.draft_ends_group() {
-                    self.close_tool_group(committing, width);
+                    self.close_tool_group(can_commit, width);
                 }
                 false
             }
             StreamEvent::ThinkingEnd => {
-                // The phase is over: collapse the live block into the
-                // committed `Thought for … · … tokens` cell. It lands here,
-                // before the round's reply text or tool calls exist, which is
-                // what puts it ahead of them in scrollback and history alike
+                // The phase ended: collapse the live block into the
+                // committed `Thought for … · … tokens` cell. Landing now,
+                // before the round's reply or tool calls exist, is what keeps
+                // it ahead of them in scrollback and history
                 // (docs/ui/thinking-stream.md).
                 self.settle_reasoning();
                 false
             }
-            StreamEvent::StreamDone => self.on_stream_done(committing, width),
+            StreamEvent::StreamDone => self.finish_stream(can_commit, width),
             StreamEvent::Retrying { attempt, max } => {
-                // A failed request is being retried — before any content
-                // streamed, or after its connection was lost under the reply.
-                // The failed attempt is void (docs/providers/offline.md *A connection
-                // lost mid-reply*): what it streamed is withdrawn before the
-                // next attempt's first byte — a phase it opened goes without
-                // settling, so its clock stops, and rows it had committed are
-                // rebuilt away — then the retry shows live in the status line.
-                let shown = self.view.render.has_committed();
+                // A request failed and is being retried, either before any
+                // content or after its connection dropped mid-reply. The
+                // failed attempt is void (docs/providers/offline.md *A
+                // connection lost mid-reply*): its streamed text is withdrawn
+                // before the next attempt's first byte, an opened phase is
+                // discarded without settling (stopping its clock), and any
+                // rows it committed are rebuilt away. Then the retry appears
+                // live in the status line.
+                let had_committed = self.view.render.has_committed();
                 let withdrawn = self.conversation.app.withdraw_attempt();
                 self.view.render.reset();
                 self.conversation.clocks.thinking_start = None;
                 self.conversation.app.set_retry(attempt, max);
-                // Said only where it was seen: inside an agent's session view
-                // the main reply is not on screen, and a toast there would
-                // blame the agent's (`tui::agent` says so for its own). Raised
-                // before the rebuild below, which paints the live region at
-                // once — so the frame that takes the text away says why.
+                // Only mention the loss where it was visible. In an agent
+                // session view the main reply is off screen, and the toast
+                // would wrongly blame that agent (`tui::agent` reports its
+                // own losses). Raise it before the rebuild below, which
+                // repaints the live region at once, so the same frame that
+                // removes the text also explains why.
                 if withdrawn.anything() && self.conversation.app.overlays.agent_view.is_none() {
                     self.toast(CONNECTION_LOST_NOTICE, ToastKind::Info);
                 }
-                if shown || withdrawn.records > 0 {
-                    self.retract_withdrawn_rows();
+                if had_committed || withdrawn.records > 0 {
+                    self.rewind_withdrawn_rows();
                 }
                 false
             }
             StreamEvent::Offline { host, attempts } => {
-                // No connection could be made and the backend is waiting for
-                // one, re-sending the request every few seconds for as long
-                // as that takes (docs/providers/offline.md). Live only: the status line
-                // wears `Waiting for internet…` over the row naming the host,
-                // off the turn clock this draw tick already injects — nothing
-                // commits, and the next content takes it down.
+                // The backend could not connect and is retrying every few
+                // seconds until it can (docs/providers/offline.md). This is
+                // live state only: the status line shows `Waiting for
+                // internet…` above the host row, timed by the turn clock the
+                // draw tick already injects. Nothing commits, and the next
+                // content clears it.
                 self.conversation.app.set_offline(&host, attempts);
                 false
             }
             StreamEvent::Usage(usage) => {
-                // The round's real usage frame: snap the live tally from the
-                // app-side estimate to the provider's own accounting (cache
-                // detail included). Live — the turn summary commits the total
-                // at StreamDone (docs/providers/prompt-caching.md) — and recorded: the
-                // request's own `usage` line, where it finished, among the
-                // items recorded so far (docs/state/rollout-records.md).
+                // The provider's real usage for the round: replace the
+                // app-side estimate with its accounting, cache detail
+                // included (docs/providers/prompt-caching.md). The live tally
+                // is not committed — StreamDone commits the turn total — but
+                // the request's `usage` line is recorded where it finished,
+                // among the items recorded so far
+                // (docs/state/rollout-records.md).
                 self.conversation.app.apply_usage(&usage);
                 self.conversation.recorder.record_usage(RequestUsage {
                     after: self.conversation.app.conversation.history.len(),
                     usage,
                     agent: None,
-                    // A summarization request says so: it is part of no
-                    // turn's `summary` (its marker lands at StreamDone, so
-                    // the turn is still compacting here).
+                    // A summarization request marks itself: it belongs to
+                    // no turn's `summary`, because its marker lands only at
+                    // StreamDone and the turn is still compacting here.
                     compact: self.conversation.app.is_compacting(),
                 });
                 false
             }
             StreamEvent::Error(message) => {
-                // A phase still open when the backend died keeps what streamed
-                // — settled first, so its cell sits ahead of the partial reply
-                // and the red notice (docs/ui/thinking-stream.md).
+                // A phase open when the backend died keeps what it streamed.
+                // Settle it first so its cell precedes the partial reply and
+                // the red notice (docs/ui/thinking-stream.md).
                 self.settle_reasoning();
-                // …and the open read/search group closes on what it held, the
-                // settled thought included, above the failure's remains
+                // The read/search group then closes on everything it held,
+                // including that thought, above the failure's remains
                 // (docs/ui/tool-groups.md).
-                self.close_tool_group(committing, width);
-                // The failure takes a live foreground agent group down with it
-                // (`App::resolve_live_agent_group` interrupts every member),
-                // and one of those members may be the conversation on screen —
-                // a settle that carries no event of its own, so the session
-                // view's pre-fold work has to run here (`docs/agents/agent-view-streaming.md`).
-                let owed = self.begin_turn_agent_settle(width);
-                // The running command's clock, read now: a headless run draws
-                // no frame to have injected it (docs/state/rollout-records.md).
+                self.close_tool_group(can_commit, width);
+                // The failure also takes down a live foreground agent group:
+                // `App::resolve_live_agent_group` interrupts each member, and
+                // one member may be the conversation on screen. That settle
+                // produces no event of its own, so the session view's
+                // pre-fold work must run here
+                // (`docs/agents/agent-view-streaming.md`).
+                let agent_debt = self.begin_turn_agent_settle(width);
+                // Read the command clock now: a headless run draws no frame
+                // that would otherwise inject it
+                // (docs/state/rollout-records.md).
                 self.conversation.app.set_command_elapsed(
                     self.conversation
                         .clocks
@@ -626,25 +630,27 @@ impl Session<'_> {
                         .map(|start| start.elapsed()),
                 );
                 let failed = self.conversation.app.fail_stream(&message);
-                self.finish_turn_agent_settle(owed, width);
+                self.finish_turn_agent_settle(agent_debt, width);
                 if let Some(failure) = failed {
-                    // The herdr pane shows the turn as needing attention, not
-                    // finished, until the user moves past it (docs/architecture/herdr.md).
+                    // Until the user moves past it, the herdr pane shows the
+                    // turn as needing attention rather than finished
+                    // (docs/architecture/herdr.md).
                     self.herdr_turn_failed(&failure.error);
-                    // A live agent group died with the turn: its subagent threads
-                    // keep running unless killed here (the backend thread that
-                    // owned the wait loop is gone). Idempotent for agents the
-                    // backend already resolved. See docs/agents/agent-tool.md.
+                    // A live group died with the turn, but its subagent
+                    // threads survive unless killed here, since the backend
+                    // thread owning their wait loop is gone. This is
+                    // idempotent for agents the backend already resolved
+                    // (docs/agents/agent-tool.md).
                     if let Some(group) = &failure.agents {
                         for entry in &group.agents {
                             let _ = self.conversation.agent_registry.kill(&entry.id);
                         }
                     }
-                    if committing {
-                        // Flush whatever streamed before the failure, then the
-                        // tool the error killed mid-run (resolved red), then the
-                        // red error notice — the Esc interrupt's exact commit
-                        // shape.
+                    if can_commit {
+                        // Flush the text streamed before the failure, then
+                        // the tool killed mid-run (resolved red), then the red
+                        // error notice: the same commit shape as an Esc
+                        // interrupt.
                         self.commit_turn_failure(
                             failure.partial,
                             &failure.tools,
@@ -660,43 +666,45 @@ impl Session<'_> {
         }
     }
 
-    /// Present the record after the reply reducer has applied it. A tool
-    /// event never ends the enclosing turn.
+    /// Show a record the reply reducer has already applied. A tool event
+    /// never ends its enclosing turn.
     fn settle_tool_event(
         &mut self,
         settlement: ToolSettlement<'_>,
-        committing: bool,
+        can_commit: bool,
         width: u16,
     ) -> bool {
-        if let Some(placement) = settlement.record(&mut self.conversation.app) {
-            self.present_tool_cell(placement, committing, width);
+        if let Some(cell_at) = settlement.record(&mut self.conversation.app) {
+            self.present_tool_cell(cell_at, can_commit, width);
         }
         self.conversation.stop_command_clock_if_idle();
         false
     }
 
-    /// The `StreamDone` arm: a `/compact` turn's quiet end, else the final reply
-    /// text, the held completions, and the `Done for Ns` summary — in that order,
-    /// which is what keeps a late completion's notice *above* the summary.
-    fn on_stream_done(&mut self, committing: bool, width: u16) -> bool {
-        // The turn's end closes the open read/search group above whatever
-        // closes the turn (docs/ui/tool-groups.md).
-        self.close_tool_group(committing, width);
-        // A /compact turn's end (docs/architecture/compact.md): the marker is appended here
-        // (an append — the loop-bottom recorder sync writes it, the checkpoint
-        // keys stay valid) and nothing streamed to the transcript, so there is no
-        // final text and no Done-for-Ns summary — the `● Context compacted` cell
-        // is the record. dispatch_after_turn then snapshots + drains the queue
-        // like any turn end, so a batch queued mid-compact goes out over the
-        // freshly compacted context. The turn's wall-clock rides the marker so
-        // the cell shows how long the compaction worked.
+    /// The `StreamDone` arm. A `/compact` turn ends quietly; otherwise this is
+    /// the final reply, the held completions, and the `Done for Ns` summary,
+    /// in that order, which keeps a late completion's notice *above* the
+    /// summary.
+    fn finish_stream(&mut self, can_commit: bool, width: u16) -> bool {
+        // Ending the turn closes any open read/search group above whatever
+        // the turn's own close paints (docs/ui/tool-groups.md).
+        self.close_tool_group(can_commit, width);
+        // The end of a /compact turn (docs/architecture/compact.md). The
+        // marker is appended here, an append the loop-bottom recorder sync
+        // writes while checkpoint keys stay valid; nothing reached the
+        // transcript, so there is no final text and no Done-for-Ns summary.
+        // The `● Context compacted` cell is the record. dispatch_after_turn
+        // then snapshots and drains the queue as at any turn end, so a batch
+        // queued during compaction leaves over the compacted context. The
+        // turn's wall-clock goes into the marker, letting the cell show how
+        // long compaction took.
         if let Some(compaction) = self.conversation.app.finish_compact(
             self.conversation
                 .clocks
                 .turn_start
                 .map_or(0, |start| start.elapsed().as_secs()),
         ) {
-            if committing {
+            if can_commit {
                 let height = self.live_region_height();
                 self.screen.set_view_height(height);
                 self.screen
@@ -708,42 +716,43 @@ impl Session<'_> {
             self.conversation.clocks.end_turn();
             return true;
         }
-        let final_text = self.conversation.app.finish_stream();
+        let closing_text = self.conversation.app.finish_stream();
         let elapsed = self
             .conversation
             .clocks
             .turn_start
             .map_or(0, |start| start.elapsed().as_secs());
-        // Clear the status and BUILD the summary, but don't record it yet: a
-        // background completion no agent read (a shell that finished during
-        // this final text, with no round after it to take its note) must land
-        // its notice ABOVE the "Done for Ns" summary — after the reply it
-        // never informed, where the next turn's context will carry it — in
-        // both history and scrollback (invariant 3). So the order is: reseat
-        // to idle (the status is now cleared), commit the final reply, settle
-        // the held completions, THEN record + commit the summary. The common
-        // case (nothing pending) is unchanged — `settle_bg_completions` is
-        // then a no-op. See `docs/tools/background.md`.
-        let summary = self.conversation.app.take_turn_summary(elapsed);
-        if committing {
-            // The reply just ended, so the streaming strip (preview + gap +
-            // status, drawn *above* the box) is gone. Reseat the viewport to its
-            // idle height *before* committing so the final reply line and the
-            // "Done for Ns" summary replace the strip's rows in place and the box
-            // stays flush at the bottom (instead of rising and leaving blank rows
-            // beneath it).
+        // Clear the status and BUILD the summary, but hold off recording it.
+        // A background completion no agent read — a shell that finished while
+        // this final text streamed, with no later round to take its note —
+        // must place its notice ABOVE the "Done for Ns" summary in both
+        // history and scrollback (invariant 3): after the reply it never
+        // informed, where the next turn's context picks it up. Hence the
+        // order: reseat to idle (status already cleared), commit the final
+        // reply, settle held completions, then record and commit the summary.
+        // The usual case has nothing pending, so `settle_bg_completions` is a
+        // no-op (docs/tools/background.md).
+        let turn_summary = self.conversation.app.take_turn_summary(elapsed);
+        if can_commit {
+            // With the reply ended, the streaming strip (preview, gap and
+            // status, drawn *above* the box) is gone. Reseat the viewport to
+            // its idle height *before* committing, so the final reply and the
+            // "Done for Ns" summary replace those strip rows in place and the
+            // box stays flush at the bottom instead of climbing and leaving
+            // empty rows below.
             let height = self.live_region_height();
             self.screen.set_view_height(height);
-            if let Some(text) = final_text {
+            if let Some(text) = closing_text {
                 self.screen
                     .insert_before(self.view.render.finish(&text, width));
                 self.screen.insert_before(vec![Line::default()]); // blank spacer
             }
         }
-        // Settle before recording the summary — history-gated commit inside
-        // (invariant 4), so the notice sits above the summary either way.
+        // Settle before recording the summary; the commit inside is
+        // history-gated (invariant 4), so the notice always lands above the
+        // summary.
         self.settle_bg_completions();
-        if let Some(summary) = summary {
+        if let Some(summary) = turn_summary {
             self.commit_turn_summary(summary);
         }
         self.view.render.reset();
@@ -751,71 +760,69 @@ impl Session<'_> {
         true
     }
 
-    /// Close an open thinking phase: stop the thinking clock, record the phase
-    /// as a [`zeroth_model::types::Reasoning`] item, and commit its collapsed
-    /// `Thought for … · … tokens` cell — the live block that was previewing
-    /// it goes with it (`docs/ui/thinking-stream.md`).
+    /// End an open thinking phase: stop its clock, record the phase as a
+    /// [`zeroth_model::types::Reasoning`] item, and commit the collapsed
+    /// `Thought for … · … tokens` cell together with the live block that
+    /// previewed it (`docs/ui/thinking-stream.md`).
     ///
-    /// The one settle helper, called from all three places a phase can end: its
-    /// own `ThinkingEnd`, an Esc interrupt, and a backend error. Calling it
-    /// *before* those two record anything of their own is what keeps the thought
-    /// ahead of the partial reply it preceded.
+    /// This is the single settle helper for all three ways a phase ends — its
+    /// own `ThinkingEnd`, an Esc interrupt, or a backend error. Running it
+    /// *before* the latter two record anything keeps the thought ahead of the
+    /// partial reply it came before.
     ///
-    /// A no-op when no phase is open (the display is off, or the phase produced
-    /// no text) — so the sites need no condition of their own.
+    /// With no phase open (display off, or no text produced) it does nothing,
+    /// so callers need no guard of their own.
     ///
-    /// Two of the module's three shapes apply. **Flush before you interleave**:
-    /// a model can reason *after* it has begun answering, so the run of
-    /// assistant text before the phase is finalised first
-    /// (`App::flush_streaming_segment`, the `ToolStart` dance) — otherwise the
-    /// cell splices itself into the paragraph that was streaming, and `history`
-    /// (where the thought is appended now) disagrees with scrollback (where the
-    /// text came first), so a resize repaint would reorder them (invariant 4).
-    /// And **reseat before you commit**: the strip loses the live block's rows
-    /// as the cell commits, so the box must not rise off the bottom
-    /// (invariant 3).
+    /// Two module rules apply. **Flush before you interleave:** a model can
+    /// reason *after* it started answering, so the assistant text before the
+    /// phase is finalised first (`App::flush_streaming_segment`, as ToolStart
+    /// does). Otherwise the cell splices into the streaming paragraph:
+    /// `history`, where the thought is appended now, would disagree with
+    /// scrollback, where the text already sits, and a resize repaint would
+    /// reorder them (invariant 4). **Reseat before you commit:** committing
+    /// the cell removes the live block's rows, so the box must not rise off
+    /// the bottom (invariant 3).
     pub(crate) fn settle_reasoning(&mut self) {
-        let secs = self
+        let thinking_secs = self
             .conversation
             .clocks
             .thinking_start
             .map_or(0, |start| start.elapsed().as_secs());
         self.conversation.clocks.thinking_start = None;
-        // Nothing was thought — no phase open (the display is off), or one that
-        // streamed no text. Drop it and leave the reply alone: flushing its
-        // segment would split the paragraph in two for a cell that will never
-        // be recorded.
+        // Nothing was thought: no phase was open (display off), or the phase
+        // produced no text. Drop it and leave the reply intact — flushing here
+        // would split the paragraph for a cell that never gets recorded.
         if self
             .conversation
             .app
             .reasoning()
             .is_none_or(|text| text.trim().is_empty())
         {
-            self.conversation.app.finish_reasoning(secs);
+            self.conversation.app.finish_reasoning(thinking_secs);
             return;
         }
         let width = self.screen.screen().width;
-        let committing = self.commits_allowed();
-        // The text before the phase becomes its own history message, so the
-        // thought slots after it in scrollback and history alike. Normally
-        // already done — the `ThinkingStart` arm flushes as the live block
-        // goes up, so the header and the settled cell share one spacer — and
-        // a no-op anyway for the common case (a model that reasons before it
-        // answers). It stays because this is also the settle point for an
-        // Esc/error mid-phase, and for a phase whose block never showed.
-        self.flush_segment(committing, width);
+        let can_commit = self.commits_allowed();
+        // Text before the phase becomes a history message of its own, so the
+        // thought follows it in scrollback and history. Usually already done:
+        // `ThinkingStart` flushed as the live block appeared, leaving one
+        // spacer for both header and settled cell. For a model that reasons
+        // before answering it is a no-op too. It remains because this is also
+        // the settle point for an Esc or error mid-phase, and for a phase
+        // whose block never appeared.
+        self.flush_segment(can_commit, width);
         self.view.render.reset();
-        let Some(reasoning) = self.conversation.app.finish_reasoning(secs) else {
+        let Some(reasoning) = self.conversation.app.finish_reasoning(thinking_secs) else {
             return;
         };
-        // A thought settled inside an open read/search group is held with it:
-        // part of the work its line stands for, which commits alone when the
-        // group closes — the thought shows only in Ctrl+O
-        // (docs/ui/tool-groups.md *Thoughts*).
+        // A thought settled while a read/search group is open stays held with
+        // that group: it is part of the work the group's line represents and
+        // commits with it at close. Until then the thought appears only under
+        // Ctrl+O (docs/ui/tool-groups.md *Thoughts*).
         if self.conversation.app.tool_group_range().is_some() {
             return;
         }
-        if committing {
+        if can_commit {
             let height = self.live_region_height();
             self.screen.set_view_height(height);
             self.screen
@@ -824,24 +831,24 @@ impl Session<'_> {
         }
     }
 
-    /// Finalise the run of assistant text before an interleaved cell, so it slots
-    /// after that text in scrollback and history alike. The flush **always** runs
-    /// (it records history); only the commit is view-gated. A no-op when the
-    /// buffer is already empty — which is the common case for a batched call,
-    /// whose batch event flushed first.
-    fn flush_segment(&mut self, committing: bool, width: u16) {
-        // Text is no part of an open read/search group: the group closes
-        // before the text is recorded behind it (docs/ui/tool-groups.md).
+    /// Close the assistant text preceding an interleaved cell, so it follows
+    /// that text in scrollback and history. The flush **always** happens and
+    /// records history; the commit alone depends on the view. An empty buffer
+    /// makes it a no-op, which is usual for a batched call whose batch event
+    /// already flushed.
+    fn flush_segment(&mut self, can_commit: bool, width: u16) {
+        // Text cannot belong to an open read/search group, so close the group
+        // before recording the text after it (docs/ui/tool-groups.md).
         if self
             .conversation
             .app
             .streaming_text()
             .is_some_and(|text| !text.trim().is_empty())
         {
-            self.close_tool_group(committing, width);
+            self.close_tool_group(can_commit, width);
         }
         if let Some(segment) = self.conversation.app.flush_streaming_segment()
-            && committing
+            && can_commit
         {
             self.screen
                 .insert_before(self.view.render.finish(&segment, width));
@@ -852,34 +859,34 @@ impl Session<'_> {
 
 impl Session<'_> {
     /// Close the open read/search group unless the live queue's front call is
-    /// itself a read, search or listing that will join it
-    /// (`docs/ui/tool-groups.md`) — what a batch announcement, a call's start and
-    /// a main-turn permission prompt each decide. With no call queued at all
-    /// the group closes: whatever comes next is no read.
-    fn close_group_unless_the_front_reads(&mut self, committing: bool, width: u16) {
-        let joins = self
+    /// a read, search or listing that will join it (docs/ui/tool-groups.md).
+    /// Batch announcements, call starts and main-turn permission prompts all
+    /// ask this question. An empty queue closes the group, since whatever
+    /// comes next cannot be a read.
+    fn close_group_unless_the_front_reads(&mut self, can_commit: bool, width: u16) {
+        let front_joins = self
             .conversation
             .app
             .tool_queue()
             .front()
             .is_some_and(|call| group_kind(call, self.conversation.app.path_display()).is_some());
-        if !joins {
-            self.close_tool_group(committing, width);
+        if !front_joins {
+            self.close_tool_group(can_commit, width);
         }
     }
 
-    /// The reply channel's branch: fold one event in, keeping the subagent
-    /// bookkeeping around it in step, and run the turn-end dispatch when the
-    /// stream resolved.
+    /// The reply-channel branch: fold one event while keeping its subagent
+    /// bookkeeping in step, then run the turn-end dispatch if the stream
+    /// ended.
     ///
-    /// Draining the subagent channel first is what makes a group's resolution
-    /// correct: the members' terminal events were enqueued there *before* the
-    /// backend sent the resolution, so taking them first is what makes the roster
-    /// snapshots the recorded group entries are built from final
+    /// Draining the subagent channel first is what makes a group resolution
+    /// correct: each member's terminal event was queued there *before* the
+    /// backend sent the resolution, so draining first leaves the roster
+    /// snapshots final when group entries are recorded
     /// (`docs/agents/agent-tool.md`).
     pub(crate) fn on_reply_event(&mut self, event: StreamEvent) {
-        // A launched agent group: start each member's runtime clock (the boundary
-        // owns the clocks — docs/agents/agent-tool.md).
+        // For a launched agent group, start each member's runtime clock. The
+        // boundary owns these clocks (docs/agents/agent-tool.md).
         if let StreamEvent::AgentBatch { agents, .. } = &event {
             for spec in agents {
                 self.conversation
@@ -887,7 +894,7 @@ impl Session<'_> {
                     .insert(spec.id.clone(), std::time::Instant::now());
             }
         }
-        let group_done_ids: Option<Vec<String>> =
+        let linger_ids: Option<Vec<String>> =
             if let StreamEvent::AgentGroupDone { agents, background } = &event {
                 (!background).then(|| agents.iter().map(|a| a.id.clone()).collect())
             } else {
@@ -896,37 +903,37 @@ impl Session<'_> {
         if matches!(&event, StreamEvent::AgentGroupDone { .. }) {
             self.drain_agent_events();
         }
-        let resolved = self.on_stream_event(event);
-        // A foreground group's members are settled now — arm their linger sweeps
-        // (a background group's keep running).
-        if let Some(ids) = group_done_ids {
+        let ended = self.on_stream_event(event);
+        // Foreground members have now settled, so arm their linger sweeps; a
+        // background group's members keep running.
+        if let Some(ids) = linger_ids {
             self.conversation.settle_group_members(ids);
         }
-        if resolved {
-            // The stream ended. Settle any background completions still held
-            // (most settle earlier, where the agent read their notes — this
-            // catches the ones no round took), then send the next queued batch as
-            // the following turn — Enter messages batch into one turn, while
-            // Tab-opened follow-up batches each flush at their own turn-end, so
-            // they iterate in order; with nothing queued, a model-launched
-            // completion the agent never heard about (its note untaken on the
-            // board) dispatches the automatic follow-up turn instead
-            // (docs/tools/background.md). This runs under the Ctrl+O overlay too
-            // (queue drains at turn end regardless of its Ctrl+T view,
-            // the transcript following along): dispatching records history and
-            // *queues* the user bubbles — `term` never flushes pending lines
-            // into the alternate screen; the return's draw flushes them — so
-            // invariant 4 holds.
+        if ended {
+            // The stream ended. Settle every background completion still held
+            // — most settled earlier where an agent read the note; this
+            // catches those no round took — then send the next queued batch as
+            // the following turn. Enter messages batch into one turn; each
+            // Tab-opened follow-up flushes at its own turn end, so they run in
+            // order. With nothing queued, a model-launched completion whose
+            // note the agent never took from the board dispatches the
+            // automatic follow-up turn instead (docs/tools/background.md).
+            // This also runs under the Ctrl+O overlay: the queue drains at
+            // turn end whatever its Ctrl+T view shows, and the transcript
+            // follows. Dispatching records history and *queues* the user
+            // bubbles, because `term` never flushes pending lines into the
+            // alternate screen; the return draw flushes them, preserving
+            // invariant 4.
             self.dispatch_after_turn();
         }
-        if resolved {
+        if ended {
             self.frame.schedule_frame();
         } else {
-            // Coalesce streamed chunks into the status cadence (~30 fps)
-            // instead of one draw per chunk: a 50 chunk/s model otherwise
-            // renders ~50 frames/s for the same text. A keystroke still pulls
-            // the pending frame forward through the scheduler's urgent path,
-            // and the turn's final event draws at once.
+            // Coalesce chunks onto the status cadence (~30 fps) instead of
+            // drawing once per chunk: a model streaming 50 chunks/s would
+            // otherwise render 50 frames/s of the same text. A keystroke can
+            // still pull the pending frame forward via the scheduler's urgent
+            // path, and the turn's last event draws immediately.
             self.frame
                 .schedule_frame_in(std::time::Duration::from_millis(80));
         }
@@ -934,42 +941,45 @@ impl Session<'_> {
 }
 
 impl Session<'_> {
-    /// A `UserPromptSubmit` hook blocked the prompt (`docs/tools/hooks.md`): roll
-    /// the submission back ([`zeroth::app::App::block_prompt`] — the
-    /// message out of history and back into the composer, the red
-    /// reason-only notice recorded) and purge-repaint so the echoed `❯`
-    /// message leaves the screen and the scrollback alike; the loop-bottom
-    /// `recorder.sync` sees history shrink and rewrites the rollout without
-    /// it. The caller returns `true` from the event arm, so
-    /// `dispatch_after_turn` still snapshots and drains the queue.
-    fn prompt_blocked(&mut self, reason: &str) {
+    /// A `UserPromptSubmit` hook blocked the prompt (docs/tools/hooks.md).
+    /// Roll the submission back with
+    /// [`zeroth::app::App::block_prompt`]: the message leaves history and
+    /// returns to the composer, and the red reason-only notice is recorded.
+    /// Then purge and repaint so the echoed `❯` message disappears from both
+    /// screen and scrollback; the loop-bottom `recorder.sync` observes the
+    /// shrunken history and rewrites the rollout without it. The caller's
+    /// event arm returns `true`, so `dispatch_after_turn` still snapshots and
+    /// drains the queue.
+    fn halt_for_block(&mut self, reason: &str) {
         self.conversation.app.block_prompt(reason);
         self.view.render.reset();
         self.conversation.clocks.command_start = None;
-        // The hook answers on the backend thread, so the block can land while
-        // an alternate-screen overlay covers the inline view (the user hit
-        // Ctrl+O right after Enter): a reflow now would write onto the alt
-        // screen, so defer — the flag makes the overlay's return take the
-        // purge-rebuild this rollback needs (history shrank).
+        // The hook replies on the backend thread, so the block may arrive
+        // while an alternate-screen overlay covers the inline view — say the
+        // user pressed Ctrl+O right after Enter. Reflowing now would draw on
+        // the alternate screen, so defer instead: the flag makes the overlay's
+        // return run the purge-rebuild this rollback requires, since history
+        // shrank.
         if self.conversation.app.nav.view != zeroth::app::View::Conversation {
             self.overlay_resized = true;
             return;
         }
-        // Best-effort like every mid-event repaint: a failed write means the
-        // terminal is gone, and the next draw tick repaints anyway.
+        // Best-effort, like every repaint from inside an event handler: a
+        // failed write means the terminal is gone, and the next draw tick
+        // repaints regardless.
         let _ = self.repaint_conversation();
     }
 
-    /// A withdrawn reply attempt had reached scrollback — its committed lines,
-    /// a run of its text finalised before a phase, a thought it settled — and
-    /// history no longer holds any of it: rebuild the conversation from
-    /// history, the purge every rewind takes, so the screen agrees with it
-    /// (`docs/providers/offline.md` *A connection lost mid-reply*). Under an
-    /// alternate-screen overlay the rebuild waits for the return (the purge
-    /// drops the queued commits the attempt left), and with an agent session
-    /// view open the main conversation is not on screen at all — leaving the
-    /// view rebuilds it.
-    fn retract_withdrawn_rows(&mut self) {
+    /// A withdrawn reply attempt had already reached scrollback — committed
+    /// lines, text finalised before a phase, a settled thought — and history
+    /// now holds none of it. Rebuild the conversation from history, the purge
+    /// every rewind performs, so the screen matches
+    /// (docs/providers/offline.md *A connection lost mid-reply*). An
+    /// alternate-screen overlay defers the rebuild until its return (the purge
+    /// discards the queued commits the attempt left), and an open agent
+    /// session view means the main conversation is off screen anyway; leaving
+    /// that view rebuilds it.
+    fn rewind_withdrawn_rows(&mut self) {
         if self.conversation.app.nav.view != View::Conversation {
             self.overlay_resized = true;
             return;
@@ -977,15 +987,15 @@ impl Session<'_> {
         if self.conversation.app.overlays.agent_view.is_some() {
             return;
         }
-        // Best-effort, `prompt_blocked`'s rule.
+        // Best-effort, following `halt_for_block`.
         let _ = self.repaint_conversation();
     }
 }
 
 impl super::conversation::Conversation {
-    /// Stop the per-command clock once no call is still `Running`: a batch's
-    /// other cells keep it counting after one resolves, and the delayed
-    /// Ctrl+B hint keeps waiting on the batch's own elapsed.
+    /// Stop the per-command clock when no call remains `Running`. Other cells
+    /// in the batch keep it counting after one resolves, and the delayed
+    /// Ctrl+B hint continues to wait on the batch's own elapsed time.
     fn stop_command_clock_if_idle(&mut self) {
         if !self
             .app

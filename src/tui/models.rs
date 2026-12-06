@@ -205,7 +205,7 @@ pub(crate) struct ModelSession {
     /// 这是跟踪而来而非重新推导的，因为它是*上一次构建的*
     /// 结论：[`Self::refresh_skills`] 现在每回合都运行（每回合
     /// 重扫），只有那些本字段与
-    /// [`Self::skills_offered`] 不一致的回合才需要重建。重新推导两边
+    /// [`Self::skill_spec_offered`] 不一致的回合才需要重建。重新推导两边
     /// 会让它们按构造恒等，从而要么永不重建、要么总是重建。
     skills_attached: bool,
     /// 用户的生命周期 hooks（`docs/tools/hooks.md`），像上面的
@@ -277,105 +277,109 @@ impl ModelSession {
                 .iter()
                 .map(|(id, p)| (id.clone(), p.key_env(id))),
         );
-        // 持久化的 `/model` 选择（`~/.zeroth/config.json`），按
-        // 工作目录（docs/state/per-directory-state.md）：本目录
-        // 自己的条目，或者——首次启动时——任意位置最后做出的选择，
-        // 在此处固定为本目录自己的条目，这样之后别处的切换
-        // 绝不会再移动它。
+        // The persisted `/model` choice lives in `~/.zeroth/config.json` and
+        // is keyed by working directory (docs/state/per-directory-state.md).
+        // This directory's own entry wins; on a first run the last choice made
+        // anywhere is adopted and pinned to this directory now, so a later
+        // switch elsewhere can never drag it along.
         let project = cwd.display().to_string();
         let settings_path = config::settings_file_path();
-        let saved = match host {
+        let recorded = match host {
             Some(host) => host.saved_selection.clone(),
             None => config::adopt_selection(settings_path.as_deref(), &project),
         };
-        let saved_provider = saved.as_ref().map(|s| s.provider.clone());
-        // 后端围绕其构建的 `/settings` 旋钮——调用方已经
-        // 将它们与对应的 `ZEROTH_*` 覆盖项合并
-        // （`config::apply_setting_overrides`，docs/state/settings.md）。
+        let recorded_provider = recorded.as_ref().map(|s| s.provider.clone());
+        // `/settings` knobs the backend is assembled from; the caller has
+        // already folded the matching `ZEROTH_*` overrides into them
+        // (`config::apply_setting_overrides`, docs/state/settings.md).
         let temperature = settings.temperature;
         let tools = settings.tools;
         let max_retries = settings.error_retry;
         let max_tool_calls = settings.max_tool_calls;
-        // **Skills** 旋钮与已发现的集合彼此独立：空
-        // registry 无论哪种方式都不会附加任何东西，但穿过关闭期
-        // 仍持有它，意味着重新打开该行无需重扫。
+        // The **skills** switch is independent of the discovered set: an
+        // empty registry attaches nothing either way, but keeping it across
+        // an off period means flipping the switch back needs no rescan.
         let skills_enabled = settings.skills;
         let memory_enabled = settings.project_memory;
         let skills = skills.clone();
         let subagents = subagents.clone();
         let system_prompt = config::system_prompt(cwd).map(|prompt| {
-            // headless 运行——唯一携带回复预算的会话——
-            // 会告知 model 没人在看（docs/cli/headless.md）。
+            // Only a headless run (the one carrying a reply budget) needs the
+            // prompt to say that nobody is watching (docs/cli/headless.md).
             if round_budget.is_some() {
                 llm::backend::augment_with_headless(&prompt)
             } else {
                 prompt
             }
         });
-        // 仅运行时部分，用于 body 会替换
-        // persona 的 agent 定义（docs/agents/subagents.md）。
+        // The runtime half alone, for agent definitions whose body replaces
+        // the persona (docs/agents/subagents.md).
         let prompt_context = config::prompt_context(cwd);
-        // `/model` picker 从中列出并据此切换的 provider：环境变量，
-        // 否则已保存的选择，否则文件默认值。
+        // Provider chosen for the `/model` picker and for switching: the
+        // environment first, then the recorded choice, then the file default.
         let env_provider = std::env::var("ZEROTH_PROVIDER")
             .ok()
             .filter(|s| !s.is_empty());
         let active_provider = env_provider
             .clone()
-            .or_else(|| saved_provider.clone())
+            .or_else(|| recorded_provider.clone())
             .or_else(|| providers.default_provider());
-        // 已保存的 provider/model 是同一个选择：把已保存的 model
-        // 与*不同*的（被环境变量覆盖的）provider 配对，会向该 provider
-        // 请求它可能不提供的 model，所以已保存的 model 只在
-        // 解析出的 provider 正是当初保存它时的那个时才适用。
-        let saved_model = saved
+        // Provider and model are one choice: a recorded model paired with a
+        // *different* (environment-overridden) provider would ask that
+        // provider for a model it may not serve. So the recorded model is
+        // reused only when the provider resolved now is the one that saved it.
+        let recorded_model = recorded
             .as_ref()
             .map(|s| s.model.clone())
-            .filter(|_| active_provider == saved_provider);
-        let env_model_pin = std::env::var("ZEROTH_MODEL").ok().filter(|s| !s.is_empty());
-        let env_model = env_model_pin.clone().or(saved_model);
+            .filter(|_| active_provider == recorded_provider);
+        let model_pin = std::env::var("ZEROTH_MODEL").ok().filter(|s| !s.is_empty());
+        let wanted_model = model_pin.clone().or(recorded_model);
         let stall_ms = config::stall_ms();
         let env_context_window = config::context_window_override();
-        // 已保存的 thinking blob 描述已保存的 (provider, model)
-        // 配对——和 saved_model 一样，只有当那个确切选择
-        // 解析成功时才适用。外层 None = 支持情况未知（由下面的 probe 查明）；
-        // Some(None) = 已知不支持 reasoning；Some(Some(state)) = 为
-        // Ctrl+T 循环提供种子。见 docs/providers/reasoning.md。
-        let selection_is_saved = active_provider == saved_provider
-            && env_model.is_some()
-            && env_model == saved.as_ref().map(|s| s.model.clone());
-        let saved_thinking: Option<Option<Thinking>> = saved
-            .as_ref()
-            .and_then(|s| s.thinking.as_ref())
-            .filter(|thinking| selection_is_saved && thinking.has_verified_modes())
-            .map(llm::ThinkingSettings::to_selection);
-        let startup_thinking = saved_thinking.clone().flatten();
-        // 已保存 model 的图像输入支持与上下文窗口——和
-        // saved_thinking 一样，它们只对那个确切选择适用；`None` =
-        // 未知（由 probe 查明）。
-        let saved_vision: Option<bool> = saved
+        // The stored thinking blob describes the saved (provider, model)
+        // pair. Like recorded_model it applies only when exactly that pair
+        // resolved; otherwise the outer `None` means "support unknown" and the
+        // probe below fills it in. `Some(None)` is known-not-supported,
+        // `Some(Some(state))` seeds the Ctrl+T cycle.
+        // See docs/providers/reasoning.md.
+        let recorded_applies = active_provider == recorded_provider
+            && wanted_model.is_some()
+            && wanted_model == recorded.as_ref().map(|s| s.model.clone());
+        let recorded_vision: Option<bool> = recorded
             .as_ref()
             .and_then(|s| s.vision)
-            .filter(|_| selection_is_saved);
-        let saved_context: Option<u64> = saved
+            .filter(|_| recorded_applies);
+        let recorded_context: Option<u64> = recorded
             .as_ref()
             .and_then(|s| s.context)
-            .filter(|_| selection_is_saved);
-        // 已保存的 speed blob（docs/providers/fast-mode.md）——同样的规则：None =
-        // 未知（由 probe 查明），空 blob = 已知该 model
-        // 未列出任何档位，否则就是档位以及要用于提供种子的 /fast 选择。
-        let saved_speed: Option<SpeedSettings> = saved
+            .filter(|_| recorded_applies);
+        // Saved speed (docs/providers/fast-mode.md) follows the same rule:
+        // `None` = unknown (the probe will ask), an empty blob = the model is
+        // known to list no tiers, otherwise the tier and the /fast choice that
+        // seeds it.
+        let recorded_speed: Option<SpeedSettings> = recorded
             .as_ref()
             .and_then(|s| s.speed.clone())
-            .filter(|_| selection_is_saved);
-        let startup_speed: Option<SpeedState> =
-            saved_speed.as_ref().and_then(SpeedSettings::to_state);
+            .filter(|_| recorded_applies);
+        let recorded_thinking: Option<Option<Thinking>> = recorded
+            .as_ref()
+            .and_then(|s| s.thinking.as_ref())
+            .filter(|thinking| recorded_applies && thinking.has_verified_modes())
+            .map(llm::ThinkingSettings::to_selection);
+        // Known image support and window size for a recorded model are tied
+        // to that same pair; `None` means the probe still has to learn them.
+        let initial_thinking = recorded_thinking.clone().flatten();
+        let initial_speed: Option<SpeedState> =
+            recorded_speed.as_ref().and_then(SpeedSettings::to_state);
+        // The provider/model pair as currently resolved, available to the
+        // three places that need to ask "what did we land on?".
+        let live_pair = || active_provider.as_deref().zip(wanted_model.as_deref());
 
-        // 只有当 provider、model 和 key 全部
-        // 解析成功时，真实 model 才会激活——且 `ZEROTH_DUMMY` 未强制使用 dummy。
-        // 其他情况都会回退到 dummy，因此应用始终能离线运行。
-        let mut real_config = (!config::dummy_forced())
-            .then(|| active_provider.as_deref().zip(env_model.as_deref()))
+        // A real model wins only when provider, model and key all resolve and
+        // `ZEROTH_DUMMY` has not forced the demo; every other path falls back
+        // to the dummy, so the app always starts offline-capable.
+        let mut live_cfg = (!config::dummy_forced())
+            .then(live_pair)
             .flatten()
             .and_then(|(provider, model)| {
                 config::model_config_for(
@@ -384,14 +388,14 @@ impl ModelSession {
                     provider,
                     model,
                     temperature,
-                    startup_thinking.as_ref().and_then(|(_, mode)| *mode),
-                    saved_vision,
-                    // 构建首个请求所用的窗口——环境变量
-                    // 覆盖项优先于已保存的那个，正如 gauge 自己的
-                    // `context_window` 读取它们的方式（docs/providers/ollama.md）。
-                    env_context_window.or(saved_context),
+                    initial_thinking.as_ref().and_then(|(_, mode)| *mode),
+                    recorded_vision,
+                    // The window for the first request: an environment
+                    // override beats the stored value, matching how the gauge
+                    // itself reads those overrides (docs/providers/ollama.md).
+                    env_context_window.or(recorded_context),
                     None,
-                    startup_speed.as_ref().and_then(|s| s.tier.clone()),
+                    initial_speed.as_ref().and_then(|s| s.tier.clone()),
                 )
             })
             .filter(|cfg| {
@@ -399,42 +403,42 @@ impl ModelSession {
                     || env_file.is_disabled(&cfg.provider_id)
                     || env_file.key_disabled(&config::key_env_name(&providers, &cfg.provider_id))
             });
-        let startup_thinking = real_config.as_ref().map_or_else(
-            || startup_thinking.clone(),
-            |cfg| verified_thinking(cfg, saved_thinking.clone()),
+        let initial_thinking = live_cfg.as_ref().map_or_else(
+            || initial_thinking.clone(),
+            |cfg| verified_thinking(cfg, recorded_thinking.clone()),
         );
-        if let Some(cfg) = real_config.as_mut() {
-            cfg.thinking = startup_thinking.as_ref().and_then(|(_, mode)| *mode);
+        if let Some(cfg) = live_cfg.as_mut() {
+            cfg.thinking = initial_thinking.as_ref().and_then(|(_, mode)| *mode);
         }
-        // *真实*后端是否已激活（相对于 dummy 回退）——capability
-        // 状态及其 probe 只有在面对实时 provider 时才有意义。
-        // `ZEROTH_STALL_MS` 会用仅测试用的卡死后端抢先覆盖两者。
-        let real_backend = stall_ms.is_none() && real_config.is_some();
-        // 会话自身的记录（docs/state/session-model.md）：真实后端运行的
-        // 那一对，加上文件为它记录且仍然适用的事实——未知的事实
-        // 保持未知，因此 resume 会像本次启动一样对它进行探测。
-        let session_selection = real_backend
-            .then(|| active_provider.as_deref().zip(env_model.as_deref()))
-            .flatten()
-            .map(|(provider, model)| {
-                ModelSelection::new(provider, model)
-                    .with_thinking(
-                        startup_thinking
-                            .as_ref()
-                            .map(|state| config::thinking_settings_of(Some(state)))
-                            .or_else(|| {
-                                saved_thinking
-                                    .as_ref()
-                                    .map(|_| llm::ThinkingSettings::unsupported())
-                            }),
-                    )
-                    .with_vision(saved_vision)
-                    .with_context(saved_context)
-                    // ……以及 /fast 状态，这样 resume 时回到该对话
-                    // 当时运行的档位（docs/providers/fast-mode.md）。
-                    .with_speed(saved_speed.clone())
-            });
-        let backend: Box<dyn ReplySource> = match (stall_ms, real_config) {
+        // Whether a *real* backend is in play rather than the dummy fallback:
+        // capability state and its probe only mean anything against a live
+        // provider. `ZEROTH_STALL_MS` installs a test-only stalled backend and
+        // pre-empts both.
+        let live = stall_ms.is_none() && live_cfg.is_some();
+        // The session's own record (docs/state/session-model.md): the pair a
+        // real backend is running, plus the facts the file holds and that
+        // still apply. Facts we do not know stay unknown, so resume probes for
+        // them exactly as this launch did.
+        let rollout = live.then(live_pair).flatten().map(|(provider, model)| {
+            ModelSelection::new(provider, model)
+                .with_thinking(
+                    initial_thinking
+                        .as_ref()
+                        .map(|state| config::thinking_settings_of(Some(state)))
+                        .or_else(|| {
+                            recorded_thinking
+                                .as_ref()
+                                .map(|_| llm::ThinkingSettings::unsupported())
+                        }),
+                )
+                .with_vision(recorded_vision)
+                .with_context(recorded_context)
+                // ... and the /fast state, so resuming this conversation
+                // returns to the tier it was running then
+                // (docs/providers/fast-mode.md).
+                .with_speed(recorded_speed.clone())
+        });
+        let backend: Box<dyn ReplySource> = match (stall_ms, live_cfg) {
             (Some(ms), _) => Box::new(stream::StallAi::new(Duration::from_millis(ms))),
             (None, Some(cfg)) => Box::new(session_backend(
                 cfg,
@@ -459,25 +463,25 @@ impl ModelSession {
                 memory_enabled,
             )),
             (None, None) => {
-                // subagent registry 也随 dummy 一起使用：“subagent”
-                // 演示会在该通道上流式传输已启动 agent 自己的回合，
-                // 这是离线驱动 agent 会话
-                // 视图的唯一方式（`docs/agents/agent-view-streaming.md`）。
+                // The subagent registry rides along with the dummy too: the
+                // "subagent" demo streams a spawned agent's own turn on that
+                // channel, which is the only offline way to drive an agent
+                // view (docs/agents/agent-view-streaming.md).
                 let dummy = DummyAi::with_startup_delay(config::startup_delay())
-                    // ……以及每个 chunk 的节奏，这样 `ZEROTH_CHUNK_DELAY_MS`
-                    // 能让演示像挣扎中的 model 一样缓慢流式输出
-                    // （docs/ui/slow-stream.md）。
+                    // ... plus the per-chunk pacing, so
+                    // `ZEROTH_CHUNK_DELAY_MS` makes the demo dribble like a
+                    // struggling model (docs/ui/slow-stream.md).
                     .with_chunk_delay(config::chunk_delay())
                     .with_agents(agents.clone())
-                    // ……以及回合中途队列，这样离线演示会在其工具轮次
-                    // 解析后取走一条排队消息，正如真实的轮次边界
-                    // 所做的那样（docs/input/queue.md）——以及旁边的
-                    // 通知板，这样在回合中途到达的 background 通知
-                    // 会落在该回合读取它的位置
-                    // （docs/tools/background.md）。
+                    // ... plus the mid-turn queue, so an offline demo takes
+                    // a queued message after its tool round settles exactly
+                    // like a real turn boundary (docs/input/queue.md), and
+                    // the notice board beside it, so a background notice
+                    // arriving mid-turn lands where that turn reads it
+                    // (docs/tools/background.md).
                     .with_steer(steer.clone())
                     .with_background(registry.clone());
-                // 只有在有人能回答的地方才提供询问演示。
+                // Offer the ask demo only where someone can answer it.
                 let dummy = match ask {
                     Some(gate) => dummy.with_ask(gate.clone()),
                     None => dummy,
@@ -488,17 +492,20 @@ impl ModelSession {
                 })
             }
         };
-        // 当前 model 跟踪后端实际回答所用的名字，因此
-        // dummy 回退会显示 `dummy_model_name`。
+        // The current model follows whatever name the backend really answers
+        // under, so the dummy fallback shows `dummy_model_name`.
         let active_model = backend.model_name();
-        // capability probe（docs/providers/reasoning.md，docs/tools/tools.md）：当
-        // 真实后端已激活，但已保存设置未说明其
-        // model 是否会 reasoning 或能看到图像时（通过环境变量选择的 model，或者
-        // 添加该 blob 的升级后的首次运行），在后台抓取一次 provider 的
-        // `/models`，并从中读出记录。
-        let probe = (real_backend
-            && (saved_thinking.is_none() || saved_vision.is_none() || saved_speed.is_none()))
-        .then(|| active_provider.as_deref().zip(env_model.as_deref()))
+        // Capability probe (docs/providers/reasoning.md, docs/tools/tools.md):
+        // when a real backend is up but the stored settings do not say whether
+        // its model reasons or sees images (a model picked via the
+        // environment, or an upgraded first run predating the blob), fetch the
+        // provider's `/models` once in the background and read the record from
+        // it.
+        let capability_probe = (live
+            && (recorded_thinking.is_none()
+                || recorded_vision.is_none()
+                || recorded_speed.is_none()))
+        .then(live_pair)
         .flatten()
         .map(|(p, m)| {
             let cfg = config::model_config_for(
@@ -525,7 +532,7 @@ impl ModelSession {
             env_file_path,
             settings_path,
             project,
-            persisted_selection: saved
+            persisted_selection: recorded
                 .as_ref()
                 .map(|s| (s.provider.clone(), s.model.clone())),
             temperature,
@@ -537,18 +544,18 @@ impl ModelSession {
             stall_ms,
             env_context_window,
             env_provider,
-            env_model: env_model_pin,
+            env_model: model_pin,
             active_provider,
             active_model,
-            active_vision: real_backend.then_some(saved_vision).flatten(),
-            active_context: real_backend.then_some(saved_context).flatten(),
+            active_vision: live.then_some(recorded_vision).flatten(),
+            active_context: live.then_some(recorded_context).flatten(),
             active_max_output: None,
-            active_thinking: startup_thinking.as_ref().and_then(|(_, mode)| *mode),
-            active_speed: real_backend.then_some(startup_speed).flatten(),
-            speed_known: real_backend && saved_speed.is_some(),
-            session_selection,
+            active_thinking: initial_thinking.as_ref().and_then(|(_, mode)| *mode),
+            active_speed: live.then_some(initial_speed).flatten(),
+            speed_known: live && recorded_speed.is_some(),
+            session_selection: rollout,
             backend,
-            real_backend,
+            real_backend: live,
             registry: registry.clone(),
             agents: agents.clone(),
             steer: steer.clone(),
@@ -559,19 +566,19 @@ impl ModelSession {
             round_budget: round_budget.cloned(),
             tasks: tasks.clone(),
             subagents,
-            // 上面刚构建的后端被交付的内容：同样这三个
-            // gate，因此第一次 `refresh_skills` 衡量的是真实变化，
-            // 而不是“开启”的两种拼写之间的差异。
-            skills_attached: real_backend && tools && skills_enabled && skills.has_enabled(),
+            // What the backend built above was handed: the same three gates,
+            // so the first `refresh_skills` measures a real change rather than
+            // the spelling difference between two ways of saying "on".
+            skills_attached: live && tools && skills_enabled && skills.has_enabled(),
             skills,
             skills_enabled,
             memory_enabled,
             hooks,
             fetch_cancel: None,
-            probe_pending: probe.is_some(),
+            probe_pending: capability_probe.is_some(),
             session_start_held: false,
-            thinking_seed: real_backend.then_some(startup_thinking).flatten(),
-            probe,
+            thinking_seed: live.then_some(initial_thinking).flatten(),
+            probe: capability_probe,
         }
     }
 
@@ -783,10 +790,10 @@ impl ModelSession {
                 self.active_vision,
                 self.active_context,
                 self.active_max_output,
-                self.active_tier(),
+                self.chosen_tier(),
             )
         {
-            self.rebuild(cfg);
+            self.rebuild_backend(cfg);
         }
         Ok((name, tokens))
     }
@@ -800,7 +807,7 @@ impl ModelSession {
         let text = EnvFile::activate(&self.env_file_path, provider, env_var, key)
             .map_err(|error| zeroth::i18n::tui::connection_save_failed(&error.to_string()))?;
         self.env_file = EnvFile::parse(&text);
-        self.rebuild_current();
+        self.refresh_backend();
         Ok(())
     }
 
@@ -890,7 +897,7 @@ impl ModelSession {
 
     /// 所选速度档位的 wire id——每次重建都会把它传入
     /// 请求（`None` = 标准）。
-    fn active_tier(&self) -> Option<String> {
+    fn chosen_tier(&self) -> Option<String> {
         self.active_speed.as_ref().and_then(|s| s.tier.clone())
     }
 
@@ -933,7 +940,7 @@ impl ModelSession {
     /// 该 provider 的 wire 是否**发送**上下文窗口？只有 Ollama 的
     /// （`options.num_ctx`），所以只有那里，学到窗口才会改变
     /// 请求的样子。
-    fn wire_sends_context(&self, provider: &str) -> bool {
+    fn wire_carries_window(&self, provider: &str) -> bool {
         self.providers
             .get(provider)
             .is_some_and(|p| p.wire_api == llm::WireApi::Ollama)
@@ -944,11 +951,11 @@ impl ModelSession {
     /// 工具）以及 permission gate。会话中的每次（重）建都
     /// 经过这里：初始选择以及每次重绑（`/model` 切换、
     /// Ctrl+T thinking 变更、capability probe）都一样。
-    fn rebuild(&mut self, cfg: ModelConfig) {
+    fn rebuild_backend(&mut self, cfg: ModelConfig) {
         // 记录在这里，因为这是实际构建后端的唯一位置——
         // `set_tools`、`/model` 切换和 skill 开关都会落到它上面，
         // 其中任何一项都可能改变结论。
-        self.skills_attached = self.skills_offered();
+        self.skills_attached = self.skill_spec_offered();
         self.backend = Box::new(session_backend(
             cfg,
             self.system_prompt.clone(),
@@ -975,14 +982,14 @@ impl ModelSession {
 
     pub(crate) fn set_wakeup(&mut self, sink: zeroth::llm::tools::WakeupSink) {
         self.wakeup = Some(sink);
-        self.rebuild_current();
+        self.refresh_backend();
     }
 
     /// 重建*当前*选择的 backend——每个会改变请求形态的
     /// `/settings` 旋钮都需要它。在 dummy 上是 no-op（没有
     /// 请求需要重塑），在 config 不可用的选择上也是。
     /// 见 `docs/state/settings.md`。
-    fn rebuild_current(&mut self) {
+    fn refresh_backend(&mut self) {
         if !self.real_backend {
             return;
         }
@@ -995,11 +1002,11 @@ impl ModelSession {
                     self.active_vision,
                     self.active_context,
                     self.active_max_output,
-                    self.active_tier(),
+                    self.chosen_tier(),
                 )
                 .filter(ModelConfig::is_usable)
         {
-            self.rebuild(cfg);
+            self.rebuild_backend(cfg);
         }
     }
 
@@ -1023,14 +1030,14 @@ impl ModelSession {
             }
         });
         self.prompt_context = config::prompt_context(cwd);
-        self.rebuild_current();
+        self.refresh_backend();
     }
 
     /// `/settings` 的 **Tools** 旋钮：从此开始提供（或不再提供）
     /// 工具集。见 `docs/state/settings.md`。
     pub(crate) fn set_tools(&mut self, tools: bool) {
         self.tools = tools;
-        self.rebuild_current();
+        self.refresh_backend();
     }
 
     /// 会话是否根本运行其 hooks——`/settings` 的 **Hooks**
@@ -1050,14 +1057,14 @@ impl ModelSession {
         if let Some(setup) = self.hooks.as_mut() {
             setup.file = std::sync::Arc::new(file);
         }
-        self.rebuild_current();
+        self.refresh_backend();
     }
 
     /// 排队一个 `SessionStart` source（`startup` / `resume` / `clear`）——
     /// 由下一次 [`fire_session_start`](Self::fire_session_start) 触发，或者
     /// 当会话没有 hooks 或没有真实后端可触发时，由下一回合的 drain
     /// 触发（`docs/tools/hooks.md`）。没有 hooks 时为 no-op。
-    fn queue_session_source(&self, source: &str) {
+    fn push_session_source(&self, source: &str) {
         if let Some(setup) = &self.hooks
             && let Ok(mut sources) = setup.handles.sources.lock()
         {
@@ -1068,7 +1075,7 @@ impl ModelSession {
     /// **边界**事件触发的 sink（`docs/tools/hooks.md`）：没有真实后端时为 `None`
     /// ——离线演示不运行任何 hooks，因此也不触发
     /// 边界事件——或者没有 hooks 可运行时也是。
-    fn boundary_hooks(&self) -> Option<zeroth::llm::hooks::CommandHooks> {
+    fn boundary_hook_sink(&self) -> Option<zeroth::llm::hooks::CommandHooks> {
         if !self.real_backend {
             return None;
         }
@@ -1086,7 +1093,7 @@ impl ModelSession {
         if self.session_start_held {
             return;
         }
-        if let Some(hooks) = self.boundary_hooks() {
+        if let Some(hooks) = self.boundary_hook_sink() {
             hooks.fire_session_start();
         }
     }
@@ -1131,7 +1138,7 @@ impl ModelSession {
         if never_started {
             return;
         }
-        if let Some(hooks) = self.boundary_hooks() {
+        if let Some(hooks) = self.boundary_hook_sink() {
             hooks.session_end(reason);
         }
     }
@@ -1140,7 +1147,7 @@ impl ModelSession {
     /// ——在 recorder 继续**之后**调用它，以便
     /// 事件指明新对话。
     pub(crate) fn begin_conversation(&self, source: &str) {
-        self.queue_session_source(source);
+        self.push_session_source(source);
         self.fire_session_start();
     }
 
@@ -1160,7 +1167,7 @@ impl ModelSession {
     /// 完成后的后续回合）：其 prompt 是合成的，所以
     /// `UserPromptSubmit` hook 不得为它触发（`docs/tools/hooks.md`）。
     pub(crate) fn mark_synthetic_turn(&self) {
-        self.set_synthetic_turn(true);
+        self.store_synthetic_flag(true);
     }
 
     /// 丢弃无人消费的 synthetic-turn 标记——在每个
@@ -1169,10 +1176,10 @@ impl ModelSession {
     /// 无 hooks 的离线演示时）设置的标记会存活到其回合之后，并让用户下一个真实
     /// prompt 的 `UserPromptSubmit` 静默（`docs/tools/hooks.md`）。
     pub(crate) fn clear_synthetic_turn(&self) {
-        self.set_synthetic_turn(false);
+        self.store_synthetic_flag(false);
     }
 
-    fn set_synthetic_turn(&self, synthetic: bool) {
+    fn store_synthetic_flag(&self, synthetic: bool) {
         if let Some(setup) = &self.hooks {
             setup
                 .handles
@@ -1188,7 +1195,7 @@ impl ModelSession {
         if let Some(setup) = self.hooks.as_mut() {
             setup.enabled = enabled;
         }
-        self.rebuild_current();
+        self.refresh_backend();
     }
 
     /// `/settings` 的 **Memory** 旋钮：从此开始是否提供 `remember` 工具
@@ -1196,14 +1203,14 @@ impl ModelSession {
     /// 回合的请求真正获得（或失去）该 spec。
     pub(crate) fn set_memory(&mut self, enabled: bool) {
         self.memory_enabled = enabled;
-        self.rebuild_current();
+        self.refresh_backend();
     }
 
     /// `/settings` 的 **Skills** 旋钮：从此开始是否提供 `skill` 工具
     /// 及其列表（`docs/tools/skills.md`）。
     pub(crate) fn set_skills(&mut self, enabled: bool) {
         self.skills_enabled = enabled;
-        self.rebuild_current();
+        self.refresh_backend();
     }
 
     /// 现在构建是否会把 `agent` spec 放到 wire 上——agent
@@ -1218,7 +1225,7 @@ impl ModelSession {
     /// 应用的三个门控（是否启用 tools、`/settings` 的
     /// **Skills** 行，以及确有启用的项），再加上 dummy——它
     /// 永远不会被交给 registry，所以永远不会过期。
-    fn skills_offered(&self) -> bool {
+    fn skill_spec_offered(&self) -> bool {
         self.real_backend && self.tools && self.skills_enabled && self.skills.has_enabled()
     }
 
@@ -1233,8 +1240,8 @@ impl ModelSession {
     /// 不会改变请求的形态，而这段代码每回合都运行——
     /// 无条件重建会为每一回合白白重新推导整个后端。
     pub(crate) fn refresh_skills(&mut self) {
-        if self.skills_offered() != self.skills_attached {
-            self.rebuild_current();
+        if self.skill_spec_offered() != self.skills_attached {
+            self.refresh_backend();
         }
     }
 
@@ -1242,21 +1249,21 @@ impl ModelSession {
     /// 重试多少次。
     pub(crate) fn set_max_retries(&mut self, max_retries: u32) {
         self.max_retries = max_retries;
-        self.rebuild_current();
+        self.refresh_backend();
     }
 
     /// `/settings` 的 **Temperature** 旋钮：`None` 完全不发送
     /// `temperature`，交由 provider 决定。
     pub(crate) fn set_temperature(&mut self, temperature: Option<f32>) {
         self.temperature = temperature;
-        self.rebuild_current();
+        self.refresh_backend();
     }
 
     /// `/settings` 的 **Max tool calls** 旋钮：一回合可以运行
     /// 多少个工具轮次，`0` 表示不限制。
     pub(crate) fn set_max_tool_calls(&mut self, max_tool_calls: usize) {
         self.max_tool_calls = max_tool_calls;
-        self.rebuild_current();
+        self.refresh_backend();
     }
 
     /// 切换到 `/model` picker 的一行：为所选
@@ -1278,7 +1285,7 @@ impl ModelSession {
         // 当新 model 列出相同档位时，/fast 选择会跨切换延续——
         // 会为任何支持它的 model 保留已配置的档位——否则回退到
         // 标准（docs/providers/fast-mode.md）。
-        let speed = SpeedState::new(service_tiers, self.active_tier());
+        let speed = SpeedState::new(service_tiers, self.chosen_tier());
         let tier = speed.as_ref().and_then(|s| s.tier.clone());
         let Some(cfg) = self
             .config_for(provider, id, mode, vision, context, max_output, tier)
@@ -1286,7 +1293,7 @@ impl ModelSession {
         else {
             return false;
         };
-        self.rebuild(cfg);
+        self.rebuild_backend(cfg);
         // 选中的行命名的 model 由 provider 提供，所以从此开始
         // 一次性后端可以从它推导。
         self.real_backend = true;
@@ -1382,7 +1389,7 @@ impl ModelSession {
         let seed = verified_thinking(&cfg, thinking.clone());
         let mode = seed.as_ref().and_then(|(_, mode)| *mode);
         cfg.thinking = mode;
-        self.rebuild(cfg);
+        self.rebuild_backend(cfg);
         self.real_backend = true;
         self.active_provider = Some(recorded.provider.clone());
         self.active_model = recorded.model.clone();
@@ -1448,11 +1455,11 @@ impl ModelSession {
                     self.active_vision,
                     self.active_context,
                     self.active_max_output,
-                    self.active_tier(),
+                    self.chosen_tier(),
                 )
                 .filter(ModelConfig::is_usable)
         {
-            self.rebuild(cfg);
+            self.rebuild_backend(cfg);
         }
     }
 
@@ -1478,11 +1485,11 @@ impl ModelSession {
                     self.active_vision,
                     self.active_context,
                     self.active_max_output,
-                    self.active_tier(),
+                    self.chosen_tier(),
                 )
                 .filter(ModelConfig::is_usable)
         {
-            self.rebuild(cfg);
+            self.rebuild_backend(cfg);
         }
     }
 
@@ -1562,7 +1569,7 @@ impl ModelSession {
             entry
                 .map(|entry| entry.service_tiers.clone())
                 .unwrap_or_default(),
-            self.active_tier(),
+            self.chosen_tier(),
         );
         let tier = speed.as_ref().and_then(|s| s.tier.clone());
         // 当某事物实际改变请求时才重绑：要随请求发送的 thinking 模式、
@@ -1570,8 +1577,8 @@ impl ModelSession {
         // （Some(true)/None 都会附加——无需为它重绑）、记录不再列出的
         // 选中档位，或者——在唯一发送
         // 它的 wire 上——现在已知的窗口（docs/providers/ollama.md）。
-        let window_matters = context.is_some() && self.wire_sends_context(provider);
-        let tier_dropped = tier != self.active_tier();
+        let window_matters = context.is_some() && self.wire_carries_window(provider);
+        let tier_dropped = tier != self.chosen_tier();
         if (thinking.as_ref().and_then(|(_, mode)| *mode) != self.active_thinking
             || vision == Some(false)
             || max_output != self.active_max_output
@@ -1589,7 +1596,7 @@ impl ModelSession {
                 )
                 .filter(ModelConfig::is_usable)
         {
-            self.rebuild(cfg);
+            self.rebuild_backend(cfg);
         }
         self.active_vision = vision;
         self.active_context = context;
@@ -1629,7 +1636,7 @@ impl ModelSession {
                     self.active_vision,
                     self.active_context,
                     self.active_max_output,
-                    self.active_tier(),
+                    self.chosen_tier(),
                 )
             })
             .filter(ModelConfig::is_usable)

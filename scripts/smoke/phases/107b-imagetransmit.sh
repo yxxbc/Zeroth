@@ -57,6 +57,11 @@ sleep 0.3
 type_text "$tx_sess" "/resume"
 keys "$tx_sess" Enter
 wait_for 20 "$tx_sess" -- -F "R E S U M E" || fail "precondition — /resume never showed its picker"
+# Narrow the list to the seeded session by its own text before selecting: the
+# app may already have a rollout of this very session in the list, and on a
+# loaded runner that row can sort above the seeded one.
+type_text "$tx_sess" "shot"
+sleep 0.4
 keys "$tx_sess" Enter
 wait_for 20 "$tx_sess" -- -E '^❯' || fail "precondition — the picker never handed the composer back"
 

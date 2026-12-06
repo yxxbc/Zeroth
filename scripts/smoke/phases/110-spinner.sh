@@ -140,11 +140,14 @@ grep -qF '"spinner": "dots"' "$cfg/spinner.json" 2>/dev/null ||
 # line carries a braille glyph before the verb and no comet wall.
 submit "$S110" "$USER_MSG"
 sleep 0.9
-status="$(at | grep -F "esc to interrupt")"
+# NOT `status`: that name is lib.sh's own (a phase may set it to fail the run),
+# and clobbering it with a captured line makes finish compare text with an
+# integer. `strip` says what this is.
+strip="$(at | grep -F "esc to interrupt")"
 echo "==== Phase 110: the status line mid-pause wears dots ===="
-printf '%s\n' "$status"
-expect_has "$status" -E '⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏' "the status line did not open with a braille glyph"
-expect_lacks "$status" '(.*●.*)' "the status line still opens with the comet"
+printf '%s\n' "$strip"
+expect_has "$strip" -E '⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏' "the status line did not open with a braille glyph"
+expect_lacks "$strip" '(.*●.*)' "the status line still opens with the comet"
 
 wait_for 15 "$S110" -S -60 -- -F "$SETTLED_REPLY"
 submit "$S110" "/quit"

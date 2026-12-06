@@ -1,159 +1,157 @@
-//! Key dispatch: [`App::on_key`](super::App::on_key) routes by
-//! [`View`](super::View), and the conversation view's handler owns the
-//! composer's key map.
+//! Keyboard dispatch: [`App::on_key`](super::App::on_key) chooses a handler by
+//! [`View`](super::View), and the conversation handler holds the composer's
+//! whole key map.
 //!
-//! The keys themselves are documented with their features: editing and cursor
-//! motion in `docs/input/textarea.md`, the newline keys in `docs/input/shift-enter.md`, Esc
-//! in `docs/input/interrupt.md` and `docs/input/backtrack.md`, and the `?` band in
-//! `docs/ui/shortcuts.md`.
+//! Each binding is described next to the feature that owns it: cursor motion
+//! and editing in `docs/input/textarea.md`, the newline chords in
+//! `docs/input/shift-enter.md`, Esc in `docs/input/interrupt.md` and
+//! `docs/input/backtrack.md`, and the `?` panel in `docs/ui/shortcuts.md`.
 
 use super::*;
 
+/// The three inline bands the conversation handler can show above the
+/// composer. They are mutually exclusive by construction, but each has its
+/// own open flag, so they travel together as one value.
+struct Bands {
+    palette: bool,
+    files: bool,
+    skills: bool,
+}
+
 impl App {
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
+        let conversation = self.nav.view == View::Conversation;
+
         if self.nav.view == View::DiffReview {
             return self.on_key_diff_review(key);
         }
-        // A pending `AskUserQuestion` modal owns every key, ahead of even the
-        // permission prompt (the two queue behind each other, so at most one
-        // is ever open) — the main turn's thread is blocked on the answers.
-        // See `docs/tools/ask.md`.
-        if self.nav.view == View::Conversation && self.interactions.ask.is_some() {
-            return self.on_key_ask(key);
+
+        // Modals that block a worker thread take precedence over every band
+        // and picker below; only one of them is ever open at a time.
+        if conversation {
+            // `AskUserQuestion`: the turn's thread waits for these answers.
+            if self.interactions.ask.is_some() {
+                return self.on_key_ask(key);
+            }
+            // A tool asking for permission: also modal, also with a blocked
+            // tool thread. See `docs/state/permissions.md`.
+            if self.interactions.permission.is_some() {
+                return self.on_key_permission(key);
+            }
+            // The first-run review of hooks and project MCP servers, which has
+            // to be settled before either can run. See
+            // `docs/state/config-review.md`.
+            if self.menus.config_review.is_some() {
+                return self.on_key_config_review(key);
+            }
+            // Ctrl+R reverse search swallows every key, and redefines the
+            // ordinary globals: Ctrl+C abandons the search rather than the
+            // draft or the app, Ctrl+O abandons it before the overlay opens.
+            if self.overlays.history_search.is_some() {
+                return self.on_key_search(key);
+            }
+            // The `/model` picker is modal for the same reason: it cannot be
+            // open while a turn runs, it only exists in this view, and it
+            // takes Ctrl+C for closing. See `docs/providers/llm.md`.
+            if self.overlays.model_picker.is_some() {
+                return self.on_key_model_picker(key);
+            }
+            // Same contract for the `/login` flow (`docs/providers/llm.md`)…
+            if self.overlays.key_onboarding.is_some() {
+                return self.on_key_key_onboarding(key);
+            }
+            // …the `/settings` menu (`docs/state/settings.md`)…
+            if self.menus.settings_picker.is_some() {
+                return self.on_key_settings(key);
+            }
+            // …the `/spinner` picker (`docs/ui/spinner.md`)…
+            if self.menus.spinner_picker.is_some() {
+                return self.on_key_spinner_picker(key);
+            }
+            // …the `/theme` picker (`docs/ui/theme.md`)…
+            if self.menus.theme_picker.is_some() {
+                return self.on_key_theme_picker(key);
+            }
+            // …the read-only `/donate` page (`docs/ui/donate.md`)…
+            if self.menus.donate_picker.is_some() {
+                return self.on_key_donate_picker(key);
+            }
+            // …the read-only `/export` page (`docs/ui/export.md`)…
+            if self.menus.export_picker.is_some() {
+                return self.on_key_export_picker(key);
+            }
+            // …the read-only `/context` page
+            // (`docs/architecture/context-usage.md`)…
+            if self.menus.context_usage.is_some() {
+                return self.on_key_context_usage(key);
+            }
+            // …the `/secrets` form, which edits its own text rather than the
+            // composer's (`docs/state/secrets.md`)…
+            if self.secrets_page.is_some() {
+                return self.on_key_secrets_page(key);
+            }
+            // …the `/skills` menu (`docs/tools/skills.md`)…
+            if self.menus.skills_menu.is_some() {
+                return self.on_key_skills(key);
+            }
+            // …the read-only `/hooks` menu (`docs/tools/hooks-menu.md`)…
+            if self.menus.hooks_menu.is_some() {
+                return self.on_key_hooks(key);
+            }
+            // …the ↓ background manager (`docs/tools/background.md`)…
+            if self.panels.background_view.is_some() {
+                return self.on_key_background(key);
+            }
+            // …the full-screen mode's session bar, which only claims its own
+            // keys and otherwise clears itself and lets the key through. It
+            // replies above the manager so a search can sit over the bar, and
+            // above Ctrl+C so a press can cancel that search.
+            // See `docs/ui/workspace.md`.
+            if self.session_bar.is_some()
+                && let Some(action) = self.on_key_session_bar(key)
+            {
+                return action;
+            }
+            // A highlighted shell indicator in the footer (↓ was pressed, the
+            // manager is not open yet) owns Enter, Esc, ↑ and Ctrl+C, then
+            // clears itself for every other key. Being above the global
+            // Ctrl+C means a lit indicator consumes that press. See
+            // `docs/tools/background.md`.
+            if self.background_focus
+                && let Some(action) = self.on_key_background_focus(key)
+            {
+                return action;
+            }
+            // The footer roster's `❯` selection claims ↑/↓/Enter/x/Esc in the
+            // same way, clearing itself for anything else. See
+            // `docs/agents/agent-tool.md`.
+            if self.agent_selection.is_some()
+                && let Some(action) = self.on_key_agent_selection(key)
+            {
+                return action;
+            }
         }
-        // A pending tool-permission request is **modal**: it owns every key,
-        // ahead of even the Ctrl+R search and the inline pickers, because a
-        // tool thread is blocked on the answer. See `docs/state/permissions.md`.
-        if self.nav.view == View::Conversation && self.interactions.permission.is_some() {
-            return self.on_key_permission(key);
-        }
-        // The startup review owns every key next: it asks about hooks and
-        // project MCP servers before they run, so nothing else may be
-        // decided around it — only a modal, which a tool thread is blocked
-        // on, comes first. See `docs/state/config-review.md`.
-        if self.nav.view == View::Conversation && self.menus.config_review.is_some() {
-            return self.on_key_config_review(key);
-        }
-        // An open Ctrl+R search owns *every* key (consumes them all in
-        // handle_history_search_key) — including the global Ctrl+C/Ctrl+O
-        // below, which it redefines: Ctrl+C cancels the search instead of
-        // clearing the draft or quitting, and Ctrl+O cancels before the
-        // overlay opens so no search state leaks into it.
-        if self.nav.view == View::Conversation && self.overlays.history_search.is_some() {
-            return self.on_key_search(key);
-        }
-        // The inline `/model` picker likewise owns every key while it's open —
-        // including the global Ctrl+C/Ctrl+O below, which it redefines (Ctrl+C
-        // closes the picker instead of clearing the draft or quitting). It only
-        // opens from the conversation view and blocks a turn from starting, so
-        // this is the whole of its key handling. See `docs/providers/llm.md`.
-        if self.nav.view == View::Conversation && self.overlays.model_picker.is_some() {
-            return self.on_key_model_picker(key);
-        }
-        // The inline `/login` onboarding flow owns every key while open too, the
-        // same way the `/model` picker does. See `docs/providers/llm.md`.
-        if self.nav.view == View::Conversation && self.overlays.key_onboarding.is_some() {
-            return self.on_key_key_onboarding(key);
-        }
-        // …and so does the inline `/settings` menu. See `docs/state/settings.md`.
-        if self.nav.view == View::Conversation && self.menus.settings_picker.is_some() {
-            return self.on_key_settings(key);
-        }
-        // …and the inline `/spinner` picker, the `/mascot` picker's twin. See
-        // `docs/ui/spinner.md`.
-        if self.nav.view == View::Conversation && self.menus.spinner_picker.is_some() {
-            return self.on_key_spinner_picker(key);
-        }
-        // …and the inline `/theme` picker, the `/spinner` picker's twin. See
-        // `docs/ui/theme.md`.
-        if self.nav.view == View::Conversation && self.menus.theme_picker.is_some() {
-            return self.on_key_theme_picker(key);
-        }
-        // …and the read-only `/donate` page, the `/hooks` menu's sibling.
-        // See `docs/ui/donate.md`.
-        if self.nav.view == View::Conversation && self.menus.donate_picker.is_some() {
-            return self.on_key_donate_picker(key);
-        }
-        // …and the read-only `/export` page, the `/donate` page's sibling.
-        // See `docs/ui/export.md`.
-        if self.nav.view == View::Conversation && self.menus.export_picker.is_some() {
-            return self.on_key_export_picker(key);
-        }
-        // …and the read-only `/context` page, its sibling too. See
-        // `docs/architecture/context-usage.md`.
-        if self.nav.view == View::Conversation && self.menus.context_usage.is_some() {
-            return self.on_key_context_usage(key);
-        }
-        // …and the `/secrets` page, whose form takes text of its own — never
-        // the composer's. See `docs/state/secrets.md`.
-        if self.nav.view == View::Conversation && self.secrets_page.is_some() {
-            return self.on_key_secrets_page(key);
-        }
-        // …and the inline `/skills` menu. See `docs/tools/skills.md`.
-        if self.nav.view == View::Conversation && self.menus.skills_menu.is_some() {
-            return self.on_key_skills(key);
-        }
-        // …and the read-only `/hooks` menu. See `docs/tools/hooks-menu.md`.
-        if self.nav.view == View::Conversation && self.menus.hooks_menu.is_some() {
-            return self.on_key_hooks(key);
-        }
-        // The ↓ background manager band owns every key while open, the same
-        // way the pickers do. See `docs/tools/background.md`.
-        if self.nav.view == View::Conversation && self.panels.background_view.is_some() {
-            return self.on_key_background(key);
-        }
-        // The screen-owning mode's session bar claims a few keys the same way
-        // — ←/→/Enter/↑/Esc — and lets every other key through after
-        // clearing itself. Below the manager band (a search may open over the
-        // bar, and Ctrl+C must still cancel it), above the shell-indicator
-        // highlight and Ctrl+C. See `docs/ui/workspace.md`.
-        if self.nav.view == View::Conversation
-            && self.session_bar.is_some()
-            && let Some(action) = self.on_key_session_bar(key)
-        {
-            return action;
-        }
-        // A lit footer shell indicator (↓ pressed, the band not open yet)
-        // claims a handful of keys first — Enter opens the band, Esc/↑/Ctrl+C
-        // dismiss the highlight — and lets every other key through after
-        // clearing it. It sits above the Ctrl+C global so a lit indicator
-        // absorbs that press instead of quitting. See `docs/tools/background.md`.
-        if self.nav.view == View::Conversation
-            && self.background_focus
-            && let Some(action) = self.on_key_background_focus(key)
-        {
-            return action;
-        }
-        // The ↓ roster selection (the `❯` on the footer's agent list) claims
-        // its navigation keys the same way — ↑/↓/Enter/x/Esc — and lets every
-        // other key through after clearing itself. See `docs/agents/agent-tool.md`.
-        if self.nav.view == View::Conversation
-            && self.agent_selection.is_some()
-            && let Some(action) = self.on_key_agent_selection(key)
-        {
-            return action;
-        }
-        // Ctrl+C: in the conversation, a first press with text in the input
-        // clears the draft instead of quitting (composer-clear step —
-        // see docs/design.md); otherwise it quits, from either screen. The
-        // overlay never shows the input box, so there is nothing to clear there.
+
+        // Ctrl+C clears a non-empty conversation draft first (the composer
+        // clear in docs/design.md) and only then quits; on every other screen
+        // it quits right away, since no input box is on display there.
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            // The /resume picker closes on Ctrl+C — from-a-session
-            // picker "exit" leaves the picker, never the app (only its
-            // startup picker quits). See docs/state/resume.md.
+            // The /resume picker maps Ctrl+C to leaving itself, never the app
+            // — only its startup form quits. See docs/state/resume.md.
             if self.nav.view == View::ResumePicker {
                 self.close_resume_picker();
                 return Action::CloseResumePicker;
             }
-            if self.nav.view == View::Conversation && !self.editor.input.is_empty() {
-                // Record the cleared draft so ↑ can bring it back (
-                // clear_for_ctrl_c does the same). A shell-mode draft re-gains
-                // its `!` so the recall re-enters the mode. Recorded
-                // *ephemerally*: a cleared, abandoned draft recalls this session
-                // but is not persisted (keeps cleared drafts in
-                // local_history only — docs/input/history-persistence.md). A stored
-                // secret's value in it is masked like a sent draft's, but the
-                // draft is never sent, so no toast says it was hidden
+            if self.nav.view == View::Conversation {
+                if self.editor.input.is_empty() {
+                    return Action::Quit;
+                }
+                // Keep the discarded draft for ↑ recall (matching
+                // clear_for_ctrl_c). A shell draft gets its `!` back so the
+                // recall restores the mode. The record is ephemeral, so an
+                // abandoned draft lives in local_history only and is never
+                // persisted (docs/input/history-persistence.md). Masked
+                // secrets are not announced here: nothing is being sent
                 // (docs/state/secrets.md).
                 let (mut text, _never_sent) = self.take_draft();
                 if self.shell_mode {
@@ -161,22 +159,23 @@ impl App {
                     text = format!("!{text}");
                 }
                 self.composer.input_history.record_ephemeral(&text);
-                self.command_menu = None; // an emptied input can't be a /token
-                self.overlays.file_search = None; // …nor an @token, so close the picker too
-                self.overlays.skill_picker = None; // …nor a $mention
+                self.command_menu = None; // the emptied text is no longer a /token
+                self.overlays.file_search = None; // nor an @token
+                self.overlays.skill_picker = None; // nor a $mention
                 return Action::None;
             }
             return Action::Quit;
         }
-        // Ctrl+O / Ctrl+D toggle the two full-screen views — from either
-        // screen, even mid-stream, so the conversation keeps updating
-        // underneath them. The two modals route *above* this and reach the
-        // same arm from inside themselves, which is why these are the only
-        // keys that get through a blocked turn
-        // ([`on_key_overlay_toggle`](Self::on_key_overlay_toggle)).
+
+        // Ctrl+O and Ctrl+D switch the two full-screen views from either
+        // screen, streaming or not. The modals above reach this same path
+        // from inside their own handlers, which is why it is the only route
+        // through a blocked turn — see
+        // [`on_key_overlay_toggle`](Self::on_key_overlay_toggle).
         if let Some(action) = self.on_key_overlay_toggle(key) {
             return action;
         }
+
         match self.nav.view {
             View::Conversation => self.on_key_conversation(key),
             View::ToolOutput => self.on_key_tool_view(key),
@@ -186,737 +185,739 @@ impl App {
         }
     }
 
-    /// Keys while the inline conversation is showing.
+    /// Composer keys inside the inline conversation.
     ///
-    /// When the slash-command palette is open it intercepts the navigation/select
-    /// keys (↑/↓ move, Tab/Enter run, Esc dismisses); typing still edits the input
-    /// (which filters the palette). With no palette open every key behaves as it
-    /// always has.
+    /// With the slash palette open, ↑/↓ move its selection, Tab/Enter run the
+    /// selected row and Esc closes it, while ordinary typing still edits the
+    /// input and filters the rows. Nothing open means every key keeps its
+    /// usual meaning.
     fn on_key_conversation(&mut self, key: KeyEvent) -> Action {
-        // Any non-Esc key disarms a primed backtrack — resets its
-        // priming on any other keypress, no timeout (docs/input/backtrack.md). The
-        // key still does its normal job below.
+        // A primed backtrack expires on any key other than Esc; that key
+        // then continues to its normal job. See docs/input/backtrack.md.
         if self.composer.backtrack.primed && key.code != KeyCode::Esc {
             self.composer.backtrack.primed = false;
         }
-        // The `?` shortcuts band (docs/ui/shortcuts.md): `?` from an *empty*
-        // composer toggles it (SHIFT allowed — terminals differ in reporting
-        // Shift+/; with a draft `?` falls through and types). Any other key
-        // closes an open band first and then acts normally (
-        // reset-after-activity) — except Esc, which only dismisses, since our
-        // idle Esc would otherwise quit (the palette's Esc rule).
-        let shortcuts_toggle = key.code == KeyCode::Char('?')
-            && !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+
+        // `?` toggles the shortcuts panel (docs/ui/shortcuts.md) only from an
+        // empty composer; SHIFT is tolerated because terminals disagree about
+        // Shift+/. In shell mode `?` is part of the command syntax. Any other
+        // key dismisses an open panel first and then behaves normally, except
+        // Esc, which only dismisses — idle Esc would otherwise quit.
+        let question_free = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if key.code == KeyCode::Char('?')
+            && question_free
             && self.editor.input.is_empty()
-            // In shell mode `?` is a shell character (e.g. a glob), not the band.
-            && !self.shell_mode;
-        if shortcuts_toggle {
+            && !self.shell_mode
+        {
             self.shortcuts_open = !self.shortcuts_open;
             return Action::None;
         }
-        let shortcuts_was_open = self.shortcuts_open;
-        if self.shortcuts_open {
-            self.shortcuts_open = false;
-            if key.code == KeyCode::Esc {
-                return Action::None;
-            }
+
+        // Snapshot before clearing: ↓ behaves differently when the panel was
+        // on screen for this very keypress.
+        let panel_was_open = std::mem::take(&mut self.shortcuts_open);
+        if panel_was_open && key.code == KeyCode::Esc {
+            return Action::None;
         }
-        let menu_open = self.command_menu.is_some();
-        // The `@` file picker (docs/input/file-search.md): when its band is open it
-        // intercepts the same navigation/select keys as the palette (they are
-        // mutually exclusive — a bare `/token` has no whitespace, so an `@` in
-        // it isn't at a token boundary).
-        let file_open = self.overlays.file_search.is_some();
-        // The `$` skill picker (docs/input/skill-mentions.md): the same keys again,
-        // gated on the band actually *showing* (picker open and the cursor
-        // still in a usable mention — the rows derive from the live token, so
-        // a bare cursor move out of it must release ↑/↓ too). Exclusive with
-        // both bands above by construction: a token starts with exactly one
-        // sigil.
-        let skill_open = self.skill_band_active();
+
+        let bands = Bands {
+            palette: self.command_menu.is_some(),
+            files: self.overlays.file_search.is_some(),
+            skills: self.skill_band_active(),
+        };
+
+        // Each helper claims only the keys it knows, and the first match wins.
+        // The order below is the dispatch order: closing bands, scrolling,
+        // Tab, Enter, paste/newline, edits, motion, then plain text.
+        if let Some(action) = self.escape_key(&key, &bands) {
+            return action;
+        }
+        if let Some(action) = self.scroll_key(&key, &bands) {
+            return action;
+        }
+        if let Some(action) = self.tab_key(&key, &bands) {
+            return action;
+        }
+        if let Some(action) = self.enter_key(&key, &bands) {
+            return action;
+        }
+        if let Some(action) = self.clipboard_key(&key, &bands) {
+            return action;
+        }
+        if let Some(action) = self.delete_key(&key, &bands) {
+            return action;
+        }
+        if let Some(action) = self.horizontal_key(&key, &bands) {
+            return action;
+        }
+        if let Some(action) = self.vertical_key(&key, &bands, panel_was_open) {
+            return action;
+        }
+        if let Some(action) = self.background_key(&key, &bands) {
+            return action;
+        }
+        if let Some(action) = self.line_motion_key(&key, &bands) {
+            return action;
+        }
+        if let Some(action) = self.kill_key(&key, &bands) {
+            return action;
+        }
+        // The remaining arms do not consult the bands at all.
+        if let Some(action) = self.misc_key(&key) {
+            return action;
+        }
+        if let Some(action) = self.insert_key(&key) {
+            return action;
+        }
+        Action::None
+    }
+
+    /// Esc: dismiss whatever is open, otherwise interrupt, prime or quit.
+    fn escape_key(&mut self, key: &KeyEvent, bands: &Bands) -> Option<Action> {
+        if key.code != KeyCode::Esc {
+            return None;
+        }
+        // Popup wins: the palette, then the `@` picker, then the `$` picker.
+        // Each stays sticky while its token is being edited (see
+        // refresh_file_search / refresh_skill_picker).
+        if bands.palette {
+            self.command_menu = None;
+            return Some(Action::None);
+        }
+        if bands.files {
+            self.overlays.file_search = None;
+            return Some(Action::None);
+        }
+        if bands.skills {
+            self.overlays.skill_picker = None;
+            return Some(Action::None);
+        }
+        // An empty shell-mode composer leaves the mode on Esc, before the
+        // interrupt and quit rules. A draft keeps Esc inert.
+        if self.shell_mode && self.editor.input.is_empty() {
+            self.shell_mode = false;
+            return Some(Action::None);
+        }
+        // Leaving an agent view does not touch the lead's turn, so this runs
+        // before the interrupt arm. A typed draft keeps Esc a no-op.
+        if self.overlays.agent_view.is_some() && self.editor.input.is_empty() {
+            self.close_agent_view();
+            return Some(Action::LeaveAgentView);
+        }
+        if self.turn_active() && self.overlays.agent_view.is_none() {
+            return Some(Action::Interrupt);
+        }
+        // Esc-Esc backtrack (docs/input/backtrack.md): the second press opens
+        // the transcript preview, the first primes only with an empty composer
+        // and a message to return to. With nowhere to go, idle Esc still
+        // quits.
+        if self.composer.backtrack.primed && self.editor.input.is_empty() {
+            self.open_backtrack_preview();
+            return Some(Action::ToggleToolView);
+        }
+        if self.editor.input.is_empty() && self.has_backtrack_target() {
+            self.composer.backtrack.primed = true;
+            return Some(Action::None);
+        }
+        // A draft makes Esc a no-op so typing is never lost: Ctrl+C clears and
+        // `/quit` exits.
+        if !self.editor.input.is_empty() {
+            return Some(Action::None);
+        }
+        Some(Action::Quit)
+    }
+
+    /// PageUp/PageDown and Ctrl+Home/End scroll the full-screen viewport.
+    fn scroll_key(&mut self, key: &KeyEvent, bands: &Bands) -> Option<Action> {
+        if !self.fullscreen {
+            return None;
+        }
+        let panel_free = !(bands.palette || bands.files || bands.skills);
         match key.code {
-            // Esc dismisses the palette when it's open ("popup wins"
-            // rule — even mid-turn); else it interrupts an in-flight turn
-            // ; else it quits as before.
-            KeyCode::Esc if menu_open => {
-                self.command_menu = None;
-                Action::None
+            KeyCode::PageUp if panel_free => Some(Action::ScrollPageUp),
+            KeyCode::PageDown if panel_free => Some(Action::ScrollPageDown),
+            KeyCode::Home if key.modifiers.contains(KeyModifiers::CONTROL) && panel_free => {
+                Some(Action::ScrollTop)
             }
-            // Esc likewise dismisses the file picker (sticky within the token —
-            // see refresh_file_search), before the interrupt/quit fallbacks.
-            KeyCode::Esc if file_open => {
-                self.overlays.file_search = None;
-                Action::None
+            KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) && panel_free => {
+                Some(Action::ScrollBottom)
             }
-            // …and the skill picker (sticky within the mention — see
-            // refresh_skill_picker), the same way.
-            KeyCode::Esc if skill_open => {
-                self.overlays.skill_picker = None;
-                Action::None
-            }
-            // Esc on an empty shell-mode composer exits the mode (
-            // bash-mode escape) — before the interrupt/quit fallbacks, like the
-            // palette dismissal. With a draft, Esc keeps its normal meaning.
-            KeyCode::Esc if self.shell_mode && self.editor.input.is_empty() => {
-                self.shell_mode = false;
-                Action::None
-            }
-            // Esc in an agent session view returns to the main conversation
-            // (with an empty composer — a typed draft keeps Esc a no-op, the
-            // composer rule). Before the interrupt arm: leaving the
-            // view never interrupts the main turn. See docs/agents/agent-tool.md.
-            KeyCode::Esc if self.overlays.agent_view.is_some() && self.editor.input.is_empty() => {
-                self.close_agent_view();
-                Action::LeaveAgentView
-            }
-            KeyCode::Esc if self.turn_active() && self.overlays.agent_view.is_none() => {
-                Action::Interrupt
-            }
-            // Esc-Esc backtrack (docs/input/backtrack.md): a primed second Esc opens
-            // the transcript overlay previewing the newest user message; the
-            // first Esc primes when the composer is empty and a previous user
-            // message exists. Only with *nothing* to backtrack to does idle
-            // Esc keep its historical meaning — quit.
-            KeyCode::Esc if self.composer.backtrack.primed && self.editor.input.is_empty() => {
-                self.open_backtrack_preview();
-                Action::ToggleToolView
-            }
-            KeyCode::Esc if self.editor.input.is_empty() && self.has_backtrack_target() => {
-                self.composer.backtrack.primed = true;
-                Action::None
-            }
-            // Esc with a typed draft is a no-op, like (its composer
-            // only acts on Esc when empty): never a quit that throws typed
-            // work away — Ctrl+C is the composer-clear, Ctrl+C/`/quit` the
-            // exits. Quit below needs an *empty* composer with no target.
-            KeyCode::Esc if !self.editor.input.is_empty() => Action::None,
-            KeyCode::Esc => Action::Quit,
-            // The screen-owning mode's conversation scroll
-            // (docs/ui/full-screen.md). The inline viewport ignores these
-            // actions, and the composer has no use for the keys; the inline
-            // menus keep them (they close the arm below).
-            KeyCode::PageUp if self.fullscreen && !menu_open && !file_open && !skill_open => {
-                Action::ScrollPageUp
-            }
-            KeyCode::PageDown if self.fullscreen && !menu_open && !file_open && !skill_open => {
-                Action::ScrollPageDown
-            }
-            KeyCode::Home
-                if self.fullscreen
-                    && key.modifiers.contains(KeyModifiers::CONTROL)
-                    && !menu_open
-                    && !file_open
-                    && !skill_open =>
-            {
-                Action::ScrollTop
-            }
-            KeyCode::End
-                if self.fullscreen
-                    && key.modifiers.contains(KeyModifiers::CONTROL)
-                    && !menu_open
-                    && !file_open
-                    && !skill_open =>
-            {
-                Action::ScrollBottom
-            }
-            // Shift+Tab cycles the permission mode (docs/state/permissions.md) —
-            // key for it, freeing Ctrl+A for the terminal's
-            // line-start. Legacy terminals report it as BackTab (`ESC[Z`), the
-            // kitty protocol can report Tab+SHIFT — both bind (the Shift+Enter
-            // pattern), and the Tab+SHIFT arm sits before every plain-Tab arm
-            // so a shifted Tab never queues or completes.
-            // While the command page is open, Tab cycles its tabs (Enter runs
-            // the row): the one place a Tab press has no text meaning. The
-            // plain-Tab arms below keep their follow-up/accept meanings the
-            // moment the page closes.
-            KeyCode::Tab if menu_open => {
+            _ => None,
+        }
+    }
+
+    /// Tab and Shift+Tab: palette tabs, permission mode, band acceptance,
+    /// agent queueing, and ordinary follow-up queueing.
+    fn tab_key(&mut self, key: &KeyEvent, bands: &Bands) -> Option<Action> {
+        match key.code {
+            // On the command page Tab walks its tabs; Enter runs the row.
+            KeyCode::Tab if bands.palette => {
                 self.cycle_command_tab(1);
-                Action::None
+                Some(Action::None)
             }
-            KeyCode::BackTab if menu_open => {
+            KeyCode::BackTab if bands.palette => {
                 self.cycle_command_tab(-1);
-                Action::None
+                Some(Action::None)
             }
-            KeyCode::BackTab => self.toggle_permission_mode(),
+            // Shift+Tab toggles the permission mode. Legacy terminals report
+            // BackTab (ESC[Z); the kitty protocol sends Tab+SHIFT. Both bind,
+            // and the shifted arm precedes every plain-Tab arm.
+            KeyCode::BackTab => Some(self.toggle_permission_mode()),
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                self.toggle_permission_mode()
+                Some(self.toggle_permission_mode())
             }
-            KeyCode::Tab if menu_open => self.run_selected_command(),
-            // Tab/Enter accept the highlighted file when the picker is open and
-            // a match is selected — replacing the `@token` with
-            // the path. With no matches they fall through to the normal Tab/Enter
-            // (queue / submit), so an unmatched `@query` is still sendable text.
-            KeyCode::Tab if file_open && self.highlighted_file().is_some() => {
-                self.accept_file_selection()
+            KeyCode::Tab if bands.palette => Some(self.run_selected_command()),
+            // Tab/Enter accept a highlighted file, replacing the `@token`.
+            // With no match they fall through to ordinary queueing, so an
+            // unmatched query is still sendable.
+            KeyCode::Tab if bands.files && self.highlighted_file().is_some() => {
+                Some(self.accept_file_selection())
             }
-            // Tab/Enter likewise accept the highlighted skill (inserts
-            // on both) — with no match they fall through, so an unmatched
-            // `$query` is still sendable text.
-            KeyCode::Tab if skill_open && self.highlighted_skill_match().is_some() => {
-                self.accept_skill_selection()
+            KeyCode::Tab if bands.skills && self.highlighted_skill_match().is_some() => {
+                Some(self.accept_skill_selection())
             }
-            // Tab inside an agent session view queues a follow-up turn for
-            // **that agent** — the same intent one level down, over that
-            // agent's own queue (docs/input/queue.md). It has to be checked before
-            // the main-session arm below, and the main arm has to exclude the
-            // view, or Tab reaches `is_streaming()`/`queued` — the *lead's*
-            // stream and the *lead's* backlog — and a message typed into a
-            // subagent runs as a follow-up turn of the main conversation.
+            // In an agent view Tab queues for that agent, over its own
+            // backlog. This must come before the lead's arm, which excludes
+            // the view so a subagent draft never queues on the main session.
             KeyCode::Tab
                 if self.overlays.agent_view.is_some()
                     && self.viewed_agent_running()
                     && !self.editor.input.text().trim().is_empty() =>
             {
                 self.queue_agent_draft();
-                Action::None
+                Some(Action::None)
             }
-            // Tab while a turn streams queues the draft as a *new* follow-up
-            // batch — a separate turn that runs after the batches already queued,
-            // instead of merging into the current one like Enter (
-            // Tab-to-queue). Empty/idle Tab falls through to a no-op — and so
-            // does Tab in an agent view whose agent has settled, which the
-            // arm above deliberately lets through rather than queueing here.
+            // While the lead streams, Tab queues the draft as a separate
+            // follow-up batch instead of steering into the current turn.
+            // Empty drafts, and settled agent views still fall through to a
+            // no-op.
             KeyCode::Tab
                 if self.overlays.agent_view.is_none()
                     && self.is_streaming()
                     && !self.editor.input.text().trim().is_empty() =>
             {
                 self.queue_draft(/*new_batch*/ true);
-                Action::None
+                Some(Action::None)
             }
-            KeyCode::Enter if menu_open => {
-                if self.highlighted_palette_item().is_some() {
-                    self.run_selected_command()
-                } else {
-                    // A query that matches nothing isn't a message — swallow Enter
-                    // rather than submitting the literal "/typo".
-                    Action::None
-                }
-            }
-            KeyCode::Enter if file_open && self.highlighted_file().is_some() => {
-                self.accept_file_selection()
-            }
-            KeyCode::Enter if skill_open && self.highlighted_skill_match().is_some() => {
-                self.accept_skill_selection()
-            }
-            // Alt+Enter and Shift+Enter insert a newline at the cursor so the input
-            // box grows on demand; a plain Enter submits. Shift+Enter only reaches
-            // us when keyboard enhancement is on (pushed by `term::init`); Ctrl+J
-            // below is the universal fallback. See docs/input/shift-enter.md.
-            KeyCode::Enter
-                if key
-                    .modifiers
-                    .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
-            {
-                self.editor.input.insert_newline();
-                Action::None
-            }
-            // Ctrl+Enter：立刻发送。注入要等一个完整的工具调用，急性子等不了——于是
-            // 把草稿排成下一个回合，再打断当前回合，边界收到 `Interrupt` 后连同这次
-            // 发送一起派发（`docs/ui/redesign.md` §1.13）。代价是当前工具会被杀，
-            // 那段代价写在等待行里，用户按之前就看到了。
-            //
-            // 不可注入的回合（`!` shell、`/compact`）退回普通 Enter：那里既没有
-            // steer 可打断，也不该借着「立即发送」绕过队列。
-            KeyCode::Enter
-                if key.modifiers.contains(KeyModifiers::CONTROL)
-                    && self.overlays.agent_view.is_none()
-                    && !self.editor.input.text().trim().is_empty()
-                    && self.turn_steerable() =>
+            _ => None,
+        }
+    }
+
+    /// Enter (plain, modified, Ctrl+Enter, Ctrl+G): run a row, accept a band
+    /// entry, insert a newline, steer, queue or submit.
+    fn enter_key(&mut self, key: &KeyEvent, bands: &Bands) -> Option<Action> {
+        if key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            // Ctrl+G is the portable spelling of Ctrl+Enter: Apple Terminal
+            // cannot report Ctrl+Enter at all, while Ctrl+G is an ordinary
+            // control byte (the same trick as Ctrl+J for Shift+Enter). It
+            // acts exactly like Enter when steering does not apply.
+            if self.overlays.agent_view.is_none()
+                && !self.editor.input.text().trim().is_empty()
+                && self.turn_steerable()
             {
                 self.queue_draft(/*new_batch*/ true);
-                Action::Interrupt
+                return Some(Action::Interrupt);
             }
-            // Ctrl+G：Ctrl+Enter 的通用回退。Apple Terminal 没有 kitty 键盘协议，
-            // Ctrl+Enter 被它自己吞掉（实测 pty 一个字节都收不到，还会弹出它的
-            // 右键式菜单），扩展按键上报也就永远到不了这里；Ctrl+G 是普通控制字符，
-            // 每个终端都送得出来——和 Ctrl+J 之于 Shift+Enter 是同一个道理。
-            // 空闲或不可注入时与普通 Enter 完全一致。
-            KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if self.overlays.agent_view.is_none()
-                    && !self.editor.input.text().trim().is_empty()
-                    && self.turn_steerable()
-                {
-                    self.queue_draft(/*new_batch*/ true);
-                    Action::Interrupt
-                } else {
-                    self.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-                }
-            }
-            KeyCode::Enter => {
-                if self.shell_mode && self.editor.input.text().trim().is_empty() {
-                    // A bare `!` runs nothing — post the help notice and stay
-                    // in the mode .
-                    return Action::Notice(SHELL_EMPTY_NOTICE.to_string());
-                }
-                if self.editor.input.text().trim().is_empty() {
-                    Action::None
-                } else if !self.shell_mode
-                    && self.overlays.agent_view.is_none()
-                    && let Some(action) = self.try_slash_command_input()
-                {
-                    action
-                } else if let Some(id) = self.overlays.agent_view.clone() {
-                    // Inside an agent session view the draft goes to *that
-                    // agent*. How it lands is the registry's call, not ours —
-                    // queued into a running loop (shown above the box until
-                    // that loop reads it) or a chat continuation when idle —
-                    // so the boundary records it once it knows which
-                    // (docs/agents/agent-tool.md, docs/input/queue.md).
-                    let text = self.take_input();
-                    self.overlays.file_search = None;
-                    self.overlays.skill_picker = None;
-                    self.composer.input_history.record(&text);
-                    Action::AgentChat { id, text }
-                } else if self.turn_steerable() {
-                    // A model turn is in flight — hand the draft to *that
-                    // turn* : it reaches the model at the
-                    // next round boundary, right after the round's tool
-                    // results, instead of waiting for the turn to finish.
-                    // Tab is the other intent — a separate follow-up turn
-                    // (see the Tab arm above) — and a `!` command or an
-                    // attachment falls back to that queue too (steer_draft
-                    // routes both). See docs/input/queue.md.
-                    match self.steer_draft() {
-                        Some(text) => Action::Steer(text),
-                        None => Action::None,
-                    }
-                } else if self.is_streaming() {
-                    // A `!` shell turn: nothing is reading a conversation, so
-                    // the draft queues as a follow-up turn exactly as it
-                    // always did (docs/input/shell-command.md).
-                    self.queue_draft(/*new_batch*/ false);
-                    Action::None
-                } else if self.shell_mode {
-                    // Shell mode: run the draft locally (docs/input/shell-command.md).
-                    // Record the full `!command` for ↑ recall (records the
-                    // whole text — recall re-absorbs the bang).
-                    let raw = self.take_input();
-                    self.shell_mode = false;
-                    self.overlays.file_search = None;
-                    self.overlays.skill_picker = None;
-                    self.composer.input_history.record(&format!("!{raw}"));
-                    Action::RunShell(raw.trim().to_string())
-                } else {
-                    // Stage any Ctrl+V-attached images for the boundary to
-                    // deliver alongside the text, *before* take_input clears the
-                    // composer (the placeholder text stays; the pairs travel
-                    // the side channel — docs/input/image-paste.md).
-                    self.submission_images = std::mem::take(&mut self.images);
-                    let text = self.take_input();
-                    self.overlays.file_search = None;
-                    self.overlays.skill_picker = None;
-                    self.composer.input_history.record(&text);
-                    Action::Submit(text)
-                }
-            }
-            // Ctrl+J is the *universal* newline key: in raw mode every terminal
-            // delivers it as Char('j')+CONTROL (no keyboard enhancement needed), so
-            // it inserts a newline like Alt/Shift+Enter even where the terminal
-            // can't report a modified Enter (binds Ctrl+J the same way; see
-            // docs/input/shift-enter.md).
-            KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.editor.input.insert_newline();
+            return Some(self.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        }
+        if key.code != KeyCode::Enter {
+            return None;
+        }
+        if bands.palette {
+            return Some(if self.highlighted_palette_item().is_some() {
+                self.run_selected_command()
+            } else {
+                // A query with no rows is not a message; don't submit "/typo".
                 Action::None
-            }
-            // Ctrl+V
-            // pastes an image from the system clipboard. The decision is pure; the
-            // loop performs the clipboard I/O (`zeroth_media::clipboard`) and calls
-            // `attach_image` on success. See docs/input/image-paste.md.
-            //
-            // SUPER is in the mask too, for macOS's Cmd+V. It does **not** make
-            // Cmd+V work there — a terminal consumes that chord for its own
-            // Paste menu long before we see it, and a screenshot has no text to
-            // arrive as a bracketed paste — but a terminal that *does* forward
-            // it (kitty-protocol with a Super mapping, or a terminal that
-            // treats Cmd as Alt) would otherwise insert a literal `v` into the
-            // draft, because the character arm below only excludes
-            // CONTROL|ALT. Binding it costs nothing and removes a way to type a
-            // stray letter by accident.
-            KeyCode::Char(c)
-                if key.modifiers.intersects(
-                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
-                ) && c.eq_ignore_ascii_case(&'v') =>
-            {
-                Action::PasteImage
-            }
-            // Editing and cursor movement, dispatched to the textarea. Backspace /
-            // Delete / typing also re-derive the slash-command palette.
-            // Backspace on an empty shell-mode composer deletes the absorbed
-            // `!` — i.e. exits the mode (the natural inverse of typing it).
+            });
+        }
+        if bands.files && self.highlighted_file().is_some() {
+            return Some(self.accept_file_selection());
+        }
+        if bands.skills && self.highlighted_skill_match().is_some() {
+            return Some(self.accept_skill_selection());
+        }
+        // Alt/Shift+Enter insert a newline so the box grows; plain Enter
+        // submits. Shift+Enter needs keyboard enhancement (from `term::init`);
+        // Ctrl+J below works everywhere. See docs/input/shift-enter.md.
+        if key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT)
+        {
+            self.editor.input.insert_newline();
+            return Some(Action::None);
+        }
+        // Ctrl+Enter sends now: the draft becomes the next turn and the
+        // current one is interrupted, with the send dispatched at the
+        // boundary (`docs/ui/redesign.md` §1.13). The current tool is killed,
+        // a price the waiting line already shows. Turns that cannot be
+        // steered (`!` shell, `/compact`) fall back to plain Enter.
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && self.overlays.agent_view.is_none()
+            && !self.editor.input.text().trim().is_empty()
+            && self.turn_steerable()
+        {
+            self.queue_draft(/*new_batch*/ true);
+            return Some(Action::Interrupt);
+        }
+        Some(self.submit_enter())
+    }
+
+    /// Plain Enter's submission ladder, shared by Ctrl+G's fallback.
+    fn submit_enter(&mut self) -> Action {
+        if self.shell_mode && self.editor.input.text().trim().is_empty() {
+            // A bare `!` runs nothing and posts the help notice.
+            return Action::Notice(SHELL_EMPTY_NOTICE.to_string());
+        }
+        if self.editor.input.text().trim().is_empty() {
+            return Action::None;
+        }
+        if !self.shell_mode
+            && self.overlays.agent_view.is_none()
+            && let Some(action) = self.try_slash_command_input()
+        {
+            return action;
+        }
+        if let Some(id) = self.overlays.agent_view.clone() {
+            // In an agent view the draft belongs to that agent; the registry
+            // decides whether it queues behind a running loop or continues an
+            // idle chat (docs/agents/agent-tool.md, docs/input/queue.md).
+            let text = self.take_input();
+            self.overlays.file_search = None;
+            self.overlays.skill_picker = None;
+            self.composer.input_history.record(&text);
+            return Action::AgentChat { id, text };
+        }
+        if self.turn_steerable() {
+            // Hand the draft to the current turn; it reaches the model at the
+            // next round boundary, after that round's tool results. Tab is
+            // the other intent — a separate turn — and `!` commands and
+            // attachments fall back to queueing (steer_draft routes both).
+            return match self.steer_draft() {
+                Some(text) => Action::Steer(text),
+                None => Action::None,
+            };
+        }
+        if self.is_streaming() {
+            // A `!` shell turn has no reader, so the draft queues as a
+            // follow-up (docs/input/shell-command.md).
+            self.queue_draft(/*new_batch*/ false);
+            return Action::None;
+        }
+        if self.shell_mode {
+            // Run the shell command locally, recording the full `!command`
+            // so ↑ recall restores the bang.
+            let raw = self.take_input();
+            self.shell_mode = false;
+            self.overlays.file_search = None;
+            self.overlays.skill_picker = None;
+            self.composer.input_history.record(&format!("!{raw}"));
+            return Action::RunShell(raw.trim().to_string());
+        }
+        // Move any Ctrl+V images to the side channel before take_input wipes
+        // the composer; the placeholder stays and the images travel beside
+        // the text (docs/input/image-paste.md).
+        self.submission_images = std::mem::take(&mut self.images);
+        let text = self.take_input();
+        self.overlays.file_search = None;
+        self.overlays.skill_picker = None;
+        self.composer.input_history.record(&text);
+        Action::Submit(text)
+    }
+
+    /// Ctrl+J newline and Ctrl+V clipboard paste.
+    fn clipboard_key(&mut self, key: &KeyEvent, _bands: &Bands) -> Option<Action> {
+        // Ctrl+J arrives as an ordinary control byte in every terminal, so it
+        // is the universal newline (docs/input/shift-enter.md).
+        if key.code == KeyCode::Char('j') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.editor.input.insert_newline();
+            return Some(Action::None);
+        }
+        // Ctrl+V asks for a clipboard image; the pure decision lives here and
+        // the loop does the I/O and calls `attach_image`
+        // (docs/input/image-paste.md). SUPER is included for macOS's Cmd+V:
+        // terminals usually swallow it, but one that forwards it must not
+        // insert a literal `v` through the character arm, which only excludes
+        // CONTROL and ALT. Binding it costs nothing.
+        if let KeyCode::Char(c) = key.code
+            && key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+            && c.eq_ignore_ascii_case(&'v')
+        {
+            return Some(Action::PasteImage);
+        }
+        None
+    }
+
+    /// Backspace and Delete, including their Ctrl/Alt word-kill forms.
+    fn delete_key(&mut self, key: &KeyEvent, _bands: &Bands) -> Option<Action> {
+        let word_mod = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            // On an empty shell composer Backspace removes the absorbed `!`
+            // and so leaves the mode.
             KeyCode::Backspace if self.shell_mode && self.editor.input.is_empty() => {
                 self.shell_mode = false;
-                Action::None
+                Some(Action::None)
             }
-            // Alt+Backspace (readline) / Ctrl+Backspace (the kitty spelling)
-            // kill the previous readline word; Alt+Delete / Ctrl+Delete the
-            // next — the plain arms below keep their one-grapheme meaning.
-            KeyCode::Backspace
-                if key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
+            // Alt/Ctrl+Backspace kills the previous readline word,
+            // Alt/Ctrl+Delete the next; the plain arms stay grapheme-wise.
+            KeyCode::Backspace if word_mod => {
                 let span = self.editor.input.prev_word_boundary()..self.editor.input.cursor();
-                self.kill_and_refresh(span)
+                Some(self.kill_then_resync(span))
             }
-            KeyCode::Delete
-                if key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
+            KeyCode::Delete if word_mod => {
                 let span = self.editor.input.cursor()..self.editor.input.next_word_boundary();
-                self.kill_and_refresh(span)
+                Some(self.kill_then_resync(span))
             }
-            KeyCode::Backspace => self.backspace_and_refresh(),
+            KeyCode::Backspace => Some(self.backspace_then_resync()),
             KeyCode::Delete => {
-                let had_query = command_query(self.editor.input.text()).is_some();
-                let had_token = self.in_at_token();
-                let had_mention = self.in_skill_mention();
+                let before = self.band_snapshot();
                 if !self.delete_placeholder(/*backward*/ false) {
                     self.editor.input.delete_forward();
                 }
-                self.refresh_command_menu(had_query);
-                self.sync_shell_mode();
-                self.refresh_file_search(had_token);
-                self.refresh_skill_picker(had_mention);
-                Action::None
+                self.resync_bands(before);
+                Some(Action::None)
             }
-            // Word motion on Ctrl/Alt-modified arrows (docs/input/textarea.md) —
-            // before the plain arms, which would otherwise swallow them.
-            KeyCode::Left
-                if key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
+            _ => None,
+        }
+    }
+
+    /// Left/Right, plain and by word.
+    fn horizontal_key(&mut self, key: &KeyEvent, _bands: &Bands) -> Option<Action> {
+        let word_mod = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Left if word_mod => {
                 self.editor.input.move_word_left();
-                Action::None
+                Some(Action::None)
             }
-            KeyCode::Right
-                if key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
+            KeyCode::Right if word_mod => {
                 self.editor.input.move_word_right();
-                Action::None
+                Some(Action::None)
             }
             KeyCode::Left => {
                 self.editor.input.move_left();
-                Action::None
+                Some(Action::None)
             }
             KeyCode::Right => {
                 self.editor.input.move_right();
-                Action::None
+                Some(Action::None)
             }
-            // In an agent session view Alt+Up edits **that agent's** pending
-            // messages and nothing else — its last follow-up turn, then the
-            // message its loop has not read (via the boundary, which is the
-            // only side that knows). The main session's backlog belongs to a
-            // conversation the user is not looking at, so this never falls
-            // through to the arms below.
+            _ => None,
+        }
+    }
+
+    /// ↑/↓ and Ctrl+P/Ctrl+N: band selection, history, footer walk, cursor.
+    fn vertical_key(
+        &mut self,
+        key: &KeyEvent,
+        _bands: &Bands,
+        panel_was_open: bool,
+    ) -> Option<Action> {
+        match key.code {
+            // Alt+Up in an agent view edits that agent's pending messages
+            // only — never the lead's backlog, which belongs to a
+            // conversation the user cannot see here.
             KeyCode::Up
                 if key.modifiers.contains(KeyModifiers::ALT)
                     && self.editor.input.is_empty()
                     && self.overlays.agent_view.is_some() =>
             {
-                self.recall_agent_pending()
+                Some(self.recall_agent_pending())
             }
-            // Alt+Up pulls the *last* queued batch back into an *empty* composer
-            // as one newline-joined draft (its own messages oldest first) to
-            // edit, extend, or drop — edit_queued_message pops the most
-            // recent entry, leaving the earlier batches queued. Guarded on an
-            // empty composer so it never clobbers a draft (the composer is empty
-            // in the normal flow — Enter/Tab emptied it on queue).
+            // Alt+Up with an empty composer pulls the latest queued batch
+            // into it as one newline-joined draft. The empty-composer guard
+            // keeps it from clobbering a draft.
             KeyCode::Up
                 if key.modifiers.contains(KeyModifiers::ALT)
                     && self.editor.input.is_empty()
                     && !self.composer.queued.is_empty() =>
             {
                 self.recall_last_queued();
-                Action::None
+                Some(Action::None)
             }
-            // With no follow-up left to edit, Alt+Up reaches the messages
-            // handed to the turn already running — but whether one can still
-            // be taken back is the boundary's shared queue to answer, not
-            // ours: it may have been read a moment ago (docs/input/queue.md).
+            // Otherwise Alt+Up asks the boundary's shared queue for messages
+            // already handed to the running turn; the boundary decides
+            // whether any can still be reclaimed (docs/input/queue.md).
             KeyCode::Up
                 if key.modifiers.contains(KeyModifiers::ALT)
                     && self.editor.input.is_empty()
                     && !self.steered.is_empty() =>
             {
-                Action::ReclaimSteered
+                Some(Action::ReclaimSteered)
             }
-            // ↑/↓ (and their terminal twins Ctrl+P/Ctrl+N): the open band's
-            // selection first , then shell-style history
-            // recall — only from an empty composer or an unedited recall
-            // (docs/input/input-history.md) — then cursor movement. Only the real ↓
-            // walks the footer (the shell indicator / agent roster) — Ctrl+N
-            // stays an editing key.
-            KeyCode::Up => self.nav_up(),
-            KeyCode::Down => self.nav_down(
-                !self.fullscreen || (!shortcuts_was_open && key.modifiers == KeyModifiers::NONE),
-            ),
-            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => self.nav_up(),
+            KeyCode::Up => Some(self.history_or_cursor_up()),
+            KeyCode::Down => Some(self.history_or_cursor_down(
+                !self.fullscreen || (!panel_was_open && key.modifiers == KeyModifiers::NONE),
+            )),
+            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                Some(self.history_or_cursor_up())
+            }
             KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.nav_down(/*footer_walk*/ false)
+                Some(self.history_or_cursor_down(/*footer_walk*/ false))
             }
-            // Ctrl+B moves the running command (a model `bash` call or a `!`
-            // shell turn) to the background — the loop raises the registry
-            // request the runner's poll loop consumes. See `docs/tools/background.md`.
-            // With nothing backgroundable running it is the terminal's
-            // cursor-left instead (readline's Ctrl+B) — the session meaning
-            // wins while it applies, the editing one the rest of the time.
-            KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if self.can_move_to_background() {
-                    Action::MoveToBackground
-                } else {
-                    self.editor.input.move_left();
-                    Action::None
-                }
-            }
-            // Select all (docs/input/textarea.md). Cmd+A reaches the app only
-            // where the terminal forwards Super; Ctrl+Shift+A is the spelling
-            // every terminal can send. Plain Ctrl+A stays readline's "line
-            // start", so nothing here takes a key that already meant
-            // something.
-            KeyCode::Char('a' | 'A')
-                if key.modifiers.contains(KeyModifiers::SUPER)
-                    || (key.modifiers.contains(KeyModifiers::CONTROL)
-                        && key.modifiers.contains(KeyModifiers::SHIFT)) =>
-            {
-                self.editor.input.select_all();
-                Action::None
-            }
-            // The readline cursor keys (docs/input/textarea.md): Ctrl+A/Ctrl+E jump
-            // to the logical line's ends (Home/End), Ctrl+F steps right
-            // (Ctrl+B above steps left when idle). The permission-mode cycle
-            // that used to sit on Ctrl+A moved to Shift+Tab.
+            _ => None,
+        }
+    }
+
+    /// Ctrl+B backgrounds the running command, or moves the cursor left.
+    fn background_key(&mut self, key: &KeyEvent, _bands: &Bands) -> Option<Action> {
+        if key.code != KeyCode::Char('b') || !key.modifiers.contains(KeyModifiers::CONTROL) {
+            return None;
+        }
+        // The runner's poll loop consumes the registry request raised by the
+        // loop (docs/tools/background.md). With nothing to background this is
+        // readline's Ctrl+B cursor-left.
+        if self.can_move_to_background() {
+            Some(Action::MoveToBackground)
+        } else {
+            self.editor.input.move_left();
+            Some(Action::None)
+        }
+    }
+
+    /// Select-all and the readline line/word motion keys.
+    fn line_motion_key(&mut self, key: &KeyEvent, _bands: &Bands) -> Option<Action> {
+        // Cmd+A (where Super is forwarded) and Ctrl+Shift+A (everywhere) both
+        // select all; plain Ctrl+A stays readline's line start
+        // (docs/input/textarea.md).
+        let select_all = key.modifiers.contains(KeyModifiers::SUPER)
+            || (key.modifiers.contains(KeyModifiers::CONTROL)
+                && key.modifiers.contains(KeyModifiers::SHIFT));
+        if matches!(key.code, KeyCode::Char('a' | 'A')) && select_all {
+            self.editor.input.select_all();
+            return Some(Action::None);
+        }
+        match key.code {
+            // Ctrl+A/Ctrl+E are Home/End of the logical line; Ctrl+F steps
+            // right (Ctrl+B steps left when idle).
             KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.editor.input.move_home();
-                Action::None
+                Some(Action::None)
             }
             KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.editor.input.move_end();
-                Action::None
+                Some(Action::None)
             }
             KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.editor.input.move_right();
-                Action::None
+                Some(Action::None)
             }
-            // Word motion: Alt+B/Alt+F (readline) and Ctrl/Alt+←/→ (the
-            // editor spelling) — by readline words, `docs/input/textarea.md`.
+            // Alt+B/Alt+F are readline's word motion.
             KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::ALT) => {
                 self.editor.input.move_word_left();
-                Action::None
+                Some(Action::None)
             }
             KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::ALT) => {
                 self.editor.input.move_word_right();
-                Action::None
+                Some(Action::None)
             }
-            // The kill keys (docs/input/textarea.md): Ctrl+W rubs out the previous
-            // whitespace-delimited word (the shell's), Alt+Backspace /
-            // Ctrl+Backspace and Alt+D / Ctrl+Delete kill by readline words,
-            // Ctrl+U/Ctrl+K kill to the logical line's start/end (Ctrl+K at
-            // the line end takes the newline — Emacs' join). All of them
-            // widen over a pasted placeholder rather than cutting it in half
-            // (`kill_span`), and re-derive the bands like Backspace.
+            _ => None,
+        }
+    }
+
+    /// The kill ring: Ctrl+W/U/K and Alt+D.
+    fn kill_key(&mut self, key: &KeyEvent, _bands: &Bands) -> Option<Action> {
+        // Ctrl+W removes the previous whitespace-delimited word (the shell's
+        // notion); Ctrl+U/K kill to the logical line's start/end, with Ctrl+K
+        // taking the newline at the end (Emacs' join); Alt+D kills the next
+        // readline word. A pasted placeholder is removed whole rather than
+        // split (kill_span), and the bands are re-derived afterwards
+        // (docs/input/textarea.md).
+        let span = match key.code {
             KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let span = self.editor.input.prev_unix_word_boundary()..self.editor.input.cursor();
-                self.kill_and_refresh(span)
+                self.editor.input.prev_unix_word_boundary()..self.editor.input.cursor()
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let span = self.editor.input.cursor_line_start()..self.editor.input.cursor();
-                self.kill_and_refresh(span)
+                self.editor.input.cursor_line_start()..self.editor.input.cursor()
             }
             KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let span = self.editor.input.cursor()..self.editor.input.cursor_kill_end();
-                self.kill_and_refresh(span)
+                self.editor.input.cursor()..self.editor.input.cursor_kill_end()
             }
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::ALT) => {
-                let span = self.editor.input.cursor()..self.editor.input.next_word_boundary();
-                self.kill_and_refresh(span)
+                self.editor.input.cursor()..self.editor.input.next_word_boundary()
             }
-            // Ctrl+H is Backspace (the terminal's oldest alias) — with the
-            // kitty protocol the key arrives as Char('h')+CONTROL where a
-            // legacy terminal already sends 0x08. Shell-mode parity included:
-            // on an empty shell composer it exits the mode like Backspace.
-            KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if self.shell_mode && self.editor.input.is_empty() {
-                    self.shell_mode = false;
-                    Action::None
-                } else {
-                    self.backspace_and_refresh()
-                }
+            _ => return None,
+        };
+        Some(self.kill_then_resync(span))
+    }
+
+    /// Ctrl+H (Backspace's oldest alias), Ctrl+T (thinking mode), Home/End,
+    /// Ctrl+R (history search).
+    fn misc_key(&mut self, key: &KeyEvent) -> Option<Action> {
+        // Under the kitty protocol Ctrl+H arrives as Char('h')+CONTROL; a
+        // legacy terminal sends 0x08. Shell-mode parity matches Backspace.
+        if key.code == KeyCode::Char('h') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            if self.shell_mode && self.editor.input.is_empty() {
+                self.shell_mode = false;
+                return Some(Action::None);
             }
-            // Ctrl+T cycles the thinking mode (docs/providers/reasoning.md) — moved off
-            // Shift+Tab, which cycles the permission mode now. Like /model,
-            // cycling never touches a running turn — the mode rides the
-            // *next* request.
-            KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.cycle_thinking()
-            }
+            return Some(self.backspace_then_resync());
+        }
+        if key.code == KeyCode::Char('t') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            // Ctrl+T cycles the thinking mode for the *next* request; a
+            // running turn is untouched (docs/providers/reasoning.md).
+            return Some(self.cycle_thinking());
+        }
+        match key.code {
             KeyCode::Home => {
                 self.editor.input.move_home();
-                Action::None
+                Some(Action::None)
             }
             KeyCode::End => {
                 self.editor.input.move_end();
-                Action::None
+                Some(Action::None)
             }
-            // Ctrl+R opens the reverse history search (docs/input/history-search.md);
-            // once open, every key routes to on_key_search instead, where
-            // Ctrl+R steps to older matches.
+            // Opening the search reroutes every later key to on_key_search,
+            // where Ctrl+R steps to older matches
+            // (docs/input/history-search.md).
             KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.begin_history_search();
-                Action::None
+                Some(Action::None)
             }
-            // Plain (and Shift-modified) characters insert at the cursor; ALT/CONTROL
-            // combos are not text, so they are ignored here. An insert that
-            // leaves the text starting with `!` is absorbed into shell mode
-            // .
-            // SUPER is excluded for the same reason: whatever a terminal
-            // forwards of Cmd+X is a command chord, never a character to type.
-            KeyCode::Char(c)
-                if !key.modifiers.intersects(
-                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
-                ) =>
-            {
-                let had_query = command_query(self.editor.input.text()).is_some();
-                let had_token = self.in_at_token();
-                let had_mention = self.in_skill_mention();
-                self.editor.input.insert_char(c);
-                self.refresh_command_menu(had_query);
-                self.sync_shell_mode();
-                self.refresh_file_search(had_token);
-                self.refresh_skill_picker(had_mention);
-                Action::None
-            }
-            _ => Action::None,
+            _ => None,
         }
     }
 
-    /// ↑ / Ctrl+P: the open band's selection first ,
-    /// then shell-style history recall (docs/input/input-history.md), then the
-    /// textarea cursor.
-    fn nav_up(&mut self) -> Action {
+    /// Plain character insertion into the composer.
+    fn insert_key(&mut self, key: &KeyEvent) -> Option<Action> {
+        // CONTROL, ALT and SUPER chords are commands, never text; SHIFT is
+        // how uppercase text arrives, so it stays. Excluding SUPER keeps a
+        // forwarded Cmd+X from typing an `x`.
+        let KeyCode::Char(c) = key.code else {
+            return None;
+        };
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+        {
+            return None;
+        }
+        let before = self.band_snapshot();
+        self.editor.input.insert_char(c);
+        self.resync_bands(before);
+        Some(Action::None)
+    }
+
+    /// ↑ / Ctrl+P: open band, then history, then cursor.
+    fn history_or_cursor_up(&mut self) -> Action {
         if self.command_menu.is_some() {
             self.move_command_selection(-1);
-            return Action::None;
-        }
-        if self.overlays.file_search.is_some() {
+        } else if self.overlays.file_search.is_some() {
             self.move_file_selection(-1);
-            return Action::None;
-        }
-        if self.skill_band_active() {
+        } else if self.skill_band_active() {
             self.move_skill_selection(-1);
-            return Action::None;
-        }
-        if self.should_browse_history()
+        } else if self.should_browse_history()
             && let Some(text) = self.composer.input_history.up()
         {
             self.recall_input(&text);
-            return Action::None;
+        } else {
+            self.editor.input.move_up();
         }
-        self.editor.input.move_up();
         Action::None
     }
 
-    /// ↓ / Ctrl+N — [`nav_up`](Self::nav_up)'s mirror. `footer_walk` is the
-    /// real ↓'s own affordance: from an idle composer it steps onto the
-    /// footer's shell indicator while one runs (`docs/tools/background.md`), else
-    /// opens the agent roster's selection (`docs/agents/agent-tool.md`) — on the
-    /// `● main` row, or straight back onto the **last picked** agent when the
-    /// user has been in the roster before. Ctrl+N skips the walk: it is an
-    /// editing key.
-    fn nav_down(&mut self, footer_walk: bool) -> Action {
+    /// ↓ / Ctrl+N, [`history_or_cursor_up`](Self::history_or_cursor_up)'s
+    /// mirror. `footer_walk` is what a real ↓ adds: from an idle composer it
+    /// steps onto the running shell's footer indicator
+    /// (docs/tools/background.md), otherwise it opens the agent roster's
+    /// selection on `● main` or on the last agent the user picked
+    /// (docs/agents/agent-tool.md). Ctrl+N skips all of that.
+    fn history_or_cursor_down(&mut self, footer_walk: bool) -> Action {
         if self.command_menu.is_some() {
             self.move_command_selection(1);
-            return Action::None;
-        }
-        if self.overlays.file_search.is_some() {
+        } else if self.overlays.file_search.is_some() {
             self.move_file_selection(1);
-            return Action::None;
-        }
-        if self.skill_band_active() {
+        } else if self.skill_band_active() {
             self.move_skill_selection(1);
-            return Action::None;
-        }
-        if self.should_browse_history()
+        } else if self.should_browse_history()
             && let Some(text) = self.composer.input_history.down()
         {
             self.recall_input(&text);
-            return Action::None;
+        } else if !(footer_walk && self.walk_footer()) {
+            self.editor.input.move_down();
         }
-        if footer_walk {
-            // The screen-owning mode's session bar comes first — the ↓ from an
-            // empty composer the bar was designed for (`docs/ui/workspace.md`);
-            // the inline footer's walk only runs where there is no bar.
-            if self.fullscreen {
-                if self.editor.input.is_empty() && !self.shell_mode && self.session_tabs_available()
-                {
-                    self.focus_session_bar();
-                    return Action::None;
-                }
-            } else if self.background_focusable() {
-                self.background_focus = true;
-                return Action::None;
-            }
-            if !self.fullscreen && self.agent_selectable() {
-                self.agent_selection = Some(self.agent_selection_start());
-                return Action::None;
-            }
-        }
-        self.editor.input.move_down();
         Action::None
     }
 
-    /// Backspace (and its Ctrl+H alias): a large-paste placeholder goes whole
-    /// (docs/input/paste.md), otherwise one grapheme — then re-derive the bands and
-    /// the shell mode, exactly what every deleting key owes.
-    fn backspace_and_refresh(&mut self) -> Action {
-        let had_query = command_query(self.editor.input.text()).is_some();
-        let had_token = self.in_at_token();
-        let had_mention = self.in_skill_mention();
+    /// The footer walk itself; returns whether a target was claimed.
+    fn walk_footer(&mut self) -> bool {
+        // Full-screen mode walks into the session bar first; the inline
+        // footer is only used where there is no bar (docs/ui/workspace.md).
+        if self.fullscreen {
+            if self.editor.input.is_empty() && !self.shell_mode && self.session_tabs_available() {
+                self.focus_session_bar();
+                return true;
+            }
+        } else if self.background_focusable() {
+            self.background_focus = true;
+            return true;
+        }
+        if !self.fullscreen && self.agent_selectable() {
+            self.agent_selection = Some(self.agent_selection_start());
+            return true;
+        }
+        false
+    }
+
+    /// The band flags as they were before an edit.
+    fn band_snapshot(&self) -> [bool; 3] {
+        [
+            command_query(self.editor.input.text()).is_some(),
+            self.in_at_token(),
+            self.in_skill_mention(),
+        ]
+    }
+
+    /// Re-derive the bands and shell mode after an edit, given the snapshot
+    /// taken before it.
+    fn resync_bands(&mut self, before: [bool; 3]) {
+        self.refresh_command_menu(before[0]);
+        self.sync_shell_mode();
+        self.refresh_file_search(before[1]);
+        self.refresh_skill_picker(before[2]);
+    }
+
+    /// Backspace: a large-paste placeholder goes whole, otherwise one
+    /// grapheme, then the bands are re-derived.
+    fn backspace_then_resync(&mut self) -> Action {
+        let before = self.band_snapshot();
         if !self.delete_placeholder(/*backward*/ true) {
             self.editor.input.delete_backward();
         }
-        self.refresh_command_menu(had_query);
-        self.sync_shell_mode();
-        self.refresh_file_search(had_token);
-        self.refresh_skill_picker(had_mention);
+        self.resync_bands(before);
         Action::None
     }
 
-    /// A kill key's deletion: splice the byte `span` out placeholder-atomically
-    /// ([`kill_span`](Self::kill_span)), then re-derive the bands and the
-    /// shell mode like Backspace. An empty span is a quiet no-op.
-    fn kill_and_refresh(&mut self, span: std::ops::Range<usize>) -> Action {
+    /// Remove a byte span placeholder-atomically ([`kill_span`](Self::kill_span)),
+    /// then re-derive the bands. An empty span is a quiet no-op.
+    fn kill_then_resync(&mut self, span: std::ops::Range<usize>) -> Action {
         if span.start >= span.end {
             return Action::None;
         }
-        let had_query = command_query(self.editor.input.text()).is_some();
-        let had_token = self.in_at_token();
-        let had_mention = self.in_skill_mention();
+        let before = self.band_snapshot();
         self.kill_span(span);
-        self.refresh_command_menu(had_query);
-        self.sync_shell_mode();
-        self.refresh_file_search(had_token);
-        self.refresh_skill_picker(had_mention);
+        self.resync_bands(before);
         Action::None
     }
 }
 
-/// Whether a key edits the composer's text rather than only moving a
-/// highlight. The TUI boundary gives exactly these keys an **urgent** frame: a
-/// keypress must not wait behind the 120 fps floor while a reply streams or the
-/// status line animates (`docs/architecture/input-latency.md`). Navigation,
-/// function and modified keys keep the ordinary floor, so a held key or an
+/// Whether a key edits composer text rather than moving a highlight. Exactly
+/// these keys get an **urgent** frame from the TUI boundary, so a keystroke
+/// never waits behind the 120 fps floor while a reply streams or the status
+/// line animates (docs/architecture/input-latency.md). Navigation, function
+/// and modified keys keep the ordinary floor, so a held key or an
 /// unrecognised paste cannot saturate the pty.
 ///
-/// Pure, so the decision is unit-tested with injected `KeyEvent`s and the
-/// boundary only calls it. Ctrl/Alt/Super keys are shortcuts, not text, even
-/// when they carry a `Char`; Shift is how uppercase text is typed, so it stays.
+/// The decision is pure so that injected `KeyEvent`s can unit-test it. A
+/// Ctrl/Alt/Super chord is a shortcut even when its code is a `Char`; Shift is
+/// how uppercase text is typed, so it is allowed.
 #[must_use]
 pub fn edits_composer(key: &KeyEvent) -> bool {
     if key
