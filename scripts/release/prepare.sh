@@ -1,23 +1,26 @@
 #!/usr/bin/env bash
-# scripts/release/prepare.sh — bump the version everywhere it is written and
-# roll CHANGELOG.md's [Unreleased] section into the release's own.
+# scripts/release/prepare.sh — bump the version everywhere it is written, and
+# roll CHANGELOG.md's [Unreleased] into the release's own section.
 #
 #   scripts/release.sh prepare 0.2.0
 #
-# Rewrites, in place: Cargo.toml's [package] version, Cargo.lock's entry for
-# the crate (exactly what `cargo update --workspace` would write), the
-# READMEs' version badges (URL label and alt text), and CHANGELOG.md — the
-# `## [Unreleased]` heading stays, empty, over a new `## [X.Y.Z] - <today>`
-# heading that takes its body, and the link block gains the version's
-# compare link (or the tag link, for a first release) with [Unreleased]
-# re-pointed past it. Refuses a version that is not semver, is the current
-# one, already has a changelog section or a local tag, or would release an
-# empty [Unreleased] — the notes would be empty too. Ends by running `check`
-# and printing the commit / tag / push that hands the rest to the workflow.
-# RELEASE_DATE=YYYY-MM-DD overrides the date (the selftest pins it).
+# Six files carry the version, and all six are rewritten in place: Cargo.toml's
+# [package] entry, Cargo.lock's record for the crate (byte for byte what
+# `cargo update --workspace` writes), and each README's badge — the shields URL
+# label and its alt text. CHANGELOG.md keeps its `## [Unreleased]` heading,
+# empty, above a new `## [X.Y.Z] - <today>` that inherits the old body, and its
+# link block gains the version's compare link (the tag link, for a first
+# release) with [Unreleased] pointed past it.
 #
-# The awk programs below are quoted whole; their $0 is awk's, not the
-# shell's — the SC2016 waiver is for those.
+# It refuses to start on a version that is not semver, is the current one,
+# already has a changelog section or a local tag, or whose [Unreleased] is empty
+# — the notes would be empty too. It finishes by running `check` and printing
+# the commit, tag and push that hand the rest to the workflow.
+#
+# RELEASE_DATE=YYYY-MM-DD pins the date (the selftest does that).
+#
+# The awk programs are single-quoted on purpose: their `$0` is awk's, not the
+# shell's.
 # shellcheck disable=SC2016
 set -euo pipefail
 # shellcheck source-path=SCRIPTDIR
@@ -27,23 +30,32 @@ set -euo pipefail
 version="${1:-}"
 [ -n "$version" ] || die "usage: scripts/release.sh prepare VERSION"
 is_semver "$version" || die "prepare: '$version' is not a semver version (X.Y.Z, optionally -pre)"
-channel_of_version "$version" >/dev/null \
-	|| die "prepare: '$version' is not one of the three channels: X.Y.Z (latest), X.Y.Z-rc.N (rc), X.Y.Z-dev.DATE.N (dev)"
+channel_of_version "$version" >/dev/null ||
+	die "prepare: '$version' is not one of the three channels: X.Y.Z (latest), X.Y.Z-rc.N (rc), X.Y.Z-dev.DATE.N (dev)"
+
 current="$(manifest_version)"
 name="$(manifest_name)"
 repo="$(manifest_repository)"
 tag="$(tag_of "$version")"
-date="${RELEASE_DATE:-$(date -u +%Y-%m-%d)}"
+today="${RELEASE_DATE:-$(date -u +%Y-%m-%d)}"
+changelog="$(changelog_path)"
 
+# --- the refusals, all before anything is written ---------------------------
 [ "$version" != "$current" ] || die "prepare: $version is already the current version"
 [ -z "$(changelog_date "$version")" ] || die "prepare: CHANGELOG.md already has a [$version] section"
-if git -C "$RELEASE_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1 && [ -n "$(git -C "$RELEASE_ROOT" tag -l "$tag")" ]; then
+if git -C "$RELEASE_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1 &&
+	[ -n "$(git -C "$RELEASE_ROOT" tag -l "$tag")" ]; then
 	die "prepare: the tag $tag already exists"
 fi
-grep -q '^## \[Unreleased\]$' "$(changelog_path)" || die "prepare: CHANGELOG.md has no '## [Unreleased]' section to roll"
-[ -n "$(changelog_section Unreleased)" ] || die "prepare: CHANGELOG.md's [Unreleased] section is empty — write the release's entries first"
+grep -q '^## \[Unreleased\]$' "$changelog" ||
+	die "prepare: CHANGELOG.md has no '## [Unreleased]' section to roll"
+[ -n "$(changelog_section Unreleased)" ] ||
+	die "prepare: CHANGELOG.md's [Unreleased] section is empty — write the release's entries first"
 
-# Rewrite FILE through a filter, atomically (no `sed -i`: GNU and BSD differ).
+# --- rewriting ---------------------------------------------------------------
+# rewrite FILE FILTER [ARGS…] — replace FILE with FILTER's output, atomically.
+# Through a temp file rather than `sed -i`, whose spelling differs between GNU
+# and BSD.
 rewrite() {
 	local file="$1" tmp
 	shift
@@ -52,47 +64,50 @@ rewrite() {
 	mv "$tmp" "$file"
 }
 
-# Cargo.toml: the [package] version, nothing else's.
+# Cargo.toml: only the version inside [package], never a dependency's.
 rewrite "$RELEASE_ROOT/Cargo.toml" awk -v v="$version" '
 	/^\[/ { in_pkg = ($0 == "[package]") }
 	in_pkg && !done && /^version[ \t]*=/ { print "version = \"" v "\""; done = 1; next }
 	{ print }
 '
-# Cargo.lock: the crate's own entry.
+
+# Cargo.lock: the one entry whose name is this crate.
 rewrite "$RELEASE_ROOT/Cargo.lock" awk -v name="$name" -v v="$version" '
-	/^\[\[package\]\]/ { n = ""; next_is_pkg = 1 }
-	/^name = / { n = $0; sub(/^name = "/, "", n); sub(/"$/, "", n) }
-	/^version = / && n == name && !done { print "version = \"" v "\""; done = 1; next }
+	/^\[\[package\]\]/ { pkg = "" }
+	/^name = / { pkg = $0; sub(/^name = "/, "", pkg); sub(/"$/, "", pkg) }
+	/^version = / && pkg == name && !done { print "version = \"" v "\""; done = 1; next }
 	{ print }
 '
-# The README's badge: its URL label (shields escapes `-` as `--`) and alt
-# text.
+
+# Every README's badge, in its two spellings: the shields URL (which escapes a
+# `-` as `--`) and the alt text.
+old_badge="$(badge_escape "$current")"
+new_badge="$(badge_escape "$version")"
 while read -r readme; do
 	[ -f "$RELEASE_ROOT/$readme" ] || continue
 	rewrite "$RELEASE_ROOT/$readme" sed \
-		-e "s|img\.shields\.io/badge/Version-$(badge_escape "$current")-|img.shields.io/badge/Version-$(badge_escape "$version")-|" \
+		-e "s|img\.shields\.io/badge/Version-$old_badge-|img.shields.io/badge/Version-$new_badge-|" \
 		-e "s|alt=\"Version: $current\"|alt=\"Version: $version\"|"
 done < <(readme_badge_files)
-# CHANGELOG.md: roll [Unreleased] into the release's section and re-point
-# the links.
-prev="$(changelog_versions | sed -n '1p')"
-if [ -n "$prev" ]; then
-	link="$repo/compare/v$prev...$tag"
-else
-	link="$repo/releases/tag/$tag"
-fi
-roll_changelog() {
-	rewrite "$1" awk -v v="$version" -v d="$date" -v repo="$repo" -v link="$link" '
-		state == 0 && /^## \[Unreleased\]$/ { print; print ""; print "## [" v "] - " d; state = 1; next }
-		state == 1 { if ($0 ~ /^[ \t]*$/) next; print ""; state = 2 }
-		/^\[Unreleased\]: / { print "[Unreleased]: " repo "/compare/" "v" v "...HEAD"; print "[" v "]: " link; next }
-		{ print }
-	'
-}
-roll_changelog "$(changelog_path)"
 
-ok "$name $current → $version ($date) in Cargo.toml, Cargo.lock, the READMEs and CHANGELOG.md"
+# CHANGELOG.md. A first release links to the tag; every later one to the
+# compare against the version before it.
+previous="$(changelog_versions | sed -n '1p')"
+if [ -n "$previous" ]; then
+	section_link="$repo/compare/v$previous...$tag"
+else
+	section_link="$repo/releases/tag/$tag"
+fi
+rewrite "$changelog" awk -v v="$version" -v d="$today" -v repo="$repo" -v link="$section_link" '
+	state == 0 && /^## \[Unreleased\]$/ { print; print ""; print "## [" v "] - " d; state = 1; next }
+	state == 1 { if ($0 ~ /^[ \t]*$/) next; print ""; state = 2 }
+	/^\[Unreleased\]: / { print "[Unreleased]: " repo "/compare/" "v" v "...HEAD"; print "[" v "]: " link; next }
+	{ print }
+'
+
+ok "$name $current → $version ($today) in Cargo.toml, Cargo.lock, the READMEs and CHANGELOG.md"
 bash "$RELEASE_LIB_DIR/check.sh"
+
 cat >&2 <<EOF
 
 Next, from $RELEASE_ROOT:

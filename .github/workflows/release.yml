@@ -1,24 +1,25 @@
 # .github/workflows/release.yml — build, verify and publish a release
-# (docs/ops/release.md). Runs on a `vX.Y.Z` tag push, and by hand
-# (workflow_dispatch) as a REHEARSAL: the same check, builds and
-# verification, the notes rendered into the job summary, and nothing
-# published unless the run is on a tag and asked to. Every step is a
-# scripts/release.sh command, so what the workflow does is what a developer
-# can run and read.
+# (docs/ops/release.md).
 #
-# The tag's commit must already have passed CI: `gate` reads those checks
-# instead of running the gate, the smoke suite and the release tooling a
-# second time (one push, one CI run). A tag on a commit CI never saw, or saw
-# fail, is refused before a single asset is built.
+# It runs on a `vX.Y.Z` tag, and by hand as a REHEARSAL: the same check, the
+# same builds, the same verification, the notes written into the job summary —
+# and nothing published unless the run is on a tag and asked for it. Every step
+# is a `scripts/release.sh` command, so the workflow can teach nothing a
+# developer cannot reproduce in a terminal.
+#
+# The tag's commit must already have passed CI. `gate` reads those existing
+# check runs rather than repeating the gate, the smoke suite and the tooling
+# (one push, one CI run). A tag on a commit CI never saw — or saw fail — is
+# refused before a single asset is built.
 name: Release
 
 on:
   push:
     tags: ["v*"]
-  # A pull request touching the release machinery runs the whole pipeline
-  # as a rehearsal (the check job computes publish=false off a tag): the
-  # only way the build → publish artifact handoff, or a bumped action's
-  # inputs, are exercised before a release depends on them.
+  # A pull request that touches the release machinery runs the whole pipeline
+  # as a rehearsal (off a tag, the check job computes publish=false). It is the
+  # only way the build → publish artifact handoff, and a bumped action's new
+  # inputs, get exercised before a real release leans on them.
   pull_request:
     paths:
       - .github/workflows/release.yml
@@ -29,9 +30,9 @@ on:
     inputs:
       publish:
         description: >-
-          Publish the GitHub release. Honoured only when the run is on a
-          vX.Y.Z tag; off, the run is a rehearsal that builds and verifies
-          every asset and renders the notes without publishing anything.
+          Publish the GitHub release. Honoured only on a vX.Y.Z tag. Off, the
+          run is a rehearsal: every asset is built and verified and the notes
+          are rendered, and nothing is published.
         type: boolean
         default: false
 
@@ -49,6 +50,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # --- 1. the version, the tooling, and the evidence CI already produced ----
   check:
     name: version · changelog · tooling
     runs-on: ubuntu-latest
@@ -57,33 +59,39 @@ jobs:
       publish: ${{ steps.mode.outputs.publish }}
     steps:
       - uses: actions/checkout@v7
+
       - id: version
         run: echo "version=$(scripts/release.sh version)" >> "$GITHUB_OUTPUT"
+
       - name: The tag, Cargo.toml, Cargo.lock, the README badge and CHANGELOG.md agree
-        # On a tag, `check` reads GITHUB_REF_TYPE/GITHUB_REF_NAME and requires
-        # the tag to name Cargo.toml's version.
+        # On a tag, `check` reads GITHUB_REF_TYPE/GITHUB_REF_NAME and demands
+        # that the tag name Cargo.toml's version.
         run: scripts/release.sh check
+
       - run: shellcheck -x install.sh scripts/release.sh scripts/release/*.sh
       - run: scripts/release.sh selftest
+
       - name: This commit's CI passed it
-        # One push, one CI run: the gate, the smoke suite and the release
-        # tooling already ran on this commit when it reached main, and the
-        # release reuses that evidence. A missing, failed or unfinished
-        # required job refuses the release here, before any asset is built.
+        # One push, one CI run. A missing, failed or unfinished required job
+        # refuses the release here — before any asset exists.
         env:
           TOKEN: ${{ github.token }}
           TOKEN_FILE: ${{ runner.temp }}/gh-token
         run: |
-          # A few seconds at most: the evidence exists before the tag does.
+          # A few seconds at most: the evidence predates the tag.
           printf '%s' "$TOKEN" >"$TOKEN_FILE"
           scripts/release.sh gate --sha "$GITHUB_SHA" --token-var TOKEN_FILE
-      # A pull request rehearsal has no finished CI of its own: its gate is
-      # reported (red below) instead of blocking the rehearsal, while the
-      # release run on a tag always gates on it.
+
       - name: A rehearsal reports the gate instead of gating on it
+        # A pull request has no finished CI of its own to point at. Report it
+        # (red, so it is noticed) rather than blocking the rehearsal; a run on
+        # a tag always gates.
         if: github.event_name == 'pull_request' && failure()
         run: echo "::warning::the rehearsal's commit has no passing CI yet — the tag's run will require it"
+
       - id: mode
+        # Publishing needs BOTH: a tag, and either the push that made it or an
+        # explicit `publish: true` by hand.
         if: always() && !cancelled()
         env:
           ASKED: ${{ inputs.publish }}
@@ -94,6 +102,7 @@ jobs:
             echo "publish=false" >> "$GITHUB_OUTPUT"
           fi
 
+  # --- 2. one build per shipped target --------------------------------------
   build:
     name: build ${{ matrix.target }}
     needs: [check]
@@ -101,18 +110,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # ubuntu-22.04 pins the glibc floor (2.35) of the Linux assets; a
-          # newer image would raise it for every user who downloads one.
+          # ubuntu-22.04 pins the Linux assets' glibc floor at 2.35; a newer
+          # image would raise it for everyone who downloads one.
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
-          # Cross-compiled with the distribution's arm64 gcc (oniguruma's
-          # and ring's C sources need the target's compiler, not only a
-          # linker); scripts/release.sh build wires cargo and `cc` to it.
+          # Cross-compiled with the distribution's arm64 gcc: oniguruma and
+          # ring compile C, so a linker alone is not enough. scripts/release.sh
+          # build points both cargo and `cc` at it.
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04
             cross: gcc-aarch64-linux-gnu libc6-dev-arm64-cross
-          # Apple's clang cross-compiles between the two Mac CPUs, so both
-          # assets build on one (arm64) runner.
+          # Apple's clang cross-compiles between the two Mac CPUs, so both Mac
+          # assets come off one arm64 runner.
           - target: x86_64-apple-darwin
             os: macos-latest
           - target: aarch64-apple-darwin
@@ -138,6 +147,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # --- 3. verify the whole set, then publish it (or rehearse publishing) ----
   publish:
     name: ${{ needs.check.outputs.publish == 'true' && 'publish' || 'rehearse publishing' }} v${{ needs.check.outputs.version }}
     needs: [check, build]
@@ -153,17 +163,22 @@ jobs:
           pattern: dist-*
           path: dist
           merge-multiple: true
+
       - name: Verify every asset together
         run: scripts/release.sh verify dist
+
       - name: Render the release notes from CHANGELOG.md
         run: |
           scripts/release.sh notes "$VERSION" > release-notes.md
           cat release-notes.md >> "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/upload-artifact@v7
         with:
           name: release-notes
           path: release-notes.md
           retention-days: 7
+
+      # Exactly one of these two runs: the dry run, or the real thing.
       - name: Rehearse (nothing is published)
         if: needs.check.outputs.publish != 'true'
         run: scripts/release.sh publish "$VERSION" dist --notes release-notes.md --dry-run
