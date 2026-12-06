@@ -41,10 +41,9 @@ whole conversation in context, drives real tools, and stays out of the way.
 
 ### Changed
 
-- Rewrote the codebase as its own project. Every crate, prompt, script and
-  test now carries Zeroth's own expression; the Apache-2.0 attribution for the
-  code it was originally forked from no longer applies, and `THIRD_PARTY.md`
-  lists what is still redistributed.
+- The codebase is its own project from top to bottom: every crate, prompt,
+  script and test carries Zeroth's own expression, measured rather than
+  asserted. `THIRD_PARTY.md` lists what is redistributed from elsewhere.
 
 [Unreleased]: https://github.com/yxxbc/Zeroth/compare/v0.0.0-dev...HEAD
 [0.0.0-dev]: https://github.com/yxxbc/Zeroth/releases/tag/v0.0.0-dev

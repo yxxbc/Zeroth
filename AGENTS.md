@@ -23,8 +23,10 @@
 
 ### 0.3 公开展示仓库与发布边界
 
-- **公开分支只留展示页**：对外公开仓库只保留 `README.md`、`LICENSE`、`THIRD_PARTY.md`、`assets/`（首页媒体）与 `.github/workflows/` 发布/站点工作流，不将 `src/`、`crates/` 等源码推送到公开远端。
-- **发布流程**：通过 `scripts/publish-public.sh` 同步公开展示分支（`public-showcase`），并在本地编译 `dist` / `release` 二进制后通过 `gh release` 或受控工作流上传发布产物，不在公开分支暴露源码。
+- **公开库含源码**：`main` 就是工作树本身，`src/`、`crates/`、`docs/` 一并公开。曾经“只公开 README/assets”的做法已经废弃——一个看不到代码的仓库，在“你是不是抄的”这件事上只能靠嘴说；看得到代码，别人可以自己量。
+- **可核验的独立性**：`LICENSE` 只写 `Copyright 2026 BlackCat`；`THIRD_PARTY.md` 只记真正随仓库再分发的第三方作品（字体、品牌图标、移植的技能），每条给出许可证全文的位置。仓库里不放 `NOTICE`。
+- **不点名**：文档、注释、提交信息、README 里不出现其他项目或其他维护者的名字——不论是褒是贬。别人的表达不该在这个仓库里，我们的话也不必花在评价别人上。`scripts/decoupling_audit.py <上游> --全部` 是这件事的度量工具，不是宣传工具。
+- **发布流程**：本地编译 `dist` / `release` 后通过 `gh release` 或受控工作流上传产物。
 
 ## 1. 开工前
 
