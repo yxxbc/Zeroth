@@ -4,166 +4,176 @@
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 smoke_begin
 
-# the `/theme` picker (docs/ui/theme.md). codex's theme picker in the
-# family's frame: a title over a dim subtitle, the colour-theme catalog with
-# the family's `→` on the selection under the search line's `❯` (a ten-row
-# window over its `(n/total)` counter), each row wearing a swatch of its own
-# palette, and the highlighted theme previewed on REAL cells (a user
-# bubble, an Edit diff cell, a reply with a code line) under its title and
-# subtitle — BESIDE the list at 90 columns, UNDER it once a resize narrows the
-# terminal to 64, and left out for a compact three-row list once a resize makes
-# the terminal too short for the whole page; ↓ moves the marker, the preview
-# and the caption; a filtered
-# Enter switches the theme with a toast, a
-# {config}/theme.json write and a PURGE REBUILD that recolours what is already
-# on screen — the banner's `/login` hint goes from Zeroth's cyan to Dracula's
-# cyan, read off the raw SGR bytes (`capture-pane -e`); and a second process
-# against the same config home LAUNCHES in the saved theme.
+# `/theme` (docs/ui/theme.md), end to end.
+#
+# The page itself: a title over a dim subtitle, the catalogue of themes with the
+# `→` marker on the selection under the search line's `❯` (a ten-row window
+# above an `(n/total)` counter), a five-swatch sample on every listed row, and
+# the highlighted theme previewed on REAL cells — a user bubble, an Edit diff
+# and a reply carrying a code line — under its own title and subtitle. Where
+# the preview lives depends on the terminal: beside the list at 90 columns,
+# stacked under it at 64, and dropped for a compact three-row list once the
+# page no longer fits vertically. Moving the marker moves the preview and the
+# caption with it.
+#
+# The switch: Enter persists `{config}/theme.json`, raises a toast, and
+# triggers a PURGE REBUILD, so rows already in scrollback are recoloured —
+# checked on the raw SGR bytes, where the banner's `/login` hint changes from
+# Zeroth's cyan to Dracula's. A second process against the same config home
+# then launches in the saved theme.
 S111="${S}_theme"
-THEME_CFG="$(mktemp -d)"
-APP_THEME="env ZEROTH_PROJECT_CONFIG=0 ZEROTH_CONFIG_DIR=$THEME_CFG ZEROTH_CHECKPOINTS=0 ZEROTH_SKILLS_DIR=$SMOKE_SKILLS ZEROTH_HISTORY_FILE=/dev/null ZEROTH_STARTUP_DELAY_MS=$SMOKE_STARTUP_MS $BIN"
-# The accents as SGR truecolor parameters: Zeroth's cyan (#7FE9F5,
-# the default) and Dracula's cyan (#8BE9FD).
-THEME_ZEROTH_SGR="38;2;127;233;245"
-THEME_DRACULA_SGR="38;2;139;233;253"
-tmux new-session -d -s "$S111" -x 90 -y 34 "$APP_THEME"
+cfg="$(mktemp -d)"
+app="env ZEROTH_PROJECT_CONFIG=0 ZEROTH_CONFIG_DIR=$cfg ZEROTH_CHECKPOINTS=0 ZEROTH_SKILLS_DIR=$SMOKE_SKILLS ZEROTH_HISTORY_FILE=/dev/null ZEROTH_STARTUP_DELAY_MS=$SMOKE_STARTUP_MS $BIN"
+
+# The two accents as SGR truecolor parameters: Zeroth's cyan (#7FE9F5, the
+# default) and Dracula's (#8BE9FD).
+CYAN_DEFAULT="38;2;127;233;245"
+CYAN_DRACULA="38;2;139;233;253"
+
+# frame [capture opts] — the pane's text (or its escapes, with -e). The `${@+…}`
+# form matters: an empty argument would be read as a target.
+frame() { tmux capture-pane -t "$S111" -p ${@+"$@"}; }
+# one_row_holds A B — true when a single row of the last capture holds both.
+# count_rows PATTERN — how many rows of the last capture match.
+one_row_holds() { frame | grep -F "$1" | grep -qF "$2"; }
+count_rows() { frame | grep -cE "$1"; }
+# expect_all TEXT… — every string is on the captured page.
+expect_all() {
+	local want
+	for want in "$@"; do
+		expect_has "$page" -F -- "$want" "the page is missing '$want'"
+	done
+}
+# hint_has SGR — the banner's `/login` hint wears this truecolor.
+hint_has() { frame -e | grep -F "/login" | grep -qF "$1"; }
+# hint_dump — print the hint rows with escapes visible, for a failure.
+hint_dump() { frame -e | grep -F "/login" | cat -v >&2; }
+
+tmux new-session -d -s "$S111" -x 90 -y 34 "$app"
 sleep 0.8
-theme_banner_raw="$(tmux capture-pane -t "$S111" -p -e)"
+page="$(frame -e)"
 echo "==== Phase 111: the banner hint wears the default theme's accent ===="
-if ! printf '%s\n' "$theme_banner_raw" | grep -F "/login" | grep -qF "$THEME_ZEROTH_SGR"; then
+hint_has "$CYAN_DEFAULT" || {
 	fail "the banner's /login hint is not in Zeroth's cyan accent at launch"
-	printf '%s\n' "$theme_banner_raw" | grep -F "/login" | cat -v >&2
-fi
+	hint_dump
+}
+
 tmux send-keys -t "$S111" -l "/theme"
 sleep 0.4
-theme_palette="$(tmux capture-pane -t "$S111" -p)"
+page="$(frame)"
 echo "==== Phase 111: the palette filtered to /theme ===="
-printf '%s\n' "$theme_palette"
-expect_has "$theme_palette" -F "Choose the colour theme" "/theme is missing from the slash-command palette"
+printf '%s\n' "$page"
+expect_has "$page" -F "Choose the colour theme" "/theme is missing from the slash-command palette"
+
 tmux send-keys -t "$S111" Enter
 sleep 0.5
-theme_open="$(tmux capture-pane -t "$S111" -p)"
+page="$(frame)"
 echo "==== Phase 111: the picker open (zeroth highlighted, the real-cell preview) ===="
-printf '%s\n' "$theme_open"
-for expect in "Select theme" "The interface's colours — applies in every directory" \
+printf '%s\n' "$page"
+expect_all \
+	"Select theme" "The interface's colours — applies in every directory" \
 	"→ zeroth" "macchiato" "frappe" "latte" "onedark" "dracula" "nord" "gruvbox" "solarized" "monokai" "(1/11)" \
 	"❯ Rename the greeting in greet.py" "● Edit(greet.py)" "Updated greet.py (+1 -1)" \
 	'-    print("Hello, world")' '+    print(f"Hello, {name}")' "● Done — greet.py greets by name now:" \
 	"Zeroth" "Brand cyan, violet and deep indigo (the default)" \
-	"↑/↓ to navigate · Type to search · Enter to choose · Esc to cancel"; do
-	expect_has "$theme_open" -F -- "$expect" "the open picker is missing '$expect'"
-done
-# Every listed row wears its five-swatch palette sample — ten of them, the
-# window's size.
-if [ "$(printf '%s\n' "$theme_open" | grep -cE '^ *(→ )?[a-z]+ +●●●●●')" -ne 10 ]; then
+	"↑/↓ to navigate · Type to search · Enter to choose · Esc to cancel"
+
+# Ten rows wear their five-swatch sample — that is the window's size.
+[ "$(count_rows '^ *(→ )?[a-z]+ +●●●●●')" -eq 10 ] ||
 	fail "the ten listed theme rows do not wear their swatches"
-fi
-# The zeroth row is the only one wearing the ✓ (the session's theme).
-if [ "$(printf '%s\n' "$theme_open" | grep -c '✓')" -ne 1 ] || ! printf '%s\n' "$theme_open" | grep -F "→ zeroth" | grep -qF "✓"; then
+# Exactly one row wears the ✓: the session's theme, on the highlighted row.
+[ "$(count_rows '✓')" -eq 1 ] && one_row_holds "→ zeroth" "✓" ||
 	fail "the ✓ does not sit on the zeroth row alone"
-fi
-# At 90 columns the preview sits BESIDE the list: a theme row and the preview's
-# Edit header share a terminal row.
-if ! printf '%s\n' "$theme_open" | grep -F "●●●●●" | grep -qF "● Edit(greet.py)"; then
-	fail "the preview is not beside the list at 90 columns"
-fi
-# ↓ to macchiato: the marker and the caption follow the selection.
+# At 90 columns a theme row and the preview's Edit header share a terminal row.
+one_row_holds "●●●●●" "● Edit(greet.py)" || fail "the preview is not beside the list at 90 columns"
+
+# ↓ to macchiato: marker, preview and caption all follow.
 tmux send-keys -t "$S111" Down
 sleep 0.4
-theme_down="$(tmux capture-pane -t "$S111" -p)"
+page="$(frame)"
 echo "==== Phase 111: ↓ previews macchiato ===="
-printf '%s\n' "$theme_down"
-expect_has "$theme_down" -F "→ macchiato" "the marker did not follow the selection"
-expect_has "$theme_down" -F "Catppuccin Macchiato" "the caption's title did not follow the selection"
-expect_has "$theme_down" -F "The medium-dark flavour" "the caption's subtitle did not follow the selection"
-# A resize to 64 columns re-lays the open picker: the preview STACKS under the
-# list (no row carries both), its caption on rows of their own; back at 90
-# it sits beside the list again.
+printf '%s\n' "$page"
+expect_all "→ macchiato" "Catppuccin Macchiato" "The medium-dark flavour"
+
+# 64 columns: the preview stacks under the list, its caption on rows of its
+# own — and no single row carries both.
 tmux resize-window -t "$S111" -x 64 -y 40
 sleep 0.6
-theme_narrow="$(tmux capture-pane -t "$S111" -p)"
+page="$(frame)"
 echo "==== Phase 111: 64 columns stack the preview under the list ===="
-printf '%s\n' "$theme_narrow"
-expect_has "$theme_narrow" -F "→ macchiato" "the picker did not survive the resize"
-expect_has "$theme_narrow" -F "● Edit(greet.py)" "the stacked page lost its preview"
-if printf '%s\n' "$theme_narrow" | grep -F "●●●●●" | grep -qF "● Edit(greet.py)"; then
-	fail "the preview stayed beside the list at 64 columns"
-fi
-expect_has "$theme_narrow" -E '^  Catppuccin Macchiato *$' "the stacked caption's title is not on a row of its own"
-# A terminal too short for the whole page gets the compact one: the header,
-# the search line, three theme rows and the hint stay on screen while the
-# preview yields —
-# where bottom-anchoring the whole page kept only the preview and flowed the
-# theme names into scrollback.
+printf '%s\n' "$page"
+expect_all "→ macchiato" "● Edit(greet.py)"
+one_row_holds "●●●●●" "● Edit(greet.py)" && fail "the preview stayed beside the list at 64 columns"
+expect_has "$page" -E '^  Catppuccin Macchiato *$' "the stacked caption's title is not on a row of its own"
+
+# Too short for the whole page: the compact one keeps the header, the search
+# line, three theme rows and the hint on screen, and the preview yields.
+# (Anchoring the page to the bottom instead kept only the preview and pushed
+# the theme names into scrollback.)
 tmux resize-window -t "$S111" -x 90 -y 14
 sleep 0.6
-theme_short="$(tmux capture-pane -t "$S111" -p)"
+page="$(frame)"
 echo "==== Phase 111: a 14-row terminal keeps the theme choices on screen ===="
-printf '%s\n' "$theme_short"
-for expect in "Select theme" "→ macchiato" "zeroth" "frappe" "↓ 8 more below" "↑/↓ to navigate · Type to search"; do
-	expect_has "$theme_short" -F -- "$expect" "the short page is missing '$expect'"
-done
-expect_has "$theme_short" -E '^  ❯ *$' "the short page lost its search line"
-expect_lacks "$theme_short" -F "● Edit(greet.py)" "the short page still shows the preview"
-if [ "$(printf '%s\n' "$theme_short" | grep -c '●●●●●')" -ne 3 ]; then
-	fail "the short page does not show exactly three theme rows"
-fi
+printf '%s\n' "$page"
+expect_all "Select theme" "→ macchiato" "zeroth" "frappe" "↓ 8 more below" "↑/↓ to navigate · Type to search"
+expect_has "$page" -E '^  ❯ *$' "the short page lost its search line"
+expect_lacks "$page" -F "● Edit(greet.py)" "the short page still shows the preview"
+[ "$(count_rows '●●●●●')" -eq 3 ] || fail "the short page does not show exactly three theme rows"
+
 tmux resize-window -t "$S111" -x 90 -y 34
 sleep 0.6
-theme_wide_again="$(tmux capture-pane -t "$S111" -p)"
-if ! printf '%s\n' "$theme_wide_again" | grep -F "●●●●●" | grep -qF "● Edit(greet.py)"; then
+page="$(frame)"
+one_row_holds "●●●●●" "● Edit(greet.py)" || {
 	fail "the preview did not return beside the list back at 90 columns"
-	printf '%s\n' "$theme_wide_again" >&2
-fi
-# Type-to-search narrows to dracula; Enter switches the theme.
+	printf '%s\n' "$page" >&2
+}
+
+# Typing narrows to dracula; Enter switches.
 tmux send-keys -t "$S111" -l "drac"
 sleep 0.3
-theme_filtered="$(tmux capture-pane -t "$S111" -p)"
-expect_has "$theme_filtered" -F "→ dracula" "'drac' did not narrow the list to dracula"
-expect_lacks "$theme_filtered" -E '^ *(→ )?macchiato +●' "'drac' left other themes in the list"
+page="$(frame)"
+expect_has "$page" -F "→ dracula" "'drac' did not narrow the list to dracula"
+expect_lacks "$page" -E '^ *(→ )?macchiato +●' "'drac' left other themes in the list"
+
 tmux send-keys -t "$S111" Enter
 sleep 0.8
-theme_after="$(tmux capture-pane -t "$S111" -p)"
-theme_after_raw="$(tmux capture-pane -t "$S111" -p -e)"
+page="$(frame)"
 echo "==== Phase 111: after Enter — the toast, the recoloured banner ===="
-printf '%s\n' "$theme_after"
-expect_has "$theme_after" -F "Theme: dracula" "the switch was not confirmed with a toast"
-if ! grep -qF '"theme": "dracula"' "$THEME_CFG/theme.json" 2>/dev/null; then
+printf '%s\n' "$page"
+expect_has "$page" -F "Theme: dracula" "the switch was not confirmed with a toast"
+grep -qF '"theme": "dracula"' "$cfg/theme.json" 2>/dev/null ||
 	fail "theme.json was not written (or holds the wrong theme)"
-fi
-# The purge rebuild recoloured the banner already on screen: its /login hint
-# now carries Dracula's cyan and no longer Zeroth's sky.
-if ! printf '%s\n' "$theme_after_raw" | grep -F "/login" | grep -qF "$THEME_DRACULA_SGR"; then
+# The purge rebuild recoloured the banner already on screen: Dracula's cyan in,
+# Zeroth's sky out.
+hint_has "$CYAN_DRACULA" || {
 	fail "the banner hint was not recoloured into Dracula's accent"
-	printf '%s\n' "$theme_after_raw" | grep -F "/login" | cat -v >&2
-fi
-if printf '%s\n' "$theme_after_raw" | grep -F "/login" | grep -qF "$THEME_ZEROTH_SGR"; then
-	fail "the banner hint still carries Zeroth's accent after the switch"
-fi
-expect_has "$theme_after" -F "dummy_model_name ·" "the composer and footer did not come back after the switch"
+	hint_dump
+}
+hint_has "$CYAN_DEFAULT" && fail "the banner hint still carries Zeroth's accent after the switch"
+expect_has "$page" -F "dummy_model_name ·" "the composer and footer did not come back after the switch"
+
 submit "$S111" "/quit"
 sleep 0.6
 tmux kill-session -t "$S111" 2>/dev/null
-# The persistence half: a fresh process against the same config home LAUNCHES
-# in Dracula (the banner hint is cyan before anything is pressed) and opens
-# the picker seated on dracula, wearing the ✓ (the bootstrap seed).
-tmux new-session -d -s "$S111" -x 90 -y 34 "$APP_THEME"
+
+# The persistence half: a fresh process on the same config home starts in
+# Dracula — the hint is cyan before any key — and opens the picker seated on
+# dracula wearing the ✓.
+tmux new-session -d -s "$S111" -x 90 -y 34 "$app"
 sleep 0.8
-theme_relaunch_raw="$(tmux capture-pane -t "$S111" -p -e)"
-if ! printf '%s\n' "$theme_relaunch_raw" | grep -F "/login" | grep -qF "$THEME_DRACULA_SGR"; then
+hint_has "$CYAN_DRACULA" || {
 	fail "a fresh launch did not paint the banner in the saved theme"
-	printf '%s\n' "$theme_relaunch_raw" | grep -F "/login" | cat -v >&2
-fi
+	hint_dump
+}
 tmux send-keys -t "$S111" -l "/theme"
 sleep 0.3
 tmux send-keys -t "$S111" Enter
 sleep 0.5
-theme_relaunch="$(tmux capture-pane -t "$S111" -p)"
+page="$(frame)"
 echo "==== Phase 111: a fresh launch keeps the saved theme ===="
-printf '%s\n' "$theme_relaunch"
-expect_has "$theme_relaunch" -F "→ dracula" "the saved theme did not seat the highlight on dracula after a relaunch"
-if ! printf '%s\n' "$theme_relaunch" | grep -F "→ dracula" | grep -qF "✓"; then
-	fail "the saved theme does not wear the ✓ after a relaunch"
-fi
+printf '%s\n' "$page"
+expect_has "$page" -F "→ dracula" "the saved theme did not seat the highlight on dracula after a relaunch"
+one_row_holds "→ dracula" "✓" || fail "the saved theme does not wear the ✓ after a relaunch"
+
 tmux kill-session -t "$S111" 2>/dev/null
-rm -rf "$THEME_CFG"
+rm -rf "$cfg"
