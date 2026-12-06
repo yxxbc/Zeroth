@@ -112,12 +112,14 @@ jobs:
       - name: The phase readers and the selector
         run: bash scripts/smoke/selftest.sh
       - run: cargo build
-      - name: Run every phase, one worker per core
-        # 套件默认取核数的两倍，是为开发者的机器设计的；在负载较高的四核
-        # 机器上，它会把对时序敏感的权限阶段拖过等待上限。
+      - name: Run every phase, two workers
+        # 套件默认取核数的两倍，是为开发者的机器设计的。跑满核的 runner 上，
+        # 四个 worker 会把对时序敏感的权限与图像阶段拖过等待上限——那是我
+        # 们自己的纪律（AGENTS.md §0.4：一次只开一份重活，-j 2 起步）在 CI
+        # 上的同一条规则。整套因此慢几分钟，换来的是失败只报真问题。
         id: parallel
         continue-on-error: true
-        run: scripts/smoke.sh -j "$(nproc)"
+        run: scripts/smoke.sh -j 2
       - name: Re-run the failed phases alone before calling the job red
         if: steps.parallel.outcome == 'failure'
         run: |
