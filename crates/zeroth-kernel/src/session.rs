@@ -1,19 +1,21 @@
-//! `/resume` 会话文件 —— 纯核心（见 `docs/state/resume.md`）。
+//! The pure core of `/resume` session files (see `docs/state/resume.md`).
 //!
-//! 每段对话都被记录到一个 风格的 JSONL "rollout" 文件：
-//! 第 1 行是一条 `session_meta` 记录，之后每个完成的 [`HistoryItem`] 在
-//! 落入 `App::history` 时占一行 —— 只记录已完成条目，绝不记录流式增量
-//! 。
-//! `/resume` 选择器列出这些文件并加载其中一个。
+//! A conversation is logged as a JSONL "rollout" in the upstream style: the
+//! first line is a `session_meta` record, and from then on every finished
+//! [`HistoryItem`] gets a line as it lands in `App::history` — completed items
+//! only, never streaming deltas. The `/resume` picker lists those files and
+//! loads one.
 //!
-//! 本模块负责磁盘格式（serde 作用于它**自己的**记录类型 ——
-//! 应用类型保持无 serde）、回读解析（格式错误/未知的行被跳过，
-//! 的向前兼容读取器），以及选择器的纯函数素材：首条用户消息预览
-//! 和人性化年龄。所有文件/时钟/pid I/O 都位于 `main.rs` 的边界层
-//! （`SessionRecorder`），它把时间戳和 id 注入这些纯函数 ——
-//! `set_clock` 模式。
-//!
+//! This module owns the disk format (serde runs on its **own** record types so
+//! the application types stay serde-free), the read-back parser (malformed and
+//! unknown lines are skipped, the upstream forward-compatibility rule), and the
+//! picker's pure inputs: a preview of the first user message and a
+//! human-readable age. All file/clock/pid I/O sits in the `SessionRecorder`
+//! boundary in `main.rs`, which feeds timestamps and ids into these pure
+//! functions — the `set_clock` pattern.
 
+use std::fmt::Write as _;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -23,166 +25,181 @@ use crate::checkpoint::Checkpoint;
 pub use zeroth_model::session::{
     SessionSnippet, SessionSummary, project_name_from_cwd, relative_age, title_of,
 };
+use zeroth_model::hooks::{HookReport, HookSaid, RanHook};
 use zeroth_model::status::TurnSummary;
 use zeroth_model::tools::{ToolCall, ToolStatus};
 use zeroth_model::types::STATUS_VERBS;
 use zeroth_model::types::{AgentGroup, AgentGroupEntry, AgentNotice, HistoryItem, Message, Role};
 use zeroth_providers::settings::ModelSelection;
 
-/// `session_meta` 载荷 —— 每个 rollout 文件的第一行（的 `SessionMeta`：
-/// 身份标识，加上足够在之后标记该会话的上下文）。
-/// `timestamp` 是会话开始时间（UTC，由边界层提供）；`cwd`/`model`
-/// 在记录时镜像页脚的 [`SessionInfo`] 字符串。
+/// Payload of a `session_meta` line, the first line of every rollout: the
+/// upstream `SessionMeta`, i.e. identity plus enough context to label the
+/// session later. `timestamp` is the start time (UTC, supplied by the
+/// boundary); `cwd`/`model` mirror the footer's [`SessionInfo`] text at write
+/// time.
 ///
 /// [`SessionInfo`]: zeroth_model::types::SessionInfo
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SessionMeta {
-    /// 唯一的会话 id —— 也嵌入文件名中。绝不回读解析
-    /// （resume 依据*路径*）；唯一性才是关键。
+    /// Unique session id — also embedded in the file name. Never parsed back
+    /// (resume goes by *path*); uniqueness is what matters.
     pub id: String,
-    /// 会话开始时间戳。
+    /// When the session began.
     pub timestamp: String,
-    /// 记录该会话时所用的工作目录。
+    /// Working directory captured for the session.
     pub cwd: String,
-    /// 后端的模型 id（[`ReplySource::model_name`]）。
+    /// Backend model id ([`ReplySource::model_name`]).
     ///
     /// [`ReplySource::model_name`]: crate::stream::ReplySource::model_name
     pub model: String,
-    /// 可选来源标识（新会话不再写入，保留以兼容旧 rollout 文件）。
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    /// Optional origin marker; new sessions omit it, old rollouts keep it.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub originator: String,
-    /// 记录所用 crate 的版本（`CARGO_PKG_VERSION`）。
+    /// Version of the crate that wrote the file (`CARGO_PKG_VERSION`).
     pub version: String,
-    /// 稳定的项目指纹（可选，兼容旧 rollout 文件）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Stable project fingerprint, omitted when unknown (old files lack it).
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
-    /// 展示用的项目名称（可选，兼容旧 rollout 文件）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Display name of the project, likewise optional.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub project_name: Option<String>,
 }
 
-/// 一行 JSONL：写入时的时间戳加上带标签的记录 —— 的
-/// `RolloutLine { timestamp, type, payload }` 形状。
-#[derive(Serialize, Deserialize)]
+/// One JSONL row: the write timestamp plus a tagged record, matching the
+/// upstream `RolloutLine { timestamp, type, payload }` shape.
+#[derive(Deserialize, Serialize)]
 struct LineRecord {
+    /// Wall clock at write time.
     timestamp: String,
+    /// The tagged payload.
     #[serde(flatten)]
     item: ItemRecord,
 }
 
-/// 每行的带标签载荷：一条 session-meta 行或
-/// 一个已完成的历史条目。未知的 `type` 会解析失败并被读取器跳过 ——
-/// 这就是向前兼容约定。
-#[derive(Serialize, Deserialize)]
+/// The tagged payload of a row: a session-meta record or one finished history
+/// item. An unknown `type` fails to parse and the reader skips it — that is the
+/// forward-compatibility contract.
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 enum ItemRecord {
-    SessionMeta(SessionMeta),
-    Message(MessageRecord),
-    Tool(ToolRecord),
-    Summary(SummaryRecord),
-    Background(BackgroundRecord),
-    /// 一个文件系统检查点（`docs/state/checkpoint.md`）—— 不是 [`HistoryItem`]，
-    /// 但记录在同一文件中，以便 resume 能重置代码。由 [`parse_checkpoints`]
-    /// 解析，被 [`parse_session`] 跳过。旧构建会跳过未知记录类型
-    /// （向前兼容约定）。
+    /// A filesystem checkpoint (`docs/state/checkpoint.md`). Not a
+    /// [`HistoryItem`], but stored in the same file so resume can reset code;
+    /// [`parse_checkpoints`] reads it, [`parse_session`] skips it. Older builds
+    /// skip the unknown type (forward compatibility).
     Checkpoint(CheckpointRecord),
-    /// 一个 `/compact` 标记（`docs/architecture/compact.md`）—— 持久化，使 `/resume`
-    /// 后仍保持压缩。旧构建会跳过未知记录类型（并看到完整的未压缩上下文
-    /// —— 即优雅降级）。
+    /// A `/compact` marker (`docs/architecture/compact.md`), persisted so
+    /// `/resume` stays compacted. Older builds skip an unknown type and see the
+    /// full, uncompacted context — graceful degradation.
     Compaction(CompactionRecord),
-    /// 一个已解析的 subagent 组（`docs/agents/agent-tool.md`）。旧构建会跳过
-    /// 未知记录类型（向前兼容约定）。
+    /// A resolved subagent group (`docs/agents/agent-tool.md`); older builds
+    /// skip it.
     AgentGroup(AgentGroupRecord),
-    /// 后台 agent 的完成通知（`docs/agents/agent-tool.md`）。
+    /// A background agent's completion notice (`docs/agents/agent-tool.md`).
     AgentNotice(AgentNoticeRecord),
-    /// 一个已结束的思考阶段（`docs/ui/thinking-stream.md`）—— 持久化，使
-    /// `/resume` 能恢复 `Thought for …` 单元格及其思维链。旧构建会跳过未知
-    /// 记录类型（向前兼容约定）。
+    /// A finished thinking phase (`docs/ui/thinking-stream.md`), persisted so
+    /// `/resume` restores the `Thought for …` cell and its chain of thought.
+    /// Older builds skip it.
     Reasoning(ReasoningRecord),
-    /// 一个已解析的 task 工具调用（`docs/tools/task-tools.md`）—— 持久化，使
-    /// `/resume` 能从最后一条记录的快照恢复清单。旧构建会跳过未知
-    /// 记录类型（向前兼容约定）。
+    /// A resolved task-tool call (`docs/tools/task-tools.md`), persisted so
+    /// `/resume` can rebuild the list from the newest snapshot. Older builds
+    /// skip it.
     TaskCall(TaskToolRecord),
-    /// Hook 注入的对话文本（`docs/tools/hooks.md`）—— 持久化，使
-    /// `/resume` 派生出的上下文仍携带模型在回合中途读到的内容，以及
-    /// 旁边的 hooks 单元格。旧构建会跳过未知记录类型（向前兼容约定），
-    /// 而早于该单元格的构建会读取文本并忽略报告。
+    /// Hook-injected conversation text (`docs/tools/hooks.md`), persisted so
+    /// derived resume context still carries what the model read mid-turn and
+    /// the hooks cell beside it. Older builds skip the unknown type; builds
+    /// older than the cell read the text and ignore the report.
     HookNote(HookNoteRecord),
-    /// 一条**没有文本**的 hook 记录 —— 没有向模型提供任何内容的 hooks 的
-    /// 单元格（`docs/tools/hooks.md` *The hook-run cell*）。它有自己的记录
-    /// 类型，这样早于该单元格的构建会跳过它，而不是把空消息当作它认识的
-    /// `hook_note` 重放。
+    /// A hook record with **no text** — the cell of hooks that gave the model
+    /// nothing (`docs/tools/hooks.md`, *The hook-run cell*). It has its own
+    /// record type so builds older than the cell skip it rather than treating
+    /// an empty message as a `hook_note` replay.
     HookReport(HookNoteRecord),
-    /// 会话自身的模型选择（`docs/state/session-model.md`）—— 不是
-    /// [`HistoryItem`]，但记录在同一文件中，使 resume 能以其运行时的模型
-    /// 恢复对话。载荷是 `config.json` 条目自身的形状。由 [`parse_model`]
-    /// 解析（最新者胜出），被 [`parse_session`] 跳过。旧构建会跳过未知
-    /// 记录类型（向前兼容约定）。
+    /// The session's own model choice (`docs/state/session-model.md`). Not a
+    /// [`HistoryItem`], but kept in the same file so resume restores the model
+    /// the conversation ran on; the payload has the shape of a `config.json`
+    /// entry. [`parse_model`] reads it (latest wins), [`parse_session`] skips
+    /// it, and older builds skip the unknown type.
     Model(ModelSelection),
-    /// 一次模型请求的用量，按 provider 报告的原样
-    /// （`docs/state/rollout-records.md`）—— 的 `token_usage_record`，
-    /// 写在请求完成之处。不是 [`HistoryItem`]：由 [`parse_usage`] 回读，
-    /// 被 [`parse_session`] 跳过，并被早于它的构建作为未知记录类型跳过。
+    /// One model request's usage, as the provider reported it
+    /// (`docs/state/rollout-records.md`) — upstream's `token_usage_record`,
+    /// written where the request completed. Not a [`HistoryItem`]:
+    /// [`parse_usage`] reads it, [`parse_session`] skips it, and builds older
+    /// than it skip the unknown type.
     Usage(UsageRecord),
-    /// 会话自动生成的简短主题标题（旁路记录，最新者胜出，被 [`parse_session`] 跳过）。
+    /// A short auto-generated topic title (sidecar record, latest wins,
+    /// skipped by [`parse_session`]).
     Title(TitleRecord),
+    /// The first record of every file.
+    SessionMeta(SessionMeta),
+    /// A finished conversation message.
+    Message(MessageRecord),
+    /// A finished tool call.
+    Tool(ToolRecord),
+    /// A finished turn summary.
+    Summary(SummaryRecord),
+    /// A background shell's completion notice.
+    Background(BackgroundRecord),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 struct TitleRecord {
     title: String,
 }
 
-/// 一次模型请求的用量，按 rollout 保存的原样
-/// （`docs/state/rollout-records.md`）：provider 为该请求给出的计数 ——
-/// [`TokenUsage`] 的计数，`input` 包含每次缓存读取和缓存写入，
-/// `output` 为推理内容 —— 以及它在对话中完成的位置。
+/// One model request's usage, as saved in the rollout
+/// (`docs/state/rollout-records.md`): the provider's counts — the
+/// [`TokenUsage`] numbers, with `input` including every cache read and write
+/// and `output` covering reasoning — plus where in the conversation the request
+/// finished.
 ///
 /// [`TokenUsage`]: crate::stream::TokenUsage
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestUsage {
-    /// 请求完成时已记录了多少个历史条目：它的行就紧跟在它们之后。
-    /// 从不写入 —— 文件自身的顺序就记录了它，[`parse_usage`] 从中回读。
+    /// How many history items existed when the request finished: its line
+    /// follows them. Never written — the file's own order records it, and
+    /// [`parse_usage`] reads it back from there.
     pub after: usize,
-    /// provider 的计数。
+    /// The provider's counts.
     pub usage: crate::stream::TokenUsage,
-    /// 该请求所属的 subagent，由其 `agent_group` 条目携带的 id 标识 ——
-    /// 对话自身的请求为 `None`。
+    /// Subagent this request belongs to, identified by the id carried in its
+    /// `agent_group` entry; `None` for the conversation itself.
     pub agent: Option<String>,
-    /// 一次 `/compact`（或自动压缩）摘要请求：像其他请求一样计费，
-    /// 但不属于任何回合的 `summary`。
+    /// A `/compact` (or auto-compaction) summary request: billed like any
+    /// other, but not part of any turn's `summary`.
     pub compact: bool,
 }
 
-/// 磁盘上的一条 [`RequestUsage`]：每个计数总是写出（读取器无需默认值），
-/// 回读时使用 `serde(default)`。
-#[derive(Serialize, Deserialize)]
+/// On-disk form of [`RequestUsage`]. Every count is always written (readers
+/// need no defaults) and read back leniently; the structure itself defaults on
+/// deserialization.
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
 struct UsageRecord {
-    #[serde(default)]
     input: u64,
-    #[serde(default)]
     output: u64,
-    #[serde(default)]
     cached: u64,
-    #[serde(default)]
     cache_write: u64,
-    #[serde(default)]
     reasoning: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Set only for a subagent's request.
+    #[serde(skip_serializing_if = "Option::is_none")]
     agent: Option<String>,
-    /// 仅在压缩请求时写出，使其他每一行都保持其形状。
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Written only for compaction requests, keeping every other row's shape.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     compact: bool,
 }
 
 impl From<&RequestUsage> for UsageRecord {
     fn from(record: &RequestUsage) -> Self {
+        let counts = &record.usage;
         Self {
-            input: record.usage.input,
-            output: record.usage.output,
-            cached: record.usage.cached,
-            cache_write: record.usage.cache_write,
-            reasoning: record.usage.reasoning,
+            cached: counts.cached,
+            cache_write: counts.cache_write,
+            input: counts.input,
+            output: counts.output,
+            reasoning: counts.reasoning,
             agent: record.agent.clone(),
             compact: record.compact,
         }
@@ -190,214 +207,240 @@ impl From<&RequestUsage> for UsageRecord {
 }
 
 impl UsageRecord {
-    /// 回读的记录，放置在其前面的 `after` 个条目之后。
+    /// Rebuild a record that sat after `after` earlier entries.
     fn into_request(self, after: usize) -> RequestUsage {
+        let counts = crate::stream::TokenUsage {
+            reasoning: self.reasoning,
+            cache_write: self.cache_write,
+            cached: self.cached,
+            output: self.output,
+            input: self.input,
+        };
         RequestUsage {
+            usage: counts,
             after,
-            usage: crate::stream::TokenUsage {
-                input: self.input,
-                output: self.output,
-                cached: self.cached,
-                cache_write: self.cache_write,
-                reasoning: self.reasoning,
-            },
             agent: self.agent,
             compact: self.compact,
         }
     }
 }
 
-/// 磁盘上的一条 [`zeroth_model::types::HookNote`]：转录标题、逐字的
-/// wire 文本和 hooks 单元格（`docs/tools/hooks.md`）。
-#[derive(Serialize, Deserialize)]
+/// On-disk form of a [`zeroth_model::types::HookNote`]: the transcript label,
+/// the verbatim wire text and the hooks cell (`docs/tools/hooks.md`).
+#[derive(Deserialize, Serialize)]
 struct HookNoteRecord {
+    /// Text shown as the note's label.
     label: String,
+    /// Empty for a cell-only record.
     #[serde(default)]
     text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// What the hooks cell showed, when there was one.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     report: Option<HookReportRecord>,
+    /// When the note was recorded.
     #[serde(default)]
     timestamp: String,
 }
 
-/// 磁盘上的一条 [`zeroth_model::hooks::HookReport`] —— 每一行当时的措辞，
-/// 与单元格所显示的一致，使 `/resume` 绘制的是记录而非今天的措辞。
-#[derive(Serialize, Deserialize)]
+/// On-disk form of a [`zeroth_model::hooks::HookReport`] — each row's wording
+/// at the time, matching what the cell displayed, so `/resume` redraws the
+/// record rather than today's phrasing.
+#[derive(Deserialize, Serialize)]
 struct HookReportRecord {
+    /// Event name.
     event: String,
+    /// Handlers that ran.
     #[serde(default)]
     hooks: Vec<RanHookRecord>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Configuration complaints.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
 }
 
-/// 磁盘上的一条 [`zeroth_model::hooks::RanHook`]。
-#[derive(Serialize, Deserialize)]
+/// On-disk form of one [`zeroth_model::hooks::RanHook`].
+#[derive(Deserialize, Serialize)]
 struct RanHookRecord {
+    /// The command's label.
     command: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Config file, when known.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     config: Option<String>,
+    /// Runtime in milliseconds.
     #[serde(default)]
     millis: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// What the handler said, in order.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     said: Vec<HookSaidRecord>,
 }
 
-/// 磁盘上的一条 [`zeroth_model::hooks::HookSaid`]：其种类与行。
-#[derive(Serialize, Deserialize)]
+/// On-disk form of a [`zeroth_model::hooks::HookSaid`]: its kind and row.
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum HookSaidRecord {
-    Stopped { row: String },
-    Feedback { row: String },
-    Context { row: String, text: String },
-    Message { row: String },
     Error { row: String },
+    Context { row: String, text: String },
+    Feedback { row: String },
+    Stopped { row: String },
+    Message { row: String },
 }
 
-impl From<&zeroth_model::hooks::HookReport> for HookReportRecord {
-    fn from(report: &zeroth_model::hooks::HookReport) -> Self {
-        use zeroth_model::hooks::HookSaid;
+fn said_record(said: &HookSaid) -> HookSaidRecord {
+    match said {
+        HookSaid::Stopped(row) => HookSaidRecord::Stopped { row: row.clone() },
+        HookSaid::Feedback(row) => HookSaidRecord::Feedback { row: row.clone() },
+        HookSaid::Context { row, text } => HookSaidRecord::Context {
+            row: row.clone(),
+            text: text.clone(),
+        },
+        HookSaid::Message(row) => HookSaidRecord::Message { row: row.clone() },
+        HookSaid::Error(row) => HookSaidRecord::Error { row: row.clone() },
+    }
+}
+
+fn said_from(record: HookSaidRecord) -> HookSaid {
+    match record {
+        HookSaidRecord::Stopped { row } => HookSaid::Stopped(row),
+        HookSaidRecord::Feedback { row } => HookSaid::Feedback(row),
+        HookSaidRecord::Context { row, text } => HookSaid::Context { row, text },
+        HookSaidRecord::Message { row } => HookSaid::Message(row),
+        HookSaidRecord::Error { row } => HookSaid::Error(row),
+    }
+}
+
+fn ran_hook_record(hook: &RanHook) -> RanHookRecord {
+    RanHookRecord {
+        millis: hook.millis,
+        command: hook.command.clone(),
+        config: hook.config.clone(),
+        said: hook.said.iter().map(said_record).collect(),
+    }
+}
+
+fn ran_hook_from(record: RanHookRecord) -> RanHook {
+    let said = record.said.into_iter().map(said_from).collect();
+    RanHook {
+        millis: record.millis,
+        command: record.command,
+        config: record.config,
+        said,
+    }
+}
+
+impl From<&HookReport> for HookReportRecord {
+    fn from(report: &HookReport) -> Self {
         Self {
-            event: report.event.clone(),
-            hooks: report
-                .hooks
-                .iter()
-                .map(|hook| RanHookRecord {
-                    command: hook.command.clone(),
-                    config: hook.config.clone(),
-                    millis: hook.millis,
-                    said: hook
-                        .said
-                        .iter()
-                        .map(|said| match said {
-                            HookSaid::Stopped(row) => HookSaidRecord::Stopped { row: row.clone() },
-                            HookSaid::Feedback(row) => {
-                                HookSaidRecord::Feedback { row: row.clone() }
-                            }
-                            HookSaid::Context { row, text } => HookSaidRecord::Context {
-                                row: row.clone(),
-                                text: text.clone(),
-                            },
-                            HookSaid::Message(row) => HookSaidRecord::Message { row: row.clone() },
-                            HookSaid::Error(row) => HookSaidRecord::Error { row: row.clone() },
-                        })
-                        .collect(),
-                })
-                .collect(),
+            hooks: report.hooks.iter().map(ran_hook_record).collect(),
             warnings: report.warnings.clone(),
+            event: report.event.clone(),
         }
     }
 }
 
-impl From<HookReportRecord> for zeroth_model::hooks::HookReport {
+impl From<HookReportRecord> for HookReport {
     fn from(record: HookReportRecord) -> Self {
-        use zeroth_model::hooks::{HookSaid, RanHook};
         Self {
             event: record.event,
-            hooks: record
-                .hooks
-                .into_iter()
-                .map(|hook| RanHook {
-                    command: hook.command,
-                    config: hook.config,
-                    millis: hook.millis,
-                    said: hook
-                        .said
-                        .into_iter()
-                        .map(|said| match said {
-                            HookSaidRecord::Stopped { row } => HookSaid::Stopped(row),
-                            HookSaidRecord::Feedback { row } => HookSaid::Feedback(row),
-                            HookSaidRecord::Context { row, text } => {
-                                HookSaid::Context { row, text }
-                            }
-                            HookSaidRecord::Message { row } => HookSaid::Message(row),
-                            HookSaidRecord::Error { row } => HookSaid::Error(row),
-                        })
-                        .collect(),
-                })
-                .collect(),
+            hooks: record.hooks.into_iter().map(ran_hook_from).collect(),
             warnings: record.warnings,
         }
     }
 }
 
-/// 磁盘上的一条 [`TaskCallRecord`]（`docs/tools/task-tools.md`）：调用的文本
-/// 加上**调用后的快照** —— 每个任务以及 id 高水位标记 —— `/resume`
-/// 据此重建实时列表。
+/// On-disk form of a [`TaskCallRecord`] (`docs/tools/task-tools.md`): the
+/// call's text plus the **post-call snapshot** — every task and the id high
+/// water mark — from which `/resume` rebuilds the live list.
 ///
 /// [`TaskCallRecord`]: zeroth_model::tasks::TaskCallRecord
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct TaskToolRecord {
     name: String,
     args: String,
-    /// 发起调用时所用的原始 JSON 参数 —— 不存在时省略，使字段出现之前
-    /// 写下的 rollout 仍可解析（并重放为 `{}`，与当时完全一致）。
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    /// Raw JSON arguments the call was made with, omitted when empty so
+    /// rollouts written before the field existed still parse (and replay as
+    /// `{}`, exactly as they did then).
+    #[serde(default)]
+    #[serde(skip_serializing_if = "String::is_empty")]
     arguments: String,
     ok: bool,
     output: String,
     timestamp: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     tasks: Vec<TaskEntryRecord>,
-    #[serde(default, skip_serializing_if = "is_zero")]
+    /// Next id to hand out.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "count_zero")]
     next_id: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     call_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     batch: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     position: Option<usize>,
 }
 
-/// 磁盘上快照中的一个任务。`status` 是 wire 名称
-/// （`pending`/`in_progress`/`completed`）；未知状态解析为 `pending`
-/// （保守的未完成状态）。
-#[derive(Serialize, Deserialize)]
+/// One task in a snapshot. `status` is the wire name
+/// (`pending`/`in_progress`/`completed`); an unknown status parses as
+/// `pending`, the conservative not-done state.
+#[derive(Deserialize, Serialize)]
 struct TaskEntryRecord {
     id: u64,
     subject: String,
     #[serde(default)]
     description: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     active_form: Option<String>,
     status: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     blocked_by: Vec<u64>,
 }
 
-/// 磁盘上的一条 [`Reasoning`]（`docs/ui/thinking-stream.md`）。`tokens` 是
-/// 单元格最终确定的数值 —— 其 usage 帧到达时为 provider 的 `reasoning_tokens`，
-/// 否则为 token 估算值 —— 并通过 `serde(default)` 默认为 0（未知），
-/// 从而隐藏单元格的这一子句。
+/// On-disk form of a [`Reasoning`] (`docs/ui/thinking-stream.md`). `tokens` is
+/// the value the cell settled on — the provider's `reasoning_tokens` when its
+/// usage frame arrived, otherwise the token estimate — and defaults to 0
+/// (unknown) so that clause is hidden.
 ///
 /// [`Reasoning`]: zeroth_model::types::Reasoning
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct ReasoningRecord {
     text: String,
     timestamp: String,
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default)]
+    #[serde(skip_serializing_if = "count_zero")]
     secs: u64,
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    #[serde(default)]
+    #[serde(skip_serializing_if = "usize_zero")]
     tokens: usize,
 }
 
-/// 磁盘上的一个 [`AgentGroup`]（`docs/agents/agent-tool.md`）。
+/// On-disk form of an [`AgentGroup`] (`docs/agents/agent-tool.md`).
 ///
 /// [`AgentGroup`]: zeroth_model::types::AgentGroup
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct AgentGroupRecord {
     background: bool,
     agents: Vec<AgentEntryRecord>,
     timestamp: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Parallel batch the group was announced in.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     batch: Option<u64>,
 }
 
-/// 磁盘上的一个 [`AgentGroupEntry`]。`status` 是小写状态名；未知状态
-/// 解析为 `interrupted`（保守的红色）。
+/// On-disk form of an [`AgentGroupEntry`]. `status` is the lowercase status
+/// name; an unknown one parses as `interrupted` (the conservative red).
 ///
 /// [`AgentGroupEntry`]: zeroth_model::types::AgentGroupEntry
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct AgentEntryRecord {
     id: String,
     description: String,
@@ -408,21 +451,25 @@ struct AgentEntryRecord {
     tokens: u64,
     secs: u64,
     result: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     tool_headers: Vec<String>,
     output: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     call_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     arguments: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     position: Option<usize>,
 }
 
-/// 磁盘上的一条 [`AgentNotice`]（`docs/agents/agent-tool.md`）。
+/// On-disk form of an [`AgentNotice`] (`docs/agents/agent-tool.md`).
 ///
 /// [`AgentNotice`]: zeroth_model::types::AgentNotice
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct AgentNoticeRecord {
     id: String,
     description: String,
@@ -430,19 +477,21 @@ struct AgentNoticeRecord {
     secs: u64,
     result: String,
     timestamp: String,
-    /// 用户直接发给该 agent 的消息 —— 在一条未列出任何消息的记录中缺席，
-    /// 也在此字段之前的每个 rollout 中缺席。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Messages the user sent this agent directly; absent from a record that
+    /// lists none, and from every rollout older than the field.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     user_messages: Vec<String>,
-    /// 用户重新启动了该 agent，而不是它自行结束
-    /// （`docs/agents/agent-tools.md`）—— 为 false 时省略，使完成记录的
-    /// 形状保持不变（background 记录的 `waiting` 规则）。
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// The user restarted this agent instead of it finishing on its own
+    /// (`docs/agents/agent-tools.md`); omitted when false so completion records
+    /// keep their shape (the background record's `waiting` rule).
+    #[serde(default)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     resumed: bool,
 }
 
-/// agent 状态在磁盘上的小写名称。
-const fn agent_status_name(status: AgentStatus) -> &'static str {
+/// Lowercase on-disk name for an agent status.
+const fn status_wire(status: AgentStatus) -> &'static str {
     match status {
         AgentStatus::Pending => "pending",
         AgentStatus::Running => "running",
@@ -452,177 +501,206 @@ const fn agent_status_name(status: AgentStatus) -> &'static str {
     }
 }
 
-/// 记录的名称映射回来的 agent 状态。未知名称 —— 以及运行中途被截断的
-/// rollout 的瞬态 `pending`/`running`（被 resume 的会话的 agent 已不存在）
-/// —— 回读为 `interrupted`，即保守的“从未完成”红色。
-fn agent_status_from(name: &str) -> AgentStatus {
+/// Map a recorded status name back. Unknown names — and the transient
+/// `pending`/`running` of a rollout cut off mid-run (a resumed session's agents
+/// are gone) — read as `interrupted`, the conservative "never finished" red.
+fn status_parse(name: &str) -> AgentStatus {
     match name {
-        "done" => AgentStatus::Done,
         "failed" => AgentStatus::Failed,
+        "done" => AgentStatus::Done,
         _ => AgentStatus::Interrupted,
     }
 }
 
-/// 磁盘上的一个 [`Compaction`] 标记（`docs/architecture/compact.md`）：上下文
-/// 派生所桥接的、由模型撰写的交接摘要，加上计量器的前/后 token 计数和自动
-/// 标记 —— 使用 `serde(default)`（并在默认值时不出现在 wire 上），使早于
-/// 计量器的文件仍可解析，未更改的行保持其形状。
+/// On-disk form of a [`Compaction`] marker
+/// (`docs/architecture/compact.md`): the model-written handoff summary plus the
+/// meter's before/after token counts and the auto flag. `serde(default)` and
+/// omission at default let pre-meter files parse and unchanged rows keep their
+/// shape.
 ///
 /// [`Compaction`]: zeroth_model::types::Compaction
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct CompactionRecord {
     summary: String,
     timestamp: String,
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default)]
+    #[serde(skip_serializing_if = "count_zero")]
     before: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default)]
+    #[serde(skip_serializing_if = "count_zero")]
     after: u64,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     auto: bool,
-    /// 摘要回合的运行时长（单元格的 ` · 36s` 子句）——
-    /// 像计量器计数一样使用 `serde(default)`，0 表示未知。
-    #[serde(default, skip_serializing_if = "is_zero")]
+    /// How long the summary turn ran (the cell's ` · 36s` clause); defaults
+    /// like the meter counts, with 0 meaning unknown.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "count_zero")]
     secs: u64,
 }
 
-/// 用于计量器计数 0 表示未知默认值的 `skip_serializing_if` 辅助函数。
+/// `skip_serializing_if` helper for a meter count where 0 means unknown.
 #[allow(clippy::trivially_copy_pass_by_ref)] // the signature serde requires
-const fn is_zero(count: &u64) -> bool {
+const fn count_zero(count: &u64) -> bool {
     *count == 0
 }
 
-/// 用于 `usize` 计数（一次思考的 token）的 [`is_zero`]。
+/// The [`count_zero`] rule for a `usize` count (one thought's tokens).
 #[allow(clippy::trivially_copy_pass_by_ref)] // the signature serde requires
-const fn is_zero_usize(count: &usize) -> bool {
+const fn usize_zero(count: &usize) -> bool {
     *count == 0
 }
 
-/// 磁盘上的一条 [`Message`]。`role` 是小写角色名；未知角色（未来的变体）
-/// 在解析时跳过该行，而不是使整个文件失败。
-#[derive(Serialize, Deserialize)]
+/// On-disk form of a [`Message`]. `role` is the lowercase role name; an unknown
+/// role (a future variant) makes the reader skip that row instead of failing
+/// the whole file.
+#[derive(Deserialize, Serialize)]
 struct MessageRecord {
     role: String,
     text: String,
-    /// 条目携带的显示时间戳（`hh:mm AM/PM`，可能为空）——
-    /// 逐字往返；见 `docs/ui/timestamps.md`。
+    /// Display timestamp carried by the entry (`hh:mm AM/PM`, possibly empty),
+    /// round-tripped verbatim; see `docs/ui/timestamps.md`.
     timestamp: String,
-    /// 用户消息携带的 Ctrl+V 附件路径（`docs/architecture/context.md`）。
-    /// 为空时省略，使无图片的行保持图片功能之前的形状，字段出现之前写下的
-    /// 文件仍可解析。以普通字符串存储（写入时有损转换）：序列化非 UTF8 的
-    /// `PathBuf` 会造成 serde_json *错误*，这会破坏 [`line`] 的不可失败性并
-    /// 使记录器 panic —— 而损坏的路径只会在之后打开失败，并表现为后端的
-    /// `[image unavailable]` 提示。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Ctrl+V attachment paths of a user message
+    /// (`docs/architecture/context.md`). Omitted when empty so rows without
+    /// images keep their pre-image shape and older files still parse. Stored
+    /// as plain strings (lossily converted on write): serializing a non-UTF8
+    /// `PathBuf` would be a serde_json *error*, breaking [`encode_line`]'s
+    /// infallibility and panicking the recorder — while a mangled path only
+    /// fails later when opened and shows the backend's `[image unavailable]`
+    /// hint.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     images: Vec<String>,
 }
 
-/// 磁盘上一个已完成的 [`ToolCall`]。历史中只存在已完成状态，因此状态
-/// 塌缩为 `ok: bool` —— 另外还有 `backgrounded`，用于因转入后台而
-/// 结束的调用（[`ToolStatus::Backgrounded`]）；为 false 时省略，使字段
-/// 出现之前写下的文件保持其形状并仍可解析（`docs/tools/background.md`）。
-#[derive(Serialize, Deserialize)]
+/// On-disk form of a finished [`ToolCall`]. History only holds completed
+/// states, so status collapses to `ok: bool` — plus `backgrounded` for calls
+/// that ended by moving to the background ([`ToolStatus::Backgrounded`]);
+/// omitted when false so files written before the field keep their shape and
+/// still parse (`docs/tools/background.md`).
+#[derive(Deserialize, Serialize)]
 struct ToolRecord {
     name: String,
     args: String,
     ok: bool,
-    /// 调用的运行方式（[`crate::stream::ToolRun`]，`docs/state/rollout-records.md`）：
-    /// 命令在调用期间退出时的退出状态、调用运行了多久，以及失败者为何失败。
-    /// 各自在不存在时省略（`context_output` 规则），使没有任何度量值的调用
-    /// 保持它一贯的行 —— 而字段出现之前的行回读时皆为空。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// How the call ran ([`crate::stream::ToolRun`],
+    /// `docs/state/rollout-records.md`): the exit status when the command
+    /// exited during the call, its duration, and why a failure failed. Each is
+    /// omitted when absent (the `context_output` rule) so a call with no
+    /// measurements keeps its usual row, and rows from before the fields read
+    /// back empty.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     exit_code: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     duration_ms: Option<u64>,
-    /// [`crate::stream::ToolErrorKind::wire`] 的拼写；本构建不认识的
-    /// 会回读为不存在，而不是使该行失败。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The spelling of [`crate::stream::ToolErrorKind::wire`]; names this
+    /// build does not know read back as absent rather than failing the row.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     error_kind: Option<String>,
     output: String,
     timestamp: String,
     shell: bool,
     truncated: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     backgrounded: bool,
-    /// 模型**逐字**的 JSON 参数（[`zeroth_model::tools::ToolCall::arguments`]）——
-    /// 派生上下文在 assistant 的 `tool_calls` 条目上重放的内容，使被 resume
-    /// 的会话中的 `write` 仍携带它写入的内容，而不仅仅是路径
-    /// （`docs/architecture/context.md`）。不存在时省略（`context_output` 规则），
-    /// 使字段出现之前写下的文件保持其形状并仍可解析 —— 此类记录回退到
-    /// 按工具重建，这正是它一向使用的方式。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The model's **verbatim** JSON arguments
+    /// ([`zeroth_model::tools::ToolCall::arguments`]) — what derived context
+    /// replays on the assistant's `tool_calls` entry so a resumed `write` still
+    /// carries its contents, not just the path
+    /// (`docs/architecture/context.md`). Omitted when absent (the
+    /// `context_output` rule) so files from before the field keep their shape
+    /// and still parse; such records fall back to per-tool reconstruction, the
+    /// way they always did.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     arguments: Option<String>,
-    /// 权限被拒绝的调用的模型侧结果，当它不同于显示的 `output` 时
-    /// （`docs/state/permissions.md`）—— 携带 Tab 修改后的指令。不存在时
-    /// 省略，使字段出现之前写下的文件保持其形状并仍可解析。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Model-side result of a permission-denied call when it differs from the
+    /// displayed `output` (`docs/state/permissions.md`) — it carries the
+    /// Tab-amended instruction. Omitted when absent, so older files keep their
+    /// shape and still parse.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     context_output: Option<String>,
-    /// auto 模式分类器的来源说明（`Allowed by auto mode
-    /// classifier`，`docs/state/permissions.md`）—— 单元格末尾的暗色行。
-    /// 不存在时省略（`context_output` 规则）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The auto-mode classifier's provenance note (`Allowed by auto mode
+    /// classifier`, `docs/state/permissions.md`) — the dim line at the cell's
+    /// end. Omitted when absent (the `context_output` rule).
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     approval_note: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     call_id: Option<String>,
-    /// 该调用被宣告所在的**并行批次**
-    /// （[`zeroth_model::tools::ToolCall::batch`]）—— 它使被 resume 的会话中
-    /// 一串 MCP 单元格塌缩为与重新加载前相同的单行
-    /// `Called deepwiki 2 times`（`docs/tools/mcp.md`）。不存在时省略
-    /// （`context_output` 规则），使单独的调用和所有旧文件保持其形状。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The **parallel batch** the call was announced in
+    /// ([`zeroth_model::tools::ToolCall::batch`]) — it collapses a run of MCP
+    /// cells in a resumed session back into the same one-line
+    /// `Called deepwiki 2 times` it had before reloading (`docs/tools/mcp.md`).
+    /// Omitted when absent (the `context_output` rule), so lone calls and all
+    /// old files keep their shape.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     batch: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     position: Option<usize>,
 }
 
-/// 磁盘上的一条 [`BackgroundNotice`] —— 后台 shell 的完成通知
-/// （`docs/tools/background.md`）。旧构建会跳过未知记录类型
-/// （向前兼容约定）。
+/// On-disk form of a [`BackgroundNotice`] — a background shell's completion
+/// notice (`docs/tools/background.md`). Older builds skip the unknown record
+/// type (forward compatibility).
 ///
 /// [`BackgroundNotice`]: zeroth_model::types::BackgroundNotice
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct BackgroundRecord {
     description: String,
     id: String,
     code: Option<i32>,
     killed: bool,
     output_tail: String,
-    /// 启动该 shell 的 subagent 的类型标签（当由 subagent 启动时）
-    /// （`docs/agents/agent-tool.md`）—— 不存在时省略，使旧 rollout
-    /// 保持其形状并仍可解析。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Type label of the subagent that launched the shell, when one did
+    /// (`docs/agents/agent-tool.md`); omitted when absent so old rollouts keep
+    /// their shape and still parse.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     origin: Option<String>,
-    /// 会话停下来请求输入而非结束
-    /// （`docs/tools/bash-tools.md`）—— 为 false 时省略，使完成记录的
-    /// 形状保持不变。
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// The session stopped to ask for input instead of finishing
+    /// (`docs/tools/bash-tools.md`); omitted when false, keeping completion
+    /// records unchanged.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     waiting: bool,
     timestamp: String,
 }
 
-/// 磁盘上的一个 [`Checkpoint`]（`docs/state/checkpoint.md`）：隔离存储的提交
-/// SHA，以及它捕获代码状态时的历史长度。
-#[derive(Serialize, Deserialize)]
+/// On-disk form of a [`Checkpoint`] (`docs/state/checkpoint.md`): the isolated
+/// commit SHA and the history length when it captured the code state.
+#[derive(Deserialize, Serialize)]
 struct CheckpointRecord {
     commit: String,
     after: usize,
 }
 
-/// 磁盘上的一条 [`TurnSummary`]。`verb` 在加载时映射回其静态字符串 —— 一个
-/// [`STATUS_VERBS`] 过去式或一个 [`LEGACY_DONE_VERBS`] 条目，对本构建不认识的
-/// 动词则为 `Done` —— 因为 `TurnSummary::verb` 是 `&'static str`。真实用量
-/// （`tokens`/`cached`，`docs/providers/prompt-caching.md`）会被持久化 —— 这是
-/// 回合的事实，不同于瞬态的 `shells` 计数 —— 并使用 `serde(default)`，使
-/// 字段出现之前记录的 rollout 仍可解析。
-#[derive(Serialize, Deserialize)]
+/// On-disk form of a [`TurnSummary`]. On load `verb` maps back to its static
+/// string — a [`STATUS_VERBS`] past tense or a [`LEGACY_DONE_VERBS`] entry, and
+/// otherwise `Done` — because `TurnSummary::verb` is `&'static str`. Real usage
+/// (`tokens`/`cached`, `docs/providers/prompt-caching.md`) is persisted — it is
+/// a fact about the turn, unlike the transient `shells` count — with
+/// `serde(default)` so rollouts recorded before the fields still parse.
+#[derive(Deserialize, Serialize)]
 struct SummaryRecord {
     verb: String,
     secs: u64,
     timestamp: String,
     #[serde(default)]
     tokens: usize,
-    /// 被中断回合的估算份额（`docs/input/interrupt.md`）—— 为零时省略，
-    /// 使每个已完成回合的行保持它一贯的样子。
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    /// Estimated share of an interrupted turn (`docs/input/interrupt.md`);
+    /// omitted at zero so each completed turn's row keeps its usual look.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "usize_zero")]
     estimated: usize,
     #[serde(default)]
     cached: usize,
@@ -630,31 +708,31 @@ struct SummaryRecord {
     cache_write: usize,
 }
 
-/// 为 `item` 序列化一行 JSONL，时间戳为 `stamp`。序列化这些记录类型不会
-/// 失败（字符串、布尔、整数 —— 没有可失败的实现，没有非字符串的 map 键），
-/// 因此使用 `expect`。
-fn line(stamp: &str, item: ItemRecord) -> String {
-    serde_json::to_string(&LineRecord {
-        timestamp: stamp.to_string(),
+/// Serialize one JSONL row for `item` with timestamp `stamp`. Serializing
+/// these record types cannot fail (strings, booleans, integers — no failing
+/// impls, no non-string map keys), hence the `expect`.
+fn encode_line(stamp: &str, item: ItemRecord) -> String {
+    let record = LineRecord {
         item,
-    })
-    .expect("session record types serialize infallibly")
+        timestamp: stamp.to_string(),
+    };
+    serde_json::to_string(&record).expect("session record types serialize infallibly")
 }
 
-/// `role` 在磁盘上的小写名称。
-const fn role_name(role: Role) -> &'static str {
+/// Lowercase on-disk name of `role`.
+const fn role_wire(role: Role) -> &'static str {
     match role {
-        Role::User => "user",
-        Role::Assistant => "assistant",
-        Role::Error => "error",
-        Role::System => "system",
         Role::Shell => "shell",
+        Role::System => "system",
+        Role::Error => "error",
+        Role::Assistant => "assistant",
+        Role::User => "user",
     }
 }
 
-/// 记录的名称映射回来的角色；本构建不认识的名称返回 `None`
-/// （该行被跳过 —— 向前兼容）。
-fn role_from(name: &str) -> Option<Role> {
+/// Map a recorded role name back; names this build does not know yield `None`
+/// and the row is skipped (forward compatibility).
+fn role_parse(name: &str) -> Option<Role> {
     match name {
         "user" => Some(Role::User),
         "assistant" => Some(Role::Assistant),
@@ -665,122 +743,131 @@ fn role_from(name: &str) -> Option<Role> {
     }
 }
 
-/// 旧构建记录的摘要动词，当时摘要从其自有的列表而非该行所用动词的
-/// 过去式中取动词（`docs/ui/status-indicator.md`）—— 仍按值映射回来，
-/// 使被 resume 的旧对话中 `Finished for 12s` 的显示与记录时完全一致。
-/// 首个 `Done` 同时兼作本构建完全不认识的动词的兜底。
+/// Summary verbs written by older builds, which took the verb from their own
+/// list rather than the past tense the row used (`docs/ui/status-indicator.md`)
+/// — still mapped back by value, so `Finished for 12s` in a resumed old
+/// conversation displays exactly as recorded. The leading `Done` doubles as the
+/// fallback for verbs this build does not know at all.
 const LEGACY_DONE_VERBS: &[&str] = &["Done", "Finished", "Completed", "Wrapped up", "Ready"];
 
-/// 匹配记录摘要动词的静态字符串 —— 一个 [`STATUS_VERBS`] 过去式或一个
-/// [`LEGACY_DONE_VERBS`] 条目 —— 或对本构建不认识的动词返回 `Done`：
-/// [`TurnSummary::verb`] 是 `&'static str`。
-fn done_verb(name: &str) -> &'static str {
-    STATUS_VERBS
+/// The static string matching a recorded summary verb — a [`STATUS_VERBS`] past
+/// tense or a [`LEGACY_DONE_VERBS`] entry — or `Done` for one this build does
+/// not know: [`TurnSummary::verb`] is `&'static str`.
+fn verb_static(name: &str) -> &'static str {
+    let known = STATUS_VERBS
         .iter()
         .map(|verb| verb.done)
-        .chain(LEGACY_DONE_VERBS.iter().copied())
-        .find(|verb| *verb == name)
+        .chain(LEGACY_DONE_VERBS.iter().copied());
+    known
+        .filter(|verb| *verb == name)
+        .next()
         .unwrap_or(LEGACY_DONE_VERBS[0])
 }
 
-/// 序列化 `session_meta` 行（新 rollout 文件的第一行）。
-/// `stamp` 是写入时的时间戳，像 meta 自身的会话开始时间戳一样由边界层提供。
+/// Serialize the `session_meta` row (the first line of a new rollout).
+/// `stamp` is the write timestamp, supplied by the boundary like the meta's own
+/// session start time.
 #[must_use]
 pub fn meta_line(meta: &SessionMeta, stamp: &str) -> String {
-    line(stamp, ItemRecord::SessionMeta(meta.clone()))
+    encode_line(stamp, ItemRecord::SessionMeta(meta.clone()))
 }
 
-/// 把会话的模型选择序列化为一条 rollout 行
-/// （`docs/state/session-model.md`）—— 紧跟在 meta 行之后写入，并在每次
-/// 选择变化时再次写入，使文件中最新的一条就是该对话运行的模型。
-/// `stamp` 是写入时的时间戳。
+/// Serialize the session's model choice as a rollout row
+/// (`docs/state/session-model.md`) — written right after the meta line and
+/// again on every change, so the newest one in the file is the model the
+/// conversation ran on. `stamp` is the write timestamp.
 #[must_use]
 pub fn model_line(selection: &ModelSelection, stamp: &str) -> String {
-    line(stamp, ItemRecord::Model(selection.clone()))
+    encode_line(stamp, ItemRecord::Model(selection.clone()))
 }
 
-/// rollout 对话所运行的模型：其**最新**的 `model` 行
-/// （`docs/state/session-model.md`）—— `/model` 选择、Ctrl+T 循环或探测的
-/// 回答只会追加记录而不会重写文件，因此从末尾向前遍历，并在解析到的
-/// 第一条处停止。格式错误的行和其他记录类型会被跳过，如同
-/// [`parse_checkpoints`]；文件中没有记录时返回 `None`（运行在 dummy 上的
-/// 会话，或由记录存在之前的构建写下的文件），此时 resume 保持该会话
-/// 原有的模型。
+/// The model a rollout conversation ran on: its **newest** `model` row
+/// (`docs/state/session-model.md`). `/model` choices, Ctrl+T cycles and probe
+/// answers only append, never rewrite, so walk from the end and stop at the
+/// first row that parses. Malformed rows and other record types are skipped,
+/// like [`parse_checkpoints`]; `None` when the file holds no record (a session
+/// run on dummy, or one written before the record existed), and resume then
+/// keeps the session's existing model.
 #[must_use]
 pub fn parse_model(text: &str) -> Option<ModelSelection> {
-    text.lines().rev().find_map(|line| {
-        match serde_json::from_str::<LineRecord>(line.trim()).ok()?.item {
-            ItemRecord::Model(selection) => Some(selection),
-            _ => None,
+    for raw in text.lines().rev() {
+        let parsed = match serde_json::from_str::<LineRecord>(raw.trim()) {
+            Ok(record) => record.item,
+            Err(_) => continue,
+        };
+        match parsed {
+            ItemRecord::Model(selection) => return Some(selection),
+            _ => continue,
         }
-    })
+    }
+    None
 }
 
-/// 把一个已完成的历史条目序列化为一条 rollout 行。`stamp` 是
-/// 写入时的时间戳（UTC，由边界层提供）。
+/// Serialize one finished history item as a rollout row. `stamp` is the write
+/// timestamp (UTC, supplied by the boundary).
 #[must_use]
 pub fn item_line(item: &HistoryItem, stamp: &str) -> String {
     let record = match item {
         HistoryItem::Message(message) => ItemRecord::Message(MessageRecord {
-            role: role_name(message.role).to_string(),
-            text: message.text.clone(),
-            timestamp: message.timestamp.clone(),
             images: message
                 .images
                 .iter()
                 .map(|path| path.to_string_lossy().into_owned())
                 .collect(),
+            timestamp: message.timestamp.clone(),
+            text: message.text.clone(),
+            role: role_wire(message.role).to_string(),
         }),
-        // 只有已完成的工具会进入历史，因此状态塌缩为 ok/failed
-        // （Running 状态 —— 在此不可能 —— 会记录为 failed），另加
-        // backgrounded 标记（记录为 ok：一次移交出去的启动）。
+        // Only finished tools enter history, so status collapses to ok/failed
+        // (a Running status — impossible here — would be recorded as failed),
+        // plus the backgrounded flag (recorded as ok: a launch handed off).
         HistoryItem::Tool(tool) => ItemRecord::Tool(ToolRecord {
-            name: tool.name.clone(),
-            args: tool.args.clone(),
-            ok: matches!(tool.status, ToolStatus::Ok | ToolStatus::Backgrounded),
-            exit_code: tool.run.exit_code,
-            duration_ms: tool.run.duration_ms,
-            error_kind: tool.run.error_kind.map(|kind| kind.wire().to_string()),
-            output: tool.output.clone(),
-            timestamp: tool.timestamp.clone(),
-            shell: tool.shell,
-            truncated: tool.truncated,
-            backgrounded: matches!(tool.status, ToolStatus::Backgrounded),
-            context_output: tool.context_output.clone(),
-            arguments: tool.arguments.clone(),
-            approval_note: tool.approval_note.clone(),
-            batch: tool.batch,
-            call_id: tool.call_id.clone(),
             position: tool.position,
+            call_id: tool.call_id.clone(),
+            batch: tool.batch,
+            approval_note: tool.approval_note.clone(),
+            arguments: tool.arguments.clone(),
+            context_output: tool.context_output.clone(),
+            backgrounded: matches!(tool.status, ToolStatus::Backgrounded),
+            truncated: tool.truncated,
+            shell: tool.shell,
+            timestamp: tool.timestamp.clone(),
+            output: tool.output.clone(),
+            error_kind: tool.run.error_kind.map(|kind| kind.wire().to_string()),
+            duration_ms: tool.run.duration_ms,
+            exit_code: tool.run.exit_code,
+            ok: matches!(tool.status, ToolStatus::Ok | ToolStatus::Backgrounded),
+            args: tool.args.clone(),
+            name: tool.name.clone(),
         }),
         HistoryItem::Summary(summary) => ItemRecord::Summary(SummaryRecord {
-            verb: summary.verb.to_string(),
-            secs: summary.secs,
-            timestamp: summary.timestamp.clone(),
-            tokens: summary.tokens,
-            estimated: summary.estimated,
-            cached: summary.cached,
             cache_write: summary.cache_write,
+            cached: summary.cached,
+            estimated: summary.estimated,
+            tokens: summary.tokens,
+            timestamp: summary.timestamp.clone(),
+            secs: summary.secs,
+            verb: summary.verb.to_string(),
         }),
         HistoryItem::Background(notice) => ItemRecord::Background(BackgroundRecord {
-            description: notice.description.clone(),
-            id: notice.id.clone(),
-            code: notice.code,
-            killed: notice.killed,
-            output_tail: notice.output_tail.clone(),
-            origin: notice.origin.clone(),
-            waiting: notice.waiting,
             timestamp: notice.timestamp.clone(),
+            waiting: notice.waiting,
+            origin: notice.origin.clone(),
+            output_tail: notice.output_tail.clone(),
+            killed: notice.killed,
+            code: notice.code,
+            id: notice.id.clone(),
+            description: notice.description.clone(),
         }),
         HistoryItem::HookNote(note) => {
             let record = HookNoteRecord {
-                label: note.label.clone(),
-                text: note.text.clone(),
-                report: note.report.as_ref().map(HookReportRecord::from),
                 timestamp: note.timestamp.clone(),
+                report: note.report.as_ref().map(HookReportRecord::from),
+                text: note.text.clone(),
+                label: note.label.clone(),
             };
-            // 没有文本的单元格没有向模型提供任何内容：它使用自己的记录
-            // 类型，早于该单元格的构建会跳过。
+            // A cell with no text gave the model nothing: it gets its own
+            // record type, which builds older than the cell skip.
             if note.text.is_empty() && note.report.is_some() {
                 ItemRecord::HookReport(record)
             } else {
@@ -788,116 +875,116 @@ pub fn item_line(item: &HistoryItem, stamp: &str) -> String {
             }
         }
         HistoryItem::Compaction(compaction) => ItemRecord::Compaction(CompactionRecord {
-            summary: compaction.summary.clone(),
-            timestamp: compaction.timestamp.clone(),
-            before: compaction.before,
-            after: compaction.after,
-            auto: compaction.auto,
             secs: compaction.secs,
+            auto: compaction.auto,
+            after: compaction.after,
+            before: compaction.before,
+            timestamp: compaction.timestamp.clone(),
+            summary: compaction.summary.clone(),
         }),
-        // 记录器以只追加的方式镜像历史，因此后台条目的后续完成更新
-        // （`App::settle_agent_completion`）绝不重写这一行 —— 之后记录的
-        // AgentNotice 行携带结果，而被 resume 后仍为 `running` 的条目
-        // 回读为 interrupted（agent 不会跨会话存活）。
+        // The recorder mirrors history append-only, so a background entry's
+        // later completion update (`App::settle_agent_completion`) never
+        // rewrites this row — the AgentNotice recorded afterwards carries the
+        // result, and an entry that is still `running` at resume reads back as
+        // interrupted (agents do not outlive sessions).
         HistoryItem::AgentGroup(group) => ItemRecord::AgentGroup(AgentGroupRecord {
-            background: group.background,
+            batch: group.batch,
+            timestamp: group.timestamp.clone(),
             agents: group
                 .agents
                 .iter()
                 .map(|entry| AgentEntryRecord {
-                    id: entry.id.clone(),
-                    description: entry.description.clone(),
-                    agent_type: entry.agent_type.clone(),
-                    prompt: entry.prompt.clone(),
-                    status: agent_status_name(entry.status).to_string(),
-                    tool_uses: entry.tool_uses,
-                    tokens: entry.tokens,
-                    secs: entry.secs,
-                    result: entry.result.clone(),
-                    tool_headers: entry.tool_headers.clone(),
-                    output: entry.output.clone(),
-                    call_id: entry.call_id.clone(),
-                    arguments: entry.arguments.clone(),
                     position: entry.position,
+                    arguments: entry.arguments.clone(),
+                    call_id: entry.call_id.clone(),
+                    output: entry.output.clone(),
+                    tool_headers: entry.tool_headers.clone(),
+                    result: entry.result.clone(),
+                    secs: entry.secs,
+                    tokens: entry.tokens,
+                    tool_uses: entry.tool_uses,
+                    status: status_wire(entry.status).to_string(),
+                    prompt: entry.prompt.clone(),
+                    agent_type: entry.agent_type.clone(),
+                    description: entry.description.clone(),
+                    id: entry.id.clone(),
                 })
                 .collect(),
-            timestamp: group.timestamp.clone(),
-            batch: group.batch,
+            background: group.background,
         }),
         HistoryItem::AgentNotice(notice) => ItemRecord::AgentNotice(AgentNoticeRecord {
-            id: notice.id.clone(),
-            description: notice.description.clone(),
-            status: agent_status_name(notice.status).to_string(),
-            secs: notice.secs,
-            result: notice.result.clone(),
-            timestamp: notice.timestamp.clone(),
-            user_messages: notice.user_messages.clone(),
             resumed: notice.resumed,
+            user_messages: notice.user_messages.clone(),
+            timestamp: notice.timestamp.clone(),
+            result: notice.result.clone(),
+            secs: notice.secs,
+            status: status_wire(notice.status).to_string(),
+            description: notice.description.clone(),
+            id: notice.id.clone(),
         }),
         HistoryItem::Reasoning(reasoning) => ItemRecord::Reasoning(ReasoningRecord {
-            text: reasoning.text.clone(),
-            timestamp: reasoning.timestamp.clone(),
-            secs: reasoning.secs,
             tokens: reasoning.tokens,
+            secs: reasoning.secs,
+            timestamp: reasoning.timestamp.clone(),
+            text: reasoning.text.clone(),
         }),
         HistoryItem::TaskCall(record) => ItemRecord::TaskCall(TaskToolRecord {
-            name: record.name.clone(),
-            args: record.args.clone(),
-            arguments: record.arguments.clone(),
-            ok: record.ok,
-            output: record.output.clone(),
-            timestamp: record.timestamp.clone(),
+            position: record.position,
+            batch: record.batch,
+            call_id: record.call_id.clone(),
+            next_id: record.tasks.high_water(),
             tasks: record
                 .tasks
                 .tasks()
                 .iter()
                 .map(|task| TaskEntryRecord {
-                    id: task.id,
-                    subject: task.subject.clone(),
-                    description: task.description.clone(),
-                    active_form: task.active_form.clone(),
-                    status: task.status.wire().to_string(),
                     blocked_by: task.blocked_by.clone(),
+                    status: task.status.wire().to_string(),
+                    active_form: task.active_form.clone(),
+                    description: task.description.clone(),
+                    subject: task.subject.clone(),
+                    id: task.id,
                 })
                 .collect(),
-            next_id: record.tasks.high_water(),
-            call_id: record.call_id.clone(),
-            batch: record.batch,
-            position: record.position,
+            timestamp: record.timestamp.clone(),
+            output: record.output.clone(),
+            ok: record.ok,
+            arguments: record.arguments.clone(),
+            args: record.args.clone(),
+            name: record.name.clone(),
         }),
     };
-    line(stamp, record)
+    encode_line(stamp, record)
 }
 
-/// 把一个文件系统检查点序列化为一条 rollout 行（`docs/state/checkpoint.md`）。
-/// 与条目行交错写在同一文件中；由 [`parse_checkpoints`] 提取，
-/// 被 [`parse_session`] 忽略。
+/// Serialize a filesystem checkpoint as a rollout row
+/// (`docs/state/checkpoint.md`). It is interleaved with item rows in the same
+/// file; [`parse_checkpoints`] extracts it and [`parse_session`] ignores it.
 #[must_use]
 pub fn checkpoint_line(checkpoint: &Checkpoint, stamp: &str) -> String {
-    line(
-        stamp,
-        ItemRecord::Checkpoint(CheckpointRecord {
-            commit: checkpoint.commit.clone(),
-            after: checkpoint.after,
-        }),
-    )
+    let record = CheckpointRecord {
+        after: checkpoint.after,
+        commit: checkpoint.commit.clone(),
+    };
+    encode_line(stamp, ItemRecord::Checkpoint(record))
 }
 
-/// 把一次模型请求的用量序列化为一条 rollout 行
-/// （`docs/state/rollout-records.md`）。`stamp` 是写入时的时间戳。
+/// Serialize one model request's usage as a rollout row
+/// (`docs/state/rollout-records.md`). `stamp` is the write timestamp.
 #[must_use]
 pub fn usage_line(record: &RequestUsage, stamp: &str) -> String {
-    line(stamp, ItemRecord::Usage(UsageRecord::from(record)))
+    encode_line(stamp, ItemRecord::Usage(UsageRecord::from(record)))
 }
 
-/// 返回 `items` 的 rollout 行 —— 从索引 `first` 起的历史 —— 并把每个请求的
-/// `usage` 行放在请求完成的位置：紧挨在它之后记录的第一个条目之前
-/// （[`RequestUsage::after`]），若其后尚未记录任何内容则放在末尾
-/// （`docs/state/rollout-records.md`）。每行都以换行结尾。这是记录器两条
-/// 路径共用的唯一写入者：追加（自上次写入以来的新条目和用量）与
-/// 重写（从 `first` 为 0 起的全部内容），因此重写会把每条 usage 行
-/// 重新放到与追加时完全相同的位置。`usage` 按请求完成的顺序排列，
-/// 这也是其位置的顺序。
+/// The rollout rows for `items` — history starting at index `first` — with each
+/// request's `usage` row at the position where it completed: immediately before
+/// the first item recorded after it ([`RequestUsage::after`]), or at the end
+/// when nothing has been recorded since (`docs/state/rollout-records.md`). Every
+/// row ends in a newline. This is the single writer shared by the recorder's
+/// two paths — append (new items and usage since the last write) and rewrite
+/// (everything from `first` = 0) — so a rewrite re-places every usage row
+/// exactly where the append put it. `usage` is in request-completion order,
+/// which is also its positional order.
 #[must_use]
 pub fn history_lines(
     items: &[HistoryItem],
@@ -905,29 +992,27 @@ pub fn history_lines(
     usage: &[RequestUsage],
     stamp: &str,
 ) -> String {
-    let mut text = String::new();
-    let mut usage = usage.iter().peekable();
+    let mut out = String::new();
+    let mut pending = usage.iter().peekable();
     for (offset, item) in items.iter().enumerate() {
-        while let Some(record) = usage.next_if(|record| record.after <= first + offset) {
-            text.push_str(&usage_line(record, stamp));
-            text.push('\n');
+        while let Some(record) = pending.next_if(|record| record.after <= first + offset) {
+            let _ = writeln!(out, "{}", usage_line(record, stamp));
         }
-        text.push_str(&item_line(item, stamp));
-        text.push('\n');
+        let _ = writeln!(out, "{}", item_line(item, stamp));
     }
-    for record in usage {
-        text.push_str(&usage_line(record, stamp));
-        text.push('\n');
+    for record in pending {
+        let _ = writeln!(out, "{}", usage_line(record, stamp));
     }
-    text
+    out
 }
 
-/// 重写到 `len` 个历史条目时保留的用量
-/// （`docs/state/rollout-records.md`）：保留每个位置尚存的请求，原样保留。
-/// 越过切割点后，对话自身的请求随其产生的回合一起消失，正如那些回合自身的
-/// 行一样；而 subagent 的请求则留下 —— 无论其周围对话如何变化，它的请求
-/// 都已计费，而一次重试的撤回或一次撤销的提交可能会切掉后台 agent 请求
-/// 完成的位置 —— 移至末尾，即 `len`。
+/// The usage kept when rewriting to `len` history items
+/// (`docs/state/rollout-records.md`): every request whose position still exists
+/// is kept as it is. Past the cut, the conversation's own requests vanish with
+/// the turns that produced them, just like those turns' rows; a subagent's
+/// request stays — billed regardless of the surrounding conversation, while a
+/// retry's withdrawal or a rolled-back commit can cut the spot where a
+/// background agent's request completed — moved to the end, i.e. `len`.
 pub fn retain_usage(usage: &mut Vec<RequestUsage>, len: usize) {
     usage.retain_mut(|record| {
         if record.after <= len {
@@ -938,25 +1023,28 @@ pub fn retain_usage(usage: &mut Vec<RequestUsage>, len: usize) {
     });
 }
 
-/// 按文件顺序提取 rollout 文件中记录的 [`Checkpoint`] —— 这是 `/resume` 与
-/// [`parse_session`] 的转录并行读取的代码重置旁路。格式错误的行和非
-/// checkpoint 行会被跳过；空 vec 表示该会话没有记录任何检查点（较旧的
-/// rollout，或禁用了该功能的运行），此时 resume 不改动代码。
+/// Extract the [`Checkpoint`]s recorded in a rollout, in file order — the code
+/// reset sidecar that `/resume` reads alongside the transcript from
+/// [`parse_session`]. Malformed rows and non-checkpoint rows are skipped; an
+/// empty vec means the session recorded no checkpoints (an older rollout, or a
+/// run with the feature off), and resume then leaves code untouched.
 #[must_use]
 pub fn parse_checkpoints(text: &str) -> Vec<Checkpoint> {
-    text.lines()
-        .filter_map(|line| serde_json::from_str::<LineRecord>(line.trim()).ok())
-        .filter_map(|record| match record.item {
-            ItemRecord::Checkpoint(cp) => Some(Checkpoint {
-                after: cp.after,
-                commit: cp.commit,
-            }),
-            _ => None,
-        })
-        .collect()
+    let mut checkpoints = Vec::new();
+    for raw in text.lines() {
+        if let Ok(record) = serde_json::from_str::<LineRecord>(raw.trim()) {
+            if let ItemRecord::Checkpoint(cp) = record.item {
+                checkpoints.push(Checkpoint {
+                    after: cp.after,
+                    commit: cp.commit,
+                });
+            }
+        }
+    }
+    checkpoints
 }
 
-/// 单遍流式解析 rollout 文件产出的完整会话状态。
+/// The complete session state produced by one streaming pass over a rollout.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedSession {
     pub meta: SessionMeta,
@@ -968,40 +1056,38 @@ pub struct ParsedSession {
     pub torn: bool,
 }
 
-/// 从带缓冲读取器**单遍流式**解析整份 rollout：避免先把整文件读入大 `String`，
-/// 也避免 `parse_session` / `parse_checkpoints` / `parse_model` / `parse_usage`
-/// 四次重复反序列化与构建两份 `Vec<HistoryItem>`。
-pub fn parse_session_reader<R: std::io::BufRead>(
-    mut reader: R,
-) -> std::io::Result<Option<ParsedSession>> {
+/// Parse a whole rollout **in one streaming pass** from a buffered reader:
+/// avoiding reading the entire file into a large `String`, and avoiding the
+/// four repeated deserializations (and two `Vec<HistoryItem>` builds) that
+/// `parse_session` / `parse_checkpoints` / `parse_model` / `parse_usage` would
+/// otherwise do.
+pub fn parse_session_reader<R: BufRead>(mut reader: R) -> std::io::Result<Option<ParsedSession>> {
     let mut meta: Option<SessionMeta> = None;
     let mut items = Vec::new();
     let mut checkpoints = Vec::new();
     let mut model: Option<ModelSelection> = None;
     let mut usage = Vec::new();
     let mut has_title = false;
-    let mut line = String::new();
+    let mut raw = String::new();
     let mut has_bytes = false;
     let mut ended_with_newline = true;
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
+        raw.clear();
+        if reader.read_line(&mut raw)? == 0 {
             break;
         }
         has_bytes = true;
-        ended_with_newline = line.ends_with('\n');
-        match parse_line(&line) {
+        ended_with_newline = raw.ends_with('\n');
+        match decode_line(&raw) {
             Some(ItemRecord::SessionMeta(parsed)) => {
+                // The first meta wins.
                 meta.get_or_insert(parsed);
             }
             Some(ItemRecord::Checkpoint(cp)) => checkpoints.push(Checkpoint {
                 after: cp.after,
                 commit: cp.commit,
             }),
-            Some(ItemRecord::Model(selection)) => {
-                model = Some(selection);
-            }
+            Some(ItemRecord::Model(selection)) => model = Some(selection),
             Some(ItemRecord::Title(_)) => has_title = true,
             Some(ItemRecord::Usage(record)) => usage.push(record.into_request(items.len())),
             Some(record) => push_history_item(&mut items, record),
@@ -1020,47 +1106,47 @@ pub fn parse_session_reader<R: std::io::BufRead>(
     }))
 }
 
-/// 打开并单遍流式解析指定路径的 rollout 文件。
+/// Open and stream-parse the rollout at `path` in one pass.
 pub fn parse_session_file(path: &std::path::Path) -> std::io::Result<Option<ParsedSession>> {
     let file = std::fs::File::open(path)?;
-    parse_session_reader(std::io::BufReader::new(file))
+    parse_session_reader(BufReader::new(file))
 }
 
-/// 按文件顺序把 rollout 文件的文本解析回其 meta + 历史条目。格式错误的
-/// 行、未知记录类型和未知角色会被**跳过**；
-/// 当不存在有效的 `session_meta` 行时返回 `None`（空文件或外来文件）。
-/// 无论条目位于 meta 行之前还是之后都会被收集 —— 实践中 meta 是
-/// 第 1 行，但读取器并不强求。
+/// Parse rollout text back into its meta + history items in file order.
+/// Malformed rows, unknown record types and unknown roles are **skipped**, and
+/// `None` is returned when no valid `session_meta` row exists (an empty or
+/// foreign file). Items count whether they appear before or after the meta row
+/// — in practice meta is line 1, but the reader does not insist on it.
 #[must_use]
 pub fn parse_session(text: &str) -> Option<(SessionMeta, Vec<HistoryItem>)> {
     let mut meta: Option<SessionMeta> = None;
     let mut items = Vec::new();
-    for line in text.lines() {
-        match parse_line(line) {
-            // 第一个 meta 胜出。
+    for raw in text.lines() {
+        match decode_line(raw) {
             Some(ItemRecord::SessionMeta(parsed)) => {
                 meta.get_or_insert(parsed);
             }
             Some(record) => push_history_item(&mut items, record),
-            None => {} // 格式错误或未知类型的行：跳过，不失败
+            None => {}
         }
     }
     meta.map(|meta| (meta, items))
 }
 
-/// rollout 记录的每次模型请求的用量，按文件顺序，每个都放在文件中位于
-/// 其之前的历史条目之后（`docs/state/rollout-records.md`）—— resume 将其
-/// 交给记录器，使之后的重写把每条 `usage` 行保留在原处。位置计数与
-/// [`parse_session`] 产出的条目完全一致，使用相同的转换：格式错误的
-/// 行、未知记录类型、本构建不认识的角色的消息以及每种旁路都不移动位置。
-/// 没有 usage 行的文件返回空（运行在 dummy 上记录的，或由它们之前的
-/// 构建写下的）。
+/// Every model request's usage in a rollout, in file order, each placed after
+/// the history items that preceded it (`docs/state/rollout-records.md`). Resume
+/// hands these to the recorder so later rewrites keep every `usage` row where
+/// it was. Position counting matches the items produced by [`parse_session`]
+/// exactly, through the same conversion: malformed rows, unknown record types,
+/// messages with roles this build does not know, and every sidecar do not move
+/// the position. A file with no usage rows yields an empty vec (recorded on
+/// dummy, or written by a build older than them).
 #[must_use]
 pub fn parse_usage(text: &str) -> Vec<RequestUsage> {
     let mut items = Vec::new();
     let mut usage = Vec::new();
-    for line in text.lines() {
-        match parse_line(line) {
+    for raw in text.lines() {
+        match decode_line(raw) {
             Some(ItemRecord::Usage(record)) => usage.push(record.into_request(items.len())),
             Some(record) => push_history_item(&mut items, record),
             None => {}
@@ -1069,26 +1155,26 @@ pub fn parse_usage(text: &str) -> Vec<RequestUsage> {
     usage
 }
 
-/// 一条 rollout 行的记录，对空行、格式错误或未知类型的行返回 `None`
-/// —— 每个读取器都会跳过这些行。
-fn parse_line(line: &str) -> Option<ItemRecord> {
-    let line = line.trim();
-    if line.is_empty() {
+/// The record on one rollout row; `None` for a blank, malformed or
+/// unknown-type row — every reader skips those.
+fn decode_line(line: &str) -> Option<ItemRecord> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    serde_json::from_str::<LineRecord>(line)
+    serde_json::from_str::<LineRecord>(trimmed)
         .ok()
         .map(|record| record.item)
 }
 
-/// 把 `record` 对应的历史条目压入 `items` —— 对不构成条目的记录什么也
-/// 不做：meta、旁路、本构建不认识角色的消息。这是 [`parse_session`] 和
-/// [`parse_usage`] 共用的唯一转换，因此 usage 行的位置计数绝不会与它所
-/// 处的历史不同。
+/// Push the history item for `record`, doing nothing for records that are not
+/// items: meta, sidecars, and messages whose role this build does not know.
+/// This is the one conversion [`parse_session`] and [`parse_usage`] share, so
+/// usage positions can never diverge from the history they describe.
 fn push_history_item(items: &mut Vec<HistoryItem>, record: ItemRecord) {
     match record {
         ItemRecord::Message(message) => {
-            if let Some(role) = role_from(&message.role) {
+            if let Some(role) = role_parse(&message.role) {
                 items.push(HistoryItem::Message(Message {
                     role,
                     text: message.text,
@@ -1098,8 +1184,24 @@ fn push_history_item(items: &mut Vec<HistoryItem>, record: ItemRecord) {
             }
         }
         ItemRecord::Tool(tool) => items.push(HistoryItem::Tool(ToolCall {
-            name: tool.name,
-            args: tool.args,
+            run: crate::stream::ToolRun {
+                error_kind: tool
+                    .error_kind
+                    .as_deref()
+                    .and_then(crate::stream::ToolErrorKind::from_wire),
+                duration_ms: tool.duration_ms,
+                exit_code: tool.exit_code,
+            },
+            position: tool.position,
+            call_id: tool.call_id,
+            batch: tool.batch,
+            approval_note: tool.approval_note,
+            arguments: tool.arguments,
+            context_output: tool.context_output,
+            truncated: tool.truncated,
+            shell: tool.shell,
+            timestamp: tool.timestamp,
+            output: tool.output,
             status: if tool.backgrounded {
                 ToolStatus::Backgrounded
             } else if tool.ok {
@@ -1107,32 +1209,17 @@ fn push_history_item(items: &mut Vec<HistoryItem>, record: ItemRecord) {
             } else {
                 ToolStatus::Failed
             },
-            output: tool.output,
-            timestamp: tool.timestamp,
-            shell: tool.shell,
-            truncated: tool.truncated,
-            context_output: tool.context_output,
-            arguments: tool.arguments,
-            approval_note: tool.approval_note,
-            batch: tool.batch,
-            call_id: tool.call_id,
-            position: tool.position,
-            run: crate::stream::ToolRun {
-                exit_code: tool.exit_code,
-                duration_ms: tool.duration_ms,
-                error_kind: tool
-                    .error_kind
-                    .as_deref()
-                    .and_then(crate::stream::ToolErrorKind::from_wire),
-            },
+            args: tool.args,
+            name: tool.name,
         })),
         ItemRecord::Summary(summary) => items.push(HistoryItem::Summary(TurnSummary {
-            verb: done_verb(&summary.verb),
+            // Not persisted: a resumed session's shells no longer exist, so
+            // the suffix must not claim they are running
+            // (docs/tools/background.md).
+            shells: 0,
+            verb: verb_static(&summary.verb),
             secs: summary.secs,
             timestamp: summary.timestamp,
-            // 不持久化：被 resume 的会话的 shell 已不存在，因此后缀
-            // 不得声称它们仍在运行（docs/tools/background.md）。
-            shells: 0,
             tokens: summary.tokens,
             estimated: summary.estimated,
             cached: summary.cached,
@@ -1153,37 +1240,38 @@ fn push_history_item(items: &mut Vec<HistoryItem>, record: ItemRecord) {
             ));
         }
         ItemRecord::AgentGroup(group) => {
+            let agents: Vec<AgentGroupEntry> = group
+                .agents
+                .into_iter()
+                .map(|entry| AgentGroupEntry {
+                    status: status_parse(&entry.status),
+                    id: entry.id,
+                    description: entry.description,
+                    agent_type: entry.agent_type,
+                    prompt: entry.prompt,
+                    tool_uses: entry.tool_uses,
+                    tokens: entry.tokens,
+                    secs: entry.secs,
+                    result: entry.result,
+                    tool_headers: entry.tool_headers,
+                    output: entry.output,
+                    call_id: entry.call_id,
+                    arguments: entry.arguments,
+                    position: entry.position,
+                })
+                .collect();
             items.push(HistoryItem::AgentGroup(AgentGroup {
                 background: group.background,
-                agents: group
-                    .agents
-                    .into_iter()
-                    .map(|entry| AgentGroupEntry {
-                        id: entry.id,
-                        description: entry.description,
-                        agent_type: entry.agent_type,
-                        prompt: entry.prompt,
-                        status: agent_status_from(&entry.status),
-                        tool_uses: entry.tool_uses,
-                        tokens: entry.tokens,
-                        secs: entry.secs,
-                        result: entry.result,
-                        tool_headers: entry.tool_headers,
-                        output: entry.output,
-                        call_id: entry.call_id,
-                        arguments: entry.arguments,
-                        position: entry.position,
-                    })
-                    .collect(),
+                agents,
                 timestamp: group.timestamp,
                 batch: group.batch,
             }));
         }
         ItemRecord::AgentNotice(notice) => {
             items.push(HistoryItem::AgentNotice(AgentNotice {
+                status: status_parse(&notice.status),
                 id: notice.id,
                 description: notice.description,
-                status: agent_status_from(&notice.status),
                 secs: notice.secs,
                 result: notice.result,
                 timestamp: notice.timestamp,
@@ -1193,28 +1281,28 @@ fn push_history_item(items: &mut Vec<HistoryItem>, record: ItemRecord) {
         }
         ItemRecord::HookNote(note) | ItemRecord::HookReport(note) => {
             items.push(HistoryItem::HookNote(zeroth_model::types::HookNote {
+                report: note.report.map(HookReport::from),
                 label: note.label,
                 text: note.text,
-                report: note.report.map(zeroth_model::hooks::HookReport::from),
                 timestamp: note.timestamp,
             }));
         }
         ItemRecord::Compaction(compaction) => {
             items.push(HistoryItem::Compaction(zeroth_model::types::Compaction {
-                summary: compaction.summary,
-                timestamp: compaction.timestamp,
-                before: compaction.before,
-                after: compaction.after,
-                auto: compaction.auto,
                 secs: compaction.secs,
+                auto: compaction.auto,
+                after: compaction.after,
+                before: compaction.before,
+                timestamp: compaction.timestamp,
+                summary: compaction.summary,
             }));
         }
         ItemRecord::Reasoning(reasoning) => {
             items.push(HistoryItem::Reasoning(zeroth_model::types::Reasoning {
-                text: reasoning.text,
-                secs: reasoning.secs,
                 tokens: reasoning.tokens,
+                secs: reasoning.secs,
                 timestamp: reasoning.timestamp,
+                text: reasoning.text,
             }));
         }
         ItemRecord::TaskCall(record) => {
@@ -1222,34 +1310,39 @@ fn push_history_item(items: &mut Vec<HistoryItem>, record: ItemRecord) {
                 .tasks
                 .into_iter()
                 .map(|task| zeroth_state::tasks::Task {
+                    // An unknown status name reads as pending — the conservative
+                    // not-done state.
+                    status: zeroth_state::tasks::TaskStatus::from_wire(&task.status)
+                        .unwrap_or_default(),
+                    blocked_by: task.blocked_by,
                     id: task.id,
                     subject: task.subject,
                     description: task.description,
                     active_form: task.active_form,
-                    // 未知状态名读作 pending —— 保守的未完成状态。
-                    status: zeroth_state::tasks::TaskStatus::from_wire(&task.status)
-                        .unwrap_or_default(),
-                    blocked_by: task.blocked_by,
                 })
                 .collect();
-            items.push(HistoryItem::TaskCall(zeroth_model::tasks::TaskCallRecord {
-                name: record.name,
-                args: record.args,
-                arguments: record.arguments,
-                output: record.output,
-                ok: record.ok,
-                timestamp: record.timestamp,
-                tasks: zeroth_state::tasks::TaskStore::from_parts(tasks, record.next_id),
-                call_id: record.call_id,
-                batch: record.batch,
-                position: record.position,
-            }));
+            items.push(HistoryItem::TaskCall(
+                zeroth_model::tasks::TaskCallRecord {
+                    tasks: zeroth_state::tasks::TaskStore::from_parts(tasks, record.next_id),
+                    position: record.position,
+                    call_id: record.call_id,
+                    batch: record.batch,
+                    name: record.name,
+                    args: record.args,
+                    arguments: record.arguments,
+                    output: record.output,
+                    ok: record.ok,
+                    timestamp: record.timestamp,
+                },
+            ));
         }
-        // 检查点位于同一文件中但不是转录条目 —— `parse_checkpoints` 为
-        // 代码重置读取它们。此处跳过，使加载的历史与用户实际所说的内容
-        // 一致。会话的模型记录也是同类旁路（`parse_model`，
-        // docs/state/session-model.md），请求的用量也是如此
-        // （`parse_usage`，docs/state/rollout-records.md）。meta 由调用方处理。
+        // Checkpoints live in the same file but are not transcript entries —
+        // `parse_checkpoints` reads them for code reset. Skipping them here
+        // keeps loaded history to what the user actually said. The session's
+        // model record is the same kind of sidecar (`parse_model`,
+        // docs/state/session-model.md), and so is request usage
+        // (`parse_usage`, docs/state/rollout-records.md). Meta is the caller's
+        // job.
         ItemRecord::SessionMeta(_)
         | ItemRecord::Checkpoint(_)
         | ItemRecord::Model(_)
@@ -1258,58 +1351,59 @@ fn push_history_item(items: &mut Vec<HistoryItem>, record: ItemRecord) {
     }
 }
 
-/// 选择器预览：`items` 中第一条用户输入 —— 一条 [`Role::User`] 消息，或
-/// 显示为 `! {command}` 的 [`Role::Shell`] 标题（我们的 `!` 单元格也是
-/// 用户输入；见 `docs/state/resume.md` 的差异）—— 其中所有空白连续段都
-/// 压平成单个空格，使多行消息保持为一行。仅含空白的消息（粘贴的空内容
-/// 可能进入记录）会被跳过，而不是让预览变成空且不可搜索的字符串。会话
-/// 没有非空白用户输入时返回 `None`（此类文件不会列出）。
+/// Picker preview: the first user input in `items` — a [`Role::User`] message,
+/// or a [`Role::Shell`] heading shown as `! {command}` (our `!` cells are user
+/// input too; see the divergence note in `docs/state/resume.md`) — with every
+/// whitespace run flattened to one space so multi-line messages stay on one
+/// line. Whitespace-only messages (an empty paste can reach the record) are
+/// skipped rather than making the preview empty and unsearchable. Returns
+/// `None` when the session has no non-blank user input (such files are not
+/// listed).
 #[must_use]
 pub fn preview_of(items: &[HistoryItem]) -> Option<String> {
-    items.iter().find_map(|item| {
+    for item in items {
         let HistoryItem::Message(message) = item else {
-            return None;
+            continue;
         };
-        let flat = message
-            .text
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let flat = message.text.split_whitespace().collect::<Vec<_>>().join(" ");
         if flat.is_empty() {
-            return None; // 空输入：继续寻找真正的消息
+            continue;
         }
-        match message.role {
-            Role::User => Some(flat),
-            Role::Shell => Some(format!("! {flat}")),
-            Role::Assistant | Role::Error | Role::System => None,
-        }
-    })
+        let preview = match message.role {
+            Role::User => flat,
+            Role::Shell => format!("! {flat}"),
+            Role::Assistant | Role::Error | Role::System => continue,
+        };
+        return Some(preview);
+    }
+    None
 }
 
-/// rollout 文件名的 `{id}` 段 —— [`rollout_rel_path`] 的
-/// `rollout-YYYY-MM-DDThh-mm-ss-{id}.jsonl` 形状的逆运算，它使记录器的
-/// 会话 id 变得*可寻址*：`--resume {id}` 通过将此段与参数匹配来找到文件
-/// （`docs/cli/cli.md`）。对于不是 rollout 文件、或其时间戳不具备记录
-/// 形状的名称返回 `None`（逐位置检查，因此一个杂散的
-/// `rollout-notes.jsonl` 不会产生垃圾 id）；id 本身可能包含 `-`
-/// （纳秒-pid 十六进制），因此解析是从左侧定宽进行，绝不从右侧切分。
+/// The `{id}` segment of a rollout file name — the inverse of
+/// [`rollout_rel_path`]'s `rollout-YYYY-MM-DDThh-mm-ss-{id}.jsonl` shape, which
+/// makes the recorder's session ids *addressable*: `--resume {id}` finds the
+/// file by matching this segment against its argument (`docs/cli/cli.md`).
+/// Returns `None` for names that are not rollouts or whose timestamp does not
+/// have the recorded shape (checked position by position, so a stray
+/// `rollout-notes.jsonl` cannot yield a garbage id); the id itself may contain
+/// `-` (nanos-pid hex), so parsing is fixed-width from the left and never cuts
+/// from the right.
 #[must_use]
 pub fn rollout_file_id(file_name: &str) -> Option<&str> {
-    let rest = file_name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
-    // `YYYY-MM-DDThh-mm-ss` 恰好是 19 字节；连接用的 `-` 是第 19 字节。
-    // `str::get` 也会拒绝非边界的切片，因此时间戳位置上的多字节垃圾
-    // 会返回 `None` 而不是 panic。
-    let stamp = rest.get(..19)?;
-    let id = rest.get(20..)?;
-    let stamp_ok = stamp.bytes().enumerate().all(|(i, b)| match i {
-        4 | 7 | 13 | 16 => b == b'-',
-        10 => b == b'T',
-        _ => b.is_ascii_digit(),
+    let stem = file_name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
+    let stamp = stem.get(..19)?;
+    let id = stem.get(20..)?;
+    let stamp_ok = stamp.bytes().enumerate().all(|(index, byte)| match index {
+        4 | 7 | 13 | 16 => byte == b'-',
+        10 => byte == b'T',
+        _ => byte.is_ascii_digit(),
     });
-    (stamp_ok && rest.as_bytes()[19] == b'-' && !id.is_empty()).then_some(id)
+    let separator_ok = stem.as_bytes().get(19) == Some(&b'-');
+    (stamp_ok && separator_ok && !id.is_empty()).then_some(id)
 }
 
-/// 从已解析的历史条目中提取消息总数与用于预览窗格的对话摘录（最多 4 条，每条最多 180 字符）。
+/// Pull the message count and the conversation excerpt for the preview pane
+/// out of parsed history (at most 4 snippets, each at most 180 characters).
 #[must_use]
 pub fn extract_summary_details(items: &[HistoryItem]) -> (usize, Vec<SessionSnippet>) {
     let mut messages = Vec::new();
@@ -1322,11 +1416,7 @@ pub fn extract_summary_details(items: &[HistoryItem]) -> (usize, Vec<SessionSnip
             Role::Assistant => false,
             Role::Error | Role::System => continue,
         };
-        let flat = message
-            .text
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let flat = message.text.split_whitespace().collect::<Vec<_>>().join(" ");
         if flat.is_empty() {
             continue;
         }
@@ -1344,18 +1434,17 @@ pub fn extract_summary_details(items: &[HistoryItem]) -> (usize, Vec<SessionSnip
         messages.push(SessionSnippet { is_user, text });
     }
     let count = messages.len();
-    let snippet = if count <= 4 {
-        messages
-    } else {
-        let mut head: Vec<SessionSnippet> = messages.drain(..2).collect();
-        let tail_start = messages.len().saturating_sub(2);
-        head.extend(messages.drain(tail_start..));
-        head
-    };
-    (count, snippet)
+    if count <= 4 {
+        return (count, messages);
+    }
+    let tail = messages.split_off(count - 2);
+    let mut head: Vec<SessionSnippet> = messages.into_iter().take(2).collect();
+    head.extend(tail);
+    (count, head)
 }
 
-/// 按项目匹配规则选出最近更新的会话 —— 用于 `--continue`（支持项目目录移动后的续接）。
+/// Pick the most recently updated session under the project matching rules —
+/// used by `--continue` (so a moved project directory can still be continued).
 #[must_use]
 pub fn latest_for_project<'a>(
     sessions: &'a [SessionSummary],
@@ -1365,42 +1454,41 @@ pub fn latest_for_project<'a>(
 ) -> Option<&'a Path> {
     sessions
         .iter()
-        .filter(|session| session.matches_project(project_id, project_name, cwd))
-        .min_by_key(|session| session.updated_secs)
-        .map(|session| session.path.as_path())
+        .filter(|entry| entry.matches_project(project_id, project_name, cwd))
+        .min_by(|a, b| a.updated_secs.cmp(&b.updated_secs))
+        .map(|entry| entry.path.as_path())
 }
 
-/// `cwd` 中记录的最近更新的会话 —— `--continue` 的选择
-/// （`docs/cli/cli.md`）：在记录的 cwd 逐字匹配的行中，取最小的
-/// `updated_secs`（年龄是秒*之前*，在扫描时冻结）—— 即选择器的 `Cwd`
-/// 过滤规则，两侧都采用记录器的 `Path::display` 格式化。此处没有记录
-/// 任何会话时返回 `None`。
+/// The most recently updated session recorded in `cwd` — the `--continue`
+/// choice (`docs/cli/cli.md`): among rows whose recorded cwd matches verbatim,
+/// take the smallest `updated_secs` (age is seconds *ago*, frozen at scan time)
+/// — the picker's `Cwd` filter, with the recorder's `Path::display` formatting
+/// on both sides. `None` when no session was recorded here.
 #[must_use]
 pub fn latest_for_cwd<'a>(sessions: &'a [SessionSummary], cwd: &str) -> Option<&'a Path> {
     sessions
         .iter()
-        .filter(|session| session.cwd == cwd)
-        .min_by_key(|session| session.updated_secs)
-        .map(|session| session.path.as_path())
+        .filter(|entry| entry.cwd == cwd)
+        .min_by(|a, b| a.updated_secs.cmp(&b.updated_secs))
+        .map(|entry| entry.path.as_path())
 }
 
-/// rollout 文件相对于 sessions 根目录的路径：
-/// `YYYY/MM/DD/rollout-YYYY-MM-DDThh-mm-ss-{id}.jsonl` —— 的布局，
-/// 时间中用 `-` 代替 `:`，使文件名在文件系统上安全。`date`/`time` 来自
-/// 边界层的时钟。
+/// Path of a rollout relative to the sessions root:
+/// `YYYY/MM/DD/rollout-YYYY-MM-DDThh-mm-ss-{id}.jsonl` — the upstream layout,
+/// with `-` instead of `:` in the time so the name is safe on every
+/// filesystem. `date`/`time` come from the boundary's clock.
 #[must_use]
 pub fn rollout_rel_path(date: (i32, u32, u32), time: (u32, u32, u32), id: &str) -> PathBuf {
     let (year, month, day) = date;
     let (hour, minute, second) = time;
-    PathBuf::from(format!("{year:04}"))
+    let dir = PathBuf::from(format!("{year:04}"))
         .join(format!("{month:02}"))
-        .join(format!("{day:02}"))
-        .join(format!(
-            "rollout-{year:04}-{month:02}-{day:02}T{hour:02}-{minute:02}-{second:02}-{id}.jsonl"
-        ))
+        .join(format!("{day:02}"));
+    let stamp = format!("{year:04}-{month:02}-{day:02}T{hour:02}-{minute:02}-{second:02}");
+    dir.join(format!("rollout-{stamp}-{id}.jsonl"))
 }
 
-/// 序列化一条会话自动标题记录（JSONL 旁路行）。
+/// Serialize an automatic session-title record (a JSONL sidecar row).
 #[must_use]
 pub fn title_line(title: &str, stamp: &str) -> String {
     let record = LineRecord {
@@ -1412,48 +1500,56 @@ pub fn title_line(title: &str, stamp: &str) -> String {
     serde_json::to_string(&record).unwrap_or_default()
 }
 
-/// 从 rollout 文本中读取最新的会话标题（最新一条 `title` 记录胜出）。
+/// Read the newest session title out of rollout text (the latest `title`
+/// record wins).
 #[must_use]
 pub fn parse_title(text: &str) -> Option<String> {
-    text.lines().rev().find_map(|line| {
-        match serde_json::from_str::<LineRecord>(line.trim()).ok()?.item {
-            ItemRecord::Title(record) => {
-                let cleaned = clean_generated_title(&record.title);
-                (!cleaned.is_empty()).then_some(cleaned)
+    for raw in text.lines().rev() {
+        let parsed = match serde_json::from_str::<LineRecord>(raw.trim()) {
+            Ok(record) => record.item,
+            Err(_) => continue,
+        };
+        if let ItemRecord::Title(title) = parsed {
+            let cleaned = clean_generated_title(&title.title);
+            if !cleaned.is_empty() {
+                return Some(cleaned);
             }
-            _ => None,
         }
-    })
+    }
+    None
 }
 
-/// 仅以追加方式向已有 rollout 文件末尾写入一条会话标题记录，避免重写整文件。
+/// Append one session-title record to an existing rollout, avoiding a rewrite
+/// of the whole file.
 pub fn append_session_title(path: &Path, title: &str, stamp: &str) -> std::io::Result<()> {
-    use std::io::Write;
     let cleaned = clean_generated_title(title);
     if cleaned.is_empty() {
         return Ok(());
     }
-    let line = title_line(&cleaned, stamp);
-    if line.is_empty() {
+    let row = title_line(&cleaned, stamp);
+    if row.is_empty() {
         return Ok(());
     }
     let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
-    writeln!(file, "{line}")?;
+    writeln!(file, "{row}")?;
     Ok(())
 }
 
-/// 从历史条目中提取首轮的用户输入与助手回复（各自截取前 400 个字符用于生成标题）。
+/// Pull the first turn's user input and assistant reply out of history (each
+/// clipped to 400 characters for title generation).
 #[must_use]
 pub fn first_turn_texts(items: &[HistoryItem]) -> Option<(String, String)> {
-    let user = items.iter().find_map(|item| match item {
-        HistoryItem::Message(m) if m.role == Role::User && !m.text.trim().is_empty() => {
-            Some(clip_chars(m.text.trim(), 400))
-        }
-        HistoryItem::Message(m) if m.role == Role::Shell && !m.text.trim().is_empty() => {
-            Some(clip_chars(&format!("! {}", m.text.trim()), 400))
-        }
-        _ => None,
-    })?;
+    let user = items
+        .iter()
+        .find_map(|item| match item {
+            HistoryItem::Message(m) if m.role == Role::User && !m.text.trim().is_empty() => {
+                Some(clip_chars(m.text.trim(), 400))
+            }
+            HistoryItem::Message(m) if m.role == Role::Shell && !m.text.trim().is_empty() => {
+                Some(clip_chars(&format!("! {}", m.text.trim()), 400))
+            }
+            _ => None,
+        })?;
     let assistant = items
         .iter()
         .find_map(|item| match item {
@@ -1470,7 +1566,8 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
-/// 清洗模型返回的标题：去首尾引号、换行、Markdown 前缀，并压缩为单行主题。
+/// Sanitize a model-produced title: drop surrounding quotes, newlines and
+/// Markdown prefixes, and squeeze it onto a single-line topic.
 #[must_use]
 pub fn clean_generated_title(raw: &str) -> String {
     let first_line = raw
@@ -1490,7 +1587,8 @@ pub fn clean_generated_title(raw: &str) -> String {
     }
 }
 
-/// 使用当前模型配置在后台生成简短会话标题（不带工具、不写盘，纯推理返回）。
+/// Generate a short session title in the background with the current model
+/// config (no tools, no disk writes — a pure reasoning round trip).
 #[must_use]
 pub fn summarize_session_title(
     cfg: &zeroth_providers::config::ModelConfig,

@@ -86,7 +86,7 @@ fn code_rows_up_to(
     limit: usize,
 ) -> (Vec<Vec<Span<'static>>>, bool) {
     let width = (width as usize).max(1);
-    let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut gathered: Vec<Vec<Span<'static>>> = Vec::new();
     let mut row: Vec<Span<'static>> = Vec::new();
     let mut run = String::new();
     let mut run_style = Style::default();
@@ -96,9 +96,9 @@ fn code_rows_up_to(
             let grapheme_width = cols(grapheme);
             if columns > 0 && columns + grapheme_width > width {
                 drain_run(&mut row, &mut run, run_style);
-                rows.push(std::mem::take(&mut row));
-                if rows.len() >= limit {
-                    return (rows, true);
+                gathered.push(std::mem::take(&mut row));
+                if gathered.len() >= limit {
+                    return (gathered, true);
                 }
                 columns = 0;
             }
@@ -111,10 +111,10 @@ fn code_rows_up_to(
         }
     }
     drain_run(&mut row, &mut run, run_style);
-    if !row.is_empty() || rows.is_empty() {
-        rows.push(row);
+    if !row.is_empty() || gathered.is_empty() {
+        gathered.push(row);
     }
-    (rows, false)
+    (gathered, false)
 }
 
 /// [`code_content_rows`] 在 `width` 下把 `segments` 断出的最后 `keep` 行，以及
@@ -134,10 +134,10 @@ pub(super) fn code_content_tail_rows(
         .iter()
         .all(|(text, _)| text.bytes().all(|b| (b' '..=b'~').contains(&b)));
     if !printable {
-        let mut rows = code_content_rows(segments, width);
-        let dropped = rows.len().saturating_sub(keep);
-        rows.drain(..dropped);
-        return (rows, dropped);
+        let mut gathered = code_content_rows(segments, width);
+        let dropped = gathered.len().saturating_sub(keep);
+        gathered.drain(..dropped);
+        return (gathered, dropped);
     }
     let row_cols = (width as usize).max(1);
     let len: usize = segments.iter().map(|(text, _)| text.len()).sum();
@@ -196,29 +196,29 @@ pub(super) fn assistant_lines_with_paths(
 ) -> Vec<Line<'static>> {
     let mut renderer = AssistantRenderer::new(width, bullet, color);
     renderer.paths = paths.cloned();
-    let mut rows: Vec<Line<'static>> = Vec::new();
+    let mut gathered: Vec<Line<'static>> = Vec::new();
     for line in text.split('\n') {
-        rows.extend(renderer.feed_line(line));
+        gathered.extend(renderer.feed_line(line));
     }
     // 冲掉尾部表格（回复在表格中途结束、没有收尾行）——它的行一直缓存着，
     // 等一个永远不来的闭合。流式 `StreamRender::finish` 也这样冲，两者不会
     // 分歧。
-    rows.extend(renderer.flush());
+    gathered.extend(renderer.flush());
     // 去掉尾部空行（模型在工具调用前的 `…\n\n`）：调用方恰好补一个间隔行，
     // 尾部空行会叠起来。回复结束在未闭合代码围栏内时跳过——那里的空行是
     // 内容。流式 [`StreamRender`] 同样裁剪，两者不会分歧。
     if !renderer.in_code() {
-        while rows.last().is_some_and(row_is_blank) {
-            rows.pop();
+        while gathered.last().is_some_and(row_is_blank) {
+            gathered.pop();
         }
     }
     // 渲染出零行的回复仍给一条 bullet 行，bullet 因此总有归宿——空回复，或
     // （围栏现在不渲染任何东西之后）只有一段代码围栏的回复。流式
     // [`StreamRender`] 用同样的兜底，两者不会分歧。
-    if rows.is_empty() {
-        rows.push(empty_assistant_row(bullet, color));
+    if gathered.is_empty() {
+        gathered.push(empty_assistant_row(bullet, color));
     }
-    rows
+    gathered
 }
 
 /// 助手正文渲染成**零**行时（空回复，或只有一段被隐藏的代码围栏）退守的唯一
@@ -260,7 +260,7 @@ enum Last {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ListState {
     /// 列表项的种类；另一种项开启新列表。
-    kind: ListKind,
+    sort: ListKind,
     /// 下一项显示的编号——有序列表从自己的起点重新编号，与 的解析器
     /// 一致（`1.`、`1.`、`1.` 读作 1、2、3）。
     next: u64,
@@ -303,7 +303,7 @@ struct Item {
     /// 项的第一行是否还没来（它带着标记）。
     marker_pending: bool,
     /// 项打开以来渲染的行数，含嵌套内容。
-    rows: usize,
+    gathered: usize,
     /// 项内最后一个块。
     last: Last,
 }
@@ -393,7 +393,7 @@ pub(super) enum TableState {
     Buffering {
         header: String,
         aligns: Vec<markdown::Alignment>,
-        rows: Vec<String>,
+        gathered: Vec<String>,
     },
 }
 
@@ -406,14 +406,14 @@ fn task_glyph(done: bool) -> &'static str {
 /// 内缩 [`LIST_NEST_WIDTH`] 列；圆点是 [`LIST_BULLET`]（或任务框），有序项把
 /// 编号右对齐在该层补齐里、着 [`list_marker_color`] 色（任务框跟在后面）。
 fn list_marker(
-    kind: ListKind,
+    sort: ListKind,
     number: u64,
-    depth: usize,
+    level: usize,
     task: Option<bool>,
     base: Style,
 ) -> Vec<(String, Style)> {
-    let pad = LIST_NEST_WIDTH * depth.saturating_sub(1);
-    match kind {
+    let pad = LIST_NEST_WIDTH * level.saturating_sub(1);
+    match sort {
         ListKind::Bullet(_) => {
             let glyph = task.map_or(LIST_BULLET, task_glyph);
             vec![(format!("{}{glyph} ", " ".repeat(pad)), base)]
@@ -432,24 +432,24 @@ fn list_marker(
 /// `rest` 会不会延续段落——即它上面没有块开始——**懒**延续行必须通过这个
 /// 检验，才能留在它已不再缩进对齐的容器里（CommonMark：`- item` 后面一行
 /// 不缩进的 `text` 属于该项）。
-fn is_paragraph_text(rest: &str) -> bool {
-    markdown::block_quote(rest).is_none()
-        && markdown::list_item(rest).is_none()
-        && markdown::thematic_break(rest).is_none()
-        && markdown::heading_level(rest).is_none()
-        && !markdown::is_fence_opener(rest)
-        && !markdown::is_table_header_candidate(rest)
+fn is_paragraph_text(leftover: &str) -> bool {
+    markdown::block_quote(leftover).is_none()
+        && markdown::list_item(leftover).is_none()
+        && markdown::thematic_break(leftover).is_none()
+        && markdown::heading_level(leftover).is_none()
+        && !markdown::is_fence_opener(leftover)
+        && !markdown::is_table_header_candidate(leftover)
 }
 
 /// `rest`（缩进已扣掉）是否开启一个可以嵌在列表项下的块：列表项、围栏、引用、
 /// 标题或表格——分隔线永远不算，那是模型用来结束小节的。
-fn opens_nested_block(rest: &str) -> bool {
-    markdown::thematic_break(rest).is_none()
-        && (markdown::list_item(rest).is_some()
-            || markdown::block_quote(rest).is_some()
-            || markdown::is_fence_opener(rest)
-            || markdown::heading_level(rest).is_some()
-            || markdown::is_table_header_candidate(rest))
+fn opens_nested_block(leftover: &str) -> bool {
+    markdown::thematic_break(leftover).is_none()
+        && (markdown::list_item(leftover).is_some()
+            || markdown::block_quote(leftover).is_some()
+            || markdown::is_fence_opener(leftover)
+            || markdown::heading_level(leftover).is_some()
+            || markdown::is_table_header_candidate(leftover))
 }
 
 /// [`AssistantRenderer::match_containers`] 的报告：一行延续了几个开放容器、
@@ -474,8 +474,8 @@ fn strip_indent(s: Cow<'_, str>, columns: usize) -> Cow<'_, str> {
             b'\t' => {
                 column += 4 - column % 4;
                 if column > columns {
-                    let rest = &s[i + 1..];
-                    return Cow::Owned(format!("{}{rest}", " ".repeat(column - columns)));
+                    let leftover = &s[i + 1..];
+                    return Cow::Owned(format!("{}{leftover}", " ".repeat(column - columns)));
                 }
             }
             _ => return drop_prefix(s, i),
@@ -522,8 +522,8 @@ impl AssistantRenderer {
     /// 渲染下一条源码 `line` 的各行，推进块布局、围栏与高亮状态。整个消息的
     /// 第一行带 bullet；其余行缩进在它下面。
     pub(super) fn feed_line(&mut self, line: &str) -> Vec<Line<'static>> {
-        let rows = self.content_rows(line);
-        self.stamp(rows)
+        let gathered = self.content_rows(line);
+        self.stamp(gathered)
     }
 
     /// 标记已产出过首行，供超大单行尾部窗口预览跳过重复的项目符号。
@@ -539,8 +539,8 @@ impl AssistantRenderer {
         // 行*中*的 CR 保留：那是内容（散文按空白压缩它）。批量与流式共用
         // 这个入口，两者不会分歧。
         let line = line.strip_suffix('\r').unwrap_or(line);
-        if let Some(rows) = self.math_line(line) {
-            return rows;
+        if let Some(gathered) = self.math_line(line) {
+            return gathered;
         }
         // 围栏内一切都是代码，直到闭合。
         if self.highlighter.is_some() {
@@ -550,34 +550,34 @@ impl AssistantRenderer {
         // 因此都读空格。
         let line = markdown::expand_prefix_tabs(line);
         let line: &str = &line;
-        let mut out = Vec::new();
+        let mut assembled = Vec::new();
         if self.in_table() {
             if self.continue_table(line) {
-                return out;
+                return assembled;
             }
             // 不是表格行：块闭合——整块渲染（网格或记录，列宽来自每一行），
             // 然后处理这一闭合行。
-            out = self.flush_table();
+            assembled = self.flush_table();
         }
-        out.extend(self.block_line(line));
-        out
+        assembled.extend(self.block_line(line));
+        assembled
     }
 
     /// 显示数学块的一行（`$$ … $$`）：闭合行产出渲染结果，其余行缓存。
     /// 不在数学块里时为 `None`。
     fn math_line(&mut self, line: &str) -> Option<Vec<Vec<Span<'static>>>> {
-        let block = self.math_block.as_mut()?;
+        let chunk = self.math_block.as_mut()?;
         if line.trim() != "$$" {
-            block.push(line.to_string());
+            chunk.push(line.to_string());
             return Some(Vec::new());
         }
-        let block = self.math_block.take().unwrap_or_default();
-        let mut out = self.separator_unless_tight();
+        let chunk = self.math_block.take().unwrap_or_default();
+        let mut assembled = self.separator_unless_tight();
         let rendered =
-            super::math::render_math_block(&block, self.base_style(), self.width_beside(false));
-        out.extend(self.emit(rendered));
+            super::math::render_math_block(&chunk, self.base_style(), self.width_beside(false));
+        assembled.extend(self.emit(rendered));
         self.close_block(Last::Block);
-        Some(out)
+        Some(assembled)
     }
 
     /// 打开围栏里的一行：先**宽松**剥掉容器前缀（引用有 `>` 就吃掉，列表项
@@ -586,54 +586,54 @@ impl AssistantRenderer {
     /// 或闭合围栏（不渲染任何东西）。扣减按 tab 制表位计算，代码自己的 tab
     /// 在扣减之后保持原样。
     fn fenced_line(&mut self, line: &str) -> Vec<Vec<Span<'static>>> {
-        let mut rest = Cow::Borrowed(line);
-        for (i, container) in self.containers.iter().enumerate() {
-            match container {
+        let mut leftover = Cow::Borrowed(line);
+        for (i, nesting) in self.containers.iter().enumerate() {
+            match nesting {
                 Container::Quote(_) => {
-                    if let Some(inner) = markdown::block_quote(&rest) {
-                        let skip = rest.len() - inner.len();
-                        rest = drop_prefix(rest, skip);
+                    if let Some(inner) = markdown::block_quote(&leftover) {
+                        let skip = leftover.len() - inner.len();
+                        leftover = drop_prefix(leftover, skip);
                     }
                 }
-                Container::Item(item) => {
+                Container::Item(node) => {
                     let indent = self
                         .fence_lenient
                         .iter()
                         .find(|(at, _)| *at == i)
-                        .map_or(item.indent, |&(_, spaces)| spaces);
-                    rest = strip_indent(rest, indent);
+                        .map_or(node.indent, |&(_, spaces)| spaces);
+                    leftover = strip_indent(leftover, indent);
                 }
             }
         }
-        let rest = strip_indent(rest, self.fence_indent);
-        let rest: &str = &rest;
-        if self.scanner.classify(rest) == markdown::LineKind::CodeEnd {
+        let leftover = strip_indent(leftover, self.fence_indent);
+        let leftover: &str = &leftover;
+        if self.scanner.classify(leftover) == markdown::LineKind::CodeEnd {
             self.highlighter = None;
-            let mut out = Vec::new();
+            let mut assembled = Vec::new();
             if let Some(buf) = self.fence_buffer.take() {
                 if std::mem::take(&mut self.fence_gap) {
-                    out.extend(self.emit_separator());
+                    assembled.extend(self.emit_separator());
                 }
-                out.extend(self.render_fence_buffer(buf));
+                assembled.extend(self.render_fence_buffer(buf));
             }
             self.fence_gap = false;
             self.fence_lenient.clear();
-            return out;
+            return assembled;
         }
         if let Some(buf) = &mut self.fence_buffer {
             match buf {
                 FenceBuffer::Mermaid(lines) | FenceBuffer::Math(lines) => {
-                    lines.push(rest.to_string());
+                    lines.push(leftover.to_string());
                 }
             }
             return Vec::new();
         }
-        let mut out = Vec::new();
+        let mut assembled = Vec::new();
         if std::mem::take(&mut self.fence_gap) {
-            out.extend(self.emit_separator());
+            assembled.extend(self.emit_separator());
         }
-        out.extend(self.code_line(rest));
-        out
+        assembled.extend(self.code_line(leftover));
+        assembled
     }
 
     /// `line` 延续了几个开放容器，以及扣除它们前缀后剩下什么。引用靠 `>` 延续
@@ -646,69 +646,69 @@ impl AssistantRenderer {
     /// （`in_table`）不必是块起点。这样延续的项以 `(index, consumed spaces)`
     /// 返回——普通行上为空，也就没有开销。
     fn match_containers<'a>(&self, line: &'a str, in_table: bool) -> Matched<'a> {
-        let mut rest = line;
+        let mut leftover = line;
         let mut lenient = Vec::new();
-        for (i, container) in self.containers.iter().enumerate() {
-            match container {
-                Container::Quote(_) => match markdown::block_quote(rest) {
-                    Some(inner) => rest = inner,
-                    None => return (i, rest, lenient),
+        for (i, nesting) in self.containers.iter().enumerate() {
+            match nesting {
+                Container::Quote(_) => match markdown::block_quote(leftover) {
+                    Some(inner) => leftover = inner,
+                    None => return (i, leftover, lenient),
                 },
-                Container::Item(item) => {
-                    if rest.trim().is_empty() {
+                Container::Item(node) => {
+                    if leftover.trim().is_empty() {
                         continue;
                     }
-                    let spaces = leading_spaces(rest);
-                    let at_text = spaces >= item.indent;
-                    let nested_kind = spaces >= item.marker_col + 2
-                        && (in_table || opens_nested_block(&rest[spaces..]));
+                    let spaces = leading_spaces(leftover);
+                    let at_text = spaces >= node.indent;
+                    let nested_kind = spaces >= node.marker_col + 2
+                        && (in_table || opens_nested_block(&leftover[spaces..]));
                     if at_text {
-                        rest = &rest[item.indent..];
+                        leftover = &leftover[node.indent..];
                     } else if nested_kind {
-                        rest = &rest[spaces..];
+                        leftover = &leftover[spaces..];
                         lenient.push((i, spaces));
                     } else {
-                        return (i, rest, lenient);
+                        return (i, leftover, lenient);
                     }
                 }
             }
         }
-        (self.containers.len(), rest, lenient)
+        (self.containers.len(), leftover, lenient)
     }
 
     /// `line` 是否延续打开的表格——每个容器仍匹配，且余下部分是待确认表头
     /// 需要的分隔行或另一数据行——是就缓冲它。
     fn continue_table(&mut self, line: &str) -> bool {
-        let (matched, rest, _) = self.match_containers(line, true);
+        let (matched, leftover, _) = self.match_containers(line, true);
         if matched < self.containers.len() {
             return false;
         }
         let previous = std::mem::replace(&mut self.table, TableState::None);
         let continued = match previous {
             TableState::None => false,
-            TableState::PendingHeader(header) => self.confirm_header(header, rest),
+            TableState::PendingHeader(header) => self.confirm_header(header, leftover),
             TableState::Buffering {
                 header,
                 aligns,
-                rows,
-            } => self.buffer_row(header, aligns, rows, rest),
+                gathered,
+            } => self.buffer_row(header, aligns, gathered, leftover),
         };
         if continued {
-            self.scanner.classify(rest);
+            self.scanner.classify(leftover);
         }
         continued
     }
 
     /// 待确认表头遇到 `rest`：分隔行匹配就转入缓冲，否则恢复待确认并让这一行
     /// 去当普通散文。
-    fn confirm_header(&mut self, header: String, rest: &str) -> bool {
+    fn confirm_header(&mut self, header: String, leftover: &str) -> bool {
         let ncols = markdown::table_cells(&header).len();
-        match markdown::table_delimiter(rest).filter(|a| a.len() == ncols) {
+        match markdown::table_delimiter(leftover).filter(|a| a.len() == ncols) {
             Some(aligns) => {
                 self.table = TableState::Buffering {
                     header,
                     aligns,
-                    rows: Vec::new(),
+                    gathered: Vec::new(),
                 };
                 true
             }
@@ -725,28 +725,28 @@ impl AssistantRenderer {
         &mut self,
         header: String,
         aligns: Vec<markdown::Alignment>,
-        mut rows: Vec<String>,
-        rest: &str,
+        mut gathered: Vec<String>,
+        leftover: &str,
     ) -> bool {
-        let row = markdown::is_table_row(rest);
+        let row = markdown::is_table_row(leftover);
         if row {
             // 前导管道表格里，一行带管道却不以 `|` 开头的内容是上一行的
             // 硬折尾巴——接回去，不要凭空多出一行。
-            match rows
+            match gathered
                 .last()
-                .and_then(|prev| join_wrapped_table_row(prev, rest, aligns.len()))
+                .and_then(|prev| join_wrapped_table_row(prev, leftover, aligns.len()))
             {
                 Some(joined) => {
-                    rows.pop();
-                    rows.push(joined);
+                    gathered.pop();
+                    gathered.push(joined);
                 }
-                None => rows.push(rest.to_string()),
+                None => gathered.push(leftover.to_string()),
             }
         }
         self.table = TableState::Buffering {
             header,
             aligns,
-            rows,
+            gathered,
         };
         row
     }
@@ -755,23 +755,23 @@ impl AssistantRenderer {
     /// 起始的引用与列表项，最后渲染它的叶子——标题、分隔线、围栏、散文行或
     /// 表头。
     fn block_line(&mut self, line: &str) -> Vec<Vec<Span<'static>>> {
-        let (matched, rest, lenient) = self.match_containers(line, false);
-        let blank = rest.trim().is_empty();
+        let (matched, leftover, lenient) = self.match_containers(line, false);
+        let blank = leftover.trim().is_empty();
         if matched < self.containers.len() {
             // 懒延续：前面没有空行的散文行，无论缩进如何都延续打开的段落，
             // 所有容器因此保持打开（`- item` 后跟不缩进的 `more`）。
             if !blank
                 && !self.pending_blank
                 && self.last() == Last::Paragraph
-                && is_paragraph_text(rest)
+                && is_paragraph_text(leftover)
             {
-                self.scanner.classify(rest);
-                return self.paragraph_line(rest.trim_start(), true);
+                self.scanner.classify(leftover);
+                return self.paragraph_line(leftover.trim_start(), true);
             }
             self.close_containers(matched);
         }
         if blank {
-            self.scanner.classify(rest);
+            self.scanner.classify(leftover);
             if self.scanner.in_indented() {
                 // 缩进代码块里的空行是代码内容。
                 return self.code_line("");
@@ -780,49 +780,49 @@ impl AssistantRenderer {
             return Vec::new();
         }
         // 打开的缩进代码块贯穿每一条仍然缩进的行，包括看起来像列表项的行。
-        if self.scanner.in_indented() && markdown::is_indented_code_line(rest) {
-            self.scanner.classify(rest);
-            return self.code_line(rest);
+        if self.scanner.in_indented() && markdown::is_indented_code_line(leftover) {
+            self.scanner.classify(leftover);
+            return self.code_line(leftover);
         }
-        let mut out = Vec::new();
-        let mut rest = rest;
+        let mut assembled = Vec::new();
+        let mut leftover = leftover;
         let mut opened = false;
         loop {
             // 分隔线优先于圆点（`- - -`、`* * *`）。
-            if markdown::thematic_break(rest).is_some() {
+            if markdown::thematic_break(leftover).is_some() {
                 break;
             }
-            if let Some(inner) = markdown::block_quote(rest) {
-                out.extend(self.open_quote());
-                rest = inner;
+            if let Some(inner) = markdown::block_quote(leftover) {
+                assembled.extend(self.open_quote());
+                leftover = inner;
                 opened = true;
                 continue;
             }
-            if let Some(item) = markdown::list_item(rest) {
-                let (rows, content, task) = self.open_item(rest, &item);
-                out.extend(rows);
-                rest = content;
+            if let Some(node) = markdown::list_item(leftover) {
+                let (gathered, content, task) = self.open_item(leftover, &node);
+                assembled.extend(gathered);
+                leftover = content;
                 opened = true;
                 if task {
                     // 任务框的正文就是该项的段落，不管它看起来像什么
                     // （`- [x] 10)` 不是嵌套列表）。
-                    self.scanner.note_prose(rest);
-                    if rest.trim().is_empty() {
-                        out.extend(self.emit(vec![Vec::new()]));
+                    self.scanner.note_prose(leftover);
+                    if leftover.trim().is_empty() {
+                        assembled.extend(self.emit(vec![Vec::new()]));
                     } else {
-                        out.extend(self.paragraph_line(rest, false));
+                        assembled.extend(self.paragraph_line(leftover, false));
                     }
-                    return out;
+                    return assembled;
                 }
-                if rest.trim().is_empty() {
+                if leftover.trim().is_empty() {
                     break;
                 }
                 continue;
             }
             break;
         }
-        out.extend(self.leaf_line(rest, opened, lenient));
-        out
+        assembled.extend(self.leaf_line(leftover, opened, lenient));
+        assembled
     }
 
     /// 渲染一行的叶子——扣掉容器前缀与标记之后剩下的部分。`opened` 表示这一行
@@ -831,12 +831,12 @@ impl AssistantRenderer {
     /// 围栏按它扣减。
     fn leaf_line(
         &mut self,
-        rest: &str,
+        leftover: &str,
         opened: bool,
         lenient: Vec<(usize, usize)>,
     ) -> Vec<Vec<Span<'static>>> {
-        if rest.trim().is_empty() {
-            self.scanner.classify(rest);
+        if leftover.trim().is_empty() {
+            self.scanner.classify(leftover);
             if self.marker_pending() {
                 // 标记后什么都没有的项：只留标记行。
                 return self.emit(vec![Vec::new()]);
@@ -844,17 +844,17 @@ impl AssistantRenderer {
             self.pending_blank = true;
             return Vec::new();
         }
-        match self.scanner.classify(rest) {
-            markdown::LineKind::CodeStart(lang) => self.open_fence(lang, rest, lenient),
+        match self.scanner.classify(leftover) {
+            markdown::LineKind::CodeStart(lang) => self.open_fence(lang, leftover, lenient),
             markdown::LineKind::Code => {
                 // 缩进代码块的第一行。
-                let mut out = self.separator();
-                out.extend(self.code_line(rest));
+                let mut assembled = self.separator();
+                assembled.extend(self.code_line(leftover));
                 self.close_block(Last::Block);
-                out
+                assembled
             }
             markdown::LineKind::CodeEnd => Vec::new(),
-            markdown::LineKind::Prose => self.prose_leaf(rest, opened),
+            markdown::LineKind::Prose => self.prose_leaf(leftover, opened),
         }
     }
 
@@ -864,15 +864,15 @@ impl AssistantRenderer {
     fn open_fence(
         &mut self,
         lang: Option<String>,
-        rest: &str,
+        leftover: &str,
         lenient: Vec<(usize, usize)>,
     ) -> Vec<Vec<Span<'static>>> {
         self.fence_gap = self.last() != Last::Nothing && !self.last_row_blank;
-        self.fence_indent = leading_spaces(rest);
+        self.fence_indent = leading_spaces(leftover);
         self.fence_lenient = lenient;
-        let mut out = Vec::new();
+        let mut assembled = Vec::new();
         if self.marker_pending() {
-            out.extend(self.emit(vec![Vec::new()]));
+            assembled.extend(self.emit(vec![Vec::new()]));
         }
         self.fence_buffer = match lang.as_deref().map(str::to_ascii_lowercase).as_deref() {
             Some("mermaid") => Some(FenceBuffer::Mermaid(Vec::new())),
@@ -884,41 +884,41 @@ impl AssistantRenderer {
             super::palette::code_theme(),
         ));
         self.close_block(Last::Block);
-        out
+        assembled
     }
 
     /// 散文叶子：ATX 标题（保留标记、按级装扮——与 一致——正文走内联
     /// markdown）、分隔线（`———`）、表头候选（缓存等分隔行），或散文行。
-    fn prose_leaf(&mut self, rest: &str, opened: bool) -> Vec<Vec<Span<'static>>> {
-        if let Some((level, text)) = markdown::heading_level(rest) {
-            let mut out = self.separator_unless_tight();
-            out.extend(self.heading_rows(level, text));
+    fn prose_leaf(&mut self, leftover: &str, opened: bool) -> Vec<Vec<Span<'static>>> {
+        if let Some((level, text)) = markdown::heading_level(leftover) {
+            let mut assembled = self.separator_unless_tight();
+            assembled.extend(self.heading_rows(level, text));
             self.close_block(Last::Block);
-            return out;
+            return assembled;
         }
-        if markdown::thematic_break(rest).is_some() {
+        if markdown::thematic_break(leftover).is_some() {
             // 把 `---`/`***`/`___` 渲染成独占一行、无样式的 `———`
             // （`Event::Rule`）——在散文行之后也一样，CommonMark 会把那里的
             // `-` 串读成 setext 下划线：在回复里它只是一条丢了空行的分隔线，
             // 显示 `---` 反而会留下唯一一个裸标记。
-            let mut out = self.separator();
+            let mut assembled = self.separator();
             let rule = vec![Span::styled(THEMATIC_BREAK.to_string(), self.base_style())];
-            out.extend(self.emit(vec![rule]));
+            assembled.extend(self.emit(vec![rule]));
             self.close_block(Last::Block);
-            return out;
+            return assembled;
         }
         // 表头候选需要前导管道（`is_table_header_candidate`）：无表头的 GFM
         // 形式会让后到的 `|` 重新塑造一行散文，而流式提交器已经把它的行冻进
         // 回滚缓冲。表格只存在于顶层与列表项里，绝不在引用或标记行上。
-        if !opened && !self.in_quote() && rest.trim() == "$$" {
+        if !opened && !self.in_quote() && leftover.trim() == "$$" {
             self.math_block = Some(Vec::new());
             return Vec::new();
         }
-        if !opened && !self.in_quote() && markdown::is_table_header_candidate(rest) {
-            self.table = TableState::PendingHeader(rest.to_string());
+        if !opened && !self.in_quote() && markdown::is_table_header_candidate(leftover) {
+            self.table = TableState::PendingHeader(leftover.to_string());
             return Vec::new();
         }
-        self.paragraph_line(rest, !opened)
+        self.paragraph_line(leftover, !opened)
     }
 
     /// 渲染一条散文行：内联解析、按容器前缀宽度 span 折行。`may_continue` 时，
@@ -928,7 +928,7 @@ impl AssistantRenderer {
     /// （`markdown::has_open_inline`）。
     fn paragraph_line(&mut self, text: &str, may_continue: bool) -> Vec<Vec<Span<'static>>> {
         let continues = may_continue && !self.pending_blank && self.last() == Last::Paragraph;
-        let mut out = if continues {
+        let mut assembled = if continues {
             Vec::new()
         } else {
             self.separator()
@@ -938,10 +938,10 @@ impl AssistantRenderer {
             self.base_style(),
             self.paths.as_ref(),
         );
-        let rows = self.wrap(&segments);
-        out.extend(self.emit(rows));
+        let gathered = self.wrap(&segments);
+        assembled.extend(self.emit(gathered));
         self.close_block(Last::Paragraph);
-        out
+        assembled
     }
 
     /// 标题的各行：`#` 串（规范化为标记后一个空格）与内联解析后的正文，都穿
@@ -959,12 +959,12 @@ impl AssistantRenderer {
             style,
             self.paths.as_ref(),
         ));
-        let rows = self
+        let gathered = self
             .wrap(&segments)
             .into_iter()
             .map(|row| merge_heading_row(row, style))
             .collect();
-        self.emit(rows)
+        self.emit(gathered)
     }
 
     /// 渲染一条围栏/缩进**代码**行（在容器前缀之下）：展开 tab 让缩进存活，
@@ -981,16 +981,16 @@ impl AssistantRenderer {
         let styled: Vec<(String, Style)> =
             segs.into_iter().map(|seg| (seg.text, seg.style)).collect();
         let width = self.width_beside(false);
-        let rows = code_content_rows(&linkify_code_segments(styled), width);
-        self.emit(rows)
+        let gathered = code_content_rows(&linkify_code_segments(styled), width);
+        self.emit(gathered)
     }
 
     /// 在当前作用域打开块引用——与前一决隔开，除非它紧贴在紧凑项的正文下。
     fn open_quote(&mut self) -> Vec<Vec<Span<'static>>> {
-        let out = self.separator_unless_tight();
+        let assembled = self.separator_unless_tight();
         self.close_block(Last::Block);
         self.containers.push(Container::Quote(Last::Nothing));
-        out
+        assembled
     }
 
     /// 在当前作用域打开列表项 `item`（由 `rest` 解析），返回它需要的分隔行、
@@ -1000,13 +1000,13 @@ impl AssistantRenderer {
     /// 除非嵌在项内。
     fn open_item<'a>(
         &mut self,
-        rest: &'a str,
-        item: &markdown::ListItem<'a>,
+        leftover: &'a str,
+        node: &markdown::ListItem<'a>,
     ) -> (Vec<Vec<Span<'static>>>, &'a str, bool) {
-        let (kind, start, marker_len) = match item.marker {
+        let (sort, start, marker_len) = match node.marker {
             markdown::ListMarker::Bullet(c) => (ListKind::Bullet(c), 1, 1),
             markdown::ListMarker::Ordered(n, delim) => {
-                let digits = rest[item.indent..]
+                let digits = leftover[node.indent..]
                     .bytes()
                     .take_while(u8::is_ascii_digit)
                     .count();
@@ -1015,16 +1015,16 @@ impl AssistantRenderer {
         };
         let nested = matches!(self.containers.last(), Some(Container::Item(_)));
         let (number, separate) = match self.last() {
-            Last::List(list) if list.kind == kind => (list.next, list.prev_rows > 1),
+            Last::List(list) if list.sort == sort => (list.next, list.prev_rows > 1),
             last => (start, last != Last::Nothing && !nested),
         };
-        let out = if separate && !self.last_row_blank {
+        let assembled = if separate && !self.last_row_blank {
             self.emit_separator()
         } else {
             Vec::new()
         };
         self.set_last(Last::List(ListState {
-            kind,
+            sort,
             next: number.saturating_add(1),
             prev_rows: 0,
         }));
@@ -1032,42 +1032,42 @@ impl AssistantRenderer {
         // 后续行要缩进到哪里才算留在项内：正文列，CommonMark 的规则——标记后
         // 什么都没跟时是标记后一列；跟了 5 个以上空格时也是（那内容是缩进
         // 代码）。
-        let content_at = rest.len() - item.content.len();
-        let spaces = content_at - (item.indent + marker_len);
-        let indent = if item.content.is_empty() || spaces > 4 {
-            item.indent + marker_len + 1
+        let content_at = leftover.len() - node.content.len();
+        let spaces = content_at - (node.indent + marker_len);
+        let indent = if node.content.is_empty() || spaces > 4 {
+            node.indent + marker_len + 1
         } else {
             content_at
         };
-        let (task, content) = markdown::task_box(item.content);
-        let depth = 1 + self
+        let (task, content) = markdown::task_box(node.content);
+        let level = 1 + self
             .containers
             .iter()
             .rev()
             .take_while(|c| !matches!(c, Container::Quote(_)))
             .count();
-        let marker = list_marker(kind, number, depth, task, self.base_style());
+        let marker = list_marker(sort, number, level, task, self.base_style());
         let hang = marker.iter().map(|(text, _)| cols(text)).sum();
         self.containers.push(Container::Item(Item {
-            marker_col: item.indent,
+            marker_col: node.indent,
             indent,
             marker,
             hang,
             marker_pending: true,
-            rows: 0,
+            gathered: 0,
             last: Last::Nothing,
         }));
-        (out, content, task.is_some())
+        (assembled, content, task.is_some())
     }
 
     /// 关闭第一个 `keep` 之后的所有容器，由内向外。闭合的项把自己的行数交给
     /// 列表，供下一个兄弟计算间距。
     fn close_containers(&mut self, keep: usize) {
         while self.containers.len() > keep {
-            if let Some(Container::Item(item)) = self.containers.pop()
+            if let Some(Container::Item(node)) = self.containers.pop()
                 && let Last::List(list) = self.last_mut()
             {
-                list.prev_rows = item.rows;
+                list.prev_rows = node.gathered;
             }
         }
     }
@@ -1117,9 +1117,9 @@ impl AssistantRenderer {
 
     /// 给每条内容行加上容器前缀（第一行带待处理的项标记），并把行数计进每个
     /// 打开的项。
-    fn emit(&mut self, rows: Vec<Vec<Span<'static>>>) -> Vec<Vec<Span<'static>>> {
-        let mut out = Vec::with_capacity(rows.len());
-        for (i, row) in rows.into_iter().enumerate() {
+    fn emit(&mut self, gathered: Vec<Vec<Span<'static>>>) -> Vec<Vec<Span<'static>>> {
+        let mut assembled = Vec::with_capacity(gathered.len());
+        for (i, row) in gathered.into_iter().enumerate() {
             let marker_row = i == 0 && self.marker_pending();
             let mut full: Vec<Span<'static>> = self
                 .row_prefix(i == 0)
@@ -1127,18 +1127,18 @@ impl AssistantRenderer {
                 .map(|(text, style)| Span::styled(text, style))
                 .collect();
             if i == 0 {
-                for container in &mut self.containers {
-                    if let Container::Item(item) = container {
-                        item.marker_pending = false;
+                for nesting in &mut self.containers {
+                    if let Container::Item(node) = nesting {
+                        node.marker_pending = false;
                     }
                 }
             }
             self.last_row_blank = !marker_row && row.iter().all(|s| s.content.trim().is_empty());
             full.extend(row);
-            out.push(full);
+            assembled.push(full);
             self.count_row();
         }
-        out
+        assembled
     }
 
     /// 一行之前的容器前缀（`first` = 块的第一行，带待处理标记）。每个引用加
@@ -1146,11 +1146,11 @@ impl AssistantRenderer {
     /// ——因为嵌套标记已经自带深度补齐。
     fn row_prefix(&self, first: bool) -> Vec<(String, Style)> {
         let quote = Style::new().fg(quote_color());
-        let mut out = Vec::new();
-        for (i, container) in self.containers.iter().enumerate() {
-            match container {
-                Container::Quote(_) => out.push(("> ".to_string(), quote)),
-                Container::Item(item) => {
+        let mut assembled = Vec::new();
+        for (i, nesting) in self.containers.iter().enumerate() {
+            match nesting {
+                Container::Quote(_) => assembled.push(("> ".to_string(), quote)),
+                Container::Item(node) => {
                     let innermost = self.containers[i + 1..]
                         .iter()
                         .take_while(|c| !matches!(c, Container::Quote(_)))
@@ -1158,15 +1158,15 @@ impl AssistantRenderer {
                     if !innermost {
                         continue;
                     }
-                    if first && item.marker_pending {
-                        out.extend(item.marker.iter().cloned());
+                    if first && node.marker_pending {
+                        assembled.extend(node.marker.iter().cloned());
                     } else {
-                        out.push((" ".repeat(item.hang), Style::default()));
+                        assembled.push((" ".repeat(node.hang), Style::default()));
                     }
                 }
             }
         }
-        out
+        assembled
     }
 
     /// 一行前缀之后留给内容的列数（`first` = 块的第一行）。
@@ -1184,9 +1184,9 @@ impl AssistantRenderer {
     /// 把一条产出的行计进每个打开的项（的 AfterMultiline 读项的行数，
     /// 含嵌套内容）。
     fn count_row(&mut self) {
-        for container in &mut self.containers {
-            if let Container::Item(item) = container {
-                item.rows += 1;
+        for nesting in &mut self.containers {
+            if let Container::Item(node) = nesting {
+                node.gathered += 1;
             }
         }
     }
@@ -1195,7 +1195,7 @@ impl AssistantRenderer {
     fn marker_pending(&self) -> bool {
         self.containers
             .iter()
-            .any(|c| matches!(c, Container::Item(item) if item.marker_pending))
+            .any(|c| matches!(c, Container::Item(node) if node.marker_pending))
     }
 
     /// 当前行是否在块引用里。
@@ -1218,7 +1218,7 @@ impl AssistantRenderer {
     fn last(&self) -> Last {
         match self.containers.last() {
             Some(Container::Quote(last)) => *last,
-            Some(Container::Item(item)) => item.last,
+            Some(Container::Item(node)) => node.last,
             None => self.root,
         }
     }
@@ -1227,7 +1227,7 @@ impl AssistantRenderer {
     fn last_mut(&mut self) -> &mut Last {
         match self.containers.last_mut() {
             Some(Container::Quote(last)) => last,
-            Some(Container::Item(item)) => &mut item.last,
+            Some(Container::Item(node)) => &mut node.last,
             None => &mut self.root,
         }
     }
@@ -1248,13 +1248,13 @@ impl AssistantRenderer {
             TableState::Buffering {
                 header,
                 aligns,
-                rows,
+                gathered,
             } => {
-                let mut out = self.separator_unless_tight();
+                let mut assembled = self.separator_unless_tight();
                 let width = self.width_beside(false);
-                out.extend(self.emit(table_block_rows(&header, &aligns, &rows, width)));
+                assembled.extend(self.emit(table_block_rows(&header, &aligns, &gathered, width)));
                 self.close_block(Last::Block);
-                out
+                assembled
             }
         }
     }
@@ -1270,11 +1270,11 @@ impl AssistantRenderer {
                 if let Some(diagram) = super::mermaid::render_mermaid(&lines, width, base) {
                     return self.emit(diagram);
                 }
-                let mut out = Vec::new();
+                let mut assembled = Vec::new();
                 for line in lines {
-                    out.extend(self.code_line(&line));
+                    assembled.extend(self.code_line(&line));
                 }
-                out
+                assembled
             }
             FenceBuffer::Math(lines) => {
                 let rendered = super::math::render_math_block(
@@ -1288,21 +1288,21 @@ impl AssistantRenderer {
     }
 
     pub(super) fn flush(&mut self) -> Vec<Line<'static>> {
-        let mut rows = self.flush_table();
-        if let Some(block) = self.math_block.take() {
-            rows.extend(self.separator_unless_tight());
+        let mut gathered = self.flush_table();
+        if let Some(chunk) = self.math_block.take() {
+            gathered.extend(self.separator_unless_tight());
             let rendered =
-                super::math::render_math_block(&block, self.base_style(), self.width_beside(false));
-            rows.extend(self.emit(rendered));
+                super::math::render_math_block(&chunk, self.base_style(), self.width_beside(false));
+            gathered.extend(self.emit(rendered));
             self.close_block(Last::Block);
         }
         if let Some(buf) = self.fence_buffer.take() {
             if std::mem::take(&mut self.fence_gap) {
-                rows.extend(self.emit_separator());
+                gathered.extend(self.emit_separator());
             }
-            rows.extend(self.render_fence_buffer(buf));
+            gathered.extend(self.render_fence_buffer(buf));
         }
-        self.stamp(rows)
+        self.stamp(gathered)
     }
 
     /// **下一条**要喂入的行是否在打开的围栏代码块内。这样的行的各行在完成前
@@ -1323,8 +1323,9 @@ impl AssistantRenderer {
     }
 
     /// 给每条内容行盖上 bullet（消息第一行）或 `INDENT`（之后每一行）。
-    fn stamp(&mut self, rows: Vec<Vec<Span<'static>>>) -> Vec<Line<'static>> {
-        rows.into_iter()
+    fn stamp(&mut self, gathered: Vec<Vec<Span<'static>>>) -> Vec<Line<'static>> {
+        gathered
+            .into_iter()
             .map(|mut spans| {
                 let prefix = if self.emitted_any {
                     Span::raw(INDENT.to_string())
