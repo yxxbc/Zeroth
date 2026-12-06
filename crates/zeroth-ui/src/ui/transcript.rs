@@ -249,7 +249,7 @@ pub fn tool_view_max_scroll(app: &App, width: u16, screen_height: u16) -> usize 
 /// volatile tail (in-progress reply, live tools, queued backlog) off the end and
 /// re-renders only that. The Esc-Esc backtrack highlight — REVERSED rows
 /// *inside* the prefix — is an in-place style diff
-/// (`Self::restyle_selection`), never a re-render. [`TranscriptSig`]
+/// (`Self::restyle_selection`), never a re-render. The signature check
 /// short-circuits refreshes while nothing changed, making a scroll keypress
 /// O(viewport). Rows use compact text/style storage; only the visible viewport
 /// expands into ratatui lines when the pager paints.

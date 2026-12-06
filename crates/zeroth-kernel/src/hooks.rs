@@ -156,8 +156,9 @@ pub trait HookSink: Send + Sync + std::fmt::Debug {
     /// shell.
     ///
     /// A [`block`](StopVerdict::block) keeps the agent going, with
-    /// [`stop_feedback_texts`] spelling the next user message. [`report`]
-    /// ([StopVerdict::report]) is the hooks' cell whether or not they blocked
+    /// [`stop_feedback_texts`] spelling the next user message. The verdict's
+    /// `report` — [`StopVerdict::report`] — is the hooks' cell whether or not
+    /// they blocked
     /// (`docs/tools/hooks.md`, *The hook-run cell*). On the second and later
     /// firings within one turn `stop_hook_active` is true — the loop guard that
     /// hooks check themselves; the engine never refuses another block, and Esc

@@ -67,7 +67,7 @@ pub fn turn_events(prompt: &str, image_count: usize) -> Vec<StreamEvent> {
 /// indicator — spinner, elapsed timer, and the `↑ N tokens` count for the
 /// message just sent — is on screen before any reply text arrives. The draw
 /// loop re-arms a 32ms frame while a turn runs (see `main.rs`), so the status
-/// keeps animating through this wait, and because [`nap`] sleeps in slices an
+/// keeps animating through this wait, and because the sleep is sliced so an
 /// Esc reaps it immediately. Overridable per backend through
 /// [`DummyAi::with_startup_delay`] (the app feeds it
 /// `ZEROTH_STARTUP_DELAY_MS`; tests pick something short).

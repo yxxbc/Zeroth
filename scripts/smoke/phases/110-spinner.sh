@@ -35,17 +35,19 @@ expect_page() { # expect_page PAGE TEXT…
 		expect_has "$content" -F "$want" "the picker is missing '$want'"
 	done
 }
-# Types `/spinner` and leaves the PALETTE on screen in `$frame`.
+# Types `/spinner` and leaves the PALETTE on screen in `$frame`. Waiting on the
+# palette row rather than sleeping: CI's first frame after typing arrives later
+# than a laptop's.
 ask_palette() {
 	type_text "$S110" "/spinner"
-	sleep 0.4
-	frame="$(at)"
+	frame="$(wait_pane 10 "$S110" -F "Choose the status spinner style")" ||
+		fail "/spinner never reached the palette"
 }
 # Enter on the palette opens the picker; leaves it on screen in `$frame`.
 confirm_palette() {
 	keys "$S110" Enter
-	sleep 0.5
-	frame="$(at)"
+	frame="$(wait_pane 10 "$S110" -F "Select spinner")" ||
+		fail "the palette's Enter did not open the picker"
 }
 # Types `/spinner`, confirms, and leaves the picker on screen in `$frame`.
 open_picker() {

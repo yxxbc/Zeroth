@@ -477,7 +477,7 @@ impl CommandScope {
 }
 
 /// Split a command into pipeline/list segments at `|`, `||`, `&&`, `&`, `;`
-/// and newlines, the way `bash -c` does (see [`split_command`]): a quote
+/// and newlines, the way `bash -c` does (`SplitCommand`, below): a quote
 /// keeps an operator literal, a backslash escapes the next character, and a
 /// `#` comment hides nothing. Blank segments are dropped; a quote left open
 /// leaves the command whole, as a single segment.

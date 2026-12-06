@@ -56,8 +56,9 @@ sleep 0.3
 # Linux CI starts the app a good deal slower than a laptop does.
 type_text "$tx_sess" "/resume"
 keys "$tx_sess" Enter
-wait_for 8 "$tx_sess" -- -F "R E S U M E" || fail "precondition — /resume never showed its picker"
+wait_for 20 "$tx_sess" -- -F "R E S U M E" || fail "precondition — /resume never showed its picker"
 keys "$tx_sess" Enter
+wait_for 20 "$tx_sess" -- -E '^❯' || fail "precondition — the picker never handed the composer back"
 
 # Did the session actually load? Its Read result is the marker.
 tx_loaded=0

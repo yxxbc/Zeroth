@@ -745,7 +745,7 @@ pub fn agent_hint_line(app: &App) -> Line<'static> {
 
 /// The synthesized strip status for an agent session view: the viewed agent's
 /// own verb and counters, including its open thinking phase, rotated on its
-/// own clock ([`AgentRun::status_verb`]). No tip — a subagent's line hangs
+/// own clock (`AgentRun`'s status verb). No tip — a subagent's line hangs
 /// none (`docs/ui/tips.md`, `docs/agents/agent-view-streaming.md`).
 #[must_use]
 pub fn agent_view_status(
