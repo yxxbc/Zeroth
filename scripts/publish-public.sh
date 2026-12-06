@@ -16,9 +16,7 @@ build_public_branch() {
   git worktree add --detach "$tmp_dir" HEAD >/dev/null
   (
     cd "$tmp_dir"
-    git checkout --orphan public-showcase >/dev/null 2>&1
-    git rm -rf --cached . >/dev/null 2>&1 || true
-    find . -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
+    git switch --orphan public-showcase >/dev/null
 
     for item in README.md LICENSE THIRD_PARTY.md assets .github; do
       if [ -e "$ROOT_DIR/$item" ]; then
