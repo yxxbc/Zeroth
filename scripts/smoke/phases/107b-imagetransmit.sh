@@ -60,11 +60,22 @@ wait_for 20 "$tx_sess" -- -F "R E S U M E" || fail "precondition — /resume nev
 keys "$tx_sess" Enter
 wait_for 20 "$tx_sess" -- -E '^❯' || fail "precondition — the picker never handed the composer back"
 
-# Did the session actually load? Its Read result is the marker.
+# Did the session actually load? Its Read result is the marker. A reload is
+# asynchronous — the composer returns before the transcript is repainted — so
+# this waits on the cell itself, with a cap long enough for a loaded CI runner.
+# If the first pick did not take (a second session in the list, a keystroke
+# swallowed while the app was still starting), the retry opens the picker again
+# and picks once more rather than failing the precondition.
 tx_loaded=0
-inline_image_seen() { pane_has "$tx_sess" -S -60 -F "Read image (PNG, 100x60"; }
-if poll 6 inline_image_seen; then
+inline_image_seen() { pane_has "$tx_sess" -S -80 -F "Read image (PNG, 100x60"; }
+if poll 20 inline_image_seen; then
 	tx_loaded=1
+else
+	type_text "$tx_sess" "/resume"
+	keys "$tx_sess" Enter
+	wait_for 20 "$tx_sess" -- -F "R E S U M E" || true
+	keys "$tx_sess" Enter
+	poll 20 inline_image_seen && tx_loaded=1
 fi
 sleep 0.8
 

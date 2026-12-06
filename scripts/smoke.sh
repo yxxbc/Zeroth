@@ -309,6 +309,16 @@ fi
 mkdir -p "$log_dir"
 
 # --- 调度 ---------------------------------------------------------------------
+# 开工前先看机器扛不扛得住（AGENTS.md §0.4）：整套跑十几分钟，四个 worker 会
+# 把每个核顶到 1 以上。`load_guard.sh` 只在每核负载 >0.75 或系统已降频时才等，
+# 凉下来就立刻返回；CI 上不等（那台机器是借来的，且没有风扇可烧），
+# `ZEROTH_NO_LOAD_GUARD=1` 也可手动跳过。
+if [ -z "${CI:-}" ] && [ -z "${ZEROTH_NO_LOAD_GUARD:-}" ] &&
+	[ -x "$SMOKE_ROOT/scripts/load_guard.sh" ]; then
+	"$SMOKE_ROOT/scripts/load_guard.sh" --budget 600 ||
+		echo "smoke: the machine stayed busy; starting anyway (scripts/load_guard.sh --budget 600)" >&2
+fi
+
 # 两条队列：并行池（已知耗时长的先跑），以及按阶段顺序执行的 serial 阶段。
 parallel_queue=()
 serial_queue=()

@@ -69,8 +69,20 @@ scripts/load_guard.sh --budget 1800     # 同上，显式给预算
 ZEROTH_LOAD_MAX=0.6 scripts/load_guard.sh   # 临时收紧
 ```
 
+`scripts/smoke.sh` 自己在开工前调一次 `load_guard.sh --budget 600`（CI 上跳过，
+`ZEROTH_NO_LOAD_GUARD=1` 可手动关闭）；`cargo test` 没有这一层，由调用者负责。
+
 **改完代码要验证时**：先 `load_guard.sh`，再跑 `cargo test -p <crate>`，再
 `smoke.sh -j 2 <phase>`；三者之间各留一次 `--check`。
+
+**Linux 专属代码**（`#[cfg(target_os = "linux")]`，绝大部分是 pty）在 mac 上
+`cargo clippy` 根本看不到。改完那类文件补一次：
+
+```bash
+cargo clippy -p <crate> --all-targets --target x86_64-unknown-linux-gnu -- -D warnings
+```
+
+否则 CI 的 `-D warnings` 会替你发现——一次一轮。
 
 ## 1. 开工前
 
