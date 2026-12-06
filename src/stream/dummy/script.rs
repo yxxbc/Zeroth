@@ -1,21 +1,22 @@
-//! The dummy's canned replies and the pure primitives every scripted turn is
-//! built from: pick a reply, split it into streamable chunks, acknowledge
-//! attached images, and turn a canned tool output into live `ToolOutput`
-//! deltas.
+//! The dummy's canned replies, plus the primitives every scripted turn is built
+//! from: choose a reply, split it for streaming, acknowledge attached images,
+//! and convert a canned tool output into `ToolOutput` deltas.
 //!
-//! The replies are the offline session's only voice, so they do a job: each
-//! one narrates the demo it accompanies and ends on the **hand-off**
-//! ([`HANDOFF`]) — the two commands that swap the dummy for a real model. See
-//! `docs/architecture/dummy-backend.md`.
+//! These replies are the only voice an offline session has, so they earn their
+//! place: each narrates the demo it belongs to and closes on the hand-off
+//! ([`HANDOFF`]) — the two commands that replace the dummy with a real model
+//! (`docs/architecture/dummy-backend.md`).
 
 use super::super::StreamEvent;
 
-/// The hand-off every user-facing demo closes on: with no provider configured
-/// the session *is* the dummy, and `/login` (a subscription, a pasted key, or
-/// a local model server — `docs/providers/local-models.md`) then `/model` (pick one) are
-/// the way out. A macro rather than a `const` so the reply literals
-/// can [`concat!`] it in — one source of truth, still a compile-time
-/// `&'static str`.
+/// The closing sentence of every user-facing demo: with no provider
+/// configured, the dummy *is* the session, and the way out is `/login` (a
+/// subscription, a pasted key, or a local model server —
+/// `docs/providers/local-models.md`) followed by `/model`.
+///
+/// It is a macro rather than a `const` so the reply literals can pull it in with
+/// [`concat!`]: one source of truth that is still a `&'static str` at compile
+/// time.
 macro_rules! handoff {
     () => {
         "Two commands away from the real thing: `/login` signs you in — a \
@@ -30,22 +31,23 @@ pub(in crate::stream) use handoff;
 #[cfg(test)]
 pub(in crate::stream) const HANDOFF: &str = handoff!();
 
-/// The dummy's **markdown table** demo reply, played for any prompt mentioning
-/// "table" (opt-in, like the "parallel" batch): prose, a 10-row GFM table whose
-/// cells carry `` `code` `` spans **and a two-column-wide status emoji**, then
-/// closing prose. Its turn is text-only —
-/// no thinking phase and no tool calls, which would split the reply around them
-/// and flush the block early — so the whole forming table previews in the strip
-/// and its block commits at the close (docs/ui/table-streaming.md). This is the
-/// reported blank-band regression's shape: the strip collapses from the tall
-/// forming-table preview to one row in the same frame the block's rows flush,
-/// which the smoke suite guards (the box must stay flush at the bottom).
+/// The markdown-table demo, played for a prompt that says "table" (opt-in, the
+/// way "parallel" opts into the batch demo): prose, a ten-row GFM table whose
+/// cells carry `` `code` `` spans beside a two-column-wide status emoji, then
+/// closing prose.
 ///
-/// The emoji make it the **emoji-table** shape too: a wide grapheme costs two
-/// terminal columns, so a mismeasured one tears the grid's right border out of
-/// line — the reported "emoji cuts the table" (`term::visible_cells`,
-/// docs/ui/table-streaming.md), which the smoke suite guards by asserting every
-/// grid row is the same width.
+/// Its turn is text only. A thinking phase or a tool call would split the reply
+/// and flush the block early, and the point is to watch the whole table form in
+/// the strip and commit once at the close
+/// (`docs/ui/table-streaming.md`). That is also the shape of the reported
+/// blank-band regression — the strip drops from the tall forming table to a
+/// single row in the same frame the block flushes — which the smoke suite
+/// guards by requiring the box to stay flush at the bottom.
+///
+/// The emoji make it the emoji-table case as well: a wide grapheme costs two
+/// terminal columns, so measuring one wrong tears the grid's right border out of
+/// line — the reported "emoji cuts the table". The smoke suite therefore
+/// asserts every grid row has the same width.
 pub(super) const DUMMY_TABLE_REPLY: &str = concat!(
     "Here's a table with data that uses backticks:\n\n\
      | ID | Name | Code Snippet | Description |\n\
@@ -154,48 +156,65 @@ const DEMO_REPLIES_ZH: &[&str] = &[
     ),
 ];
 
+/// The one prompt word that switches to the table demo — opt-in, like
+/// "parallel" switches to the batch.
+const TABLE_CUE: &str = "table";
+
+/// The demo for `prompt`: the table reply when it asks for one, else one of the
+/// three tours picked by the prompt's length, so an offline session has a little
+/// variety without a model behind it.
 #[must_use]
 pub fn dummy_response(prompt: &str) -> String {
-    if prompt.to_lowercase().contains("table") {
+    if prompt.to_lowercase().contains(TABLE_CUE) {
         return DUMMY_TABLE_REPLY.to_string();
     }
-    let replies = match crate::i18n::lang() {
+    let tours = match crate::i18n::lang() {
         crate::i18n::Lang::En => DEMO_REPLIES,
         crate::i18n::Lang::Zh => DEMO_REPLIES_ZH,
     };
-    let index = prompt.chars().count() % replies.len();
-    replies[index].to_string()
+    let which = prompt.chars().count() % tours.len();
+    tours[which].to_string()
 }
 
+/// Splits `reply` at its first blank line: everything up to and including the
+/// separator is the text before the turn's tool batch, the rest is the text
+/// after it. A reply with no blank line is all "before".
 #[must_use]
 pub(in crate::stream) fn reply_parts(reply: &str) -> (String, String) {
-    match reply.find("\n\n") {
-        Some(at) => {
-            let split = at + "\n\n".len();
-            (reply[..split].to_string(), reply[split..].to_string())
-        }
-        None => (reply.to_string(), String::new()),
-    }
+    const BLANK_LINE: &str = "\n\n";
+    let Some(at) = reply.find(BLANK_LINE) else {
+        return (reply.to_string(), String::new());
+    };
+    let (before, after) = reply.split_at(at + BLANK_LINE.len());
+    (before.to_string(), after.to_string())
 }
 
 pub const TOKEN_MAX_CHARS: usize = 6;
 
 #[must_use]
 pub(super) fn tool_output_events(output: &str) -> Vec<StreamEvent> {
-    output
-        .split_inclusive('\n')
-        .map(|line| StreamEvent::ToolOutput {
+    // One event per line, newline kept, so the cell shows the dump growing line
+    // by line instead of appearing whole.
+    let mut events = Vec::new();
+    for line in output.split_inclusive('\n') {
+        events.push(StreamEvent::ToolOutput {
             call_id: None,
             chunk: line.to_string(),
-        })
-        .collect()
+        });
+    }
+    events
 }
 
+/// The dummy's acknowledgement of `count` attached images — `None` for none, so
+/// the caller prepends nothing. One image reads naturally in the singular.
 #[must_use]
 pub fn image_ack(count: usize) -> Option<String> {
-    match count {
-        0 => None,
-        1 => Some("Looking at your 1 image. ".to_string()),
-        n => Some(format!("Looking at your {n} images. ")),
+    const ONE: &str = "Looking at your 1 image. ";
+    if count == 0 {
+        return None;
     }
+    if count == 1 {
+        return Some(ONE.to_string());
+    }
+    Some(format!("Looking at your {count} images. "))
 }
