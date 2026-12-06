@@ -82,4 +82,20 @@ expect_has "$after" -E "$SUMMARY_RE" "the turn's summary never committed on a re
 tmux kill-session -t "$s3" 2>/dev/null
 thaw "$ro_work"
 
+# --- 4. no TERM at all ------------------------------------------------------
+# A terminal is the one thing this program cannot do without, so the absence
+# has to be SAID, on stderr, with the way out — not a blank screen and no exit.
+# (The cursor-query failure reaches the same door a pipe does; Phase 153 covers
+# that side.)
+noterm="$SMOKE_TMP/noterm.txt"
+tmux new-session -d -s "${S}_noterm" -x 100 -y 30 \
+	"env -u TERM $CFG_ENV_NOHIST $BIN_ABS >$noterm 2>&1; echo EXIT=\$? >>$noterm; sleep 30"
+poll 10 grep -q 'EXIT=' "$noterm" || fail "a launch with no TERM neither drew a screen nor exited"
+said="$(cat "$noterm")"
+dump "a launch with no TERM" "$said"
+tmux kill-session -t "${S}_noterm" 2>/dev/null
+expect_has "$said" -F "EXIT=1" "a launch with no TERM did not exit 1"
+expect_has "$said" -F "could not start the interface" "a launch with no TERM did not say why it stopped"
+expect_has "$said" -F ' -p "your prompt"' "a launch with no TERM did not name print mode as the way out"
+
 smoke_finish
