@@ -1,12 +1,14 @@
-//! The retained wire prefix, end to end (`docs/providers/prompt-caching.md`, *Keeping
-//! the conversation prefix stable*): a real [`LlmBackend`] turn against a
-//! stand-in on the loopback, its events folded into the [`App`] the way the
-//! boundary folds them, and the next turn's request read back off the wire.
-//! What the provider must see again is what it sent — its own tool-call id
-//! and the round's exact text — rather than the `call_0` and the trimmed
-//! segment the display history reconstructs. Once per wire whose reply text
-//! reaches the app differently: Chat Completions trims a reply's opening
-//! whitespace before anyone sees it, the Responses wire hands it over raw.
+//! End-to-end check of the retained wire prefix (see `docs/providers/prompt-caching.md`,
+//! the section on keeping the conversation prefix stable).
+//!
+//! Each case runs a real [`LlmBackend`] against a loopback stand-in, feeds the
+//! resulting events into [`App`] the same way the boundary does, then inspects
+//! the request the following turn actually put on the wire. The provider has to
+//! recognise its own tool-call id and the exact text of the round — not the
+//! `call_0` placeholder nor the trimmed segment reconstructed from display
+//! history. The two wires differ at one point: Chat Completions strips leading
+//! whitespace from a reply before anyone sees it, while Responses passes the
+//! text through untouched.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -19,166 +21,172 @@ use zeroth::llm::hooks::{HookSink, PromptVerdict};
 use zeroth::llm::{LlmBackend, ModelConfig, WireApi};
 use zeroth::stream::{CancelToken, ReplySource, StreamEvent};
 
-/// The one call every round below makes, and the arguments it records.
-const ARGUMENTS: &str = r#"{"path":"/nonexistent/zeroth-wire-history"}"#;
+/// Every tool round below reads this path, and its encoded form is what the
+/// history record is expected to carry verbatim.
+const TOOL_ARGS: &str = r#"{"path":"/nonexistent/zeroth-wire-history"}"#;
 
-/// A Chat Completions round in which the model says nothing but a blank line
-/// before its one call.
-const CHAT_TOOL_ROUND: &str = concat!(
-    "data: {\"choices\":[{\"delta\":{\"content\":\"\\n\\n\"}}]}\n\n",
-    r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_from_the_provider","type":"function","function":{"name":"read","arguments":"{\"path\":\"/nonexistent/zeroth-wire-history\"}"}}]}}]}"#,
-    "\n\n",
-    r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
-    "\n\n",
-    "data: [DONE]\n\n",
-);
-
-/// A Chat Completions round with a **parallel batch** of two reads, the
-/// shape one assistant message carries on the wire.
-const CHAT_BATCH_ROUND: &str = concat!(
-    r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_provider_a","type":"function","function":{"name":"read","arguments":"{\"path\":\"/nonexistent/zeroth-a\"}"}}]}}]}"#,
-    "\n\n",
-    r#"data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_provider_b","type":"function","function":{"name":"read","arguments":"{\"path\":\"/nonexistent/zeroth-b\"}"}}]}}]}"#,
-    "\n\n",
-    r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
-    "\n\n",
-    "data: [DONE]\n\n",
-);
-
-/// A Chat Completions round in which the model thinks and then says nothing
-/// at all — no reply, no call — and the provider ends it as finished.
-const CHAT_REASONING_ONLY_ROUND: &str = concat!(
-    r#"data: {"choices":[{"delta":{"reasoning_content":"Let me look at the model first."}}]}"#,
-    "\n\n",
-    r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
-    "\n\n",
-    "data: [DONE]\n\n",
-);
-
-/// A Chat Completions round the provider stops at its output cap part way
-/// through the reply.
-const CHAT_CUT_OFF_ROUND: &str = concat!(
-    r#"data: {"choices":[{"delta":{"content":"The first step is"}}]}"#,
-    "\n\n",
-    r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#,
-    "\n\n",
-    "data: [DONE]\n\n",
-);
-
-/// A plain-text Chat Completions round that ends the turn.
-const CHAT_TEXT_ROUND: &str = concat!(
-    r#"data: {"choices":[{"delta":{"content":"done"}}]}"#,
-    "\n\n",
-    r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
-    "\n\n",
-    "data: [DONE]\n\n",
-);
-
-/// The same tool round on the Responses wire (`docs/providers/chatgpt.md`): the blank
-/// line as an output-text delta, the call whole on one finished item.
-const RESPONSES_TOOL_ROUND: &str = concat!(
-    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"\\n\\n\"}\n\n",
-    r#"data: {"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","call_id":"call_from_the_provider","name":"read","arguments":"{\"path\":\"/nonexistent/zeroth-wire-history\"}"}}"#,
-    "\n\n",
-    r#"data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}"#,
-    "\n\n",
-);
-
-/// A plain-text Responses round that ends the turn.
-const RESPONSES_TEXT_ROUND: &str = concat!(
-    r#"data: {"type":"response.output_text.delta","delta":"done"}"#,
-    "\n\n",
-    r#"data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":12,"output_tokens":1,"total_tokens":13}}}"#,
-    "\n\n",
-);
-
-/// A provider stand-in on the loopback: answers each request with the next
-/// canned SSE body, and keeps every request body it was sent.
-fn stand_in(responses: &'static [&'static str]) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
-    let base = format!(
-        "http://{}/v1",
-        listener.local_addr().expect("the bound address")
-    );
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&requests);
-    std::thread::spawn(move || {
-        for response in responses {
-            let (mut stream, _) = listener.accept().expect("a connection");
-            let request = read_request(&mut stream);
-            seen.lock().expect("the request log").push(request);
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}",
-                response.len()
-            );
-            stream
-                .write_all(reply.as_bytes())
-                .expect("the reply goes out");
-            stream.flush().expect("the reply flushes");
-        }
-    });
-    (base, requests)
+/// Turn a list of SSE payloads into the body of an `text/event-stream`
+/// response; each payload gets one `data:` frame.
+fn sse(payloads: &[&str]) -> String {
+    payloads
+        .iter()
+        .map(|payload| format!("data: {payload}\n\n"))
+        .collect()
 }
 
-/// One HTTP request's JSON body read off `stream`: the headers, then exactly
-/// `content-length` bytes.
-fn read_request(stream: &mut TcpStream) -> serde_json::Value {
-    let mut bytes = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let header_end = loop {
-        let n = stream.read(&mut chunk).expect("request bytes");
-        assert!(n > 0, "the request ended before its headers did");
-        bytes.extend_from_slice(&chunk[..n]);
-        if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
-            break end + 4;
+/// Chat Completions: the model emits a blank line, then one read call.
+fn chat_tool_round() -> String {
+    sse(&[
+        r#"{"choices":[{"delta":{"content":"\n\n"}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_from_the_provider","type":"function","function":{"name":"read","arguments":"{\"path\":\"/nonexistent/zeroth-wire-history\"}"}}]}}]}"#,
+        r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        "[DONE]",
+    ])
+}
+
+/// Chat Completions: one assistant message carrying two parallel reads.
+fn chat_batch_round() -> String {
+    sse(&[
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_provider_a","type":"function","function":{"name":"read","arguments":"{\"path\":\"/nonexistent/zeroth-a\"}"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_provider_b","type":"function","function":{"name":"read","arguments":"{\"path\":\"/nonexistent/zeroth-b\"}"}}]}}]}"#,
+        r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        "[DONE]",
+    ])
+}
+
+/// Chat Completions: reasoning, no reply and no call, finished by the provider.
+fn chat_reasoning_only_round() -> String {
+    sse(&[
+        r#"{"choices":[{"delta":{"reasoning_content":"Let me look at the model first."}}]}"#,
+        r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        "[DONE]",
+    ])
+}
+
+/// Chat Completions: the provider hits its output cap mid-sentence.
+fn chat_cut_off_round() -> String {
+    sse(&[
+        r#"{"choices":[{"delta":{"content":"The first step is"}}]}"#,
+        r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+        "[DONE]",
+    ])
+}
+
+/// Chat Completions: plain text that closes the turn.
+fn chat_text_round() -> String {
+    sse(&[
+        r#"{"choices":[{"delta":{"content":"done"}}]}"#,
+        r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        "[DONE]",
+    ])
+}
+
+/// The tool round again, this time on the Responses wire
+/// (`docs/providers/chatgpt.md`): the blank lead is an output-text delta and
+/// the call arrives complete on a finished item.
+fn responses_tool_round() -> String {
+    sse(&[
+        r#"{"type":"response.output_text.delta","delta":"\n\n"}"#,
+        r#"{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","call_id":"call_from_the_provider","name":"read","arguments":"{\"path\":\"/nonexistent/zeroth-wire-history\"}"}}"#,
+        r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}"#,
+    ])
+}
+
+/// Responses wire: plain text that closes the turn.
+fn responses_text_round() -> String {
+    sse(&[
+        r#"{"type":"response.output_text.delta","delta":"done"}"#,
+        r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":12,"output_tokens":1,"total_tokens":13}}}"#,
+    ])
+}
+
+/// A loopback stand-in. It reads one request per canned body, records the
+/// JSON, and answers with that body as an event stream. Returns its base URL
+/// and the shared request log.
+fn mock_provider(bodies: Vec<String>) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+    let socket = TcpListener::bind("127.0.0.1:0").expect("a free loopback port");
+    let endpoint = format!(
+        "http://{}/v1",
+        socket.local_addr().expect("the socket's address")
+    );
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let recorder = Arc::clone(&log);
+    std::thread::spawn(move || {
+        for body in bodies {
+            let (mut conn, _) = socket.accept().expect("an incoming connection");
+            let request = capture_http_body(&mut conn);
+            recorder.lock().expect("the request log").push(request);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            conn.write_all(head.as_bytes())
+                .and_then(|()| conn.write_all(body.as_bytes()))
+                .expect("the response is written");
+            conn.flush().expect("the response is flushed");
+        }
+    });
+    (endpoint, log)
+}
+
+/// Read a single HTTP request from `conn` and parse its JSON body: first the
+/// header block, then exactly `content-length` bytes.
+fn capture_http_body(conn: &mut TcpStream) -> serde_json::Value {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let body_start = loop {
+        let got = conn.read(&mut buf).expect("bytes from the client");
+        assert!(got > 0, "the connection closed inside the headers");
+        raw.extend_from_slice(&buf[..got]);
+        if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at + 4;
         }
     };
-    let headers = String::from_utf8_lossy(&bytes[..header_end]).to_ascii_lowercase();
-    let length: usize = headers
+    let header_text = String::from_utf8_lossy(&raw[..body_start]).to_ascii_lowercase();
+    let declared: usize = header_text
         .lines()
         .find_map(|line| line.strip_prefix("content-length:"))
         .and_then(|value| value.trim().parse().ok())
-        .expect("a sized request body");
-    while bytes.len() < header_end + length {
-        let n = stream.read(&mut chunk).expect("body bytes");
-        assert!(n > 0, "the request ended before its body did");
-        bytes.extend_from_slice(&chunk[..n]);
+        .expect("a content-length header");
+    while raw.len() < body_start + declared {
+        let got = conn.read(&mut buf).expect("body bytes");
+        assert!(got > 0, "the connection closed inside the body");
+        raw.extend_from_slice(&buf[..got]);
     }
-    serde_json::from_slice(&bytes[header_end..header_end + length]).expect("a JSON body")
+    serde_json::from_slice(&raw[body_start..body_start + declared]).expect("a JSON request body")
 }
 
-/// Run one turn on `backend` over the context the app derived for it,
-/// collecting every event up to the terminal one.
-fn turn(backend: &LlmBackend, prompt: &str, context: Vec<ContextMessage>) -> Vec<StreamEvent> {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let handle = backend.spawn(prompt.to_string(), vec![], context, tx, CancelToken::new());
-    let mut events = Vec::new();
-    while let Some(event) = rx.blocking_recv() {
-        let terminal = matches!(
+/// Drive one turn: the backend runs over the context derived from the app and
+/// we collect events through the terminal marker.
+fn run_turn(backend: &LlmBackend, text: &str, context: Vec<ContextMessage>) -> Vec<StreamEvent> {
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let worker = backend.spawn(text.to_string(), vec![], context, sender, CancelToken::new());
+    let mut collected = Vec::new();
+    while let Some(event) = receiver.blocking_recv() {
+        let done = matches!(
             event,
             StreamEvent::StreamDone | StreamEvent::Error(_) | StreamEvent::PromptBlocked { .. }
         );
-        events.push(event);
-        if terminal {
+        collected.push(event);
+        if done {
             break;
         }
     }
-    handle.join().expect("the backend thread joins");
-    events
+    worker.join().expect("the backend worker joins");
+    collected
 }
 
-/// Fold a turn's events into `app` the way `tui::stream` does for the events
-/// a tool turn produces: the text before a call finalised as its own segment
-/// (a whitespace-only run recording nothing), the batch announced, each call
-/// resolved into a history record carrying the model's verbatim arguments,
-/// the closing reply recorded on `StreamDone`, the round's announced call
-/// ids opened ahead of its cells.
-fn fold(app: &mut App, events: Vec<StreamEvent>) {
+/// Apply events the way `tui::stream` applies a tool turn: text before a call
+/// becomes its own segment (whitespace-only text records nothing), the batch
+/// is announced, each call resolves to a history record keeping the model's
+/// verbatim arguments, the closing reply lands on `StreamDone`, and announced
+/// call ids are opened before their cells.
+fn apply_events(app: &mut App, events: Vec<StreamEvent>) {
     for event in events {
         match event {
             StreamEvent::Chunk(text) => app.push_chunk(&text),
-            StreamEvent::RoundCalls(calls) => app.open_round(calls),
-            StreamEvent::ToolBatch(items) => app.start_tool_batch(&items),
+            StreamEvent::RoundCalls(ids) => app.open_round(ids),
+            StreamEvent::ToolBatch(cells) => app.start_tool_batch(&cells),
             StreamEvent::ToolStart {
                 call_id,
                 name,
@@ -187,10 +195,10 @@ fn fold(app: &mut App, events: Vec<StreamEvent>) {
                 ..
             } => {
                 app.flush_streaming_segment();
-                // Routed by the wire id, as `tui::stream` does: a parallel
-                // batch's cells are all queued, and the id-less form would
-                // resolve every start against the queue front — which under
-                // load hands one call another's arguments.
+                // Resolve by wire id, mirroring `tui::stream`: with a parallel
+                // batch every cell is already queued, so the id-less form
+                // would always hit the queue front and could give one call
+                // another call's arguments.
                 app.start_tool_for(call_id.as_deref(), &name, &args, arguments.as_deref());
             }
             StreamEvent::ToolEnd {
@@ -229,27 +237,29 @@ fn fold(app: &mut App, events: Vec<StreamEvent>) {
                 app.finish_stream();
                 app.end_turn(0);
             }
-            StreamEvent::Error(error) => panic!("backend error: {error}"),
+            StreamEvent::Error(reason) => panic!("backend error: {reason}"),
             _ => {}
         }
     }
 }
 
-/// A backend on `wire` pointed at the stand-in at `base`, tools on, no
-/// retries (a misbehaving stand-in should fail fast, not back off).
-fn backend_on(wire: WireApi, base: &str) -> LlmBackend {
-    let mut cfg = ModelConfig::fallback();
-    cfg.api_base = base.to_string();
-    cfg.api_key = Some("stand-in".to_string());
-    cfg.wire_api = wire;
-    LlmBackend::configure(cfg, Some("be terse".to_string()), true).with_max_retries(0)
+/// A backend on `wire` aimed at the stand-in at `base`. Tools are enabled and
+/// retries are off: a stand-in that misbehaves should fail loudly instead of
+/// backing off.
+fn backend_for(wire: WireApi, base: &str) -> LlmBackend {
+    let mut config = ModelConfig::fallback();
+    config.api_base = base.to_string();
+    config.api_key = Some("stand-in".to_string());
+    config.wire_api = wire;
+    LlmBackend::configure(config, Some("be terse".to_string()), true).with_max_retries(0)
 }
 
-/// A `UserPromptSubmit` hook that refuses one exact prompt (`docs/tools/hooks.md`).
+/// Refuses exactly one prompt through the `UserPromptSubmit` hook
+/// (`docs/tools/hooks.md`).
 #[derive(Debug)]
-struct BlockPrompt(&'static str);
+struct RefusePrompt(&'static str);
 
-impl HookSink for BlockPrompt {
+impl HookSink for RefusePrompt {
     fn user_prompt_submit(&self, prompt: &str, _cancel: &CancelToken) -> PromptVerdict {
         PromptVerdict {
             blocked: (prompt == self.0).then(|| "not now".to_string()),
@@ -258,129 +268,123 @@ impl HookSink for BlockPrompt {
     }
 }
 
-/// Two human turns on `wire` — the first a tool round then a reply, the
-/// second a reply — returning the request that closed the first turn and
-/// the request that opened the second.
-fn two_turns(
-    wire: WireApi,
-    rounds: &'static [&'static str],
-) -> (serde_json::Value, serde_json::Value) {
-    let (base, requests) = stand_in(rounds);
-    let backend = backend_on(wire, &base);
-
+/// Run two human turns on `wire` — a tool round plus reply, then a reply — and
+/// return the request that closed the first turn together with the one that
+/// opened the second.
+fn two_round_trip(wire: WireApi, bodies: Vec<String>) -> (serde_json::Value, serde_json::Value) {
+    let (base, log) = mock_provider(bodies);
+    let backend = backend_for(wire, &base);
     let mut app = App::new();
+
     app.record_user_message("look at the file");
     app.begin_stream();
-    let events = turn(
+    let events = run_turn(
         &backend,
         "look at the file",
         context_messages(&app.conversation.history),
     );
-    fold(&mut app, events);
+    apply_events(&mut app, events);
     assert!(
         matches!(
             &app.conversation.history[1],
-            HistoryItem::Tool(tool) if tool.arguments.as_deref() == Some(ARGUMENTS)
+            HistoryItem::Tool(tool) if tool.arguments.as_deref() == Some(TOOL_ARGS)
         ),
-        "the call's verbatim arguments ride the record: {:?}",
+        "the record keeps the call arguments verbatim: {:?}",
         app.conversation.history
     );
-    let conversation = app
+    let recorded = app
         .conversation
         .history
         .iter()
-        .filter(|item| !matches!(item, HistoryItem::Summary(_)))
+        .filter(|entry| !matches!(entry, HistoryItem::Summary(_)))
         .count();
     assert_eq!(
-        conversation, 3,
-        "the prompt, the call and the reply — no segment for the blank line: {:?}",
+        recorded, 3,
+        "prompt, call and reply; the blank lead adds no segment: {:?}",
         app.conversation.history
     );
 
     app.record_user_message("and now?");
     app.begin_stream();
-    let events = turn(
+    let events = run_turn(
         &backend,
         "and now?",
         context_messages(&app.conversation.history),
     );
-    fold(&mut app, events);
+    apply_events(&mut app, events);
 
-    let requests = requests.lock().expect("the request log");
-    assert_eq!(requests.len(), 3, "two rounds, then one");
-    (requests[1].clone(), requests[2].clone())
+    let log = log.lock().expect("the request log");
+    assert_eq!(log.len(), 3, "two rounds in the first turn, one in the second");
+    (log[1].clone(), log[2].clone())
 }
 
 #[test]
-fn the_next_chat_completions_turn_sends_the_prefix_the_provider_already_saw() {
-    let (sent, next) = two_turns(
+fn chat_completions_resends_the_prefix_the_provider_emitted() {
+    let (first_close, second_open) = two_round_trip(
         WireApi::Chat,
-        &[CHAT_TOOL_ROUND, CHAT_TEXT_ROUND, CHAT_TEXT_ROUND],
+        vec![chat_tool_round(), chat_text_round(), chat_text_round()],
     );
-    // What the first turn's second round sent back is what the provider
-    // knows this conversation as: its own call id over an empty content —
-    // this wire trims a reply's opening whitespace before the app or the
-    // echo sees it, so the blank line is gone from both.
-    assert_eq!(
-        sent["messages"][2]["tool_calls"][0]["id"],
-        "call_from_the_provider"
-    );
-    assert_eq!(sent["messages"][2]["content"], "");
-    assert_eq!(sent["messages"][3]["role"], "tool");
+    // The second round of turn one is what the provider remembers: its own
+    // call id with empty content, because this wire trims the opening
+    // whitespace before the app or the echo can observe it.
+    let echo = first_close["messages"].as_array().expect("a messages array");
+    assert_eq!(echo[2]["tool_calls"][0]["id"], "call_from_the_provider");
+    assert_eq!(echo[2]["content"], "");
+    assert_eq!(echo[3]["role"], "tool");
 
-    let messages = next["messages"].as_array().expect("a messages array");
+    let replay = second_open["messages"].as_array().expect("a messages array");
     assert_eq!(
-        messages.len(),
+        replay.len(),
         6,
-        "system, the prompt, the call, its result, the reply, the new prompt: {next}"
+        "system, prompt, call, result, reply, new prompt: {second_open}"
     );
     assert_eq!(
-        messages[2], sent["messages"][2],
-        "the provider's own tool call, byte for byte"
+        replay[2], echo[2],
+        "the provider's call survives byte for byte"
     );
-    assert_eq!(messages[3], sent["messages"][3], "and its result");
-    assert_eq!(messages[4]["content"], "done");
-    assert_eq!(messages[5]["content"], "and now?");
+    assert_eq!(replay[3], echo[3], "and so does its result");
+    assert_eq!(replay[4]["content"], "done");
+    assert_eq!(replay[5]["content"], "and now?");
 }
 
 #[test]
-fn the_next_responses_turn_sends_the_prefix_the_provider_already_saw() {
-    let (sent, next) = two_turns(
+fn responses_resends_the_prefix_the_provider_emitted() {
+    let (first_close, second_open) = two_round_trip(
         WireApi::Responses,
-        &[
-            RESPONSES_TOOL_ROUND,
-            RESPONSES_TEXT_ROUND,
-            RESPONSES_TEXT_ROUND,
+        vec![
+            responses_tool_round(),
+            responses_text_round(),
+            responses_text_round(),
         ],
     );
-    // This wire hands the blank line over raw: the echo carries it as an
-    // assistant message item ahead of the call, while the app — which
-    // records no whitespace-only segment — replays the call alone. Same
-    // round; the provider's copy is still the one to reuse.
-    let input = sent["input"].as_array().expect("an input array");
-    assert_eq!(input[1]["role"], "assistant");
-    assert_eq!(input[1]["content"][0]["text"], "\n\n");
-    assert_eq!(input[2]["type"], "function_call");
-    assert_eq!(input[2]["call_id"], "call_from_the_provider");
-    assert_eq!(input[3]["type"], "function_call_output");
+    // On this wire the blank lead is passed through raw: the echo has it as
+    // an assistant message before the call, whereas the app — which records
+    // no whitespace-only segment — replays only the call. It is still the
+    // provider's copy of the round that should be reused.
+    let echo = first_close["input"].as_array().expect("an input array");
+    assert_eq!(echo[1]["role"], "assistant");
+    assert_eq!(echo[1]["content"][0]["text"], "\n\n");
+    assert_eq!(echo[2]["type"], "function_call");
+    assert_eq!(echo[2]["call_id"], "call_from_the_provider");
+    assert_eq!(echo[3]["type"], "function_call_output");
 
-    let items = next["input"].as_array().expect("an input array");
+    let replay = second_open["input"].as_array().expect("an input array");
     assert_eq!(
-        items.len(),
+        replay.len(),
         6,
-        "the prompt, the blank line, the call, its result, the reply, the new prompt: {next}"
+        "prompt, blank lead, call, result, reply, new prompt: {second_open}"
     );
     assert_eq!(
-        &items[..4],
-        &input[..4],
-        "the provider's own prefix, byte for byte"
+        &replay[..4],
+        &echo[..4],
+        "the provider's prefix survives byte for byte"
     );
-    assert_eq!(items[4]["content"][0]["text"], "done");
-    assert_eq!(items[5]["content"][0]["text"], "and now?");
+    assert_eq!(replay[4]["content"][0]["text"], "done");
+    assert_eq!(replay[5]["content"][0]["text"], "and now?");
 }
 
-/// The continuation prompt a turn's events carried, by its label.
-fn continuation(events: &[StreamEvent]) -> Option<(String, String)> {
+/// Pick the continuation note a turn carried, identified by its label.
+fn continuation_note(events: &[StreamEvent]) -> Option<(String, String)> {
     events.iter().find_map(|event| match event {
         StreamEvent::HookNote { label, text, .. } => Some((label.clone(), text.clone())),
         _ => None,
@@ -388,228 +392,244 @@ fn continuation(events: &[StreamEvent]) -> Option<(String, String)> {
 }
 
 #[test]
-fn an_empty_reply_is_answered_with_a_continuation_the_next_turn_replays() {
-    // The reported bug, end to end (docs/architecture/unfinished-replies.md): the model's
-    // round comes back with reasoning and nothing else. The turn does not
-    // end on it — the next request carries a continuation prompt, and the
-    // reply that follows ends the turn — and the prompt is recorded, so the
-    // next human turn sends the conversation as the provider saw it.
-    let (base, requests) = stand_in(&[CHAT_REASONING_ONLY_ROUND, CHAT_TEXT_ROUND, CHAT_TEXT_ROUND]);
-    let backend = backend_on(WireApi::Chat, &base);
+fn an_empty_reply_is_continued_and_that_prompt_is_replayed() {
+    // The reported bug (docs/architecture/unfinished-replies.md): the round
+    // brings back reasoning and nothing else. The turn must not end there —
+    // the next request carries a continuation prompt, and the reply after it
+    // ends the turn. Because that prompt is recorded, the following human
+    // turn can send the conversation exactly as the provider saw it.
+    let (base, log) = mock_provider(vec![
+        chat_reasoning_only_round(),
+        chat_text_round(),
+        chat_text_round(),
+    ]);
+    let backend = backend_for(WireApi::Chat, &base);
     let mut app = App::new();
+
     app.record_user_message("what is wrong with the model?");
     app.begin_stream();
-    let events = turn(
+    let events = run_turn(
         &backend,
         "what is wrong with the model?",
         context_messages(&app.conversation.history),
     );
     assert_eq!(
-        continuation(&events),
+        continuation_note(&events),
         Some((EMPTY_REPLY_LABEL.to_string(), EMPTY_REPLY_NOTE.to_string())),
-        "the empty round is answered with a continuation: {events:?}"
+        "an empty round earns a continuation: {events:?}"
     );
     assert!(
         matches!(events.last(), Some(StreamEvent::StreamDone)),
-        "the reply after the prompt ends the turn: {events:?}"
+        "the reply to that prompt closes the turn: {events:?}"
     );
-    fold(&mut app, events);
+    apply_events(&mut app, events);
 
-    let sent = requests.lock().expect("the request log")[1].clone();
-    let messages = sent["messages"].as_array().expect("a messages array");
+    let follow_up = log.lock().expect("the request log")[1].clone();
+    let sent = follow_up["messages"].as_array().expect("a messages array");
     assert_eq!(
-        messages.len(),
+        sent.len(),
         3,
-        "system, the question, the prompt — nothing for the empty reply: {sent}"
+        "system, question, prompt — the empty reply contributes nothing: {follow_up}"
     );
-    assert_eq!(messages[1]["content"], "what is wrong with the model?");
-    assert_eq!(messages[2]["role"], "user");
-    assert_eq!(messages[2]["content"], EMPTY_REPLY_NOTE);
+    assert_eq!(sent[1]["content"], "what is wrong with the model?");
+    assert_eq!(sent[2]["role"], "user");
+    assert_eq!(sent[2]["content"], EMPTY_REPLY_NOTE);
 
     app.record_user_message("and now?");
     app.begin_stream();
-    let events = turn(
+    let events = run_turn(
         &backend,
         "and now?",
         context_messages(&app.conversation.history),
     );
-    fold(&mut app, events);
-    let next = requests.lock().expect("the request log")[2].clone();
-    let replayed = next["messages"].as_array().expect("a messages array");
-    // The records merge the question and the prompt into one user entry;
-    // the retained prefix keeps the provider's two.
+    apply_events(&mut app, events);
+    let last = log.lock().expect("the request log")[2].clone();
+    let replay = last["messages"].as_array().expect("a messages array");
+    // The records fold the question and the continuation prompt into a single
+    // user entry; the retained prefix preserves the provider's two.
     assert_eq!(
-        &replayed[..3],
-        &messages[..3],
-        "the prompt where the provider saw it, byte for byte: {next}"
+        &replay[..3],
+        &sent[..3],
+        "the prompt reappears where the provider saw it, byte for byte: {last}"
     );
-    assert_eq!(replayed[3]["content"], "done");
-    assert_eq!(replayed[4]["content"], "and now?");
+    assert_eq!(replay[3]["content"], "done");
+    assert_eq!(replay[4]["content"], "and now?");
 }
 
 #[test]
-fn a_cut_off_reply_and_its_continuation_replay_from_the_records_alone() {
-    // What was said before the cap is kept and the prompt follows it. The
-    // next human turn runs on a *rebuilt* backend — no retained request,
-    // what a `/model` switch or a `/resume` leaves — so only the records
-    // can reproduce the request the provider saw (docs/architecture/unfinished-replies.md).
-    let (base, requests) = stand_in(&[CHAT_CUT_OFF_ROUND, CHAT_TEXT_ROUND, CHAT_TEXT_ROUND]);
-    let first = backend_on(WireApi::Chat, &base);
+fn a_cut_off_reply_replays_from_records_after_a_backend_rebuild() {
+    // Keep what was said before the cap and append the prompt. The second
+    // human turn uses a rebuilt backend — no retained request, as after a
+    // `/model` switch or `/resume` — so the records alone must reproduce the
+    // request the provider saw (docs/architecture/unfinished-replies.md).
+    let (base, log) = mock_provider(vec![
+        chat_cut_off_round(),
+        chat_text_round(),
+        chat_text_round(),
+    ]);
+    let original = backend_for(WireApi::Chat, &base);
     let mut app = App::new();
+
     app.record_user_message("walk me through it");
     app.begin_stream();
-    let events = turn(
-        &first,
+    let events = run_turn(
+        &original,
         "walk me through it",
         context_messages(&app.conversation.history),
     );
     assert_eq!(
-        continuation(&events),
+        continuation_note(&events),
         Some((CUT_OFF_LABEL.to_string(), CUT_OFF_NOTE.to_string())),
-        "the cut-off round is answered with a continuation: {events:?}"
+        "a capped round earns a continuation: {events:?}"
     );
     assert!(
         matches!(events.last(), Some(StreamEvent::StreamDone)),
         "{events:?}"
     );
-    fold(&mut app, events);
+    apply_events(&mut app, events);
 
-    let sent = requests.lock().expect("the request log")[1].clone();
-    let messages = sent["messages"].as_array().expect("a messages array");
+    let follow_up = log.lock().expect("the request log")[1].clone();
+    let sent = follow_up["messages"].as_array().expect("a messages array");
     assert_eq!(
-        messages.len(),
+        sent.len(),
         4,
-        "system, the question, what was said, the prompt: {sent}"
+        "system, question, partial text, prompt: {follow_up}"
     );
-    assert_eq!(messages[2]["role"], "assistant");
-    assert_eq!(messages[2]["content"], "The first step is");
-    assert_eq!(messages[3]["role"], "user");
-    assert_eq!(messages[3]["content"], CUT_OFF_NOTE);
+    assert_eq!(sent[2]["role"], "assistant");
+    assert_eq!(sent[2]["content"], "The first step is");
+    assert_eq!(sent[3]["role"], "user");
+    assert_eq!(sent[3]["content"], CUT_OFF_NOTE);
 
-    let rebuilt = backend_on(WireApi::Chat, &base);
+    let rebuilt = backend_for(WireApi::Chat, &base);
     app.record_user_message("and now?");
     app.begin_stream();
-    let events = turn(
+    let events = run_turn(
         &rebuilt,
         "and now?",
         context_messages(&app.conversation.history),
     );
-    fold(&mut app, events);
-    let next = requests.lock().expect("the request log")[2].clone();
-    let replayed = next["messages"].as_array().expect("a messages array");
+    apply_events(&mut app, events);
+    let last = log.lock().expect("the request log")[2].clone();
+    let replay = last["messages"].as_array().expect("a messages array");
     assert_eq!(
-        &replayed[..4],
-        &messages[..4],
-        "the cut reply and the prompt, byte for byte: {next}"
+        &replay[..4],
+        &sent[..4],
+        "the capped reply and the prompt survive byte for byte: {last}"
     );
-    assert_eq!(replayed[4]["content"], "done");
-    assert_eq!(replayed[5]["content"], "and now?");
+    assert_eq!(replay[4]["content"], "done");
+    assert_eq!(replay[5]["content"], "and now?");
 }
 
 #[test]
-fn a_rebuilt_backend_sends_the_batch_the_provider_saw() {
-    // No retained prefix at all: the second turn runs on a *fresh* backend
-    // — what a `/model` switch, a settings rebuild or a `/resume` leaves —
-    // and still sends the first turn's parallel batch as the provider saw
-    // it: one assistant message, both calls, the provider's own ids. The
-    // records carry the identity, so the derived context alone reproduces
+fn a_rebuilt_backend_still_sends_the_providers_parallel_batch() {
+    // Nothing is retained here: the second turn runs on a fresh backend,
+    // what a `/model` switch, a settings rebuild or a `/resume` leaves, yet
+    // the first turn's parallel batch must still go out as the provider saw
+    // it — a single assistant message, both calls, the provider's ids. The
+    // records carry that identity, so the derived context alone reproduces
     // the wire (docs/providers/prompt-caching.md).
-    let (base, requests) = stand_in(&[CHAT_BATCH_ROUND, CHAT_TEXT_ROUND, CHAT_TEXT_ROUND]);
-    let first = backend_on(WireApi::Chat, &base);
+    let (base, log) = mock_provider(vec![
+        chat_batch_round(),
+        chat_text_round(),
+        chat_text_round(),
+    ]);
+    let original = backend_for(WireApi::Chat, &base);
     let mut app = App::new();
+
     app.record_user_message("read both");
     app.begin_stream();
-    let events = turn(
-        &first,
+    let events = run_turn(
+        &original,
         "read both",
         context_messages(&app.conversation.history),
     );
-    fold(&mut app, events);
-    let sent = requests.lock().expect("the request log")[1].clone();
-    let calls = sent["messages"][2]["tool_calls"]
+    apply_events(&mut app, events);
+    let follow_up = log.lock().expect("the request log")[1].clone();
+    let calls = follow_up["messages"][2]["tool_calls"]
         .as_array()
-        .expect("the batch rides one assistant message");
-    assert_eq!(calls.len(), 2, "{sent}");
+        .expect("the batch occupies one assistant message");
+    assert_eq!(calls.len(), 2, "{follow_up}");
     assert_eq!(calls[0]["id"], "call_provider_a");
     assert_eq!(calls[1]["id"], "call_provider_b");
 
-    let rebuilt = backend_on(WireApi::Chat, &base);
+    let rebuilt = backend_for(WireApi::Chat, &base);
     app.record_user_message("and now?");
     app.begin_stream();
-    let events = turn(
+    let events = run_turn(
         &rebuilt,
         "and now?",
         context_messages(&app.conversation.history),
     );
-    fold(&mut app, events);
-    let next = requests.lock().expect("the request log")[2].clone();
-    let messages = next["messages"].as_array().expect("a messages array");
+    apply_events(&mut app, events);
+    let last = log.lock().expect("the request log")[2].clone();
+    let replay = last["messages"].as_array().expect("a messages array");
     assert_eq!(
-        messages.len(),
+        replay.len(),
         7,
-        "system, the prompt, the batch, two results, the reply, the new prompt: {next}"
+        "system, prompt, batch, two results, reply, new prompt: {last}"
     );
-    assert_eq!(messages[2], sent["messages"][2], "the batch, byte for byte");
-    assert_eq!(messages[3], sent["messages"][3], "the first result");
-    assert_eq!(messages[4], sent["messages"][4], "the second result");
-    assert_eq!(messages[5]["content"], "done");
+    assert_eq!(replay[2], follow_up["messages"][2], "the batch, verbatim");
+    assert_eq!(replay[3], follow_up["messages"][3], "the first result");
+    assert_eq!(replay[4], follow_up["messages"][4], "the second result");
+    assert_eq!(replay[5]["content"], "done");
 }
 
 #[test]
-fn a_blocked_prompt_does_not_cost_the_retained_prefix() {
-    // The Responses wire echoes the model's blank lead as a message item the
-    // records cannot reproduce, so only the retained prefix restores it. A
-    // `UserPromptSubmit` block ends a turn before any request goes out; it
-    // must not consume that prefix, or the next real turn re-sends a
+fn a_blocked_prompt_preserves_the_retained_prefix() {
+    // The Responses wire echoes the model's blank lead as a message item that
+    // the records cannot rebuild, so only the retained prefix can restore it.
+    // A `UserPromptSubmit` block ends a turn before any request leaves; it
+    // must not consume that prefix, otherwise the next real turn sends a
     // different conversation (docs/providers/prompt-caching.md).
-    let (base, requests) = stand_in(&[
-        RESPONSES_TOOL_ROUND,
-        RESPONSES_TEXT_ROUND,
-        RESPONSES_TEXT_ROUND,
+    let (base, log) = mock_provider(vec![
+        responses_tool_round(),
+        responses_text_round(),
+        responses_text_round(),
     ]);
     let backend =
-        backend_on(WireApi::Responses, &base).with_hooks(Arc::new(BlockPrompt("not yet")));
+        backend_for(WireApi::Responses, &base).with_hooks(Arc::new(RefusePrompt("not yet")));
     let mut app = App::new();
+
     app.record_user_message("look at the file");
     app.begin_stream();
-    let events = turn(
+    let events = run_turn(
         &backend,
         "look at the file",
         context_messages(&app.conversation.history),
     );
-    fold(&mut app, events);
-    let sent = requests.lock().expect("the request log")[1].clone();
-    assert_eq!(sent["input"][1]["content"][0]["text"], "\n\n");
+    apply_events(&mut app, events);
+    let first = log.lock().expect("the request log")[1].clone();
+    assert_eq!(first["input"][1]["content"][0]["text"], "\n\n");
 
-    // The blocked turn: the boundary rolls a blocked submission back out of
-    // the history, so its prompt rides only this one context.
-    let mut blocked = context_messages(&app.conversation.history);
-    blocked.push(ContextMessage::new(ContextRole::User, "not yet"));
-    let events = turn(&backend, "not yet", blocked);
+    // The blocked submission: the boundary rolls it back out of history, so
+    // its prompt exists only inside this one context.
+    let mut with_blocked = context_messages(&app.conversation.history);
+    with_blocked.push(ContextMessage::new(ContextRole::User, "not yet"));
+    let events = run_turn(&backend, "not yet", with_blocked);
     assert!(
         matches!(events.last(), Some(StreamEvent::PromptBlocked { .. })),
         "{events:?}"
     );
     assert_eq!(
-        requests.lock().expect("the request log").len(),
+        log.lock().expect("the request log").len(),
         2,
-        "nothing went out for the blocked prompt"
+        "a blocked prompt sends no request"
     );
 
     app.record_user_message("and now?");
     app.begin_stream();
-    let events = turn(
+    let events = run_turn(
         &backend,
         "and now?",
         context_messages(&app.conversation.history),
     );
-    fold(&mut app, events);
-    let next = requests.lock().expect("the request log")[2].clone();
-    let items = next["input"].as_array().expect("an input array");
-    let prefix = sent["input"].as_array().expect("an input array");
+    apply_events(&mut app, events);
+    let last = log.lock().expect("the request log")[2].clone();
+    let replay = last["input"].as_array().expect("an input array");
+    let prefix = first["input"].as_array().expect("an input array");
     assert_eq!(
-        &items[..4],
+        &replay[..4],
         &prefix[..4],
-        "the provider's own prefix survives the block"
+        "the provider's prefix outlives the block"
     );
 }

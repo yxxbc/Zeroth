@@ -1,5 +1,5 @@
-//! Subagent rendering: the live `● Running {n} agents…` tree, the recorded
-//! group cells, the footer roster, and the inline session view.
+//! How subagents are drawn: the live `● Running {n} agents…` tree, group cells
+//! once recorded, the footer roster, and the inline view of one agent session.
 //! See `docs/agents/agent-tool.md`.
 
 use super::theme::*;
@@ -7,100 +7,96 @@ use super::tool::{bullet_span, result_row, shown_args};
 use super::wrap::{cols, truncate_cols};
 use super::*;
 
-/// The group header's noun phrase: `2 agents` / `1 agent`.
-fn agent_count_phrase(count: usize) -> String {
-    if count == 1 {
-        agent_count(1)
-    } else {
-        agent_count(count)
+/// `1 agent` or `{n} agents`.
+fn plural_agent_count(count: usize) -> String {
+    match count {
+        1 => agent_count(1),
+        n => agent_count(n),
     }
 }
 
-/// ` · {n} tool use[s] · {tokens} tokens` — a tree row's counters clause
-/// (omitted while both are zero, and on a background-launch cell).
-fn agent_counters_clause(tool_uses: usize, tokens: u64) -> String {
-    let mut clause = String::new();
-    if tool_uses > 0 || tokens > 0 {
-        clause.push_str(&agent_tool_uses(tool_uses));
-        clause.push_str(&agent_tokens(&format_token_count(
-            usize::try_from(tokens).unwrap_or(usize::MAX),
-        )));
+/// The trailing ` · {n} tool use[s] · {tokens} tokens` of a tree row, empty
+/// while both counters are zero and on a background-launch cell.
+fn counters_suffix(tool_uses: usize, tokens: u64) -> String {
+    if tool_uses == 0 && tokens == 0 {
+        return String::new();
     }
-    clause
+    let uses = agent_tool_uses(tool_uses);
+    let count = format_token_count(usize::try_from(tokens).unwrap_or(usize::MAX));
+    uses + &agent_tokens(&count)
 }
 
-/// Clip `text` to `max` display columns, marking a cut with
-/// [`TOOL_HEADER_ELLIPSIS`].
-///
-/// Every agent activity row **clips, never wraps**: what it shows can be a
-/// whole `bash` command or an MCP argument blob, and a wrapped one would grow
-/// the tree (or the lone agent's cell) taller under counters that tick every
-/// frame.
-fn clip_cols(text: &str, max: usize) -> String {
+/// Clip `text` to `max` display columns, ending a cut with
+/// [`TOOL_HEADER_ELLIPSIS`] — rows clip, never wrap, so a live tree keeps its
+/// height while counters tick each frame.
+fn clip_activity(text: &str, max: usize) -> String {
     if cols(text) <= max {
-        return text.to_string();
+        return text.to_owned();
     }
     let mut clipped = truncate_cols(text, max.saturating_sub(cols(TOOL_HEADER_ELLIPSIS)));
     clipped.push_str(TOOL_HEADER_ELLIPSIS);
     clipped
 }
 
-/// The agent session view's composer label — ` {description} ` — clipped to
-/// what the top rule can spare, or `None` when it can spare nothing.
+/// The label for the agent session view's top rule — ` {description} ` cut to
+/// a share of the width — or `None` when the rule cannot spare a real label.
 ///
-/// The label is right-aligned *inside* the rule, and ratatui skids an
-/// over-wide right-aligned line off its **left** end rather than cutting its
-/// right: a wordy description therefore ate the whole frame and lost its own
-/// head, reading as a stray sentence with a `─` after it. So the budget is
-/// spent here instead — at most `width / AGENT_VIEW_LABEL_DIVISOR` columns
-/// for the label, its two padding spaces and the [`AGENT_VIEW_RULE_TAIL`]
-/// included, the description cut with [`TOOL_HEADER_ELLIPSIS`] — which keeps
-/// the *head* (what the agent is for) and always leaves the rest reading as a
-/// rule (`docs/agents/agent-tool.md`).
-///
-/// `None` once the budget cannot hold the mark **and** one real character
-/// beside it: a lone ` … ─` names nothing, so a rule that narrow keeps its
-/// frame rather than spending it on punctuation. A description that *fits*
-/// still rides there — the mark is what needs the room, and nothing is cut.
+/// Right-aligned rims in ratatui slide a wide row off their **left** rather
+/// than their right, so an over-long description once swallowed the frame and
+/// lost its own head. The budget is therefore spent here: at most
+/// `width / AGENT_VIEW_LABEL_DIVISOR` columns, covering the padding and
+/// [`AGENT_VIEW_RULE_TAIL`], with the rest reduced to
+/// [`TOOL_HEADER_ELLIPSIS`]. A rule too narrow to hold the mark plus one
+/// character keeps its plain frame instead of naming nothing
+/// (`docs/agents/agent-tool.md`).
 pub(super) fn agent_view_rule_label(description: &str, width: u16) -> Option<String> {
-    let chrome = cols(" ") * 2 + cols(AGENT_VIEW_RULE_TAIL);
+    let chrome = 2 * cols(" ") + cols(AGENT_VIEW_RULE_TAIL);
     let budget = (usize::from(width) / AGENT_VIEW_LABEL_DIVISOR).saturating_sub(chrome);
-    if cols(description) <= budget {
-        return (budget > 0).then(|| format!(" {description} "));
+    if budget == 0 || budget <= cols(TOOL_HEADER_ELLIPSIS) && cols(description) > budget {
+        return None;
     }
-    (budget > cols(TOOL_HEADER_ELLIPSIS)).then(|| format!(" {} ", clip_cols(description, budget)))
+    if cols(description) <= budget {
+        return Some(format!(" {description} "));
+    }
+    Some(format!(" {} ", clip_activity(description, budget)))
 }
 
-/// One `⎿  {activity}` row — the dim gutter (`prefix`: the tree's own
-/// indent + rail + corner, or the lone cell's [`TOOL_RESULT_PREFIX`]) and the
-/// clipped activity in `color`. The one row every agent's state is drawn as,
-/// so the tree and the lone cell can never drift apart.
-fn agent_activity_row(prefix: &str, activity: &str, color: Color, width: u16) -> Line<'static> {
+/// One `⎿  {activity}` row: the dim gutter (`prefix`) and the clipped activity
+/// in `color`. Every agent state draws through this one row builder, so a tree
+/// row and a lone cell cannot drift.
+fn activity_line(prefix: &str, activity: &str, color: Color, width: u16) -> Line<'static> {
+    let room = (width as usize).saturating_sub(cols(prefix)).max(1);
     Line::from(vec![
         Span::styled(prefix.to_string(), Style::new().fg(tool_dim_color())),
-        Span::styled(
-            clip_cols(
-                activity,
-                (width as usize).saturating_sub(cols(prefix)).max(1),
-            ),
-            Style::new().fg(color),
-        ),
+        Span::styled(clip_activity(activity, room), Style::new().fg(color)),
     ])
 }
 
-/// The activity row's colour: red once an agent has failed or been stopped,
-/// dim everywhere else (a status word is not news while it is working).
-fn agent_status_color(status: zeroth_model::types::AgentStatus) -> Color {
+/// Red once an agent failed or was stopped; dim while it is merely working —
+/// a status word is not news then.
+fn status_tone(status: zeroth_model::types::AgentStatus) -> Color {
+    use zeroth_model::types::AgentStatus;
     match status {
-        zeroth_model::types::AgentStatus::Failed
-        | zeroth_model::types::AgentStatus::Interrupted => tool_fail_color(),
+        AgentStatus::Failed | AgentStatus::Interrupted => tool_fail_color(),
         _ => tool_dim_color(),
     }
 }
 
-/// One agent's two tree rows: the connector + description + dim counters,
-/// then the rail + `⎿ {status}`. Rows truncate at the width (
-/// truncate-end), so the tree never wraps.
+/// Fit a description beside its counters inside `budget`: when both do not
+/// fit, the description gives way first and gains an ellipsis.
+fn fitted_description(description: String, counters: &str, budget: usize) -> String {
+    let reserved = cols(counters);
+    if cols(&description) + reserved <= budget {
+        return description;
+    }
+    let mut cut = truncate_cols(&description, budget.saturating_sub(reserved + 1));
+    cut.push('…');
+    cut
+}
+
+/// One agent's two tree rows: connector + description + counters, then the
+/// rail + `⎿ {status}` when a status is supplied. Both clip at the width, so
+/// the tree never wraps.
 fn agent_tree_rows(
     is_last: bool,
     description: &str,
@@ -111,22 +107,13 @@ fn agent_tree_rows(
     let budget = (width as usize)
         .saturating_sub(cols(AGENT_TREE_INDENT) + cols(AGENT_TREE_MID))
         .max(1);
-    let connector = if is_last {
-        AGENT_TREE_LAST
-    } else {
-        AGENT_TREE_MID
-    };
     let dim = Style::new().fg(tool_dim_color());
-    let mut description = description.to_string();
-    let counters_cols = cols(counters);
-    if cols(&description) + counters_cols > budget {
-        description = truncate_cols(&description, budget.saturating_sub(counters_cols + 1));
-        description.push('…');
-    }
-    let mut lines = vec![Line::from(vec![
+    let piece = if is_last { AGENT_TREE_LAST } else { AGENT_TREE_MID };
+    let label = fitted_description(description.to_owned(), counters, budget);
+    let mut rows = vec![Line::from(vec![
         Span::styled(AGENT_TREE_INDENT.to_string(), dim),
-        Span::styled(connector.to_string(), dim),
-        Span::styled(description, Style::new().fg(tool_output_color())),
+        Span::styled(piece.to_string(), dim),
+        Span::styled(label, Style::new().fg(tool_output_color())),
         Span::styled(counters.to_string(), dim),
     ])];
     if let Some((status, color)) = status {
@@ -135,21 +122,19 @@ fn agent_tree_rows(
         } else {
             AGENT_TREE_PIPE
         };
-        lines.push(agent_activity_row(
+        rows.push(activity_line(
             &format!("{AGENT_TREE_INDENT}{rail}{AGENT_TREE_CORNER}"),
             status,
             color,
             width,
         ));
     }
-    lines
+    rows
 }
 
-/// The group cell's `● {header}` row: the coloured bullet, the white header
-/// text, and a dim trailing hint. `blink` is the live tree's frame clock —
-/// the running tool bullet's own blink ([`bullet_span`]) — and `None` for a
-/// recorded group, which sits at rest.
-fn agent_group_header(
+/// The `● {text}{hint}` heading shared by the group cell and the lone cell:
+/// a coloured bullet with the running tool's blink, a name, and a dim hint.
+fn group_heading(
     color: Color,
     blink: Option<Duration>,
     text: String,
@@ -162,11 +147,10 @@ fn agent_group_header(
     ])
 }
 
-/// A **single** agent's `● Agent({description})` cell header — the tool-cell
-/// look a lone launch keeps instead of the group tree (`docs/agents/agent-tool.md`).
-/// `blink` as in [`agent_group_header`].
-fn agent_cell_header(color: Color, blink: Option<Duration>, description: &str) -> Line<'static> {
-    Line::from(vec![
+/// A lone agent's tool-cell heading, `● Agent({description})`, with an optional
+/// blink like [`group_heading`].
+fn solo_heading(color: Color, blink: Option<Duration>, description: &str) -> Line<'static> {
+    let mut spans = vec![
         bullet_span(color, blink, TOOL_BULLET),
         Span::styled(
             agent_label().to_string(),
@@ -174,74 +158,96 @@ fn agent_cell_header(color: Color, blink: Option<Duration>, description: &str) -
                 .fg(tool_name_color())
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            format!("({description})"),
-            Style::new().fg(tool_args_color()),
-        ),
-    ])
+    ];
+    spans.push(Span::styled(
+        format!("({description})"),
+        Style::new().fg(tool_args_color()),
+    ));
+    Line::from(spans)
 }
 
-/// The `Done ({n} tool uses · {tokens} tokens · {elapsed})` settle clause
-/// shared by the Ctrl+O cell footer and the single-agent committed cell. The
-/// runtime humanizes past a minute (`6m 2s`, never a bare `362s`) — the
-/// [`format_elapsed`] contract every runtime display shares.
-fn agent_done_clause(tool_uses: usize, tokens: u64, secs: u64) -> String {
-    agent_done(
-        tool_uses,
-        &format_token_count(usize::try_from(tokens).unwrap_or(usize::MAX)),
-        &format_elapsed(secs),
-    )
+/// The settle phrase for a clean finish: `Done ({n} tool uses · {tokens}
+/// tokens · {elapsed})`, the runtime humanized past a minute.
+fn done_phrase(tool_uses: usize, tokens: u64, secs: u64) -> String {
+    let formatted = format_token_count(usize::try_from(tokens).unwrap_or(usize::MAX));
+    agent_done(tool_uses, &formatted, &format_elapsed(secs))
 }
 
-/// The **live** cell of a lone agent — `● Agent({description})` over its
-/// sticky `⎿ {activity}` line (`Initializing…` before any event, then the
-/// newest call's `{Name}: {detail}` / `{Name}({args})`), instead of a
-/// one-row tree (`docs/agents/agent-tool.md`).
-///
-/// The activity row is the *tree row's* row: **dim and clipped**, whatever
-/// the agent is doing. A running call used to break that shape here alone —
-/// its white `Bash(…)` header wrapped over several rows above a `Running…`
-/// line — which read as the
-/// main turn's own running cell and grew the strip under a live counter.
-fn single_live_agent_lines(
+/// True when the delayed "background it" hint is due for a live cell.
+fn background_hint_due(app: &App, background: bool) -> bool {
+    !background
+        && app
+            .background_hint_elapsed()
+            .is_some_and(|elapsed| elapsed >= TOOL_BACKGROUND_HINT_DELAY)
+}
+
+/// The live cell of one agent: `● Agent({description})` over the sticky
+/// `⎿ {activity}` row (`Initializing…` first, then the newest call). The
+/// activity row stays dim and clipped like a tree row, whatever the agent is
+/// doing (`docs/agents/agent-tool.md`).
+fn lone_live_cell(
     app: &App,
     run: &zeroth_context::agents::AgentRun,
     background: bool,
     width: u16,
 ) -> Vec<Line<'static>> {
-    // The same blinking grey bullet a running tool cell has — this *is* the
-    // round's running cell (`docs/ui/tool-pulse.md`).
-    let mut lines = vec![agent_cell_header(
+    let mut rows = vec![solo_heading(
         tool_running_color(),
         Some(app.pulse()),
         &run.description,
     )];
-    lines.push(agent_activity_row(
+    let shown = run.activity_shown(|name, args| shown_args(name, args, app.path_display()));
+    rows.push(activity_line(
         TOOL_RESULT_PREFIX,
-        &run.activity_shown(|name, args| shown_args(name, args, app.path_display())),
-        agent_status_color(run.status),
+        &shown,
+        status_tone(run.status),
         width,
     ));
-    if !background
-        && app
-            .background_hint_elapsed()
-            .is_some_and(|elapsed| elapsed >= TOOL_BACKGROUND_HINT_DELAY)
-    {
-        lines.push(result_row(1, tool_background_hint().to_string()));
+    if background_hint_due(app, background) {
+        rows.push(result_row(1, tool_background_hint().to_string()));
     }
-    lines
+    rows
 }
 
-/// A **committed** agent group's tree cell (`docs/agents/agent-tool.md`):
-/// `● {n} background agents launched (↓ to manage · ctrl+o to expand)` over
-/// description-only rows for a background launch, else `● {n} agents
-/// finished (ctrl+o to expand)` over counter rows with a `⎿ Done` /
-/// `⎿ Interrupted` / `⎿ Failed` status row per agent — green bullet when
-/// every agent finished cleanly, red otherwise. A **lone** agent keeps the
-/// tool-cell look instead: `● Agent({description})` over `⎿ Done ({n} tool
-/// uses · {tokens} tokens · {elapsed})` and a dim `(ctrl+o to expand)` line
-/// — or `⎿ Running in the background (↓ to manage · ctrl+o to expand)` for
-/// a lone background launch.
+/// The lone agent's committed form: its heading over `⎿ Done (…)` — or the
+/// background/interrupted/failed settle — plus the dim expand hint when it did
+/// not run in the background.
+fn lone_committed_cell(
+    entry: &zeroth_model::types::AgentGroupEntry,
+    background: bool,
+    color: Color,
+) -> Vec<Line<'static>> {
+    let dim = Style::new().fg(tool_dim_color());
+    let mut rows = vec![solo_heading(color, None, &entry.description)];
+    let (settle, tone) = if background {
+        (agent_backgrounded().to_string(), tool_dim_color())
+    } else {
+        match entry.status {
+            status if status.is_final() && status.ok() => (
+                done_phrase(entry.tool_uses, entry.tokens, entry.secs),
+                tool_dim_color(),
+            ),
+            status if status.is_final() => (status.label().to_string(), tool_fail_color()),
+            status => (status.label().to_string(), tool_dim_color()),
+        }
+    };
+    rows.push(Line::from(vec![
+        Span::styled(TOOL_RESULT_PREFIX.to_string(), dim),
+        Span::styled(settle, Style::new().fg(tone)),
+    ]));
+    if !background {
+        rows.push(Line::from(vec![
+            Span::raw(INDENT.to_string()),
+            Span::styled(expand_hint().trim_start().to_string(), dim),
+        ]));
+    }
+    rows
+}
+
+/// A committed agent group's inline cell (`docs/agents/agent-tool.md`): a lone
+/// agent keeps the tool-cell look, while several show a tree under
+/// `● {n} agents finished …` or `● {n} background agents launched …`. The
+/// bullet is green only when every agent finished cleanly.
 #[must_use]
 pub fn agent_group_lines(
     group: &zeroth_model::types::AgentGroup,
@@ -252,78 +258,51 @@ pub fn agent_group_lines(
     } else {
         tool_fail_color()
     };
-    if let [entry] = group.agents.as_slice() {
-        let dim = Style::new().fg(tool_dim_color());
-        let mut lines = vec![agent_cell_header(color, None, &entry.description)];
-        let (settle, settle_color) = if group.background {
-            (agent_backgrounded().to_string(), tool_dim_color())
-        } else {
-            match entry.status {
-                zeroth_model::types::AgentStatus::Done => (
-                    agent_done_clause(entry.tool_uses, entry.tokens, entry.secs),
-                    tool_dim_color(),
-                ),
-                status if status.is_final() => (status.label().to_string(), tool_fail_color()),
-                status => (status.label().to_string(), tool_dim_color()),
-            }
-        };
-        lines.push(Line::from(vec![
-            Span::styled(TOOL_RESULT_PREFIX.to_string(), dim),
-            Span::styled(settle, Style::new().fg(settle_color)),
-        ]));
-        if !group.background {
-            lines.push(Line::from(vec![
-                Span::raw(INDENT.to_string()),
-                Span::styled(expand_hint().trim_start().to_string(), dim),
-            ]));
-        }
-        return lines;
+    if let [only] = group.agents.as_slice() {
+        return lone_committed_cell(only, group.background, color);
     }
-    let mut lines = if group.background {
-        vec![agent_group_header(
+    let mut rows = if group.background {
+        vec![group_heading(
             color,
             None,
             agent_launched(group.agents.len()),
             agent_manage_hint(),
         )]
     } else {
-        vec![agent_group_header(
+        vec![group_heading(
             color,
             None,
-            agent_finished(&agent_count_phrase(group.agents.len())),
+            agent_finished(&plural_agent_count(group.agents.len())),
             expand_hint(),
         )]
     };
     let count = group.agents.len();
-    for (i, entry) in group.agents.iter().enumerate() {
-        let is_last = i + 1 == count;
+    for (offset, entry) in group.agents.iter().enumerate() {
+        let last = offset + 1 == count;
         if group.background {
-            lines.extend(agent_tree_rows(
-                is_last,
+            rows.extend(agent_tree_rows(
+                last,
                 &entry.description,
                 "",
                 None,
                 width,
             ));
-        } else {
-            lines.extend(agent_tree_rows(
-                is_last,
-                &entry.description,
-                &agent_counters_clause(entry.tool_uses, entry.tokens),
-                Some((entry.status.label(), agent_status_color(entry.status))),
-                width,
-            ));
+            continue;
         }
+        rows.extend(agent_tree_rows(
+            last,
+            &entry.description,
+            &counters_suffix(entry.tool_uses, entry.tokens),
+            Some((entry.status.label(), status_tone(entry.status))),
+            width,
+        ));
     }
-    lines
+    rows
 }
 
-/// The **live** agent group's tree cell — the strip preview while the round's
-/// agents run: a blinking-grey `● Running {n} agents… (ctrl+o to expand)`
-/// header (the running tool cell's blink, `docs/ui/tool-pulse.md`) over
-/// live tree rows (counters ticking, the status row showing each agent's
-/// current activity). Rendered from the roster entries the live group names;
-/// an id already swept renders nothing (it settled long ago).
+/// The live group's strip cell: blinking-grey `● Running {n} agents…
+/// (ctrl+o to expand)` over live tree rows, or a lone agent's tool-cell look.
+/// Ids already swept from the roster simply render nothing.
 #[must_use]
 pub fn live_agent_group_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     let Some(live) = app.agent_group() else {
@@ -331,51 +310,38 @@ pub fn live_agent_group_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     };
     let runs: Vec<&zeroth_context::agents::AgentRun> =
         live.ids.iter().filter_map(|id| app.agent(id)).collect();
-    if runs.is_empty() {
-        return Vec::new();
+    match runs.as_slice() {
+        [] => return Vec::new(),
+        [only] => return lone_live_cell(app, only, live.background, width),
+        _ => {}
     }
-    // A lone agent keeps the tool-cell look — `● Agent({description})` over
-    // its live state — instead of a one-row tree (docs/agents/agent-tool.md).
-    if let [run] = runs.as_slice() {
-        return single_live_agent_lines(app, run, live.background, width);
-    }
-    let mut lines = vec![agent_group_header(
+    let mut rows = vec![group_heading(
         tool_running_color(),
         Some(app.pulse()),
-        agent_running(&agent_count_phrase(runs.len())),
+        agent_running(&plural_agent_count(runs.len())),
         expand_hint(),
     )];
     let count = runs.len();
-    for (i, run) in runs.iter().enumerate() {
-        let activity = run.activity_shown(|name, args| shown_args(name, args, app.path_display()));
-        lines.extend(agent_tree_rows(
-            i + 1 == count,
+    for (offset, run) in runs.iter().enumerate() {
+        let activity =
+            run.activity_shown(|name, args| shown_args(name, args, app.path_display()));
+        rows.extend(agent_tree_rows(
+            offset + 1 == count,
             &run.description,
-            &agent_counters_clause(run.tool_uses, run.tokens),
-            Some((activity.as_str(), agent_status_color(run.status))),
+            &counters_suffix(run.tool_uses, run.tokens),
+            Some((activity.as_str(), status_tone(run.status))),
             width,
         ));
     }
-    // The whole group can be moved to the background with Ctrl+B — the
-    // delayed discoverability hint, exactly like a running bash cell's
-    // (docs/tools/background.md). Live-only by construction.
-    if !live.background
-        && app
-            .background_hint_elapsed()
-            .is_some_and(|elapsed| elapsed >= TOOL_BACKGROUND_HINT_DELAY)
-    {
-        lines.push(result_row(1, tool_background_hint().to_string()));
+    if background_hint_due(app, live.background) {
+        rows.push(result_row(1, tool_background_hint().to_string()));
     }
-    lines
+    rows
 }
 
-/// A background agent's completion notice cell: the coloured `●` — green for
-/// a clean finish, red for a stop/failure — over the one-line headline
-/// (`Agent "{description}" finished · 35s`). The final response the notice
-/// carries is context-only, never rendered. See `docs/agents/agent-tool.md`.
-///
-/// A resume — the user started a settled agent again — is neither, so it
-/// wears the system notices' cyan (`docs/agents/agent-tools.md`).
+/// A background agent's completion notice: the coloured `●` (green clean, red
+/// stopped/failed, cyan resumed) over the one-line headline. The carried final
+/// response is context only and never drawn. See `docs/agents/agent-tool.md`.
 #[must_use]
 pub fn agent_notice_lines(
     notice: &zeroth_model::types::AgentNotice,
@@ -388,29 +354,28 @@ pub fn agent_notice_lines(
     } else {
         bg_notice_fail_color()
     };
-    let bullet_style = Style::new().fg(color).add_modifier(Modifier::BOLD);
-    let content_width = width.saturating_sub(BULLET_WIDTH).max(1);
-    wrap_text(&notice.headline(), content_width)
-        .into_iter()
-        .enumerate()
-        .map(|(i, line)| {
-            if i == 0 {
-                Line::from(vec![
-                    Span::styled(AI_BULLET.to_string(), bullet_style),
-                    Span::raw(line),
-                ])
-            } else {
-                Line::from(vec![Span::raw(INDENT.to_string()), Span::raw(line)])
-            }
-        })
-        .collect()
+    let bullet = Style::new().fg(color).add_modifier(Modifier::BOLD);
+    let room = width.saturating_sub(BULLET_WIDTH).max(1);
+    let mut rows = Vec::new();
+    for (i, line) in wrap_text(&notice.headline(), room).into_iter().enumerate() {
+        let spans = if i == 0 {
+            vec![
+                Span::styled(AI_BULLET.to_string(), bullet),
+                Span::raw(line),
+            ]
+        } else {
+            vec![Span::raw(INDENT.to_string()), Span::raw(line)]
+        };
+        rows.push(Line::from(spans));
+    }
+    rows
 }
 
-/// What one Ctrl+O agent cell renders — bridged from either a **recorded**
-/// [`zeroth_model::types::AgentGroupEntry`] or a **live** roster
-/// [`zeroth_context::agents::AgentRun`], so the two views share one renderer.
+/// One Ctrl+O agent cell's contents, bridged from a recorded
+/// [`zeroth_model::types::AgentGroupEntry`] or a live
+/// [`zeroth_context::agents::AgentRun`] so both use a single renderer.
 pub(super) struct AgentCellView {
-    /// The registry id — the header names it, since the lead addresses agents
+    /// The registry id; the header shows it because the lead addresses agents
     /// by it (`docs/agents/agent-tools.md`).
     pub(super) id: String,
     pub(super) description: String,
@@ -418,12 +383,22 @@ pub(super) struct AgentCellView {
     pub(super) background: bool,
     pub(super) prompt: String,
     pub(super) tool_headers: Vec<String>,
-    /// The live activity row (`Running…`) — live cells only.
+    /// The `Running…` row; live cells only.
     activity: Option<String>,
     pub(super) result: String,
     pub(super) tool_uses: usize,
     pub(super) tokens: u64,
     pub(super) secs: u64,
+}
+
+/// A history item's recorded tool header, if it is a tool item.
+fn recorded_header(item: &HistoryItem) -> Option<String> {
+    match item {
+        HistoryItem::Tool(tool) => {
+            Some(zeroth_app::app::tool_header_text(&tool.name, &tool.args))
+        }
+        _ => None,
+    }
 }
 
 impl AgentCellView {
@@ -447,21 +422,12 @@ impl AgentCellView {
         let mut tool_headers: Vec<String> = run
             .history
             .iter()
-            .filter_map(|item| match item {
-                HistoryItem::Tool(tool) => {
-                    Some(zeroth_app::app::tool_header_text(&tool.name, &tool.args))
-                }
-                _ => None,
-            })
+            .filter_map(recorded_header)
             .collect();
-        // The **running** call joins them — what the agent is doing right now
-        // is part of what it has done. Its not-yet-started `⎿ Waiting…`
-        // siblings do not: this cell lists headers with no status of their
-        // own, so a queued call would read as one the agent ran
-        // (`docs/tools/parallel-tools.md`). Once one resolves it is on the history
-        // walked above — an interrupt records each as `Interrupted by user`
-        // (`docs/input/interrupt.md`). The main transcript can show them live
-        // because `tool_full_lines` carries each call's status row.
+        // Add the **running** call: it is part of what the agent has done,
+        // unlike its queued `⎿ Waiting…` siblings, which this header-only cell
+        // would misrepresent as already run (`docs/tools/parallel-tools.md`).
+        // A resolved call is already on the history walked above.
         if let Some(running) = run
             .tool_queue
             .front()
@@ -472,6 +438,14 @@ impl AgentCellView {
                 &running.args,
             ));
         }
+        let activity = (!run.status.is_final()).then(|| {
+            let waiting = run.status == zeroth_model::types::AgentStatus::Pending;
+            if waiting {
+                agent_initializing().to_string()
+            } else {
+                tool_running().to_string()
+            }
+        });
         Self {
             id: run.id.clone(),
             description: run.description.clone(),
@@ -479,10 +453,7 @@ impl AgentCellView {
             background: run.background,
             prompt: run.prompt.clone(),
             tool_headers,
-            activity: (!run.status.is_final()).then(|| match run.status {
-                zeroth_model::types::AgentStatus::Pending => agent_initializing().to_string(),
-                _ => tool_running().to_string(),
-            }),
+            activity,
             result: run.result.clone().unwrap_or_default(),
             tool_uses: run.tool_uses,
             tokens: run.tokens,
@@ -491,31 +462,99 @@ impl AgentCellView {
     }
 }
 
-/// One agent's expanded Ctrl+O cell: the `● Agent({description})` header
-/// (bullet coloured by status), the `⎿ Prompt:` block, the nested tool-call
-/// headers it ran, the `⎿ Response:` block once a final response exists, and
-/// the `⎿ Done ({n} tool uses · {tokens} tokens · {s}s)` /
-/// `⎿ Interrupted` / `⎿ Failed` footer. See `docs/agents/agent-tool.md`.
+/// A `⎿  Label:` divider in the bold section colour.
+fn section_row(label: &str, dim: Style, section: Style) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(TOOL_RESULT_PREFIX.to_string(), dim),
+        Span::styled(label.to_string(), section),
+    ])
+}
+
+/// An indented, wrapped body block (prompt or response) beneath a section row.
+fn push_body(out: &mut Vec<Line<'static>>, text: &str, room: u16, ink: Style) {
+    for row in wrap_text(text, room) {
+        out.push(Line::from(vec![
+            Span::raw(AGENT_BODY_INDENT.to_string()),
+            Span::styled(row, ink),
+        ]));
+    }
+}
+
+/// The nested tool-header rows, rewritten through the session's path rule and
+/// wrapped under a hanging indent, followed by the live activity row.
+fn push_nested(
+    out: &mut Vec<Line<'static>>,
+    cell: &AgentCellView,
+    width: u16,
+    dim: Style,
+    ink: Style,
+    paths: &PathDisplay,
+) {
+    let room = width
+        .saturating_sub(cols(AGENT_NESTED_INDENT) as u16)
+        .max(1);
+    for header in &cell.tool_headers {
+        let displayed = match zeroth_app::app::file_tool_header(header) {
+            Some((name, path)) => {
+                zeroth_app::app::tool_header_text(name, &shown_args(name, path, paths))
+            }
+            None => header.clone(),
+        };
+        for (i, row) in wrap_text(&displayed, room).into_iter().enumerate() {
+            let pad = if i == 0 {
+                AGENT_NESTED_INDENT.to_string()
+            } else {
+                format!("{AGENT_NESTED_INDENT}  ")
+            };
+            out.push(Line::from(vec![Span::raw(pad), Span::styled(row, ink)]));
+        }
+    }
+    if let Some(activity) = &cell.activity {
+        out.push(Line::from(vec![
+            Span::raw(AGENT_NESTED_INDENT.to_string()),
+            Span::styled(activity.clone(), dim),
+        ]));
+    }
+}
+
+/// The settle footer's `(text, colour)`, if the cell has one.
+fn settle_footer(cell: &AgentCellView) -> Option<(String, Color)> {
+    use zeroth_model::types::AgentStatus;
+    match cell.status {
+        AgentStatus::Done => Some((
+            done_phrase(cell.tool_uses, cell.tokens, cell.secs),
+            tool_dim_color(),
+        )),
+        AgentStatus::Interrupted => Some((agent_interrupted().to_string(), tool_fail_color())),
+        AgentStatus::Failed => Some((agent_failed().to_string(), tool_fail_color())),
+        _ if cell.background => Some((tool_backgrounded().to_string(), tool_dim_color())),
+        _ => None,
+    }
+}
+
+/// One agent's expanded Ctrl+O cell: heading, `⎿ Prompt:` body, nested tool
+/// headers, an optional `⎿ Response:` body, and the settle footer.
+/// See `docs/agents/agent-tool.md`.
 pub(super) fn agent_cell_lines(
     cell: &AgentCellView,
     width: u16,
     paths: &PathDisplay,
 ) -> Vec<Line<'static>> {
-    let bullet_color = match cell.status {
+    let bullet = match cell.status {
         zeroth_model::types::AgentStatus::Done => tool_ok_color(),
         zeroth_model::types::AgentStatus::Failed
         | zeroth_model::types::AgentStatus::Interrupted => tool_fail_color(),
         _ => tool_running_color(),
     };
     let dim = Style::new().fg(tool_dim_color());
-    let white = Style::new().fg(tool_output_color());
+    let ink = Style::new().fg(tool_output_color());
     let section = Style::new()
         .fg(agent_section_color())
         .add_modifier(Modifier::BOLD);
-    let mut lines = vec![Line::from(vec![
+    let mut rows = vec![Line::from(vec![
         Span::styled(
             TOOL_BULLET.to_string(),
-            Style::new().fg(bullet_color).add_modifier(Modifier::BOLD),
+            Style::new().fg(bullet).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             agent_label().to_string(),
@@ -527,136 +566,59 @@ pub(super) fn agent_cell_lines(
             format!("({})", cell.description),
             Style::new().fg(tool_args_color()),
         ),
-        // The id, dim: what the lead's `AgentSend`/`AgentOutput` calls and its
-        // replies name the agent by (docs/agents/agent-tools.md).
         Span::styled(format!("{AGENT_ID_SEPARATOR}{}", cell.id), dim),
     ])];
-    // ⎿  Prompt: over the indented prompt body.
-    lines.push(Line::from(vec![
-        Span::styled(TOOL_RESULT_PREFIX.to_string(), dim),
-        Span::styled(agent_prompt_label().to_string(), section),
-    ]));
-    let body_width = width.saturating_sub(cols(AGENT_BODY_INDENT) as u16).max(1);
-    for row in wrap_text(&cell.prompt, body_width) {
-        lines.push(Line::from(vec![
-            Span::raw(AGENT_BODY_INDENT.to_string()),
-            Span::styled(row, white),
-        ]));
-    }
-    // The nested tool calls it ran (headers only — the agent session view has
-    // the full cells), then the live activity row.
+    rows.push(section_row(agent_prompt_label(), dim, section));
+    let body_room = width.saturating_sub(cols(AGENT_BODY_INDENT) as u16).max(1);
+    push_body(&mut rows, &cell.prompt, body_room, ink);
     if !cell.tool_headers.is_empty() || cell.activity.is_some() {
-        lines.push(Line::default());
-        let nested_width = width
-            .saturating_sub(cols(AGENT_NESTED_INDENT) as u16)
-            .max(1);
-        for header in &cell.tool_headers {
-            // A recorded `Name(args)` one-liner — a file tool's shows its
-            // path by the session's rule (`docs/tools/tools.md` *Path display*),
-            // every other as recorded; `app::file_tool_header` is the
-            // formatter's own inverse, so the grammar lives in one place.
-            let header = match zeroth_app::app::file_tool_header(header) {
-                Some((name, path)) => {
-                    zeroth_app::app::tool_header_text(name, &shown_args(name, path, paths))
-                }
-                None => header.clone(),
-            };
-            for (i, row) in wrap_text(&header, nested_width).into_iter().enumerate() {
-                let indent = if i == 0 {
-                    AGENT_NESTED_INDENT.to_string()
-                } else {
-                    format!("{AGENT_NESTED_INDENT}  ")
-                };
-                lines.push(Line::from(vec![
-                    Span::raw(indent),
-                    Span::styled(row, white),
-                ]));
-            }
-        }
-        if let Some(activity) = &cell.activity {
-            lines.push(Line::from(vec![
-                Span::raw(AGENT_NESTED_INDENT.to_string()),
-                Span::styled(activity.clone(), dim),
-            ]));
-        }
+        rows.push(Line::default());
+        push_nested(&mut rows, cell, width, dim, ink, paths);
     }
-    // ⎿  Response: once a final response exists.
     if !cell.result.is_empty() {
-        lines.push(Line::from(vec![
-            Span::styled(TOOL_RESULT_PREFIX.to_string(), dim),
-            Span::styled(agent_response_label().to_string(), section),
-        ]));
-        for row in wrap_text(&cell.result, body_width) {
-            lines.push(Line::from(vec![
-                Span::raw(AGENT_BODY_INDENT.to_string()),
-                Span::styled(row, white),
-            ]));
-        }
+        rows.push(section_row(agent_response_label(), dim, section));
+        push_body(&mut rows, &cell.result, body_room, ink);
     }
-    // The settle footer.
-    let footer: Option<(String, Color)> = match cell.status {
-        zeroth_model::types::AgentStatus::Done => Some((
-            agent_done_clause(cell.tool_uses, cell.tokens, cell.secs),
-            tool_dim_color(),
-        )),
-        zeroth_model::types::AgentStatus::Interrupted => {
-            Some((agent_interrupted().to_string(), tool_fail_color()))
-        }
-        zeroth_model::types::AgentStatus::Failed => {
-            Some((agent_failed().to_string(), tool_fail_color()))
-        }
-        _ if cell.background => Some((tool_backgrounded().to_string(), tool_dim_color())),
-        _ => None,
-    };
-    if let Some((text, color)) = footer {
-        lines.push(Line::from(vec![
+    if let Some((text, tone)) = settle_footer(cell) {
+        rows.push(Line::from(vec![
             Span::styled(TOOL_RESULT_PREFIX.to_string(), dim),
-            Span::styled(text, Style::new().fg(color)),
+            Span::styled(text, Style::new().fg(tone)),
         ]));
     }
-    lines
+    rows
 }
 
-/// A committed [`zeroth_model::types::AgentGroup`]'s Ctrl+O expansion: one
-/// [`agent_cell_lines`] cell per entry, blank-separated.
+/// A committed group's Ctrl+O expansion: one [`agent_cell_lines`] cell per
+/// agent, blank-separated.
 pub(super) fn agent_group_full_lines(
     group: &zeroth_model::types::AgentGroup,
     width: u16,
     paths: &PathDisplay,
 ) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
+    let mut rows = Vec::new();
     for (i, entry) in group.agents.iter().enumerate() {
-        if i > 0 {
-            lines.push(Line::default());
+        if i != 0 {
+            rows.push(Line::default());
         }
-        lines.extend(agent_cell_lines(
-            &AgentCellView::of_entry(entry, group.background),
-            width,
-            paths,
-        ));
+        let cell = AgentCellView::of_entry(entry, group.background);
+        rows.extend(agent_cell_lines(&cell, width, paths));
     }
-    lines
+    rows
 }
 
-/// How many rows the footer's agent roster occupies: 0 with no visible
-/// agents, else a blank spacer + the `● main` row + one row per agent.
-/// [`live_height`] adds this below the footer; [`render_live`] paints exactly
-/// these rows.
+/// The footer roster's height: 0 with no agents (outside full screen), else a
+/// spacer + the main row + one row per agent. In full screen the single
+/// session bar always shows when it has anything to say — an agent, the viewed
+/// agent, a focused shell or a live shell.
 #[must_use]
 pub fn agent_list_rows(app: &App) -> u16 {
     let agents = app.visible_agents().len();
     if app.fullscreen() {
-        // 运行中的 background shell 计数住在这一条上（`docs/ui/redesign.md`
-        // §1.11），所以有 shell 也要占这一行——否则计数无处可显，↓ 也没有焦点。
-        return if agents > 0
+        let busy = agents > 0
             || app.viewed_agent().is_some()
             || app.session_bar_focused().is_some()
-            || !app.background().is_empty()
-        {
-            SESSION_BAR_ROWS
-        } else {
-            0
-        };
+            || !app.background().is_empty();
+        return if busy { SESSION_BAR_ROWS } else { 0 };
     }
     if agents == 0 {
         return 0;
@@ -664,14 +626,43 @@ pub fn agent_list_rows(app: &App) -> u16 {
     u16::try_from(2 + agents).unwrap_or(u16::MAX)
 }
 
-/// The footer roster: a blank spacer, the main row, then one
-/// `{type}  {description} {elapsed} · ↓ {tokens} tokens` row per visible
-/// agent. The **filled `●` bullet + bright bold text mark the session in
-/// view** — `● main` normally, or the viewed agent's row inside its session
-/// view (main demoting to the dim `◯` ring) — while the `❯` marker belongs
-/// to the active ↑/↓ selection alone and leaves with it when the focus
-/// returns to the composer. Finished agents' bullets colour green/red for
-/// their linger. See `docs/agents/agent-tool.md`.
+/// The roster's `❯`/indent marker and its bullets.
+fn roster_marker(selected: bool) -> &'static str {
+    if selected {
+        AGENT_LIST_MARKER
+    } else {
+        AGENT_LIST_INDENT
+    }
+}
+
+fn roster_bullet(viewed: bool) -> &'static str {
+    if viewed {
+        AGENT_MAIN_BULLET
+    } else {
+        AGENT_ROW_BULLET
+    }
+}
+
+/// A roster row's text style: selection first, then the session in view, then
+/// dim. The viewed row is bold.
+fn roster_text_style(selected: bool, viewed: bool, dim: Style) -> Style {
+    let mut style = if selected {
+        Style::new().fg(menu_selected_color())
+    } else if viewed {
+        Style::new().fg(tool_output_color())
+    } else {
+        dim
+    };
+    if viewed {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    style
+}
+
+/// The footer roster: spacer, `● main`, then one line per visible agent. The
+/// filled bullet and bold text mark the session in view; `❯` belongs only to
+/// the ↑/↓ selection; settled agents keep their green/red bullet while they
+/// linger. See `docs/agents/agent-tool.md`.
 #[must_use]
 pub fn agent_list_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     let agents = app.visible_agents();
@@ -680,82 +671,41 @@ pub fn agent_list_lines(app: &App, width: u16) -> Vec<Line<'static>> {
     }
     let dim = Style::new().fg(tool_dim_color());
     let selection = app.agent_selection();
-    let mut lines = vec![Line::default()];
-    // The main row: the filled bullet only while the MAIN session is the one
-    // in view — an open agent view moves the highlight to that agent's row.
+    let mut rows = vec![Line::default()];
+
     let main_selected = selection == Some(0);
     let main_viewed = app.overlays.agent_view.is_none();
-    let marker = if main_selected {
-        AGENT_LIST_MARKER
-    } else {
-        AGENT_LIST_INDENT
-    };
-    let bullet = if main_viewed {
-        AGENT_MAIN_BULLET
-    } else {
-        AGENT_ROW_BULLET
-    };
-    let mut main_style = if main_selected {
-        Style::new().fg(menu_selected_color())
-    } else if main_viewed {
-        Style::new().fg(tool_output_color())
-    } else {
-        dim
-    };
-    if main_viewed {
-        main_style = main_style.add_modifier(Modifier::BOLD);
-    }
-    lines.push(Line::from(vec![
-        Span::styled(marker.to_string(), Style::new().fg(menu_selected_color())),
-        Span::styled(bullet.to_string(), main_style),
+    let main_style = roster_text_style(main_selected, main_viewed, dim);
+    rows.push(Line::from(vec![
+        Span::styled(
+            roster_marker(main_selected).to_string(),
+            Style::new().fg(menu_selected_color()),
+        ),
+        Span::styled(roster_bullet(main_viewed).to_string(), main_style),
         Span::styled(agent_main_label().to_string(), main_style),
     ]));
+
     for (i, run) in agents.iter().enumerate() {
         let selected = selection == Some(i + 1);
         let viewed = app.overlays.agent_view.as_deref() == Some(run.id.as_str());
-        // The `❯` marks the explicit ↑/↓ selection only — once Enter/Esc
-        // hand the keys back to the composer it leaves; the viewed session
-        // is marked by its filled bullet + bright row instead.
-        let marker = if selected {
-            AGENT_LIST_MARKER
-        } else {
-            AGENT_LIST_INDENT
-        };
-        let bullet = if viewed {
-            AGENT_MAIN_BULLET
-        } else {
-            AGENT_ROW_BULLET
-        };
+        let marker = roster_marker(selected);
+        let bullet = roster_bullet(viewed);
         let bullet_style = match run.status {
-            s if s.is_final() && s.ok() => Style::new().fg(tool_ok_color()),
-            s if s.is_final() => Style::new().fg(tool_fail_color()),
+            status if status.is_final() && status.ok() => Style::new().fg(tool_ok_color()),
+            status if status.is_final() => Style::new().fg(tool_fail_color()),
             _ if selected => Style::new().fg(menu_selected_color()),
             _ if viewed => Style::new()
                 .fg(tool_output_color())
                 .add_modifier(Modifier::BOLD),
             _ => dim,
         };
-        let mut text_style = if selected {
-            Style::new().fg(menu_selected_color())
-        } else if viewed {
-            Style::new().fg(tool_output_color())
-        } else {
-            dim
-        };
-        if viewed {
-            text_style = text_style.add_modifier(Modifier::BOLD);
-        }
-        // `{type}  {description}` truncated so the ` {elapsed} · ↓ {n} tokens`
-        // suffix always fits.
+        let text_style = roster_text_style(selected, viewed, dim);
+        // Keep ` {elapsed} · ↓ {n} tokens` intact; truncate the name instead.
         let mut suffix = format!(" {}", format_elapsed(run.runtime.as_secs()));
         if run.tokens > 0 {
-            suffix.push_str(&format!(
-                " · {}{}",
-                STATUS_ARROW_DOWN,
-                status_tokens(&format_token_count(
-                    usize::try_from(run.tokens).unwrap_or(usize::MAX)
-                ))
-            ));
+            let count =
+                format_token_count(usize::try_from(run.tokens).unwrap_or(usize::MAX));
+            suffix.push_str(&format!(" · {STATUS_ARROW_DOWN}{}", status_tokens(&count)));
         }
         let lead = format!("{marker}{bullet}");
         let budget = (width as usize)
@@ -766,21 +716,22 @@ pub fn agent_list_lines(app: &App, width: u16) -> Vec<Line<'static>> {
             name = truncate_cols(&name, budget.saturating_sub(1));
             name.push('…');
         }
-        lines.push(Line::from(vec![
-            Span::styled(marker.to_string(), Style::new().fg(menu_selected_color())),
+        rows.push(Line::from(vec![
+            Span::styled(
+                marker.to_string(),
+                Style::new().fg(menu_selected_color()),
+            ),
             Span::styled(bullet.to_string(), bullet_style),
             Span::styled(name, text_style),
             Span::styled(suffix, dim),
         ]));
     }
-    lines
+    rows
 }
 
-/// The roster selection's footer hint line — `↑/↓ to select · Enter to view`
-/// on the `● main` row, `Enter to view · x to stop` on a running agent, and
-/// `x to clear` once that agent has settled (a stop leaves the red row on the
-/// roster; the same key is what takes it off) — taking the footer's slot
-/// while the selection is active (the shell-mode-line pattern).
+/// The active roster selection's footer hint: `↑/↓ to select · Enter to view`
+/// on `● main`, `Enter to view · x to stop` on a running agent, `x to clear`
+/// once it settled. It takes the footer slot while the selection is live.
 #[must_use]
 pub fn agent_hint_line(app: &App) -> Line<'static> {
     let entries = match app.agent_selection() {
@@ -797,42 +748,29 @@ pub fn agent_hint_line(app: &App) -> Line<'static> {
             }
         }
     };
+    let key_style = Style::new().fg(shortcuts_key_color());
+    let text = Style::new().fg(footer_color());
     let mut spans = vec![Span::raw(FOOTER_INDENT)];
-    for (i, (key, label)) in entries.iter().enumerate() {
-        if i > 0 {
-            spans.push(Span::styled(
-                FOOTER_SEPARATOR.to_string(),
-                Style::new().fg(footer_color()),
-            ));
+    for (position, (key, label)) in entries.iter().enumerate() {
+        if position != 0 {
+            spans.push(Span::styled(FOOTER_SEPARATOR.to_string(), text));
         }
-        spans.push(Span::styled(
-            (*key).to_string(),
-            Style::new().fg(shortcuts_key_color()),
-        ));
-        spans.push(Span::styled(
-            (*label).to_string(),
-            Style::new().fg(footer_color()),
-        ));
+        spans.extend([
+            Span::styled((*key).to_string(), key_style),
+            Span::styled((*label).to_string(), text),
+        ]);
     }
     Line::from(spans)
 }
 
-/// The synthesized status for an **agent session view**'s strip — the viewed
-/// agent's own spinner line (`Working… (elapsed · ↓ tokens · esc to
-/// interrupt)` shape, without the interrupt hint's meaning changing: Esc
-/// leaves the view). Built per draw from the roster entry, the agent's open
-/// thinking phase included (`Thinking for Ns`, boundary-injected like the
-/// runtime — `docs/agents/agent-view-streaming.md`), its verb the one the agent
-/// walked to on its own clock
-/// ([`AgentRun::status_verb`](zeroth_context::agents::AgentRun::status_verb)) — the
-/// main line's rotation, whose past tense the agent's turn summary records
-/// (`docs/ui/status-indicator.md`).
+/// The synthesized strip status for an agent session view: the viewed agent's
+/// own verb and counters, including its open thinking phase, rotated on its
+/// own clock ([`AgentRun::status_verb`]). No tip — a subagent's line hangs
+/// none (`docs/ui/tips.md`, `docs/agents/agent-view-streaming.md`).
 #[must_use]
 pub fn agent_view_status(
     run: &zeroth_context::agents::AgentRun,
 ) -> zeroth_model::status::TurnStatus {
-    // The verb the run walked to on its own clock (`AgentRun::rotate_verb`);
-    // this per-draw copy is never ticked, so it carries no rotation of its own.
     let verb = run.status_verb();
     zeroth_model::status::TurnStatus {
         verb: verb.working,
@@ -845,29 +783,19 @@ pub fn agent_view_status(
         shell: false,
         retry: run.retry,
         offline: run.offline.clone(),
-        // A subagent's line hangs no tip (docs/ui/tips.md).
         tip: None,
     }
 }
 
-/// The agent session view's strip preview — the main strip's branches over
-/// the viewed agent's own state, in the same order
-/// ([`super::live::preview_lines`]): its live tool cells (the batch queue,
-/// blank-separated, a running command tailing its output), else its open
-/// thinking block, else its streaming reply's frontier. Empty when idle.
+/// The agent session view's strip preview — the main strip's branches over the
+/// viewed agent's state, in the same order: its live tool cells, else a
+/// streaming draft, else an open thinking block, else the reply frontier.
 ///
-/// `stream_preview` is the boundary's [`super::StreamRender::preview`] over
-/// the agent's buffer — **the rows its own commits have withheld**, which for
-/// a forming table or a fenced code line is the whole block, not one row. The
-/// fallback below (`None`: a unit test, or any caller without a render)
-/// re-renders the last line from the buffer, exactly as the main branch's
-/// does. Rendering that fallback while the commits withheld a whole block was
-/// the reported "streaming disappears" bug — `committed ++ preview` must be
-/// the reply here as much as in the main view (CLAUDE.md invariant 2,
-/// `docs/agents/agent-view-streaming.md`).
-///
-/// The [`preview_lines`]/[`preview_rows`] pair calls this for a viewed agent
-/// so the two agree.
+/// `stream_preview` is the boundary's withheld rows for the agent's buffer
+/// (whole blocks for a forming table/fence); the bare fallback re-renders the
+/// last line, as the main branch does. Mixing that fallback with withheld
+/// blocks was the "streaming disappears" bug — `committed ++ preview` must
+/// equal the reply (`docs/agents/agent-view-streaming.md`).
 pub(super) fn agent_view_preview_lines(
     run: &zeroth_context::agents::AgentRun,
     pulse: Duration,
@@ -876,26 +804,19 @@ pub(super) fn agent_view_preview_lines(
     paths: &PathDisplay,
 ) -> Vec<Line<'static>> {
     if !run.tool_queue.is_empty() {
-        let mut lines = Vec::new();
-        // A queued previewed call keeps the file it streamed, the main
-        // strip's rule (docs/ui/write-streaming.md).
+        let mut rows = Vec::new();
         let mut drafts = run.drafts().queued();
         for (i, tool) in run.tool_queue.iter().enumerate() {
-            if i > 0 {
-                lines.push(Line::default());
+            if i != 0 {
+                rows.push(Line::default());
             }
             let draft = zeroth_model::drafts::previewed_display(&tool.name)
                 .then(|| drafts.next())
                 .flatten();
-            // A live strip like the main one — the agent's running call
-            // blinks here too (`docs/ui/tool-pulse.md`) and a running command
-            // tails its streamed output under the `(Ns · wait …)` clock
-            // row, on its `⎿ Running…` row before any (`docs/ui/tool-streaming.md`). The
-            // elapsed is the **command's** own — boundary-injected per agent
-            // like the thinking phase's, `AgentRun::command_elapsed` — never
-            // the agent's whole `runtime`, which its status line shows: a
-            // call started a minute in used to open on `+N lines (60s)`.
-            lines.extend(super::live::live_call_lines(
+            // The call's own elapsed, never the agent's runtime, and a live
+            // strip so the running bullet blinks and the command tails its
+            // output (`docs/ui/tool-streaming.md`).
+            rows.extend(super::live::live_call_lines(
                 tool,
                 draft,
                 run.live_tail(),
@@ -905,54 +826,42 @@ pub(super) fn agent_view_preview_lines(
                 paths,
             ));
         }
-        return lines;
+        return rows;
     }
-    // A `write` the agent is still generating streams into its cell, the
-    // main strip's next branch (docs/ui/write-streaming.md).
     if run.drafts().previews().next().is_some() {
         return super::live::draft_preview_lines(run.drafts(), pulse, width, paths);
     }
-    // An open thinking phase previews its live block, after the tool branch
-    // and before the reply's — what is genuinely executing is what the user
-    // waits on, and the model cannot be streaming a reply while it thinks
-    // (the main strip's order, `docs/ui/thinking-stream.md`).
     if let Some(text) = run.reasoning() {
         return super::reasoning::live_reasoning_lines(text, pulse, width);
     }
-    if let Some(lines) = stream_preview {
-        return lines.to_vec();
+    if let Some(rows) = stream_preview {
+        return rows.to_vec();
     }
-    run.streaming
-        .as_deref()
-        .filter(|t| !t.is_empty())
-        .map(|text| {
-            message_lines(Role::Assistant, text, width)
-                .pop()
-                .unwrap_or_default()
-        })
+    let Some(text) = run.streaming.as_deref().filter(|text| !text.is_empty()) else {
+        return Vec::new();
+    };
+    message_lines(Role::Assistant, text, width)
+        .pop()
         .into_iter()
         .collect()
 }
 
-/// The strip's preview row count for a viewed agent — [`preview_rows`]' agent
-/// branch, mirroring its main one: a live tool queue or an open thinking
-/// phase size from the same walk the strip draws, while a **streaming reply**
-/// reports the boundary-injected frontier height
-/// ([`zeroth_app::app::App::stream_preview_rows`]), because only the boundary's
-/// `StreamRender` knows how many rows it withheld
-/// (`docs/agents/agent-view-streaming.md`, `docs/ui/table-streaming.md`).
+/// The strip preview's row count for a viewed agent: live work sizes from the
+/// same walk the strip draws, while a streaming reply reports the boundary's
+/// frontier height ([`App::stream_preview_rows`]) — only the boundary knows
+/// how many rows it withheld (`docs/agents/agent-view-streaming.md`).
 pub(super) fn agent_preview_rows(
     app: &App,
     run: &zeroth_context::agents::AgentRun,
     width: u16,
 ) -> u16 {
-    if run.tool_queue.is_empty()
+    let streaming_only = run.tool_queue.is_empty()
         && run.drafts().previews().next().is_none()
         && run.reasoning().is_none()
-        && run.streaming.as_deref().is_some_and(|t| !t.is_empty())
-    {
+        && run.streaming.as_deref().is_some_and(|text| !text.is_empty());
+    if streaming_only {
         return app.stream_preview_rows();
     }
-    u16::try_from(agent_view_preview_lines(run, app.pulse(), width, None, app.path_display()).len())
-        .unwrap_or(u16::MAX)
+    let rows = agent_view_preview_lines(run, app.pulse(), width, None, app.path_display());
+    u16::try_from(rows.len()).unwrap_or(u16::MAX)
 }

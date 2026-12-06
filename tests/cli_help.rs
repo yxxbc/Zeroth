@@ -1,102 +1,107 @@
-//! Integration proof of the `--help` page, the `[PROMPT]` grammar's errors
-//! and the version line (`docs/cli/cli.md`) against the **real built binary**
-//! (the `detached_exec.rs` pattern — cargo hands the path as
-//! `CARGO_BIN_EXE_zeroth`). Offline and deterministic: every invocation
-//! here prints and exits before the terminal boots, and the pipes cargo
-//! attaches are exactly the non-terminal streams the colour rule must
-//! answer with plain text.
+//! Checks the `--help` page, the `[PROMPT]` grammar's failures and the version
+//! line (documented in `docs/cli/cli.md`) by executing the **real binary** —
+//! cargo exposes it as `CARGO_BIN_EXE_zeroth`, the same trick `detached_exec.rs`
+//! uses. Everything here is offline and deterministic: each invocation prints
+//! and exits before the terminal starts, and the pipes cargo attaches are the
+//! non-terminal streams for which the colour rule has to emit plain text.
 
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::Command;
 
 use zeroth::cli::{self, HelpPage, HelpStyle};
 
-/// The TUI binary this test run just built.
-fn bin() -> PathBuf {
+/// One finished invocation, with its streams already decoded.
+struct Invocation {
+    code: Option<i32>,
+    out: String,
+    err: String,
+}
+
+impl Invocation {
+    fn passed(&self) -> bool {
+        self.code == Some(0)
+    }
+}
+
+/// The binary cargo built for this test target.
+fn binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_zeroth"))
 }
 
-/// Run `zeroth …` with its stdio piped (so nothing is a terminal).
-fn run(args: &[&str]) -> Output {
-    Command::new(bin())
+/// Execute `zeroth …` with all three standard streams piped.
+fn invoke(args: &[&str]) -> Invocation {
+    let finished = Command::new(binary())
         .args(args)
-        // The sessions dir is never reached by these paths, but keep the
-        // process off the developer's real config home regardless.
+        // These code paths never open the sessions directory, but a bogus
+        // config home keeps them away from the developer's own either way.
         .env(
             "ZEROTH_CONFIG_DIR",
             std::env::temp_dir().join("zeroth-cli-help-tests"),
         )
         .env_remove("NO_COLOR")
         .output()
-        .expect("binary runs")
+        .expect("the binary starts");
+    Invocation {
+        code: finished.status.code(),
+        out: String::from_utf8_lossy(&finished.stdout).into_owned(),
+        err: String::from_utf8_lossy(&finished.stderr).into_owned(),
+    }
 }
 
-fn stdout(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stdout).to_string()
+/// The main help page as the CLI module renders it for a pipe.
+fn plain_main_help() -> String {
+    format!("{}\n", cli::help(HelpPage::Main, HelpStyle::Plain))
 }
 
-fn stderr(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stderr).to_string()
+#[test]
+fn version_is_the_binary_name_and_package_version() {
+    let call = invoke(&["--version"]);
+    assert!(call.passed(), "{}", call.err);
+    assert_eq!(call.out, format!("zeroth {}\n", env!("CARGO_PKG_VERSION")));
 }
 
 #[test]
 fn piped_help_is_the_plain_main_page_byte_for_byte() {
     for flag in ["--help", "-h"] {
-        let out = run(&[flag]);
-        assert!(out.status.success(), "{}", stderr(&out));
-        // `println!` supplies the one trailing newline; no escapes off a tty.
-        assert_eq!(
-            stdout(&out),
-            format!("{}\n", cli::help(HelpPage::Main, HelpStyle::Plain))
-        );
-        assert!(!stdout(&out).contains('\x1b'), "no escapes on a pipe");
-        assert!(stderr(&out).is_empty(), "{}", stderr(&out));
+        let call = invoke(&[flag]);
+        assert!(call.passed(), "{}", call.err);
+        // `println!` adds the single trailing newline; a pipe gets no escapes.
+        assert_eq!(call.out, plain_main_help());
+        assert!(!call.out.contains('\x1b'), "a pipe must not receive escapes");
+        assert!(call.err.is_empty(), "{}", call.err);
     }
 }
 
 #[test]
-fn the_help_page_opens_on_the_product_name_and_names_the_prompt() {
-    let text = stdout(&run(&["--help"]));
+fn help_opens_on_the_product_name_and_mentions_the_prompt() {
+    let text = invoke(&["--help"]).out;
     assert_eq!(text.lines().next(), Some(zeroth::APP_NAME));
-    assert!(text.contains("Usage: zeroth [OPTIONS] [PROMPT]"), "{text}");
-    assert!(text.contains("\nArguments:\n  [PROMPT]"), "{text}");
-    assert!(text.contains("\nCommands:\n  update"), "{text}");
+    for expected in [
+        "Usage: zeroth [OPTIONS] [PROMPT]",
+        "\nArguments:\n  [PROMPT]",
+        "\nCommands:\n  update",
+        "\nOptions:\n  -c, --continue",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in {text}");
+    }
     assert!(!text.contains("mcp"), "{text}");
-    assert!(text.contains("\nOptions:\n  -c, --continue"), "{text}");
 }
 
 #[test]
-fn mcp_before_help_is_a_prompt_not_a_subcommand() {
-    let out = run(&["mcp", "--help"]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(
-        stdout(&out),
-        format!("{}\n", cli::help(HelpPage::Main, HelpStyle::Plain))
-    );
-    assert_eq!(stdout(&out).lines().next(), Some(zeroth::APP_NAME));
+fn mcp_before_help_is_read_as_a_prompt_not_a_subcommand() {
+    let call = invoke(&["mcp", "--help"]);
+    assert!(call.passed(), "{}", call.err);
+    assert_eq!(call.out, plain_main_help());
+    assert_eq!(call.out.lines().next(), Some(zeroth::APP_NAME));
 }
 
 #[test]
-fn version_prints_the_bin_name_and_version() {
-    let out = run(&["--version"]);
-    assert!(out.status.success(), "{}", stderr(&out));
+fn an_unknown_flag_is_the_clap_trailer_on_stderr_and_exits_two() {
+    let call = invoke(&["--frobnicate"]);
+    assert_eq!(call.code, Some(2));
+    assert!(call.out.is_empty(), "stdout stays empty: {}", call.out);
     assert_eq!(
-        stdout(&out),
-        format!("zeroth {}\n", env!("CARGO_PKG_VERSION"))
-    );
-}
-
-#[test]
-fn a_grammar_error_is_the_clap_shaped_trailer_on_stderr_with_exit_2() {
-    let out = run(&["--frobnicate"]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(
-        stdout(&out).is_empty(),
-        "nothing on stdout: {}",
-        stdout(&out)
-    );
-    assert_eq!(
-        stderr(&out),
+        call.err,
         format!(
             "{}\n",
             cli::usage_error(
@@ -106,60 +111,61 @@ fn a_grammar_error_is_the_clap_shaped_trailer_on_stderr_with_exit_2() {
             )
         )
     );
-    let text = stderr(&out);
-    assert!(text.starts_with("error: "), "{text}");
+    assert!(call.err.starts_with("error: "), "{}", call.err);
     assert!(
-        text.contains("\nUsage: zeroth [OPTIONS] [PROMPT]\n"),
-        "{text}"
-    );
-    assert!(
-        text.ends_with("For more information, try '--help'.\n"),
-        "{text}"
-    );
-    assert!(!text.contains('\x1b'), "no escapes on a pipe");
-}
-
-#[test]
-fn two_positionals_name_the_second_with_the_quote_hint() {
-    let out = run(&["fix", "the bug"]);
-    assert_eq!(out.status.code(), Some(2));
-    let text = stderr(&out);
-    assert!(
-        text.contains("error: unexpected argument: the bug"),
-        "{text}"
-    );
-    assert!(text.contains("quote the prompt"), "{text}");
-}
-
-#[test]
-fn a_prompt_with_the_bare_picker_is_refused() {
-    let out = run(&["fix it", "--resume"]);
-    assert_eq!(out.status.code(), Some(2));
-    let text = stderr(&out);
-    assert!(
-        text.contains("error: --resume needs a session id"),
-        "{text}"
-    );
-    assert!(text.contains("--continue"), "{text}");
-}
-
-#[test]
-fn a_blank_prompt_is_refused() {
-    let out = run(&["   "]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(
-        stderr(&out).contains("error: the prompt is empty"),
+        call.err.contains("\nUsage: zeroth [OPTIONS] [PROMPT]\n"),
         "{}",
-        stderr(&out)
+        call.err
+    );
+    assert!(
+        call.err.ends_with("For more information, try '--help'.\n"),
+        "{}",
+        call.err
+    );
+    assert!(!call.err.contains('\x1b'), "a pipe must not receive escapes");
+}
+
+#[test]
+fn two_positionals_get_the_quote_hint_for_the_second() {
+    let call = invoke(&["fix", "the bug"]);
+    assert_eq!(call.code, Some(2));
+    assert!(
+        call.err.contains("error: unexpected argument: the bug"),
+        "{}",
+        call.err
+    );
+    assert!(call.err.contains("quote the prompt"), "{}", call.err);
+}
+
+#[test]
+fn a_prompt_alongside_the_bare_picker_is_refused() {
+    let call = invoke(&["fix it", "--resume"]);
+    assert_eq!(call.code, Some(2));
+    assert!(
+        call.err.contains("error: --resume needs a session id"),
+        "{}",
+        call.err
+    );
+    assert!(call.err.contains("--continue"), "{}", call.err);
+}
+
+#[test]
+fn an_all_whitespace_prompt_is_refused() {
+    let call = invoke(&["   "]);
+    assert_eq!(call.code, Some(2));
+    assert!(
+        call.err.contains("error: the prompt is empty"),
+        "{}",
+        call.err
     );
 }
 
 #[test]
-fn former_mcp_commands_follow_the_regular_positional_prompt_grammar() {
-    let out = run(&["mcp", "add"]);
-    assert_eq!(out.status.code(), Some(2));
+fn retired_mcp_subcommands_obey_the_ordinary_prompt_grammar() {
+    let call = invoke(&["mcp", "add"]);
+    assert_eq!(call.code, Some(2));
     assert_eq!(
-        stderr(&out),
+        call.err,
         format!(
             "{}\n",
             cli::usage_error(

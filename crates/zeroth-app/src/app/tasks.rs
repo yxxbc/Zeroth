@@ -1,20 +1,19 @@
 use super::*;
 
-/// One resolved task tool call — [`ToolCall`]'s cell-less sibling. It renders
-/// **nothing** inline (hides these calls; the live checklist is
-/// their display) but is recorded for everything else: the Ctrl+O transcript
-/// expands it as an ordinary tool cell ([`TaskCallRecord::as_tool_call`]),
-/// the derived context replays it natively so the model keeps its memory of
-/// the call, the rollout round-trips it, and the **post-call snapshot** it
-/// carries is what `/resume` and the Esc-Esc backtrack restore the list from
-/// (the last record before the cut holds the state the conversation had
-/// there). See `docs/tools/task-tools.md`.
 impl App {
-    /// Record one resolved task tool call (the boundary's handler for
-    /// [`zeroth_kernel::stream::StreamEvent::TaskCall`]): append the hidden history
-    /// record, install the post-call snapshot as the live checklist, and
-    /// charge the result text to the token tally exactly like a visible tool
-    /// result (`↑` — it is uploaded back next round).
+    /// Keeps one task-tool invocation that has finished: its hidden
+    /// [`HistoryItem::TaskCall`] entry joins the conversation, the snapshot it
+    /// brought becomes the current checklist, and its result is billed to the
+    /// token tally the way a rendered tool result is (`↑`, since it goes back
+    /// to the provider next round).
+    ///
+    /// The record stays invisible inline — the checklist is what the user
+    /// sees — yet everything else treats it as a normal call: Ctrl+O expands
+    /// it through [`TaskCallRecord::as_tool_call`], the derived context sends
+    /// it again so the model remembers making it, rollouts carry it, and the
+    /// snapshot it holds is the state `/resume` and Esc-Esc backtracking
+    /// rebuild the list from (whatever the last record before the cut saw).
+    /// The format is documented in `docs/tools/task-tools.md`.
     pub fn record_task_call(
         &mut self,
         name: &str,
@@ -24,25 +23,28 @@ impl App {
         ok: bool,
         tasks: zeroth_state::tasks::TaskStore,
     ) {
-        // The round's calls are all made (docs/ui/write-streaming.md).
+        // Every call of this round has been emitted by now
+        // (docs/ui/write-streaming.md).
         self.turn.tool_drafts.seal();
-        if let Some(turn) = self.turn.status.as_mut() {
-            turn.tokens += count_tokens(output);
-            turn.arrow = TokenArrow::Up;
+        if let Some(status) = self.turn.status.as_mut() {
+            status.arrow = TokenArrow::Up;
+            status.tokens += count_tokens(output);
         }
-        // The round's identity (docs/providers/prompt-caching.md): the batch every
-        // record of the round shares, and the provider's id of the next
-        // task call the round announced.
-        let (call_id, batch, position) = match self.round.as_mut() {
-            Some(round) => {
-                let batch = Some(round.batch);
-                match round.take_task_call() {
-                    Some((position, call)) => (Some(call.id.clone()), batch, Some(position)),
-                    None => (None, batch, None),
-                }
+
+        // Identify the round (docs/providers/prompt-caching.md): records from
+        // one round share its batch, and the provider-issued id belongs to
+        // the next task call that round announced.
+        let mut call_id = None;
+        let mut batch = None;
+        let mut position = None;
+        if let Some(round) = self.round.as_mut() {
+            batch = Some(round.batch);
+            if let Some((index, call)) = round.take_task_call() {
+                call_id = Some(call.id.clone());
+                position = Some(index);
             }
-            None => (None, None, None),
-        };
+        }
+
         self.conversation
             .history
             .push(HistoryItem::TaskCall(TaskCallRecord {
@@ -51,71 +53,69 @@ impl App {
                 arguments: arguments.to_string(),
                 output: output.to_string(),
                 ok,
-                timestamp: self.now_stamp(),
-                tasks: tasks.clone(),
                 call_id,
                 batch,
                 position,
+                timestamp: self.now_stamp(),
+                tasks: tasks.clone(),
             }));
         self.tasks = tasks;
     }
 
-    /// **Retire a finished plan** at the turn boundary: once every task is
-    /// completed the list has done its job, so it is dropped whole — the
-    /// checklist stops showing *and stays gone*, and the next plan the model
-    /// starts is genuinely new rather than the old ticks with a fresh row
-    /// appended (the user-reported reappearance). The all-green moment is
-    /// still seen: the sweep runs at the **end** of the turn that completed
-    /// it, so those rows stand under the spinner until then.
+    /// Drops a plan that has run out of work at the end of a turn. Once all
+    /// of its tasks are complete the checklist has served its purpose, so the
+    /// whole list goes away: it disappears from the strip and does not return
+    /// on the next turn, and a plan the model starts later is a fresh one
+    /// instead of old completed rows plus a new entry (the reappearance users
+    /// reported). The completed state is still visible for the rest of the
+    /// turn that finished it, because this sweep happens only at the
+    /// boundary.
     ///
-    /// A plan with any work left is untouched — it rides every later turn,
-    /// the reference transcript's "continue" flow. Returns whether anything
-    /// was retired, so the boundary knows to re-sync the shared registry
-    /// (the model's next `tasklist` must agree with the strip). See
-    /// `docs/tools/task-tools.md`.
+    /// Any unfinished work keeps the plan alive across later turns, matching
+    /// the reference transcript's "continue" behaviour. The return value says
+    /// whether a plan was dropped, which tells the boundary to refresh the
+    /// shared registry so a following `tasklist` call agrees with the strip.
+    /// See `docs/tools/task-tools.md`.
     pub fn retire_finished_tasks(&mut self) -> bool {
         self.tasks.retire_if_finished()
     }
 
-    /// The live task list — what the checklist under the status line renders
-    /// and the boundary syncs the shared registry from after a rewind.
+    /// The current task list: the source for the checklist beneath the status
+    /// line and for the registry sync that follows a rewind.
     #[must_use]
     pub const fn tasks(&self) -> &zeroth_state::tasks::TaskStore {
         &self.tasks
     }
 
-    /// The spinner-verb override while some task is in progress: the first
-    /// such task's `activeForm` (or its subject) — rule — else
-    /// `None` and the turn's own verb stands. Derived, never stored, so
-    /// completing the task snaps the verb back mid-turn
+    /// The spinner verb to use while a task is running: the `activeForm` of
+    /// the first such task, or its subject when no active form is set. `None`
+    /// means the turn's own verb applies. This is computed on demand rather
+    /// than stored, so finishing a task changes the verb immediately
     /// (`ui::status_line_with_verb`).
     #[must_use]
     pub fn task_verb(&self) -> Option<&str> {
         self.tasks.running_form()
     }
 
-    /// Re-derive the checklist after a **history rewind** (a `/resume` load,
-    /// a backtrack truncation): the last [`HistoryItem::TaskCall`] record
-    /// still in history carries the state the conversation had there; none
-    /// means no tasks. `/clear` passes through here too via its empty
-    /// history.
+    /// Rebuilds the checklist after history is rewound — by a `/resume` load
+    /// or a backtrack truncation. The newest [`HistoryItem::TaskCall`] left
+    /// in the history carries the list as it stood at that point; without one
+    /// there were no tasks. `/clear` takes this path too, over empty history.
     ///
-    /// The restored snapshot is retired by the same rule as a live one
+    /// The restored list is swept by the same rule as a live one
     /// ([`retire_finished_tasks`](Self::retire_finished_tasks)): a rewind
-    /// lands *between* turns, so a plan that was already finished there is
-    /// finished now — restoring its ticks would put back exactly what the
-    /// retirement removed.
+    /// falls between turns, so a plan already complete at that point is
+    /// complete now, and bringing its rows back would undo the earlier
+    /// retirement.
     pub(super) fn reset_tasks_from_history(&mut self) {
-        self.tasks = self
-            .conversation
-            .history
-            .iter()
-            .rev()
-            .find_map(|item| match item {
-                HistoryItem::TaskCall(record) => Some(record.tasks.clone()),
-                _ => None,
-            })
-            .unwrap_or_default();
+        let saved = self.conversation.history.iter().rev().find_map(|item| {
+            if let HistoryItem::TaskCall(record) = item {
+                Some(record.tasks.clone())
+            } else {
+                None
+            }
+        });
+        self.tasks = saved.unwrap_or_default();
         self.tasks.retire_if_finished();
     }
 }

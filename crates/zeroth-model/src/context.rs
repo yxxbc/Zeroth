@@ -1,154 +1,147 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// The wire role a context message is sent as.
+/// How a context message is labelled on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextRole {
-    /// The provider-side instructions — only ever the backend's system
-    /// prompt, at the front of the request. TUI notices ride as bracketed
-    /// `user` notes instead: some OpenAI-compatible providers reject a
-    /// `system` role that is not the leading message, and the Responses wire
-    /// has no per-message system item at all — it hoists `system`/`developer`
-    /// into `instructions` (`src/llm/responses.rs`).
+    /// Provider-side instructions. This is reserved for the backend's system
+    /// prompt, which always leads the request. TUI notices are bracketed
+    /// `user` notes instead, because a few OpenAI-compatible providers refuse
+    /// a `system` message that is not first, and the Responses wire lifts
+    /// `system`/`developer` into `instructions` with no per-message system
+    /// item (`src/llm/responses.rs`).
     System,
-    /// The human: typed messages, `!` shell runs, and bracketed TUI notices.
+    /// A person: typed input, `!` shell runs, bracketed TUI notices.
     User,
-    /// The model: reply text and the tool calls it requested.
+    /// The model: reply text, plus any tool calls it asked for.
     Assistant,
-    /// A tool result — the output of a model tool call, paired back to its
-    /// assistant `tool_calls` entry by [`ContextMessage::tool_call_id`]. The
-    /// Chat Completions `role:"tool"` message.
+    /// The output of a model tool call. It answers the assistant entry whose
+    /// `tool_calls` carry the same id ([`ContextMessage::tool_call_id`]) and
+    /// is sent as the Chat Completions `role:"tool"` message.
     Tool,
 }
 
 impl ContextRole {
-    /// The OpenAI-compatible `role` string.
+    /// The `role` string sent to OpenAI-compatible backends.
     #[must_use]
     pub const fn wire_name(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::User => "user",
-            Self::Assistant => "assistant",
-            Self::Tool => "tool",
-        }
+        const WIRE_NAMES: [&str; 4] = ["system", "user", "assistant", "tool"];
+        WIRE_NAMES[self as usize]
     }
 }
 
-/// One entry of an assistant message's native `tool_calls` array: the model's
-/// request to run a tool, replayed on later turns in the provider-native Chat
-/// Completions shape (see `docs/architecture/context.md`). `id` pairs it to the following
-/// `tool`-role result; `name` is the wire tool name (`bash`/`read`/`write`/
-/// `edit`); `arguments` is a JSON argument object.
+/// One entry of an assistant message's native `tool_calls`: a tool run the
+/// model asked for, replayed on later turns in the provider-native Chat
+/// Completions shape (see `docs/architecture/context.md`). `id` links it to the
+/// `tool`-role result that follows; `name` is the wire tool name
+/// (`bash`/`read`/`write`/`edit`); `arguments` is a JSON object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextToolCall {
-    pub id: String,
     pub name: String,
     pub arguments: String,
+    pub id: String,
 }
 
 impl ContextToolCall {
-    /// A tool call with the given id, wire name, and JSON arguments.
+    /// Build a call from its id, wire name, and JSON arguments.
     #[must_use]
     pub fn new(
-        id: impl Into<String>,
-        name: impl Into<String>,
-        arguments: impl Into<String>,
+        call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        args: impl Into<String>,
     ) -> Self {
         Self {
-            id: id.into(),
-            name: name.into(),
-            arguments: arguments.into(),
+            name: tool_name.into(),
+            arguments: args.into(),
+            id: call_id.into(),
         }
     }
 }
 
-/// One raw message of the context window: the role it is sent as, the raw text
-/// (verbatim user/assistant content, a `$ command` shell transcript, or a
-/// bracketed notice), the temp-file paths of a user message's Ctrl+V image
-/// attachments (a vision backend re-encodes them each turn; see
-/// `docs/input/image-paste.md`), the native `tool_calls` an assistant entry requested,
-/// and — on a `tool`-role entry — the id of the call it answers.
+/// A raw window message. It carries the role it is sent as; the text itself
+/// (verbatim content, a `$ command` transcript, or a bracketed notice); the
+/// temp-file paths behind a user message's Ctrl+V images, which a vision
+/// backend re-encodes every turn (`docs/input/image-paste.md`); the native
+/// `tool_calls` of an assistant entry; and, for a `tool` entry, the id of the
+/// call being answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextMessage {
     pub role: ContextRole,
     pub text: String,
     pub images: Vec<PathBuf>,
-    /// The native tool calls this assistant entry requested — non-empty only on
-    /// an [`ContextRole::Assistant`] entry (its `content` may then be empty).
+    /// Calls this assistant entry requested. Only an
+    /// [`ContextRole::Assistant`] entry sets these, and its content may be
+    /// empty when it does.
     pub tool_calls: Vec<ContextToolCall>,
-    /// The call id a [`ContextRole::Tool`] result answers — `Some` only on a
-    /// tool entry.
+    /// The answered call id, set only on a [`ContextRole::Tool`] entry.
     pub tool_call_id: Option<String>,
 }
 
 impl ContextMessage {
-    /// A plain (imageless, tool-less) context message.
-    #[must_use]
-    pub fn new(role: ContextRole, text: impl Into<String>) -> Self {
+    /// The shared skeleton: the role and text filled in, every optional part
+    /// left empty.
+    fn bare(role: ContextRole, text: String) -> Self {
         Self {
             role,
-            text: text.into(),
+            text,
             images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         }
     }
 
-    /// An assistant entry carrying native tool calls (its `text`/content may be
-    /// empty when the model only called tools).
+    /// A message with no images and no tool traffic.
+    #[must_use]
+    pub fn new(role: ContextRole, text: impl Into<String>) -> Self {
+        Self::bare(role, text.into())
+    }
+
+    /// An assistant entry whose content may be empty because it consists
+    /// mostly of native tool calls.
     #[must_use]
     pub fn assistant_tool_calls(text: impl Into<String>, tool_calls: Vec<ContextToolCall>) -> Self {
         Self {
-            role: ContextRole::Assistant,
-            text: text.into(),
-            images: Vec::new(),
             tool_calls,
-            tool_call_id: None,
+            ..Self::bare(ContextRole::Assistant, text.into())
         }
     }
 
-    /// A `tool`-role result answering the call `id`.
+    /// A tool result answering call `id`.
     #[must_use]
     pub fn tool_result(id: impl Into<String>, output: impl Into<String>) -> Self {
         Self {
-            role: ContextRole::Tool,
-            text: output.into(),
-            images: Vec::new(),
-            tool_calls: Vec::new(),
             tool_call_id: Some(id.into()),
+            ..Self::bare(ContextRole::Tool, output.into())
         }
     }
 }
 
-/// One tool the next request offers the model: its wire name and its schema
-/// serialized exactly as the client keeps it — what the page counts a tool's
-/// share of the window from. The client keeps the chat-completions shape; a
-/// wire that translates it (Anthropic, Responses, Ollama) frames the same
-/// fields its own way, a few tokens either side.
+/// A tool offered to the model on the next request. `schema` is kept exactly
+/// as the client serializes it, which is what the page uses to count the
+/// tool's slice of the window. The client's shape is Chat Completions; wires
+/// that translate it (Anthropic, Responses, Ollama) reframe the same fields
+/// and differ by a few tokens.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ToolDefinition {
-    /// The wire name the model calls it by (`bash`, `web_search`).
+    /// The name the model calls the tool by (`bash`, `web_search`).
     pub name: String,
-    /// The whole Chat Completions `{"type":"function",…}` entry, as JSON.
+    /// The entire `{"type":"function",…}` Chat Completions entry, as JSON.
     pub schema: String,
 }
 
 impl ToolDefinition {
-    /// The definition of one Chat Completions tool spec — the
-    /// `{"type":"function","function":{"name":…}}` entry a client's `tools`
-    /// array holds.
+    /// Convert one Chat Completions tool spec — an entry of a client's
+    /// `tools` array, shaped `{"type":"function","function":{"name":…}}`.
     #[must_use]
     pub fn from_spec(spec: &serde_json::Value) -> Self {
+        let name = spec["function"]["name"].as_str().unwrap_or_default();
         Self {
-            name: spec["function"]["name"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string(),
+            name: name.to_string(),
             schema: spec.to_string(),
         }
     }
 
-    /// The definitions of a whole spec set, in its order.
+    /// Convert a whole spec set, keeping its order.
     #[must_use]
     pub fn from_specs(specs: &[serde_json::Value]) -> Arc<[Self]> {
         specs.iter().map(Self::from_spec).collect()
