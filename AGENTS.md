@@ -21,6 +21,11 @@
 
 > 一个二进制，一种界面。任何“再加一个模式”的提案默认拒绝。
 
+### 0.3 公开展示仓库与发布边界
+
+- **公开分支只留展示页**：对外公开仓库只保留 `README.md`、`LICENSE`、`THIRD_PARTY.md`、`assets/`（首页媒体）与 `.github/workflows/` 发布/站点工作流，不将 `src/`、`crates/` 等源码推送到公开远端。
+- **发布流程**：通过 `scripts/publish-public.sh` 同步公开展示分支（`public-showcase`），并在本地编译 `dist` / `release` 二进制后通过 `gh release` 或受控工作流上传发布产物，不在公开分支暴露源码。
+
 ## 1. 开工前
 
 1. 读 `CLAUDE.md` 的模块地图，再读本文件。
