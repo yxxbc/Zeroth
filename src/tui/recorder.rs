@@ -44,6 +44,10 @@ pub(crate) struct SessionRecorder {
     /// The open file and its meta, once an item has been recorded. Created
     /// on the first item only (lazy create); the meta is reused by rewrites.
     current: Option<(PathBuf, SessionMeta)>,
+    /// The open-file marker this session holds, once it adopted a rollout
+    /// (`docs/state/resume.md`). Dropping it releases the conversation for the
+    /// next process that wants to continue it.
+    lease: Option<super::lease::SessionLease>,
     /// Count of history items already present in the file.
     items_on_disk: usize,
     /// A resumed file ended without a final newline — a torn write. The next
@@ -135,6 +139,7 @@ impl SessionRecorder {
         Self {
             sessions_dir: sessions_root(),
             current: None,
+            lease: None,
             items_on_disk: 0,
             mend_newline: false,
             checkpoint_log: Vec::new(),
@@ -354,6 +359,7 @@ impl SessionRecorder {
     pub(crate) fn adopt(
         &mut self,
         path: PathBuf,
+        lease: super::lease::SessionLease,
         meta: SessionMeta,
         recorded: usize,
         torn: bool,
@@ -363,6 +369,9 @@ impl SessionRecorder {
         model: Option<ModelSelection>,
         honoured: bool,
     ) {
+        // Kept for as long as this session owns the file: dropping it is what
+        // lets another process open the conversation (`docs/state/resume.md`).
+        self.lease = Some(lease);
         self.current = Some((path, meta));
         self.items_on_disk = recorded;
         self.mend_newline = torn;
@@ -426,6 +435,12 @@ impl SessionRecorder {
             return;
         }
         self.current = self.create_session();
+        // A fresh file is claimed the same way an adopted one is: whoever records
+        // must hold the marker, so a second `-c` cannot open it while this
+        // process is still writing (`docs/state/resume.md`).
+        if let Some((path, _)) = &self.current {
+            self.lease = super::lease::SessionLease::claim(path).ok();
+        }
         self.share_conversation();
         // The create wrote the meta and model lines together.
         if self.current.is_some() {

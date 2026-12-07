@@ -86,6 +86,7 @@ pub(crate) mod headless;
 pub(crate) mod herdr;
 pub(crate) mod history_store;
 pub(crate) mod host;
+pub(crate) mod lease;
 pub(crate) mod login;
 pub(crate) mod models;
 pub(crate) mod permission;

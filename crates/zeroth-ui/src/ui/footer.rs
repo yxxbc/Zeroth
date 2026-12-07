@@ -563,11 +563,12 @@ pub fn footer_line_leading(app: &App, width: u16, lead: usize) -> Line<'static> 
             )),
         ));
     }
-    // 运行中的 background shell 计数：**全屏时归 F7 agent 条**，那一行才是它
-    // 该在的地方（`docs/ui/redesign.md` §1.11/§1.12）。inline 模式没有 F7
-    // （整条状态栏是待删除的历史形态，AGENTS.md §0.2），所以那里仍由 footer 承担
-    // ——每个模式里恰好只有一处，不会重复。
-    if !app.fullscreen() {
+    // 运行中的 background shell 计数：紧跟在上下文条后面（“用量旁边”）。
+    //
+    // 这里而不是 agent 条，是因为**多一行就是一次跳屏**：shell 一启动，整条
+    // 对话就被顶上去一行，读的人会丢位置（上报的“跳屏幕”）。计数属于"现在有
+    // 什么在跑"的既有事实，footer 已经有这一段位置，何必再开一行。
+    {
         let shells = app.background().len();
         if shells > 0 {
             let plural = if shells == 1 { "" } else { "s" };

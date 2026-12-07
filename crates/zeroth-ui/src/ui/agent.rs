@@ -598,10 +598,11 @@ pub(super) fn agent_group_full_lines(
 pub fn agent_list_rows(app: &App) -> u16 {
     let agents = app.visible_agents().len();
     if app.fullscreen() {
-        let busy = agents > 0
-            || app.viewed_agent().is_some()
-            || app.session_bar_focused().is_some()
-            || !app.background().is_empty();
+        // A background shell alone must NOT open this row: the count lives in
+        // the footer beside the context gauge, so a shell starting cannot push
+        // the conversation up by a line (the reported jump).
+        let busy =
+            agents > 0 || app.viewed_agent().is_some() || app.session_bar_focused().is_some();
         return if busy { SESSION_BAR_ROWS } else { 0 };
     }
     if agents == 0 {

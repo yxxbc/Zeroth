@@ -197,7 +197,7 @@ pub fn run_glob(arguments: &str, work_dir: &Path, cancel: &CancelToken) -> ToolO
     let limit = args.limit.unwrap_or(200).clamp(1, 2_000);
     // `rg --files` first: it reads `.gitignore`, so the list is the user's own
     // idea of what the project contains. The native walker is the fallback.
-    let relatives: Vec<String> = match ripgrep::files(&root, 50_000, cancel) {
+    let relatives: Vec<String> = match ripgrep::files(&root, 50_000, args.include_ignored, cancel) {
         Some(found) => found,
         None => {
             let mut files = Vec::new();
@@ -264,6 +264,7 @@ pub fn run_grep(arguments: &str, work_dir: &Path, cancel: &CancelToken) -> ToolO
         &args.pattern,
         plain_literal,
         case_insensitive,
+        args.include_ignored,
         cancel,
     ) {
         if cancel.is_cancelled() {
@@ -510,5 +511,44 @@ mod tests {
         cancelled.cancel();
         let aborted = run_grep(r#"{"pattern":"alpha"}"#, &dir.0, &cancelled);
         assert!(!aborted.ok);
+    }
+
+    #[test]
+    fn run_glob_and_grep_respect_include_ignored_flag() {
+        let dir = TempDir::new("include_ignored");
+        fs::create_dir_all(dir.0.join("src")).unwrap();
+        fs::create_dir_all(dir.0.join("ignored")).unwrap();
+        fs::create_dir_all(dir.0.join(".hidden")).unwrap();
+        fs::write(dir.0.join(".gitignore"), "ignored/\n").unwrap();
+        fs::write(dir.0.join("src/main.rs"), "const HIT: i32 = 1;\n").unwrap();
+        fs::write(dir.0.join("ignored/extra.rs"), "const HIT: i32 = 2;\n").unwrap();
+        fs::write(dir.0.join(".hidden/cfg.rs"), "const HIT: i32 = 3;\n").unwrap();
+
+        let cancel = CancelToken::new();
+        let default_glob = run_glob(r#"{"pattern":"**/*.rs"}"#, &dir.0, &cancel);
+        assert!(default_glob.ok);
+        assert!(default_glob.output.contains("src/main.rs"));
+        if ripgrep::available() {
+            assert!(!default_glob.output.contains("ignored/extra.rs"));
+            assert!(!default_glob.output.contains(".hidden/cfg.rs"));
+        }
+
+        let full_glob = run_glob(
+            r#"{"pattern":"**/*.rs","include_ignored":true}"#,
+            &dir.0,
+            &cancel,
+        );
+        assert!(full_glob.ok);
+        assert!(full_glob.output.contains("ignored/extra.rs"));
+        assert!(full_glob.output.contains(".hidden/cfg.rs"));
+
+        let full_grep = run_grep(
+            r#"{"pattern":"HIT","include_ignored":true}"#,
+            &dir.0,
+            &cancel,
+        );
+        assert!(full_grep.ok);
+        assert!(full_grep.output.contains("ignored/extra.rs:1:"));
+        assert!(full_grep.output.contains(".hidden/cfg.rs:1:"));
     }
 }

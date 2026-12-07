@@ -296,9 +296,11 @@ pub(crate) fn grep_spec() -> Value {
         &format!(
             "Search file contents by regex. Honours .gitignore and skips target/, \
              node_modules/, .venv/ and __pycache__/, so you do not need to exclude \
-             build output yourself. Each returned line is clipped to {} characters \
-             (long minified lines end in '…'); Read the file when you need one in \
-             full. Stops at the limit and says so. Prefer this over bash grep.",
+             build output yourself. Pass `include_ignored: true` to search \
+             .gitignore-ignored or hidden files (still skips .git/). Each returned \
+             line is clipped to {} characters (long minified lines end in '…'); \
+             Read the file when you need one in full. Stops at the limit and says \
+             so. Prefer this over bash grep.",
             crate::TOOL_ROW_MAX_CHARS
         ),
         json!({
@@ -310,7 +312,8 @@ pub(crate) fn grep_spec() -> Value {
                 "path": { "type": "string", "description": "File or directory path to search (defaults to cwd)." },
                 "glob": { "type": "string", "description": "Optional filename/path glob filter (e.g. \"*.rs\")." },
                 "case_insensitive": { "type": "boolean", "description": "Case-insensitive regex matching." },
-                "limit": { "type": "integer", "description": "Max matching lines to return (default 100)." }
+                "limit": { "type": "integer", "description": "Max matching lines to return (default 100)." },
+                "include_ignored": { "type": "boolean", "description": "Include .gitignore-ignored and hidden files (still skips .git/)." }
             }
         }),
     )
@@ -321,7 +324,9 @@ pub(crate) fn glob_spec() -> Value {
         GLOB_TOOL,
         "Find files by glob pattern. Honours .gitignore and skips target/, \
          node_modules/, .venv/ and __pycache__/, so the list is what the project \
-         itself considers source. Prefer this over bash find/ls.",
+         itself considers source. Pass `include_ignored: true` to include \
+         .gitignore-ignored or hidden files (still skips .git/). Prefer this over \
+         bash find/ls.",
         json!({
             "type": "object",
             "additionalProperties": false,
@@ -329,7 +334,8 @@ pub(crate) fn glob_spec() -> Value {
             "properties": {
                 "pattern": { "type": "string", "description": "Glob pattern (e.g. \"**/*.rs\", \"src/**/*.ts\")." },
                 "path": { "type": "string", "description": "Root directory to search (defaults to cwd)." },
-                "limit": { "type": "integer", "description": "Max paths to return (default 200)." }
+                "limit": { "type": "integer", "description": "Max paths to return (default 200)." },
+                "include_ignored": { "type": "boolean", "description": "Include .gitignore-ignored and hidden files (still skips .git/)." }
             }
         }),
     )

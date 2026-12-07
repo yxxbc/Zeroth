@@ -60,12 +60,10 @@ pub fn render_session_bar(area: Rect, buf: &mut Buffer, app: &App) -> SessionBar
         return hits;
     }
     let agents = app.sessions();
-    // 有 background shell 时也要画：那一行承载它的计数（§1.11）。
-    if agents.is_empty()
-        && app.viewed_agent().is_none()
-        && app.session_bar_focused().is_none()
-        && app.background().is_empty()
-    {
+    // Agents (or the bar's own focus) draw this row. A shell count does not:
+    // it belongs to the footer's gauge segment, so a shell starting never adds
+    // a line here and never shifts the conversation.
+    if agents.is_empty() && app.viewed_agent().is_none() && app.session_bar_focused().is_none() {
         return hits;
     }
     let viewed = app.viewed_tab_index();
@@ -132,25 +130,6 @@ pub fn render_session_bar(area: Rect, buf: &mut Buffer, app: &App) -> SessionBar
             },
         ));
         x = end;
-    }
-    // 运行中的 background shell 计数归这里（`docs/ui/redesign.md` §1.11）：
-    // 它和 agent 是同一类"后台在跑什么"，footer 不再重复一遍。没有 agent 条时
-    // 整条不画，这个计数也就不显示——这是刻意的，底部常驻预算是 3 行。
-    let shells = app.background().len();
-    if shells > 0 {
-        let style = if app.background_focused() {
-            Style::new().fg(footer_focus_fg()).bg(footer_focus_bg())
-        } else {
-            Style::new().fg(footer_color())
-        };
-        spans.push(Span::styled(
-            FOOTER_SEPARATOR.to_string(),
-            Style::new().fg(footer_color()),
-        ));
-        spans.push(Span::styled(
-            format!("{shells} shell{}", if shells == 1 { "" } else { "s" }),
-            style,
-        ));
     }
     Paragraph::new(Line::from(spans)).render(area, buf);
     hits

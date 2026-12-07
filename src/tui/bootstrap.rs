@@ -1083,8 +1083,19 @@ impl<'t> Session<'t> {
                 // before the recorder adopts the file, which is told whether
                 // that record is what the session now runs.
                 let model = self.restore_session_model(recorded_model.as_ref());
+                // Two writers on one rollout would interleave their records, so the file is
+                // claimed before it is adopted; a live holder is reported, not written over
+                // (docs/state/resume.md).
+                let lease = match super::lease::SessionLease::claim(&path) {
+                    Ok(lease) => lease,
+                    Err(reason) => {
+                        self.toast(reason, ToastKind::Error);
+                        return false;
+                    }
+                };
                 self.conversation.recorder.adopt(
                     path,
+                    lease,
                     meta,
                     count,
                     torn,

@@ -1082,23 +1082,23 @@ fn the_footer_appends_the_running_shell_count() {
 }
 
 #[test]
-fn the_fullscreen_footer_leaves_the_shell_count_to_the_agent_bar() {
-    // 全屏：计数归 F7 agent 条，footer 只有那四段。
+fn the_fullscreen_footer_carries_the_shell_count_beside_the_gauge() {
+    // 计数在用量旁边：不新开一行，所以 shell 启动不会把对话顶上去
+    // （上报的“跳屏幕”）。
     let mut ui = App::new();
     ui.set_fullscreen(true);
     ui.set_session_info("kimi-k2", "~/repo");
     ui.bg_started("bash_1", "ping x.com", None, true, None);
     assert_eq!(
         plain(&footer_line(&ui, 80)).trim_end(),
-        "  ✻ kimi-k2 · ~/repo",
-        "the fullscreen footer carries no shell count"
+        "  ✻ kimi-k2 · ~/repo · 1 shell",
+        "the fullscreen footer carries the count"
     );
 }
 
 #[test]
-fn the_fullscreen_footer_has_nothing_to_light_up_for_a_shell() {
-    // 全屏时 ↓ 聚焦的是 F7 agent 条上的计数，footer 没有这一段落
-    // （`docs/ui/redesign.md` §1.11）。
+fn the_fullscreen_footer_lights_up_for_a_shell() {
+    // ↓ 点亮 footer 里的计数——它现在是那段文字唯一的家。
     let mut ui = App::new();
     ui.set_fullscreen(true);
     ui.set_session_info("kimi-k2", "~/repo");
@@ -1107,13 +1107,13 @@ fn the_fullscreen_footer_has_nothing_to_light_up_for_a_shell() {
     ui.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     let focused = footer_line(&ui, 80);
     assert!(
-        !plain(&focused).contains("shell"),
+        plain(&focused).contains("1 shell"),
         "the footer lost the segment: {:?}",
         plain(&focused)
     );
     assert!(
-        focused.spans.iter().all(|s| s.style.bg.is_none()),
-        "nothing in the footer lights up for it any more"
+        focused.spans.iter().any(|s| s.style.bg.is_some()),
+        "the focused shell count is not painted"
     );
 }
 
@@ -1506,10 +1506,12 @@ fn the_footer_is_model_cwd_branch_gauge_and_mode_only() {
             "missing {present}: {rendered:?}"
         );
     }
-    for gone in ["◈ Zeroth", "shell", "1 shell"] {
-        assert!(!rendered.contains(gone), "{gone} is back: {rendered:?}");
-    }
-    assert_eq!(rendered.matches(" · ").count(), 3, "{rendered:?}");
+    assert!(
+        !rendered.contains("◈ Zeroth"),
+        "the brand is back: {rendered:?}"
+    );
+    // 四段固定项 + shell 计数：计数据点在上下文条之后，不新开一行。
+    assert_eq!(rendered.matches(" · ").count(), 4, "{rendered:?}");
     assert!(
         ui.fullscreen(),
         "the four-segment rule is the fullscreen one"

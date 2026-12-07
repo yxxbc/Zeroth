@@ -701,6 +701,20 @@ pub fn no_conversation_to_continue(cwd: &str) -> String {
     }
 }
 
+/// 这个会话正被另一个进程写：两个写者会把记录交错的，（`docs/state/resume.md`）。
+pub fn session_open_elsewhere(pid: &str) -> String {
+    match lang() {
+        Lang::En => format!(
+            "That conversation is open in another process (pid {pid}). Close it there first, \
+             or start a new one here — two writers on one rollout interleave its records."
+        ),
+        Lang::Zh => format!(
+            "那个会话正被另一个进程打开着（pid {pid}）。请先在那里关掉它，或者在这里开一个新会话\
+             ——两个写者会把同一份记录交错在一起。"
+        ),
+    }
+}
+
 /// 读取会话文件失败。
 pub fn failed_read_session(path: &str, err: &str) -> String {
     match lang() {

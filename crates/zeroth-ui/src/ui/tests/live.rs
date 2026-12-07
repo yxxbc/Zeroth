@@ -924,8 +924,9 @@ fn a_waiting_batch_sibling_gets_no_ctrl_b_hint() {
 }
 
 #[test]
-fn render_live_keeps_the_footer_free_of_the_shell_count() {
-    // 全屏时计数归 F7 的代理条：页脚那一行既不该有文字，也不该被点亮。
+fn render_live_puts_the_shell_count_on_the_footer_row() {
+    // 计数在 footer 上（用量旁边），且 ↓ 能把它点亮——不新开一行，所以
+    // 一条 shell 启动不会移动对话。
     use zeroth_model::input::{KeyCode, KeyEvent, KeyModifiers};
     let mut app = App::new();
     app.set_fullscreen(true);
@@ -935,15 +936,12 @@ fn render_live_keeps_the_footer_free_of_the_shell_count() {
 
     let canvas = painted(&app, 60, 24, false, Slots::footer(1));
     let bottom = canvas.area.height - 1;
-    let last = row(&canvas, bottom, 60);
-    assert!(!last.contains("shell"), "{last:?}");
-    for x in 0..60 {
-        assert_ne!(
-            canvas[(x, bottom)].bg,
-            footer_focus_bg(),
-            "column {x} is highlighted on the footer"
-        );
-    }
+    assert!(
+        row(&canvas, bottom, 60).contains("shell"),
+        "the footer lost the count"
+    );
+    let lit = (0..60).any(|x| canvas[(x, bottom)].bg == footer_focus_bg());
+    assert!(lit, "the focused count is not painted on the footer");
 }
 
 #[test]

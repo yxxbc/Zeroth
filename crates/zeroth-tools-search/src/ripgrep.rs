@@ -76,7 +76,14 @@ fn is_executable(path: &Path) -> bool {
 /// - 再排除内建的五个目录名。`rg` 只跳过**隐藏**文件和 `.gitignore` 里写的，
 ///   而 `target/`、`node_modules/` 常常没写进 `.gitignore`（或者 `.gitignore`
 ///   本身缺失），原生 walker 一直是按名字跳过的——这里把那份保证保留下来。
-fn common_args(rg: &Path) -> Vec<String> {
+fn common_args(rg: &Path, include_ignored: bool) -> Vec<String> {
+    if include_ignored {
+        return vec![
+            String::from("--no-ignore"),
+            String::from("--hidden"),
+            String::from("--glob=!.git"),
+        ];
+    }
     let mut args = vec![String::from("--no-require-git")];
     if !supports_no_require_git(rg) {
         args.clear();
@@ -119,11 +126,11 @@ struct Run {
     capped: bool,
 }
 
-fn run(root: &Path, args: &[String], cancel: &CancelToken) -> Option<Run> {
+fn run(root: &Path, args: &[String], include_ignored: bool, cancel: &CancelToken) -> Option<Run> {
     let rg = rg_path()?;
     let mut child = Command::new(rg)
         .current_dir(root)
-        .args(common_args(rg))
+        .args(common_args(rg, include_ignored))
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -191,10 +198,15 @@ fn run(root: &Path, args: &[String], cancel: &CancelToken) -> Option<Run> {
     })
 }
 
-/// 用 `rg` 列出 `root` 下的文件，路径相对 `root`。尊重 `.gitignore`、跳过隐藏
-/// 文件与二进制——这正是它比原生 walker 快且安静的原因。
-pub fn files(root: &Path, limit: usize, cancel: &CancelToken) -> Option<Vec<String>> {
-    let run = run(root, &["--files".to_string()], cancel)?;
+/// 用 `rg` 列出 `root` 下的文件，路径相对 `root`。默认尊重 `.gitignore`、跳过隐藏
+/// 文件与二进制；`include_ignored` 为真时一并列出被忽略或隐藏的文件（仍跳过 `.git/`）。
+pub fn files(
+    root: &Path,
+    limit: usize,
+    include_ignored: bool,
+    cancel: &CancelToken,
+) -> Option<Vec<String>> {
+    let run = run(root, &["--files".to_string()], include_ignored, cancel)?;
     if run.capped {
         // 文件多到读不完：调用方要的是"前 N 个"，这里截断即可。
     }
@@ -207,11 +219,16 @@ pub fn files(root: &Path, limit: usize, cancel: &CancelToken) -> Option<Vec<Stri
 /// 用 `rg` 搜 `pattern`，输出 `rel:line:text` 形状的行（和原生路径一致）。
 ///
 /// `literal` 为真时按固定字符串搜（更快，也不会被正则元字符伤到）。
+/// 不把 `glob` 过滤和截断下推给 `rg`：与原生回退路径共用 `glob_match` 与
+/// `collapse` 可保证跨平台/双后端通配语义完全一致，且 `MAX_READ_BYTES` 已
+/// 兜住管道上限，相对于单轮模型推理耗时，此处十余毫秒的包装开销不值得
+/// 引入两套通配语法分歧。
 pub fn grep(
     root: &Path,
     pattern: &str,
     literal: bool,
     case_insensitive: bool,
+    include_ignored: bool,
     cancel: &CancelToken,
 ) -> Option<Vec<String>> {
     let mut args = vec![
@@ -230,7 +247,7 @@ pub fn grep(
     // `--` 之后才是模式：模型写的模式以 `-` 开头也不会被当成参数。
     args.push("--".to_string());
     args.push(pattern.to_string());
-    let run = run(root, &args, cancel)?;
+    let run = run(root, &args, include_ignored, cancel)?;
     Some(run.lines)
 }
 
@@ -259,7 +276,7 @@ mod tests {
             return; // no rg on this machine: the native walker is what runs.
         }
         let dir = fixture();
-        let found = files(dir.path(), 100, &CancelToken::new()).expect("rg ran");
+        let found = files(dir.path(), 100, false, &CancelToken::new()).expect("rg ran");
         assert!(found.iter().any(|f| f == "src/a.rs"), "{found:?}");
         assert!(
             !found.iter().any(|f| f.starts_with("build/")),
@@ -273,7 +290,8 @@ mod tests {
             return;
         }
         let dir = fixture();
-        let rows = grep(dir.path(), "hit", true, false, &CancelToken::new()).expect("rg ran");
+        let rows =
+            grep(dir.path(), "hit", true, false, false, &CancelToken::new()).expect("rg ran");
         let joined = rows.join("\n");
         assert!(joined.contains("src/a.rs:1:"), "{joined}");
         assert!(joined.contains("fat.jsonl:1:"), "{joined}");
@@ -287,7 +305,8 @@ mod tests {
         }
         let dir = fixture();
         std::fs::write(dir.path().join("lit.txt"), "a.b\naxb\n").expect("lit");
-        let rows = grep(dir.path(), "a.b", true, false, &CancelToken::new()).expect("rg ran");
+        let rows =
+            grep(dir.path(), "a.b", true, false, false, &CancelToken::new()).expect("rg ran");
         let joined = rows.join("\n");
         assert!(joined.contains("lit.txt:1:a.b"), "{joined}");
         assert!(
@@ -305,7 +324,7 @@ mod tests {
         let cancel = CancelToken::new();
         cancel.cancel();
         assert!(
-            grep(dir.path(), "hit", true, false, &cancel).is_none(),
+            grep(dir.path(), "hit", true, false, false, &cancel).is_none(),
             "a cancellation must fall through, not stream a result"
         );
     }
@@ -317,6 +336,29 @@ mod tests {
         }
         let dir = fixture();
         // rg exits 2 on a bad pattern; the native path reports it to the model.
-        assert!(grep(dir.path(), "(", false, false, &CancelToken::new()).is_none());
+        assert!(grep(dir.path(), "(", false, false, false, &CancelToken::new()).is_none());
+    }
+
+    #[test]
+    fn include_ignored_searches_gitignored_and_hidden_files_but_skips_git_dir() {
+        if !available() {
+            return;
+        }
+        let dir = fixture();
+        std::fs::create_dir_all(dir.path().join(".git")).expect(".git");
+        std::fs::create_dir_all(dir.path().join(".hidden")).expect(".hidden");
+        std::fs::write(dir.path().join(".git/config"), "hit\n").expect("git config");
+        std::fs::write(dir.path().join(".hidden/secret.rs"), "let hit = 3;\n").expect("hidden");
+
+        let found = files(dir.path(), 100, true, &CancelToken::new()).expect("rg ran");
+        assert!(found.iter().any(|f| f == "build/gen.js"), "{found:?}");
+        assert!(found.iter().any(|f| f == ".hidden/secret.rs"), "{found:?}");
+        assert!(!found.iter().any(|f| f.starts_with(".git/")), "{found:?}");
+
+        let rows = grep(dir.path(), "hit", true, false, true, &CancelToken::new()).expect("rg ran");
+        let joined = rows.join("\n");
+        assert!(joined.contains("build/gen.js:1:"), "{joined}");
+        assert!(joined.contains(".hidden/secret.rs:1:"), "{joined}");
+        assert!(!joined.contains(".git/"), "{joined}");
     }
 }

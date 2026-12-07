@@ -191,6 +191,13 @@ fn resolve_session(start: SessionStart) -> Result<Option<StartupSession>, String
         SessionStart::Resume(None) => Ok(Some(StartupSession::Picker)),
         SessionStart::Resume(Some(id)) => {
             let path = find_session_by_id(sessions_root().as_deref(), &id)?;
+            // Before booting the TUI: a conversation another process is writing
+            // is reported here, where the message is a plain line on stderr, not
+            // a toast under a screen the user did not ask for
+            // (`docs/state/resume.md`).
+            if let Some(pid) = super::lease::SessionLease::occupied_by(&path) {
+                return Err(zeroth::i18n::tui::session_open_elsewhere(&pid.to_string()));
+            }
             Ok(Some(StartupSession::Load(Box::new(load_rollout(path)?))))
         }
         SessionStart::Continue => {
@@ -205,9 +212,14 @@ fn resolve_session(start: SessionStart) -> Result<Option<StartupSession>, String
                 &project_name,
                 &cwd.display().to_string(),
             ) {
-                Some(path) => Ok(Some(StartupSession::Load(Box::new(load_rollout(
-                    path.to_path_buf(),
-                )?)))),
+                Some(path) => {
+                    if let Some(pid) = super::lease::SessionLease::occupied_by(path) {
+                        return Err(zeroth::i18n::tui::session_open_elsewhere(&pid.to_string()));
+                    }
+                    Ok(Some(StartupSession::Load(Box::new(load_rollout(
+                        path.to_path_buf(),
+                    )?))))
+                }
                 None => Err(zeroth::i18n::tui::no_conversation_to_continue(
                     &cwd.display().to_string(),
                 )),

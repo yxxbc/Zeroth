@@ -677,12 +677,23 @@ impl Session<'_> {
         // recorder adopts the file, which is told whether that record is
         // what the session now runs.
         let model = self.restore_session_model(recorded_model.as_ref());
+        // Two writers on one rollout would interleave their records, so the file is
+        // claimed before it is adopted; a live holder is reported, not written over
+        // (docs/state/resume.md).
+        let lease = match super::lease::SessionLease::claim(&path) {
+            Ok(lease) => lease,
+            Err(reason) => {
+                self.toast(reason, ToastKind::Error);
+                return Ok(());
+            }
+        };
         // A file whose last line lost its newline (a torn write) must not have
         // the next append glued onto it — the recorder prefixes the repair. The
         // parsed checkpoints are adopted too so later turns extend the same chain
         // and a backtrack restores against them.
         self.conversation.recorder.adopt(
             path,
+            lease,
             meta,
             count,
             torn,

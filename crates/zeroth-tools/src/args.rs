@@ -18,6 +18,9 @@ pub struct GrepArgs {
     pub case_insensitive: Option<bool>,
     #[serde(default)]
     pub limit: Option<usize>,
+    /// 是否包含被 `.gitignore` 忽略及隐藏的文件（仍跳过 `.git/`）。
+    #[serde(default, deserialize_with = "lenient::flag")]
+    pub include_ignored: bool,
 }
 
 #[derive(Deserialize)]
@@ -27,6 +30,9 @@ pub struct GlobArgs {
     pub path: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
+    /// 是否包含被 `.gitignore` 忽略及隐藏的文件（仍跳过 `.git/`）。
+    #[serde(default, deserialize_with = "lenient::flag")]
+    pub include_ignored: bool,
 }
 
 /// `web_search` 的参数（`docs/tools/web-search.md`）。
