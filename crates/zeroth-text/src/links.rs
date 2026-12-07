@@ -150,9 +150,22 @@ fn rooted(token: &str) -> bool {
 
 /// Whether `token` should be treated as a file path: either rooted, or a
 /// slash-bearing word whose last segment carries an extension dot.
+///
+/// One rooted shape is **not** a path: a lone `/word` with no further slash and
+/// no dot — `/diff`, `/theme`, `/compact`. Those are this app's slash commands,
+/// and underlining them as `file:///diff` was a wrong link a click could not
+/// open (reported). `./x`, `../x` and `~/x` stay paths: nobody writes a command
+/// that way. A bare directory like `/tmp` therefore stays plain too — rare in
+/// replies, and a missed link costs a keystroke where a wrong one costs trust.
 fn path_like(token: &str) -> bool {
     let last = token.rsplit('/').next().unwrap_or(token);
-    rooted(token) || (token.contains('/') && last.contains('.'))
+    if rooted(token) {
+        if let Some(rest) = token.strip_prefix('/') {
+            return rest.contains('/') || rest.contains('.');
+        }
+        return true;
+    }
+    token.contains('/') && last.contains('.')
 }
 
 /// `path[:line[:col]]` → `path`. At most two trailing `:digits` groups count
@@ -362,7 +375,36 @@ fn scheme_len_at(rest: &[u8]) -> Option<usize> {
 /// a table's `|`). Control characters are refused so an escape byte can never
 /// reach a link target.
 fn is_url_char(c: char) -> bool {
-    !c.is_whitespace() && !c.is_control() && !matches!(c, '<' | '>' | '"' | '`' | '|')
+    // A body may hold non-ASCII letters (an IRI path, `https://x.com/日本語`),
+    // but never CJK punctuation: that is prose, and a URL pressed against a
+    // Chinese sentence without a space (`https://a.b/x。然后继续`) used to
+    // swallow the sentence into its target (reported — the link then opened
+    // something no one wrote).
+    !c.is_whitespace()
+        && !c.is_control()
+        && !matches!(c, '<' | '>' | '"' | '`' | '|')
+        && !is_cjk_punct(c)
+}
+
+/// CJK sentence punctuation: the characters that end a link in Chinese prose.
+fn is_cjk_punct(c: char) -> bool {
+    matches!(
+        c,
+        '。' | '，'
+            | '、'
+            | '；'
+            | '：'
+            | '！'
+            | '？'
+            | '）'
+            | '】'
+            | '」'
+            | '』'
+            | '》'
+            | '〉'
+            | '”'
+            | '’'
+    )
 }
 
 /// Move the candidate's right edge left over closing punctuation and unpaired
@@ -929,6 +971,36 @@ mod tests {
     fn a_scheme_by_itself_is_not_a_link() {
         assert!(url_slices("the https:// prefix alone").is_empty());
         assert!(url_slices("https://").is_empty());
+    }
+
+    #[test]
+    fn chinese_prose_pressed_against_a_url_stays_out_of_the_link() {
+        // 报告：中文句子紧贴地址时（没有空格），整句被吞进链接目标，点开是
+        // 一个没人写过的地址。
+        assert_eq!(
+            url_slices("见 https://zeroth.yxxbc.bid。然后继续。"),
+            ["https://zeroth.yxxbc.bid"]
+        );
+        assert_eq!(
+            url_slices("见 https://zeroth.yxxbc.bid，再往下"),
+            ["https://zeroth.yxxbc.bid"]
+        );
+        assert_eq!(url_slices("（见 https://x.com/y）"), ["https://x.com/y"]);
+        // IRI 路径里的字母仍是地址的一部分。
+        assert_eq!(url_slices("https://x.com/日本語"), ["https://x.com/日本語"]);
+    }
+
+    #[test]
+    fn a_slash_command_is_not_a_path_but_a_file_is() {
+        // 报告：`/diff`、`/theme` 被当成文件链接，点开是 `file:///diff`。
+        assert!(path_slices("用 /diff 查看改动").is_empty());
+        assert!(path_slices("再 /theme 换一下").is_empty());
+        // 真正的路径照旧：多段、带扩展名、`~/` 与 `./` 开头。
+        assert_eq!(path_slices("见 /usr/bin/env"), ["/usr/bin/env"]);
+        assert_eq!(path_slices("见 /etc/hosts。"), ["/etc/hosts"]);
+        assert_eq!(path_slices("见 ~/bin"), ["~/bin"]);
+        assert_eq!(path_slices("见 ./script"), ["./script"]);
+        assert_eq!(path_slices("见 /tmp"), Vec::<&str>::new());
     }
 
     #[test]

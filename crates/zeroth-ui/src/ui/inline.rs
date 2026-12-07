@@ -291,44 +291,48 @@ pub(super) fn wrap_inline_hanging(
     let mut rows: Vec<Vec<(String, Style)>> = Vec::new();
     let mut row: Vec<(String, Style)> = Vec::new();
     let mut row_w = 0usize;
+    // 词按东亚文字规则再拆成原子（`crate::ui::wrap::break_atoms`）：中文没有
+    // 空格，整句当一个词会让首行只剩前几个字（报告：「如果第 1」独占一行）。
     for word in &words {
-        // The row being filled is the first one until one has been pushed.
-        let width = if rows.is_empty() { first } else { rest };
-        let ww: usize = word.iter().map(|(t, _)| cols(t)).sum();
-        if ww > width {
-            // A word too wide for any line: hard-break it grapheme by grapheme.
-            if row_w > 0 {
+        for (index, atom) in split_atoms(word).into_iter().enumerate() {
+            let joined = index > 0;
+            let width = if rows.is_empty() { first } else { rest };
+            let ww: usize = atom.iter().map(|(t, _)| cols(t)).sum();
+            if ww > width {
+                // A word too wide for any line: hard-break it grapheme by grapheme.
+                if row_w > 0 {
+                    rows.push(std::mem::take(&mut row));
+                    row_w = 0;
+                }
+                for (t, s) in &atom {
+                    for g in t.graphemes(true) {
+                        let gw = cols(g);
+                        // Re-read the budget per grapheme: the break may have just
+                        // left the (possibly narrower) first row.
+                        let width = if rows.is_empty() { first } else { rest };
+                        if row_w > 0 && row_w + gw > width {
+                            rows.push(std::mem::take(&mut row));
+                            row_w = 0;
+                        }
+                        push_piece(&mut row, g, *s);
+                        row_w += gw;
+                    }
+                }
+                continue;
+            }
+            let space = usize::from(!joined && row_w > 0);
+            if row_w + space + ww > width && row_w > 0 {
                 rows.push(std::mem::take(&mut row));
                 row_w = 0;
+            } else if space == 1 {
+                push_piece(&mut row, " ", Style::default());
+                row_w += 1;
             }
-            for (t, s) in word {
-                for g in t.graphemes(true) {
-                    let gw = cols(g);
-                    // Re-read the budget per grapheme: the break may have just
-                    // left the (possibly narrower) first row.
-                    let width = if rows.is_empty() { first } else { rest };
-                    if row_w > 0 && row_w + gw > width {
-                        rows.push(std::mem::take(&mut row));
-                        row_w = 0;
-                    }
-                    push_piece(&mut row, g, *s);
-                    row_w += gw;
-                }
+            for (t, s) in &atom {
+                push_piece(&mut row, t, *s);
             }
-            continue;
+            row_w += ww;
         }
-        let needed = if row_w == 0 { ww } else { row_w + 1 + ww };
-        if needed > width {
-            rows.push(std::mem::take(&mut row));
-            row_w = 0;
-        } else if row_w > 0 {
-            push_piece(&mut row, " ", Style::default());
-            row_w += 1;
-        }
-        for (t, s) in word {
-            push_piece(&mut row, t, *s);
-        }
-        row_w += ww;
     }
     if !row.is_empty() || rows.is_empty() {
         rows.push(row);
@@ -369,6 +373,34 @@ pub(super) fn tokenize_words(segments: &[(String, Style)]) -> Vec<Vec<(String, S
         words.push(word);
     }
     words
+}
+
+/// Split one styled word into [`wrap::break_atoms`] atoms, keeping each
+/// character's style: Latin runs stay whole, CJK characters stand alone.
+fn split_atoms(word: &[(String, Style)]) -> Vec<Vec<(String, Style)>> {
+    let text: String = word.iter().map(|(t, _)| t.as_str()).collect();
+    let mut atoms = Vec::new();
+    let mut at = 0usize;
+    for slice in crate::ui::wrap::break_atoms(&text) {
+        let end = at + slice.len();
+        let mut atom: Vec<(String, Style)> = Vec::new();
+        let mut cursor = at;
+        for (piece, style) in word {
+            let piece_end = cursor + piece.len();
+            if piece_end <= cursor {
+                continue;
+            }
+            let from = cursor.max(at);
+            let to = piece_end.min(end);
+            if from < to {
+                push_piece(&mut atom, &text[from..to], *style);
+            }
+            cursor = piece_end;
+        }
+        at = end;
+        atoms.push(atom);
+    }
+    atoms
 }
 
 fn resolve_markdown_link_target(

@@ -17,6 +17,84 @@ pub(super) fn cols(s: &str) -> usize {
     s.width()
 }
 
+/// 两个相邻字符之间是否**允许**断行——中文、日文、韩文在任意两字之间都可以断，
+/// 这就是为什么「如果第 1 点里…」不该像空格分词那样整段挪到下一行（报告：首行只剩
+/// 「如果第 1」，其余全挤在第二行）。
+///
+/// 只对东亚文字生效：拉丁文/数字仍只在空格处断，词不会被劈开。避头尾按常见的
+/// 中文排版规则：收尾标点不落在行首（`。，、；：？！）」』】》` 等），开头标点不
+/// 留在行尾（`（「『【《` 等）。
+pub(super) fn is_cjk(ch: char) -> bool {
+    matches!(ch as u32,
+        0x2E80..=0x303F      // CJK 部首、标点、假名标点
+        | 0x3040..=0x30FF    // 平假名、片假名
+        | 0x3400..=0x4DBF    // 扩展 A
+        | 0x4E00..=0x9FFF    // 基本汉字
+        | 0xAC00..=0xD7AF    // 谚文
+        | 0xF900..=0xFAFF    // 兼容汉字
+        | 0xFF00..=0xFF60    // 全角形式
+        | 0xFFE0..=0xFFE6)
+}
+
+/// 不能出现在行首的收尾标点。
+fn no_break_before(ch: char) -> bool {
+    matches!(
+        ch,
+        '。' | '，'
+            | '、'
+            | '；'
+            | '：'
+            | '！'
+            | '？'
+            | '）'
+            | '〕'
+            | '】'
+            | '》'
+            | '」'
+            | '』'
+            | '”'
+            | '’'
+            | '·'
+            | '…'
+            | '％'
+    )
+}
+
+/// 不能留在行尾的开头标点。
+fn no_break_after(ch: char) -> bool {
+    matches!(
+        ch,
+        '（' | '〔' | '【' | '《' | '「' | '『' | '“' | '‘' | '(' | '[' | '{'
+    )
+}
+
+/// [`is_cjk`] 的断行规则：任一侧是东亚文字、且不违反避头尾时即可断。
+pub(super) fn cjk_break(prev: char, next: char) -> bool {
+    (is_cjk(prev) || is_cjk(next)) && !no_break_before(next) && !no_break_after(prev)
+}
+
+/// 把一个不含空白的词切成可断开的**原子**：拉丁词整块保留，东亚文字逐字拆开
+/// （收尾标点附在前一个原子后面，这样它不会掉到行首）。
+pub(super) fn break_atoms(word: &str) -> Vec<&str> {
+    let mut atoms = Vec::new();
+    let mut start = 0usize;
+    let mut prev: Option<char> = None;
+    for (idx, ch) in word.char_indices() {
+        if let Some(before) = prev
+            && idx > start
+            && cjk_break(before, ch)
+        {
+            atoms.push(&word[start..idx]);
+            start = idx;
+        }
+        prev = Some(ch);
+    }
+    if start < word.len() {
+        atoms.push(&word[start..]);
+    }
+    atoms
+}
+
 /// 累积中的一行：内容与它的显示列宽一起维护。
 struct LineBuf {
     text: String,
@@ -87,33 +165,33 @@ fn wrap_segment(segment: &str, width: usize) -> Vec<String> {
     let mut row = LineBuf::new();
 
     for word in segment.split_whitespace() {
-        let word_width = cols(word);
-
-        if word_width > width {
-            // 任何一行都放不下的词硬断开，断点取**字素**边界（与
-            // `textarea::place_word` 一致），ZWJ emoji 簇绝不会从连接符
-            // 中间被劈开；宽度仍按列测——窄行里单个超宽簇只能独占一行
-            // （字素无法再分）。
-            if !row.blank_width() {
+        // 一个词按东亚文字规则再拆成原子：`如果第` 不是一个不可分的块，它的每
+        // 个字都是断点（[`break_atoms`]）。原子之间不加空格，词之间加一个——
+        // `joined` 记的正是这个区别。
+        for (index, atom) in break_atoms(word).into_iter().enumerate() {
+            let atom_width = cols(atom);
+            let joined = index > 0;
+            if atom_width > width {
+                // 任何一行都放不下的原子硬断开，断点取**字素**边界（与
+                // `textarea::place_word` 一致），ZWJ emoji 簇绝不会从连接符
+                // 中间被劈开；宽度仍按列测——窄行里单个超宽簇只能独占一行
+                // （字素无法再分）。
+                if !row.blank_width() {
+                    rows.push(row.take());
+                }
+                push_hard_break(&mut rows, &mut row, atom, width);
+                continue;
+            }
+            let space = usize::from(!joined && !row.blank_width());
+            if row.width + space + atom_width > width && !row.blank_width() {
                 rows.push(row.take());
+                row.append(atom, atom_width);
+            } else {
+                if space == 1 {
+                    row.append(" ", 1);
+                }
+                row.append(atom, atom_width);
             }
-            push_hard_break(&mut rows, &mut row, word, width);
-            continue;
-        }
-
-        let needed = if row.blank_width() {
-            word_width
-        } else {
-            row.width + 1 + word_width
-        };
-        if needed > width {
-            rows.push(row.take());
-            row.append(word, word_width);
-        } else {
-            if !row.blank_width() {
-                row.append(" ", 1);
-            }
-            row.append(word, word_width);
         }
     }
     if !row.untouched() {

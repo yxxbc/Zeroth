@@ -146,6 +146,47 @@ mod text_wrap {
     }
 
     #[test]
+    fn chinese_fills_each_line_instead_of_dropping_to_the_next() {
+        // 报告：中文没有空格，整句被当成一个"词"，首行只剩前几个字，
+        // 其余全挤在第二行。东亚文字在任意两字之间都可以断。
+        let wrapped = wrap_text(
+            "如果第 1 点里还看到「两段折成一行」或者某段仍摊开着，把截图发我。",
+            40,
+        );
+        assert_eq!(
+            wrapped,
+            vec![
+                "如果第 1 点里还看到「两段折成一行」或者",
+                "某段仍摊开着，把截图发我。"
+            ]
+        );
+    }
+
+    #[test]
+    fn closing_punctuation_never_starts_a_line() {
+        // 避头尾：`。`、`」`、`，` 跟着前一个字走，不落在行首。
+        for width in 6..20u16 {
+            for row in wrap_text("测试完成，这一轮是三段工具，每段之间一句旁白。", width)
+            {
+                let first = row.chars().next().unwrap();
+                assert!(
+                    !matches!(first, '。' | '，' | '、' | '」' | '）' | '？' | '！'),
+                    "row {row:?} starts with closing punctuation at width {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn latin_words_are_still_never_split() {
+        // 只有在空格处断行这一条对拉丁文照旧：中文规则不得把词劈开。
+        assert_eq!(
+            wrap_text("alpha beta gamma delta", 12),
+            vec!["alpha beta", "gamma delta"]
+        );
+    }
+
+    #[test]
     fn an_exact_multiple_leaves_no_phantom_line() {
         // 长度恰为宽度整数倍的词，既不能留下末尾空行，也不能丢掉最后一个满块。
         assert_eq!(wrap_text("aaaaaaaaa", 3), vec!["aaa", "aaa", "aaa"]);
