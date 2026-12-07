@@ -250,6 +250,31 @@ fn cut_preview_ends_with_an_ellipsis() {
     assert!(text.trim_end().ends_with('…'), "{text:?}");
 }
 
+#[test]
+fn a_session_held_elsewhere_is_marked_in_use() {
+    // 一个 rollout 只能有一个写者：正被别的进程开着的会话必须当场可见，
+    // 而不是等用户选中回车后才被租约拒绝（`docs/state/resume.md`）。
+    let mut app = resume_app(&["busy session"]);
+    app.overlays
+        .resume_picker
+        .as_mut()
+        .unwrap()
+        .held
+        .insert(std::path::PathBuf::from("s0"), 4242);
+    let screen = paint(&app, 40);
+    let text = row(&screen, 4, 40);
+    assert!(text.contains("[in use]"), "{text:?}");
+    // 宽屏的预览窗格说明原因，而不只是挂一个标签。
+    let wide = paint(&app, 100);
+    let mut explained = false;
+    for y in 0..12 {
+        if row(&wide, y, 100).contains("Open in another process") {
+            explained = true;
+        }
+    }
+    assert!(explained, "the preview pane names the holder");
+}
+
 // --- 鼠标：点击会话行（docs/state/resume.md） ------------------------------
 
 #[test]

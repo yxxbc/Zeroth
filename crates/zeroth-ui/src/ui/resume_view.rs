@@ -36,6 +36,7 @@ fn resume_row(
     sort: ResumeSort,
     selected: bool,
     width: u16,
+    held: Option<u32>,
 ) -> Line<'static> {
     let marker = if selected {
         RESUME_MARKER
@@ -53,26 +54,26 @@ fn resume_row(
     for _ in cols(&age)..RESUME_AGE_WIDTH {
         age.push(' ');
     }
-    let moved_tag =
-        if !session.cwd_exists || (!current_cwd.is_empty() && session.cwd != current_cwd) {
-            " [moved]"
-        } else {
-            ""
-        };
-    let tag_cols = if moved_tag.is_empty() {
-        0
-    } else {
-        cols(moved_tag)
-    };
+    let moved = !session.cwd_exists || (!current_cwd.is_empty() && session.cwd != current_cwd);
+    let mut tags = String::new();
+    if moved {
+        tags.push_str(" [moved]");
+    }
+    // 一个 rollout 只能有一个写者：别的进程开着时明说，别让用户选中后
+    // 才发现加载被租约拒绝（`docs/state/resume.md`）。
+    if held.is_some() {
+        tags.push_str(" [in use]");
+    }
+    let tag_cols = cols(&tags);
     let spare = (width as usize).saturating_sub(cols(marker) + RESUME_AGE_WIDTH + tag_cols);
     let title = ellipsize(&zeroth_model::session::title_of(&session.preview), spare);
     let mut row = format!("{marker}{age}{title}");
-    if !moved_tag.is_empty() && cols(&row) + tag_cols <= width as usize {
+    if !tags.is_empty() && cols(&row) + tag_cols <= width as usize {
         let gap = (width as usize).saturating_sub(cols(&row) + tag_cols);
         if gap > 0 {
             row.push_str(&" ".repeat(gap));
         }
-        row.push_str(moved_tag);
+        row.push_str(&tags);
     }
     let tint = if selected {
         // 按“列”补满整行，宽字符（CJK/emoji）下底色也不会断开。
@@ -226,6 +227,7 @@ pub fn resume_row_at(app: &App, area: Rect, row: u16, col: u16) -> Option<usize>
 /// 构建右侧预览窗格的文本行。
 fn render_preview_pane(
     session: Option<&zeroth_model::session::SessionSummary>,
+    held_pid: Option<u32>,
     width: u16,
     height: u16,
 ) -> Vec<Line<'static>> {
@@ -255,6 +257,17 @@ fn render_preview_pane(
         )));
     }
     lines.push(Line::default());
+
+    if let Some(pid) = held_pid {
+        lines.push(Line::from(vec![
+            Span::styled(
+                " Open in another process",
+                Style::new().fg(status_retry_color()),
+            ),
+            Span::styled(format!(" (pid {pid}) — resume will be refused"), dim),
+        ]));
+        lines.push(Line::default());
+    }
 
     // 元信息区。
     let proj = if session.project_name.is_empty() {
@@ -461,6 +474,7 @@ pub fn render_resume_picker(area: Rect, buf: &mut Buffer, app: &App) {
                     sort,
                     match_index == selected,
                     left_width,
+                    picker.and_then(|p| p.held.get(&session.path).copied()),
                 ),
             })
             .collect()
@@ -483,7 +497,10 @@ pub fn render_resume_picker(area: Rect, buf: &mut Buffer, app: &App) {
             height: body_area.height,
         };
         let selected_session = matches.get(selected).copied();
-        let preview_lines = render_preview_pane(selected_session, right_width, body_area.height);
+        let held_pid =
+            selected_session.and_then(|s| picker.and_then(|p| p.held.get(&s.path).copied()));
+        let preview_lines =
+            render_preview_pane(selected_session, held_pid, right_width, body_area.height);
         Paragraph::new(preview_lines).render(right_area, buf);
     }
 

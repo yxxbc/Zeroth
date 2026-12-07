@@ -72,6 +72,12 @@ pub struct ResumePicker {
     pub sort: ResumeSort,
     /// 当前 Tab 焦点的工具栏控件。
     pub focus: ResumeControl,
+    /// 打开选择器时正被另一个活进程写着的 rollout → 该进程 pid。
+    ///
+    /// 一个 rollout 只能有一个写者（`docs/state/resume.md`），所以这些行在
+    /// 列表里标 `[in use]`：选中并回车不会写坏别人的会话，而会被租约拒绝。
+    /// 这是打开那一刻的快照；`Enter` 时仍以边界层的 `SessionLease::claim` 为准。
+    pub held: BTreeMap<std::path::PathBuf, u32>,
 }
 
 impl ResumePicker {

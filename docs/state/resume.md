@@ -44,9 +44,13 @@
 `那个会话正被另一个进程打开着（pid …）`，而 rollout 停在 2 行——没有被交错。
 把标记里的 pid 改成一个不存在的值，`-c` 又能继续，说明过期接管有效。
 
-**没有做**的：`/resume` 选择器里还没有把"别处开着"的条目标出来（`SessionLease::occupied_by`
-已经是那个判断，缺的是列表里的一行）。多客户端共享一个会话属于
-`docs/architecture/multi-client.md`，不是这里的锁能解决的。
+`/resume` 列表同样用 `SessionLease::occupied_by` 扫一遍：打开那一刻被别的进程写着的
+条目带 `[in use]` 标签，宽屏预览窗格写明持有者的 pid。打开选择器才扫，是一次快照；
+`Enter` 仍然以 `claim` 为准。选择器里选中这样的条目**不会**清掉当前对话：租约在
+`load_session` 之前就被申请，被拒绝时只弹 toast，界面停在原处
+（`src/tui/resume.rs`，测试 `a_session_held_elsewhere_is_marked_in_use`）。
+
+多客户端共享一个会话属于 `docs/architecture/multi-client.md`，不是这里的锁能解决的。
 
 ## 继续之后
 

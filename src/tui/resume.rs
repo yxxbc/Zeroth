@@ -596,6 +596,14 @@ impl Session<'_> {
                 self.conversation.worker_tx.clone(),
             );
         }
+        // 打开那一刻正被别的进程写着的 rollout：列表里标出来，回车仍由租约
+        // 拒绝（docs/state/resume.md）。
+        let held: std::collections::BTreeMap<_, _> = sessions
+            .iter()
+            .filter_map(|s| {
+                super::lease::SessionLease::occupied_by(&s.path).map(|pid| (s.path.clone(), pid))
+            })
+            .collect();
         // 传入当前工作目录及其稳定的项目指纹与项目名称，支持跨路径归类与默认项目过滤。
         let cwd = self.conversation.cwd.display().to_string();
         let (project_id, project_name) = resolve_project_identity(&self.conversation.cwd);
@@ -605,6 +613,9 @@ impl Session<'_> {
             project_id,
             project_name,
         );
+        if let Some(picker) = self.conversation.app.overlays.resume_picker.as_mut() {
+            picker.held = held;
+        }
         self.screen.enter_overlay()?;
         self.draw_resume_picker()
     }
@@ -643,6 +654,17 @@ impl Session<'_> {
             ));
             return Ok(());
         };
+        // Two writers on one rollout would interleave their records, so the file
+        // is claimed **before** anything of the current conversation is swapped
+        // out: a refusal must leave the user where they were, not on a half-
+        // replaced history (`docs/state/resume.md`).
+        let lease = match super::lease::SessionLease::claim(&path) {
+            Ok(lease) => lease,
+            Err(reason) => {
+                self.toast(reason, ToastKind::Error);
+                return Ok(());
+            }
+        };
         let zeroth::session::ParsedSession {
             meta,
             items,
@@ -677,16 +699,6 @@ impl Session<'_> {
         // recorder adopts the file, which is told whether that record is
         // what the session now runs.
         let model = self.restore_session_model(recorded_model.as_ref());
-        // Two writers on one rollout would interleave their records, so the file is
-        // claimed before it is adopted; a live holder is reported, not written over
-        // (docs/state/resume.md).
-        let lease = match super::lease::SessionLease::claim(&path) {
-            Ok(lease) => lease,
-            Err(reason) => {
-                self.toast(reason, ToastKind::Error);
-                return Ok(());
-            }
-        };
         // A file whose last line lost its newline (a torn write) must not have
         // the next append glued onto it — the recorder prefixes the repair. The
         // parsed checkpoints are adopted too so later turns extend the same chain
