@@ -1,7 +1,7 @@
 //! The `glob` and `grep` tools.
 //!
 //! Two backends, one result shape. When `rg` is on `PATH` it does the walking
-//! and the matching ([`ripgrep`]), because it reads `.gitignore` and skips
+//! and the matching (the private `ripgrep` module), because it reads `.gitignore` and skips
 //! build output — on this repository that is 918 files instead of 2,489, and
 //! 1.8 KB of hits instead of 482 KB. Without it, the native walker here does
 //! the same job: no external dependency, the cancel token honoured between

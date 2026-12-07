@@ -111,7 +111,7 @@ fn is_transient_status(status: u16) -> bool {
     matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
 }
 
-/// 这个失败值得再试吗？判定规则见 [`classify`]。
+/// 这个失败值得再试吗？规则见本模块的 `classify`（私有的判定函数）。
 #[must_use]
 pub fn is_retryable(err: &LlmError) -> bool {
     matches!(
