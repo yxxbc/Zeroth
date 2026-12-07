@@ -383,12 +383,12 @@ fn turn_top_anchor_pins_long_streaming_reply_and_releases_on_new_turn() {
     });
 
     // 短回复能放进 viewport：继续跟随底部。
-    super::Session::update_turn_top_anchor(&mut view, 25, 20, true);
+    super::Session::update_turn_top_anchor(&mut view, 25, 20, true, 14);
     assert_eq!(view.full_top, None);
     assert!(!view.full_auto_anchor);
 
     // 回复增长超出 viewport：固定在回复起点（11）。
-    super::Session::update_turn_top_anchor(&mut view, 35, 20, true);
+    super::Session::update_turn_top_anchor(&mut view, 35, 20, true, 24);
     assert_eq!(view.full_top, Some(11));
     assert!(view.full_auto_anchor);
     assert_eq!(view.full_paused_turn, Some(10));
@@ -396,7 +396,7 @@ fn turn_top_anchor_pins_long_streaming_reply_and_releases_on_new_turn() {
     // 用户手动滚到底部：本回合剩余时间里保持不固定。
     view.full_top = None;
     view.full_auto_anchor = false;
-    super::Session::update_turn_top_anchor(&mut view, 40, 20, true);
+    super::Session::update_turn_top_anchor(&mut view, 40, 20, true, 29);
     assert_eq!(view.full_top, None);
 
     // 若处于自动锚定且新回合到来，释放锚点以跟随新回合。
@@ -407,7 +407,7 @@ fn turn_top_anchor_pins_long_streaming_reply_and_releases_on_new_turn() {
         end: 46,
         text: "next".into(),
     });
-    super::Session::update_turn_top_anchor(&mut view, 50, 20, true);
+    super::Session::update_turn_top_anchor(&mut view, 50, 20, true, 4);
     assert_eq!(view.full_top, None);
     assert!(!view.full_auto_anchor);
 }
@@ -468,12 +468,34 @@ fn the_auto_anchor_is_recomputed_from_the_replys_content_position() {
         end: 14,
         text: std::sync::Arc::from("go"),
     });
-    super::Session::update_turn_top_anchor(&mut view, 40, 20, true);
+    super::Session::update_turn_top_anchor(&mut view, 40, 20, true, 26);
     assert_eq!(
         view.full_top,
         Some(14),
         "anchored at the reply's first line"
     );
-    super::Session::update_turn_top_anchor(&mut view, 60, 20, true);
+    super::Session::update_turn_top_anchor(&mut view, 60, 20, true, 46);
     assert_eq!(view.full_top, Some(14), "the anchor did not drift");
+}
+
+#[test]
+fn the_auto_anchor_lands_on_the_answer_not_on_the_prompts_first_tool() {
+    // 用户报告：一个用了工具的长回合结束后，视图停在回合开头（提问 + 工具卡），
+    // 最终答复只在屏幕最底下露出一截。读者要读的是答复，所以自动锚定落在
+    // 本帧答复的首行——工具段已经在它上面收成一行。
+    let mut view = super::ConversationView::default();
+    view.full_prompts.push(crate::ui::UserPrompt {
+        start: 10,
+        end: 11,
+        text: std::sync::Arc::from("go"),
+    });
+    // 流式段从第 30 行开始（尾部 60 行、流占 30 行，比一个 20 行的视口长）。
+    super::Session::update_turn_top_anchor(&mut view, 60, 20, true, 30);
+    assert_eq!(view.full_top, Some(30), "the answer's first row, not 11");
+    assert_eq!(view.full_paused_turn, Some(10), "still this turn's anchor");
+
+    // 答复落地（流结束），再长出来两行 hist（回执、通知）：锚点仍落在答复上。
+    view.full_answer_start = Some(41);
+    super::Session::update_turn_top_anchor(&mut view, 62, 20, false, 0);
+    assert_eq!(view.full_top, Some(41));
 }

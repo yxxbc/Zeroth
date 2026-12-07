@@ -54,11 +54,17 @@ fn is_interim_note(history: &[HistoryItem], index: usize) -> bool {
 }
 
 /// 一个**已结束**回合的工具段：`history[start..end]` 全是工具类条目，紧跟
-/// 一件 `Summary`。返回 `(end, summary_idx)`——`summary_idx` 既是收口位置，也是
-/// 这一行 C11 的展开身份。不是工具段、或还在跑（先遇到消息/没有 Summary）时 `None`。
+/// 最终答复（或直接被 `Summary` 收口）。返回 `(end, summary_idx)`——`end` 是
+/// 本段之后要照常渲染的位置（通常就是最终答复），`summary_idx` 是收口位置，
+/// 也是这一行 C11 的展开身份。不是工具段、或还在跑（先遇到用户消息/没有
+/// Summary）时 `None`。
 ///
 /// 「结束」的判据是 `Summary`：回合正常结束、被中断、被收回都会提交一件
 /// （`App::end_turn` / `commit_turn_summary`），所以这里是唯一可信的边界。
+///
+/// 一个正常回合的形状是 `[旁白] 工具… 最终答复 Summary`：答复本身不是过程，
+/// 不能被收进这一行——它恰恰是折叠之后**唯一该留在屏上**的东西。所以工具段
+/// 止于最后一条助手消息；短回合（没有答复，例如中断）止于 `Summary` 本身。
 fn finished_tool_turn(history: &[HistoryItem], start: usize) -> Option<(usize, usize)> {
     let mut index = start;
     let mut tools = 0usize;
@@ -69,6 +75,27 @@ fn finished_tool_turn(history: &[HistoryItem], start: usize) -> Option<(usize, u
             | HistoryItem::AgentGroup(_)
             | HistoryItem::Reasoning(_)
             | HistoryItem::HookNote(_) => {}
+            // 最终答复：过程到此为止。旁白（后面还有工具）不是终点——它上面
+            // 那一小段工具段还没结束，交给下一轮扫描。
+            HistoryItem::Message(message) if message.role == Role::Assistant => {
+                if tools == 0 || is_interim_note(history, index) {
+                    return None;
+                }
+                // 答复与收口之间可以夹着通知（后台完成、代理完成），它们不是
+                // 过程，但也不该挡住「这一回合已经结束」的判断。
+                let summary = (index + 1..history.len()).find(|&at| {
+                    !matches!(
+                        history[at],
+                        HistoryItem::TaskCall(_)
+                            | HistoryItem::Reasoning(_)
+                            | HistoryItem::HookNote(_)
+                            | HistoryItem::Background(_)
+                            | HistoryItem::AgentNotice(_)
+                    )
+                })?;
+                return matches!(history[summary], HistoryItem::Summary(_))
+                    .then_some((index, summary));
+            }
             HistoryItem::Summary(_) => {
                 // 一件 `Summary` 前面必须真有工具，否则那是一个纯对话回合，
                 // 只该留 C7 的 `Worked for Ns`。
@@ -444,18 +471,16 @@ fn conversation_lines_with(
             let start = lines.len();
             lines.extend(collapsed_turn_lines(&history[index..end], width));
             built(index, start, lines.len() - start);
-            if expanded(index) {
-                skip_summary = Some(summary_index);
-            } else {
-                // 去改动这一步不随折叠消失：它是下一步动作，不是回执。
-                lines.extend(super::status::review_hint_lines(
-                    history,
-                    summary_index,
-                    width,
-                    paths,
-                ));
-                lines.push(Line::default());
-                index = end + 1;
+            // 收口那件 `Summary` 由这一行取代（展开态下只留「去看改动」的提示，
+            // 它在下面的 skip 分支里画，位置就在答复之后）。
+            skip_summary = Some(summary_index);
+            if !expanded(index) {
+                // 折叠之后紧跟的通常是**最终答复**——这一行是过程，答复是结果，
+                // 中间只留一个空行把两者分开。跳过过程，从 `end` 继续照常渲染。
+                if end != summary_index {
+                    lines.push(Line::default());
+                }
+                index = end;
                 continue;
             }
         }
@@ -490,10 +515,14 @@ fn conversation_lines_with(
         let item = &history[index];
         let item_index = index;
         if skip_summary == Some(item_index) {
-            // C11 取代了回执，但「去看改动」这一步还在。
-            lines.extend(super::status::review_hint_lines(
-                history, item_index, width, paths,
-            ));
+            // C11 取代了回执，但「去看改动」这一步还在。它出现的位置因此
+            // 可能是答复之后，与下一项之间仍要留一根空行。
+            let hinted = super::status::review_hint_lines(history, item_index, width, paths);
+            let hinted_any = !hinted.is_empty();
+            lines.extend(hinted);
+            if hinted_any {
+                lines.push(Line::default());
+            }
             index += 1;
             continue;
         }

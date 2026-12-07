@@ -1283,3 +1283,64 @@ fn each_new_turn_gets_its_own_hint() {
         "each turn keeps a hint of its own: {rows:?}"
     );
 }
+
+#[test]
+fn a_finished_turn_keeps_its_answer_beside_one_collapsed_row() {
+    // 用户报告：工作完之后，答复旁边仍然摊着一整棵工具树，注意力全被过程
+    // 吃掉。正常回合的形状是「旁白 · 工具… · 最终答复 · 回执」——过程收成
+    // 一行，答复紧跟在它下面，中间只留一个空行。
+    let history = [
+        super::msg(Role::User, "do it"),
+        super::msg(Role::Assistant, "on it"),
+        HistoryItem::Tool(super::tool("Bash", "cargo test", ToolStatus::Ok, "ok")),
+        HistoryItem::Tool(super::tool(
+            "Edit",
+            "/project/a.rs",
+            ToolStatus::Ok,
+            "+1 -1",
+        )),
+        super::msg(Role::Assistant, "All green: the suite passes."),
+        closed_turn(),
+    ];
+    let rows: Vec<String> = conversation_lines(&history, 80, &PathDisplay::VERBATIM, false)
+        .iter()
+        .map(plain)
+        .collect();
+    let at = rows
+        .iter()
+        .position(|row| row.contains("Ran 2 tools"))
+        .unwrap_or_else(|| panic!("no collapsed row: {rows:?}"));
+    assert!(
+        !rows[at].contains("ctrl+o") || rows[at].contains("Ran 2 tools"),
+        "{rows:?}"
+    );
+    // 过程不在：命令、diff、树的分支线都不该出现。
+    for gone in ["cargo test", "+1 -1", "├─", "╰─"] {
+        assert!(!any_row_has(&rows, gone), "{gone} leaked: {rows:?}");
+    }
+    // 旁白仍在（它不是过程），答复在折叠行下面一个空行处。
+    assert!(any_row_has(&rows, "on it"), "{rows:?}");
+    assert_eq!(rows[at + 1], "", "one blank row between process and answer");
+    assert!(
+        rows[at + 2].contains("All green: the suite passes."),
+        "the answer follows the collapsed row: {rows:?}"
+    );
+    // 回执由折叠行承担，`Worked for` 不再画。
+    assert!(!any_row_has(&rows, "Worked for"), "{rows:?}");
+}
+
+#[test]
+fn a_running_turn_with_a_note_still_shows_its_tree() {
+    // 旁白之后工具还没收口（没有回执）：树照常，因为过程还在继续。
+    let history = [
+        super::msg(Role::User, "do it"),
+        super::msg(Role::Assistant, "on it"),
+        HistoryItem::Tool(super::tool("Bash", "cargo test", ToolStatus::Running, "")),
+    ];
+    let rows: Vec<String> = conversation_lines(&history, 80, &PathDisplay::VERBATIM, false)
+        .iter()
+        .map(plain)
+        .collect();
+    assert!(any_row_has(&rows, "cargo test"), "{rows:?}");
+    assert!(!any_row_has(&rows, "Ran "), "{rows:?}");
+}

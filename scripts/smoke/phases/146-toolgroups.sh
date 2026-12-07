@@ -27,7 +27,10 @@ smoke_begin
 #           and no bullet (a settled line starts at the edge, like the turn
 #           summary).
 #   Ctrl+O  every call whole, and both thoughts' text.
-#   resize  the rebuild from history paints the same one line.
+#   resize  the rebuild from history folds the WHOLE finished turn into one line
+#           (`⎿ Ran N tools · …`, docs/ui/redesign.md §1.3.4) — the scrollback
+#           committed live keeps the group line (inline commits are immutable);
+#           the rebuild is the canonical shape, and Ctrl+O still expands it.
 #   /settings → Verbose output → true rebuilds with a cell per call, keeps both
 #           thoughts in their places, and persists the row to settings.json.
 #   mid-run turned back OFF during a second run, the listing already committed as
@@ -142,13 +145,15 @@ done
 keys "$S146" q
 wait_for 5 "$S146" -E '^❯' || fail "q did not close the transcript"
 
-# --- resize: the rebuild paints the same one line ---------------------------
+# --- resize: the rebuild folds the finished turn into one line ---------------
 tmux resize-window -t "$S146" -x 90 -y 44
 sleep 1.0
 resized="$(pane "$S146" -S -400)"
 dump "captured pane + scrollback (after a resize rebuild)" "$resized"
-expect_once "$resized" "$GROUP" "the resize rebuild did not paint the group as its one line"
+expect_once "$resized" "Ran 5 tools" "the resize rebuild did not paint the finished turn as its one line"
+expect_present "$resized" "ctrl+o to expand" "the collapsed turn lost its expand hint"
 expect_absent "$resized" "Read(about.py)" "the resize rebuild unfolded the group"
+expect_absent "$resized" "Ran 1 search, read 2 files" "the resize rebuild kept the group line beside the turn line"
 
 # --- /settings → Verbose output → true --------------------------------------
 type_text "$S146" "/settings"
