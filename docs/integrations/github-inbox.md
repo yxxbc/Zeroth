@@ -1,7 +1,8 @@
 # GitHub Issue 收件箱
 
-状态：**阶段 1–2 已实现**（`crates/zeroth-inbox`：状态机与 `@代号` 解析，无网络、
-无时钟）；轮询、确认界面、执行接缝仍是设计。这一页把 `#4` 的要求落成可以逐条
+状态：**阶段 1–3 已实现**（`crates/zeroth-inbox`：状态机、`@代号` 解析、轮询调度；
+网络由二进制的 `Transport` 实现，库本身无套接字、无时钟）；确认界面与执行接缝
+仍是设计。这一页把 `#4` 的要求落成可以逐条
 验证的规格；实现顺序在末尾。
 
 ## 目的与边界
@@ -104,7 +105,9 @@ discovered ──(匹配 @代号)──> received ──(本机确认)──> co
    **已实现**：`crates/zeroth-inbox/src/mention.rs`（`mentions` / `wants_task`；
    代码块、缩进代码、引用块、行内代码都跳过，边界按 token 判定）。
 3. **轮询**：`ETag`/`If-None-Match`、退避、未认证与只读 token 两条路。测试能离线
-   跑（本地起一个假 GitHub）。
+   跑（本地起一个假 GitHub）。**库已实现**：`crates/zeroth-inbox/src/poller.rs`
+   （`Transport` trait、每仓库的 `ETag` 与指数退避、`parse_issues`）；HTTP 与
+   token 的接线仍归二进制层，尚未接。
 4. **确认界面**：与 `/hooks` 的启动审查同形（一个页面、一个决定），确认后写盘。
 5. **执行接缝**：确认的任务作为一条普通用户输入提交，走既有回合路径；不新开执行通道。
 
