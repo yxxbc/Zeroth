@@ -462,7 +462,7 @@ pub struct App {
     /// Cache-write portion of [`turn_usage_tokens`](Self::turn_usage_tokens).
     turn_usage_cache_write: usize,
     /// Is the active backend the offline demo? The startup banner picks its
-    /// hint from this. Injected at the boundary (`docs/header.md`).
+    /// hint from this. Injected at the boundary (`docs/ui/header.md`).
     pub offline_demo: bool,
     /// How file-tool paths are rendered — cwd-relative, `~`-relative, or
     /// absolute ([`PathDisplay`]), injected once at the boundary. The
@@ -701,7 +701,7 @@ impl App {
     }
 
     /// Record whether the offline demo backend is active — the single bit the
-    /// startup banner hints from (`docs/header.md`).
+    /// startup banner hints from (`docs/ui/header.md`).
     pub fn set_offline_demo(&mut self, offline: bool) {
         self.offline_demo = offline;
     }

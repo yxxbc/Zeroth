@@ -46,7 +46,7 @@ impl App {
     /// - **`!` shell 回合**：那边没有对话在等消息；
     /// - **`/compact` 回合**：它的请求是针对被压缩上下文的固定交接提示词，
     ///   不是对话；把用户消息塞进去会弄坏摘要
-    ///   （`docs/context/compact.md`）。
+    ///   （`docs/architecture/compact.md`）。
     #[must_use]
     pub fn turn_steerable(&self) -> bool {
         if !self.is_streaming() || self.is_compacting() {

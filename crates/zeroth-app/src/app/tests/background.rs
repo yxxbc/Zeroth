@@ -159,7 +159,7 @@ fn output_accumulates_and_the_tail_is_capped_at_line_edges() {
 
 #[test]
 fn a_screen_frame_replaces_the_previous_frame_wholesale() {
-    // 每个 TTY 帧都是整屏（docs/interactive-shell.md），详情框应当显示
+    // 每个 TTY 帧都是整屏（docs/tools/interactive-shell.md），详情框应当显示
     // 终端当下的画面，所以新帧覆盖旧帧而不是往后追加。
     let mut app = app_with_shells(&["python3 -q"]);
     app.bg_screen("bash_1", "Python 3.11\n>>>");

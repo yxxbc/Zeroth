@@ -256,7 +256,7 @@ pub struct SessionInfo {
     pub model: String,
     /// The active provider's id (its `providers.toml` key), shown as the
     /// footer's `[provider]` bracket. Empty for the offline demo, which has
-    /// no provider. See `docs/footer.md`.
+    /// no provider. See `docs/ui/footer.md`.
     pub provider: String,
     /// The working directory, already formatted for display (`~`-relative).
     pub cwd: String,

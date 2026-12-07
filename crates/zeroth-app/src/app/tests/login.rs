@@ -176,7 +176,7 @@ fn an_empty_address_tests_the_one_in_force() {
 #[test]
 fn a_typed_address_is_tested_as_typed() {
     // The address grammar is the config's, so a bare `localhost:4321` counts
-    // as a server (docs/local-models.md), and the field keeps the trimmed
+    // as a server (docs/providers/local-models.md), and the field keeps the trimmed
     // input.
     let mut app = server_app("lmstudio");
     type_chars(&mut app, " localhost:4321 ");

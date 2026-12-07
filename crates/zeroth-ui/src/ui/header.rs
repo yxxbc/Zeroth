@@ -67,7 +67,7 @@ pub(super) fn page_title_line(text: &str, width: u16) -> Line<'static> {
 /// The banner's hint row: on the offline demo, the one action that changes it;
 /// otherwise the three entry points the composer has beyond typing a message —
 /// `/` commands, `@` files, `?` shortcuts — the sigils in the accent and their
-/// names dim. See `docs/header.md`.
+/// names dim. See `docs/ui/header.md`.
 fn hint_spans(app: &App) -> Vec<Span<'static>> {
     let accent = Style::new().fg(header_accent_color());
     let dim = Style::new().fg(header_meta_color());
