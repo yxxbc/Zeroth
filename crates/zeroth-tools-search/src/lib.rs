@@ -29,7 +29,7 @@ pub fn resolve_search_root(raw: Option<&str>, work_dir: &Path) -> std::path::Pat
     }
 }
 
-/// Minimal glob matcher supporting `*`, `**`, and `?` over `/` path segments.
+/// 支持 `*`、`**` 与 `?` 的轻量级路径通配匹配器（按 `/` 分段）。
 pub fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
@@ -294,29 +294,25 @@ pub const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 pub const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".venv", "__pycache__"];
 
+/// 按 `/` 分段匹配通配符切片，正确处理 `**` 跨零个或多个目录段的情形。
 pub fn glob_match_chars(p: &[char], t: &[char]) -> bool {
+    let p_segs: Vec<&[char]> = p.split(|&c| c == '/').collect();
+    let t_segs: Vec<&[char]> = t.split(|&c| c == '/').collect();
+    match_segments(&p_segs, &t_segs)
+}
+
+fn match_segments(p_segs: &[&[char]], t_segs: &[&[char]]) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_pi, mut star_ti) = (None, 0usize);
-    let mut star_is_double = false;
-    while ti < t.len() {
-        if pi < p.len() && p[pi] == '*' {
-            let is_double = pi + 1 < p.len() && p[pi + 1] == '*';
-            while pi < p.len() && p[pi] == '*' {
-                pi += 1;
-            }
-            if is_double && pi < p.len() && p[pi] == '/' {
-                pi += 1;
-            }
-            star_pi = Some(pi);
+    while ti < t_segs.len() {
+        if pi < p_segs.len() && p_segs[pi] == ['*', '*'] {
+            star_pi = Some(pi + 1);
             star_ti = ti;
-            star_is_double = is_double;
-        } else if pi < p.len() && (p[pi] == '?' && t[ti] != '/' || p[pi] == t[ti]) {
+            pi += 1;
+        } else if pi < p_segs.len() && match_one_segment(p_segs[pi], t_segs[ti]) {
             pi += 1;
             ti += 1;
         } else if let Some(sp) = star_pi {
-            if !star_is_double && t[star_ti] == '/' {
-                return false;
-            }
             star_ti += 1;
             ti = star_ti;
             pi = sp;
@@ -324,8 +320,125 @@ pub fn glob_match_chars(p: &[char], t: &[char]) -> bool {
             return false;
         }
     }
-    while pi < p.len() && (p[pi] == '*' || (p[pi] == '/' && pi > 0 && p[pi - 1] == '*')) {
+    while pi < p_segs.len() && p_segs[pi] == ['*', '*'] {
+        pi += 1;
+    }
+    pi == p_segs.len()
+}
+
+fn match_one_segment(p: &[char], t: &[char]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi + 1);
+            star_ti = ti;
+            pi += 1;
+        } else if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
         pi += 1;
     }
     pi == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "zeroth_search_test_{prefix}_{}_{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn glob_match_handles_single_and_double_star() {
+        assert!(glob_match("*.rs", "main.rs"));
+        assert!(!glob_match("*.rs", "src/main.rs"));
+        assert!(glob_match("**/*.rs", "src/main.rs"));
+        assert!(glob_match("src/**/lib.rs", "src/a/b/lib.rs"));
+        assert!(!glob_match("src/*.rs", "src/a/lib.rs"));
+    }
+
+    #[test]
+    fn run_glob_skips_ignored_dirs_and_respects_limit() {
+        let dir = TempDir::new("glob");
+        fs::create_dir_all(dir.0.join("src")).unwrap();
+        fs::create_dir_all(dir.0.join("target/debug")).unwrap();
+        fs::create_dir_all(dir.0.join(".git")).unwrap();
+        fs::write(dir.0.join("src/a.rs"), "").unwrap();
+        fs::write(dir.0.join("src/b.rs"), "").unwrap();
+        fs::write(dir.0.join("target/debug/c.rs"), "").unwrap();
+        fs::write(dir.0.join(".git/d.rs"), "").unwrap();
+
+        let cancel = CancelToken::new();
+        let ok = run_glob(r#"{"pattern":"**/*.rs"}"#, &dir.0, &cancel);
+        assert!(ok.ok);
+        assert!(ok.output.contains("src/a.rs"));
+        assert!(ok.output.contains("src/b.rs"));
+        assert!(!ok.output.contains("target/"));
+        assert!(!ok.output.contains(".git/"));
+
+        let limited = run_glob(r#"{"pattern":"**/*.rs","limit":1}"#, &dir.0, &cancel);
+        assert!(limited.truncated);
+        assert!(limited.output.contains("truncated to 1"));
+    }
+
+    #[test]
+    fn run_grep_searches_regex_case_and_glob_filter() {
+        let dir = TempDir::new("grep");
+        fs::create_dir_all(dir.0.join("src")).unwrap();
+        fs::write(
+            dir.0.join("src/lib.rs"),
+            "pub fn Alpha() {}\nfn beta() {}\n",
+        )
+        .unwrap();
+        fs::write(dir.0.join("notes.txt"), "alpha in notes\n").unwrap();
+
+        let cancel = CancelToken::new();
+        let out = run_grep(
+            r#"{"pattern":"alpha","case_insensitive":true,"glob":"*.rs"}"#,
+            &dir.0,
+            &cancel,
+        );
+        assert!(out.ok);
+        assert!(out.output.contains("src/lib.rs:1:pub fn Alpha() {}"));
+        assert!(!out.output.contains("notes.txt"));
+
+        let empty = run_grep(r#"{"pattern":""}"#, &dir.0, &cancel);
+        assert!(!empty.ok);
+
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        let aborted = run_grep(r#"{"pattern":"alpha"}"#, &dir.0, &cancelled);
+        assert!(!aborted.ok);
+    }
 }

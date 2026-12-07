@@ -137,7 +137,11 @@ pub const ASK_TOOL_NAME: &str = "askuserquestion";
 pub fn is_deferred_tool(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "agentsend"
+        "bashsend"
+            | "bashwait"
+            | "bashkill"
+            | "bashlist"
+            | "agentsend"
             | "agentkill"
             | "agentlist"
             | "taskcreate"
@@ -1087,8 +1091,10 @@ pub(crate) fn write_spec() -> Value {
 pub(crate) fn edit_spec() -> Value {
     function_spec(
         "edit",
-        "Replace an exact substring in a file. `old_string` must appear exactly \
-         once (include enough surrounding context to make it unique) unless \
+        "Replace exact substrings in a file. Pass either `old_string`/`new_string` \
+         for a single change, or `edits` for multiple atomic replacements in one \
+         file (all must succeed or none are written). `old_string` must appear \
+         exactly once (include enough surrounding context to make it unique) unless \
          `replace_all` is true. When you already know the exact text to replace \
          (from a read, grep, or cat output), edit directly; do not read the whole \
          file just to confirm. Returns a one-line confirmation: the strings you \
@@ -1102,19 +1108,33 @@ pub(crate) fn edit_spec() -> Value {
                 },
                 "old_string": {
                     "type": "string",
-                    "description": "The exact text to replace."
+                    "description": "The exact text to replace (for a single edit)."
                 },
                 "new_string": {
                     "type": "string",
-                    "description": "The text to replace it with."
+                    "description": "The text to replace it with (for a single edit)."
                 },
                 "replace_all": {
                     "type": "boolean",
                     "description": "Replace every occurrence instead of requiring \
                         a unique match. Defaults to false."
+                },
+                "edits": {
+                    "type": "array",
+                    "description": "Multiple atomic edits to apply sequentially to the same file.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "old_string": { "type": "string" },
+                            "new_string": { "type": "string" },
+                            "replace_all": { "type": "boolean" }
+                        },
+                        "required": ["old_string", "new_string"],
+                        "additionalProperties": false
+                    }
                 }
             },
-            "required": ["path", "old_string", "new_string"],
+            "required": ["path"],
             "additionalProperties": false
         }),
     )

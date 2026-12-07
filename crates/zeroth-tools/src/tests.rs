@@ -819,7 +819,8 @@ fn bash_requires_command_and_edit_requires_the_three_strings() {
     let bash = &specs[0]["function"]["parameters"]["required"];
     assert_eq!(*bash, json!(["command"]));
     let edit = &specs[3]["function"]["parameters"]["required"];
-    assert_eq!(*edit, json!(["path", "old_string", "new_string"]));
+    assert_eq!(*edit, json!(["path"]));
+    assert!(specs[3]["function"]["parameters"]["properties"]["edits"].is_object());
 }
 
 #[test]
@@ -1103,6 +1104,24 @@ fn apply_edit_rejects_empty_and_noop() {
         Err(EditError::EmptyOldString)
     );
     assert_eq!(apply_edit("abc", "a", "a", false), Err(EditError::NoChange));
+}
+
+#[test]
+fn apply_edits_applies_multiple_changes_atomically() {
+    let args: EditArgs = parse_args(
+        r#"{"path":"a.rs","edits":[{"old_string":"alpha","new_string":"ALPHA"},{"old_string":"gamma","new_string":"GAMMA"}]}"#,
+    )
+    .unwrap();
+    let res = args.apply("alpha\nbeta\ngamma\n").unwrap();
+    assert_eq!(res.new_content, "ALPHA\nbeta\nGAMMA\n");
+    assert_eq!(res.replacements, 2);
+
+    // 第二条失败时整批中止，不返回半成品。
+    let fail_args: EditArgs = parse_args(
+        r#"{"path":"a.rs","edits":[{"old_string":"alpha","new_string":"ALPHA"},{"old_string":"missing","new_string":"X"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(fail_args.apply("alpha\nbeta\n"), Err(EditError::NotFound));
 }
 
 #[test]
@@ -2351,18 +2370,22 @@ fn partition_initial_specs_and_search_deferred_specs() {
     assert!(initial_names.contains(&"read"));
     assert!(initial_names.contains(&"bash"));
     assert!(initial_names.contains(&"agent"));
-    assert!(initial_names.contains(&"bashsend"));
-    assert!(initial_names.contains(&"bashwait"));
     assert!(initial_names.contains(&"agentoutput"));
     assert!(
         initial_names.contains(&"schedule_wakeup"),
         "loop scheduling is a core tool, not a deferred one"
     );
     assert!(initial_names.contains(&TOOL_SEARCH_TOOL));
+    assert!(!initial_names.contains(&"bashsend"));
+    assert!(!initial_names.contains(&"bashwait"));
+    assert!(!initial_names.contains(&"bashkill"));
+    assert!(!initial_names.contains(&"bashlist"));
     assert!(!initial_names.contains(&"agentsend"));
     assert!(!initial_names.contains(&"taskcreate"));
     assert!(!initial_names.contains(&"web_search"));
 
+    let bash_deferred = search_deferred_specs(&deferred, "bash");
+    assert_eq!(bash_deferred.len(), 4);
     let web = search_deferred_specs(&deferred, "web");
     assert_eq!(web.len(), 2);
     let all_deferred = search_deferred_specs(&deferred, "*");

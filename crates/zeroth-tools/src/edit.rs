@@ -9,6 +9,41 @@ pub struct EditResult {
     pub replacements: usize,
 }
 
+/// 批量编辑中的单条替换操作。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct EditOp {
+    /// 要替换的原始精确文本。
+    pub old_string: String,
+    /// 替换后的新文本。
+    pub new_string: String,
+    /// 是否替换全部匹配项，默认 `false`。
+    #[serde(default, deserialize_with = "crate::args::lenient::flag")]
+    pub replace_all: bool,
+}
+
+/// 按顺序对 `content` 原子应用多条编辑：全部通过校验才返回新内容，任一失败即
+/// 中止且不产生部分结果。
+///
+/// # 错误
+/// 切片为空时返回 [`EditError::EmptyOldString`]，任一单条失败时透传对应的
+/// [`EditError`]。
+pub fn apply_edits(content: &str, ops: &[EditOp]) -> Result<EditResult, EditError> {
+    if ops.is_empty() {
+        return Err(EditError::EmptyOldString);
+    }
+    let mut current = content.to_string();
+    let mut total = 0;
+    for op in ops {
+        let res = apply_edit(&current, &op.old_string, &op.new_string, op.replace_all)?;
+        current = res.new_content;
+        total += res.replacements;
+    }
+    Ok(EditResult {
+        new_content: current,
+        replacements: total,
+    })
+}
+
 /// [`apply_edit`] 失败的原因——每种都通过 [`std::fmt::Display`] 给出面向模型的
 /// 消息，让工具结果解释失败。
 #[derive(Debug, Clone, PartialEq, Eq)]

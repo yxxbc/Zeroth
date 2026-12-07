@@ -46,7 +46,7 @@ pub use diff::{
     edit_ack, render_numbered_content, render_numbered_diff, update_report, write_ack,
     write_report,
 };
-pub use edit::{EditError, EditResult, apply_edit};
+pub use edit::{EditError, EditOp, EditResult, apply_edit, apply_edits};
 pub use file::{
     READ_DEFAULT_LIMIT, READ_IMAGE_MAX_BYTES, READ_IMAGE_SOURCE_MAX_BYTES, display_path,
     format_read, image_attachment_note, is_file_tool, is_image_path,

@@ -310,10 +310,34 @@ pub struct WriteArgs {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct EditArgs {
     pub path: String,
+    #[serde(default)]
     pub old_string: String,
+    #[serde(default)]
     pub new_string: String,
     #[serde(default, deserialize_with = "lenient::flag")]
     pub replace_all: bool,
+    /// 可选的多处原子替换列表；非空时优先于单条字段生效。
+    #[serde(default)]
+    pub edits: Vec<crate::edit::EditOp>,
+}
+
+impl EditArgs {
+    /// 对给定文件内容应用本参数描述的编辑（单条或批量原子替换）。
+    ///
+    /// # 错误
+    /// 匹配失败、无变化或参数为空时返回 [`crate::EditError`]。
+    pub fn apply(&self, content: &str) -> Result<crate::EditResult, crate::EditError> {
+        if !self.edits.is_empty() {
+            crate::apply_edits(content, &self.edits)
+        } else {
+            crate::apply_edit(
+                content,
+                &self.old_string,
+                &self.new_string,
+                self.replace_all,
+            )
+        }
+    }
 }
 
 /// `remember` 工具的参数（`docs/state/agent-memory.md`）。

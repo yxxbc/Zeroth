@@ -129,9 +129,7 @@ fn write_request(call: &ToolCallRequest, agent: Option<String>) -> Option<Permis
 fn edit_request(call: &ToolCallRequest, agent: Option<String>) -> Option<PermissionRequest> {
     let args: EditArgs = zeroth_tools::parse_args(&call.arguments).ok()?;
     let old = std::fs::read_to_string(&args.path).ok()?;
-    let result =
-        zeroth_tools::apply_edit(&old, &args.old_string, &args.new_string, args.replace_all)
-            .ok()?;
+    let result = args.apply(&old).ok()?;
     Some(PermissionRequest {
         id: String::new(),
         call_id: Some(call.id.clone()),

@@ -291,12 +291,7 @@ pub fn run_edit_in(arguments: &str, work_dir: Option<&Path>) -> ToolOutcome {
         Ok(c) => c,
         Err(err) => return ToolOutcome::error(format!("could not read {}: {err}", args.path)),
     };
-    let result = match zeroth_tools::apply_edit(
-        &old,
-        &args.old_string,
-        &args.new_string,
-        args.replace_all,
-    ) {
+    let result = match args.apply(&old) {
         Ok(r) => r,
         Err(e) => return ToolOutcome::error(e.to_string()),
     };
