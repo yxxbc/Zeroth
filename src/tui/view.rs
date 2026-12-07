@@ -294,8 +294,8 @@ fn frame_history(app: &App, view: &mut ConversationView, width: u16) {
                 card_for,
                 |rel_idx, start, count| {
                     let abs_idx = prev_len + rel_idx;
-                    if let HistoryItem::Message(message) = &history[abs_idx] {
-                        match message.role {
+                    match &history[abs_idx] {
+                        HistoryItem::Message(message) => match message.role {
                             Role::User => {
                                 // 新的一回合：上一回合的答复不再是读者该落下的位置。
                                 view.full_answer_start = None;
@@ -307,7 +307,15 @@ fn frame_history(app: &App, view: &mut ConversationView, width: u16) {
                             }
                             Role::Assistant => view.full_answer_start = Some(base + start),
                             _ => {}
-                        }
+                        },
+                        // 答复之后又有工具/思考在跑：过程重新占屏，读者该跟着尾部
+                        // 走，而不是钉在答复首行（见 `update_turn_top_anchor`）。
+                        HistoryItem::Tool(_)
+                        | HistoryItem::AgentGroup(_)
+                        | HistoryItem::TaskCall(_)
+                        | HistoryItem::Reasoning(_)
+                        | HistoryItem::HookNote(_) => view.full_answer_start = None,
+                        _ => {}
                     }
                     if ui::is_expandable(&history[abs_idx]) {
                         view.full_items.push((base + start, count, abs_idx));
@@ -353,8 +361,8 @@ fn frame_history(app: &App, view: &mut ConversationView, width: u16) {
                 |index| expanded.contains(&index),
                 card_for,
                 |index, start, count| {
-                    if let HistoryItem::Message(message) = &history[index] {
-                        match message.role {
+                    match &history[index] {
+                        HistoryItem::Message(message) => match message.role {
                             Role::User => {
                                 answer = None;
                                 prompts.push(ui::UserPrompt {
@@ -365,7 +373,14 @@ fn frame_history(app: &App, view: &mut ConversationView, width: u16) {
                             }
                             Role::Assistant => answer = Some(start),
                             _ => {}
-                        }
+                        },
+                        // 答复之后又起了工具：那一段过程在屏，锚点让给它。
+                        HistoryItem::Tool(_)
+                        | HistoryItem::AgentGroup(_)
+                        | HistoryItem::TaskCall(_)
+                        | HistoryItem::Reasoning(_)
+                        | HistoryItem::HookNote(_) => answer = None,
+                        _ => {}
                     }
                     if ui::is_expandable(&history[index]) {
                         items.push((start, count, index));
@@ -389,8 +404,8 @@ fn frame_history(app: &App, view: &mut ConversationView, width: u16) {
                 |index| expanded.contains(&index),
                 card_for,
                 |index, start, count| {
-                    if let HistoryItem::Message(message) = &history[index] {
-                        match message.role {
+                    match &history[index] {
+                        HistoryItem::Message(message) => match message.role {
                             Role::User => {
                                 answer = None;
                                 prompts.push(ui::UserPrompt {
@@ -401,7 +416,14 @@ fn frame_history(app: &App, view: &mut ConversationView, width: u16) {
                             }
                             Role::Assistant => answer = Some(start),
                             _ => {}
-                        }
+                        },
+                        // 答复之后又起了工具：那一段过程在屏，锚点让给它。
+                        HistoryItem::Tool(_)
+                        | HistoryItem::AgentGroup(_)
+                        | HistoryItem::TaskCall(_)
+                        | HistoryItem::Reasoning(_)
+                        | HistoryItem::HookNote(_) => answer = None,
+                        _ => {}
                     }
                     if ui::is_expandable(&history[index]) {
                         items.push((start, count, index));
@@ -780,12 +802,22 @@ impl Session<'_> {
         // 锚点按**内容位置**记（`docs/ui/redesign.md` §1.8）：每帧重算，而不是
         // 记住上次的行号——中间插进工具卡、旁白或折叠摘要时，行号会变，内容
         // 位置不会。
-        if view.full_auto_anchor
-            && prompt_start == view.full_paused_turn
-            && let Some(prompt) = last_prompt
-        {
-            let at = answer_start.unwrap_or(prompt.end);
-            view.full_top = Some(at.min(tail_len));
+        if view.full_auto_anchor && prompt_start == view.full_paused_turn {
+            // 答复之外还有事在发生时不再锚定：工具、思考、旁白都该被看到，
+            // 读者要跟着尾部走。否则一个长的答复之后，模型继续调工具，视图
+            // 却钉在答复首行，新内容全在视口下方——从别的标签页切回来的人
+            // 只会看到停在原处的旧画面（用户报告）。
+            match answer_start {
+                Some(at) => view.full_top = Some(at.min(tail_len)),
+                None => {
+                    // 过程重新占屏：回到跟随，并清掉「本回合已暂停过」的记号，
+                    // 好让同一回合里下一段长答复仍能从首字读起。用户自己滚走
+                    // 造成的暂停不受影响（那条路径不经过这里）。
+                    view.full_top = None;
+                    view.full_auto_anchor = false;
+                    view.full_paused_turn = None;
+                }
+            }
         }
         if view.full_top.is_none()
             && let Some(answer_start) = answer_start

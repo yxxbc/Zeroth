@@ -53,59 +53,42 @@ fn is_interim_note(history: &[HistoryItem], index: usize) -> bool {
     false
 }
 
-/// 一个**已结束**回合的工具段：`history[start..end]` 全是工具类条目，紧跟
-/// 最终答复（或直接被 `Summary` 收口）。返回 `(end, summary_idx)`——`end` 是
-/// 本段之后要照常渲染的位置（通常就是最终答复），`summary_idx` 是收口位置，
-/// 也是这一行 C11 的展开身份。不是工具段、或还在跑（先遇到用户消息/没有
-/// Summary）时 `None`。
+/// 一段**已结束**回合里的工具运行：`history[start..end]` 是连续的工具类条目，
+/// 这一段所属的回合已经收口（后面有 `Summary`，中间不再有用户消息）。返回
+/// `(end, summary_idx)`——`end` 之后照常渲染（旁白、答复或下一段工具），
+/// `summary_idx` 是收口位置，也是这一行 C11 的展开身份。
 ///
-/// 「结束」的判据是 `Summary`：回合正常结束、被中断、被收回都会提交一件
-/// （`App::end_turn` / `commit_turn_summary`），所以这里是唯一可信的边界。
+/// 为什么按**运行**而不是整回合收：一个回合可以有多轮工具，轮与轮之间夹着
+/// 旁白（`▹`）。旁白永不进折叠行，所以每轮工具各自收成自己的一行，旁白留在
+/// 原位——只认「第一段工具」会让后面几轮一直摊着（用户报告的形状）。
 ///
-/// 一个正常回合的形状是 `[旁白] 工具… 最终答复 Summary`：答复本身不是过程，
-/// 不能被收进这一行——它恰恰是折叠之后**唯一该留在屏上**的东西。所以工具段
-/// 止于最后一条助手消息；短回合（没有答复，例如中断）止于 `Summary` 本身。
+/// 「结束」的判据仍是 `Summary`（`App::end_turn` / `commit_turn_summary` 都会
+/// 提交一件），遇到用户消息或压缩标记则说明已经越到下一个回合，`None`。
 fn finished_tool_turn(history: &[HistoryItem], start: usize) -> Option<(usize, usize)> {
-    let mut index = start;
+    let mut end = start;
     let mut tools = 0usize;
-    while index < history.len() {
-        match &history[index] {
+    while let Some(item) = history.get(end) {
+        match item {
             HistoryItem::Tool(_) => tools += 1,
             HistoryItem::TaskCall(_)
             | HistoryItem::AgentGroup(_)
             | HistoryItem::Reasoning(_)
             | HistoryItem::HookNote(_) => {}
-            // 最终答复：过程到此为止。旁白（后面还有工具）不是终点——它上面
-            // 那一小段工具段还没结束，交给下一轮扫描。
-            HistoryItem::Message(message) if message.role == Role::Assistant => {
-                if tools == 0 || is_interim_note(history, index) {
-                    return None;
-                }
-                // 答复与收口之间可以夹着通知（后台完成、代理完成），它们不是
-                // 过程，但也不该挡住「这一回合已经结束」的判断。
-                let summary = (index + 1..history.len()).find(|&at| {
-                    !matches!(
-                        history[at],
-                        HistoryItem::TaskCall(_)
-                            | HistoryItem::Reasoning(_)
-                            | HistoryItem::HookNote(_)
-                            | HistoryItem::Background(_)
-                            | HistoryItem::AgentNotice(_)
-                    )
-                })?;
-                return matches!(history[summary], HistoryItem::Summary(_))
-                    .then_some((index, summary));
-            }
-            HistoryItem::Summary(_) => {
-                // 一件 `Summary` 前面必须真有工具，否则那是一个纯对话回合，
-                // 只该留 C7 的 `Worked for Ns`。
-                return (tools > 0).then_some((index, index));
-            }
-            _ => return None,
+            _ => break,
         }
-        index += 1;
+        end += 1;
     }
-    None
+    if tools == 0 {
+        return None;
+    }
+    // 回合边界：旁白与答复是透明的（它们只在过程之间），用户消息与压缩标记
+    // 才说明这一段之后是另一个回合。
+    let terminator = (end..history.len()).find(|&at| match &history[at] {
+        HistoryItem::Summary(_) | HistoryItem::Compaction(_) => true,
+        HistoryItem::Message(message) => message.role == Role::User,
+        _ => false,
+    })?;
+    matches!(history[terminator], HistoryItem::Summary(_)).then_some((end, terminator))
 }
 
 /// C11 折叠摘要行（`docs/ui/redesign.md` §1.3.4）：`⎿ Ran 6 tools · 12.4s · ctrl+o`。

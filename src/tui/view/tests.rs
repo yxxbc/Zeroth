@@ -499,3 +499,30 @@ fn the_auto_anchor_lands_on_the_answer_not_on_the_prompts_first_tool() {
     super::Session::update_turn_top_anchor(&mut view, 62, 20, false, 0);
     assert_eq!(view.full_top, Some(41));
 }
+
+#[test]
+fn the_anchor_releases_when_the_turn_moves_on_to_tools() {
+    // 用户报告：从别的标签页切回来，视图停在原处、新调用的工具全在视口下方。
+    // 长答复把它锚在答复首行是设计；答复之后又开始调工具时，过程要占屏，
+    // 视图回到跟随尾部。
+    let mut view = super::ConversationView::default();
+    view.full_prompts.push(crate::ui::UserPrompt {
+        start: 10,
+        end: 11,
+        text: std::sync::Arc::from("go"),
+    });
+    super::Session::update_turn_top_anchor(&mut view, 60, 20, true, 30);
+    assert_eq!(view.full_top, Some(30), "anchored while the answer streams");
+    assert!(view.full_auto_anchor);
+
+    // 答复落地（full_answer_start 被后续工具清成 None），工具在跑：释放。
+    view.full_answer_start = None;
+    super::Session::update_turn_top_anchor(&mut view, 70, 20, false, 0);
+    assert_eq!(view.full_top, None, "the view follows the tail again");
+    assert!(!view.full_auto_anchor);
+
+    // 新一段答复开始流：重新锚到它的首行。
+    super::Session::update_turn_top_anchor(&mut view, 90, 20, true, 32);
+    assert_eq!(view.full_top, Some(58));
+    assert!(view.full_auto_anchor);
+}

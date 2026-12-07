@@ -1344,3 +1344,62 @@ fn a_running_turn_with_a_note_still_shows_its_tree() {
     assert!(any_row_has(&rows, "cargo test"), "{rows:?}");
     assert!(!any_row_has(&rows, "Ran "), "{rows:?}");
 }
+
+#[test]
+fn a_turn_with_several_tool_rounds_folds_each_round_and_keeps_the_notes() {
+    // 用户看到的形状：一个回合里模型想一下、说一句旁白、调几个工具，再想、
+    // 再说、再调工具，最后才给答复。每一轮工具都该各自收成一行；旁白留在
+    // 原位。只认第一轮会让后面的工具树一直摊着。
+    let thought = |text: &str| {
+        HistoryItem::Reasoning(zeroth_model::types::Reasoning {
+            text: text.to_string(),
+            secs: 1,
+            tokens: 12,
+            timestamp: String::new(),
+        })
+    };
+    let history = [
+        super::msg(Role::User, "test it"),
+        thought("first"),
+        super::msg(Role::Assistant, "on it"),
+        HistoryItem::Tool(super::tool(
+            "Bash",
+            "git status --short",
+            ToolStatus::Ok,
+            "0",
+        )),
+        HistoryItem::Tool(super::tool("Read", "docs.md", ToolStatus::Ok, "x")),
+        thought("second"),
+        super::msg(Role::Assistant, "running more reads"),
+        HistoryItem::Tool(super::tool("Grep", "fn main", ToolStatus::Ok, "3 hit")),
+        super::msg(Role::Assistant, "All checks pass."),
+        closed_turn(),
+    ];
+    let rows: Vec<String> = conversation_lines(&history, 90, &PathDisplay::VERBATIM, false)
+        .iter()
+        .map(plain)
+        .collect();
+    let folds: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.contains("Ran 2 tools") || row.contains("Ran 1 tool"))
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(folds.len(), 2, "one fold row per tool round: {rows:?}");
+    for gone in ["git status --short", "docs.md", "fn main", "├─", "╰─"] {
+        assert!(!any_row_has(&rows, gone), "{gone} leaked: {rows:?}");
+    }
+    for kept in ["on it", "running more reads", "All checks pass."] {
+        assert!(any_row_has(&rows, kept), "{kept} missing: {rows:?}");
+    }
+    // 顺序是「旁白、折叠、旁白、折叠、答复」。
+    let pos = |needle: &str| rows.iter().position(|row| row.contains(needle));
+    let (note1, note2, answer) = (
+        pos("on it").unwrap(),
+        pos("running more reads").unwrap(),
+        pos("All checks pass.").unwrap(),
+    );
+    assert!(note1 < folds[0], "{rows:?}");
+    assert!(folds[0] < note2, "{rows:?}");
+    assert!(folds[1] < answer, "{rows:?}");
+}
