@@ -2228,6 +2228,7 @@ fn a_split_outcome_resolves_answered_or_rejected_and_the_model_reads_the_context
                     ok,
                     truncated: false,
                     background: None,
+                    session: None,
                     image: None,
                     tasks: None,
                     context: None,

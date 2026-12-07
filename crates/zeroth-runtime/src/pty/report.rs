@@ -113,9 +113,14 @@ pub const WAIT_ENDED_NOTE: &str = "[The user ended this wait early; the command 
 /// lives (`docs/tools/bash-tools.md`).
 #[must_use]
 pub fn continued_note(session: &str) -> String {
+    // Names the exact next call. The tools are deferred, so a bare "bashwait
+    // waits for more" left the model without a callable name and it reached for
+    // `sleep` instead; the agent loop promotes the companions when it sees this
+    // call's `session` marker, so this line is both instruction and confirmation.
     format!(
-        "[Still running as session {session}: bashsend types into it, bashwait waits for \
-         more, bashkill stops it.]"
+        "[Still running as session {session}. Call bashwait with session_id=\"{session}\" to \
+         collect its output when it finishes; bashsend types into it, bashkill stops it. \
+         Do not sleep to wait for it.]"
     )
 }
 

@@ -122,6 +122,25 @@ pub fn run_bash(
     {
         registry.clear_background_request();
     }
+    // A bare `sleep` while a session is running is a poll, and a bad one: it
+    // burns a whole tool call (a model that sleeps ten times spends ten rounds)
+    // and tells it nothing new. `bashwait` is the answer, and naming the
+    // session ids here is what makes the refusal actionable. A sleep with real
+    // work around it (`sleep 2 && curl …`) is left alone.
+    if is_bare_sleep(args.command())
+        && let Some(registry) = background
+    {
+        let running: Vec<String> = registry.sessions().into_iter().map(|(id, _)| id).collect();
+        if !running.is_empty() {
+            return ToolOutcome::error(format!(
+                "Refusing a bare sleep: {} session(s) are running ({}). Call bashwait with the \
+                 session_id you are waiting for — it returns as soon as there is new output or \
+                 the command exits, so it is both faster and accurate.",
+                running.len(),
+                running.join(", ")
+            ));
+        }
+    }
     if let Some(registry) = background
         && let Some(outcome) = run_tty(
             &args, cancel, registry, origin, call_id, work_dir, on_output,
@@ -139,6 +158,22 @@ pub fn run_bash(
         work_dir,
         on_output,
     )
+}
+
+/// Is `command` nothing but a wait — `sleep 3`, `sleep 0.5` (surrounding
+/// whitespace or a trailing `;` aside)? Such a call cannot learn anything: the
+/// sessions it would be waiting for are the registry's, and `bashwait` reports
+/// them the moment they move.
+fn is_bare_sleep(command: &str) -> bool {
+    let trimmed = command.trim().trim_end_matches(';').trim();
+    let Some(rest) = trimmed.strip_prefix("sleep ") else {
+        return false;
+    };
+    let rest = rest.trim();
+    !rest.is_empty()
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.' || matches!(c, 's' | 'm' | 'h'))
 }
 
 /// `bash` on a **pipe** — the fallback where no terminal can be had
@@ -285,10 +320,10 @@ fn run_piped(
                 },
                 |session| session.io.look(&task.id, running),
             );
-            return ToolOutcome::ok(report.clone()).with_context(format!(
-                "{report}\n{}",
-                pty::report::continued_note(&task.id)
-            ));
+            let id = task.id.clone();
+            return ToolOutcome::ok(report.clone())
+                .with_context(format!("{report}\n{}", pty::report::continued_note(&id)))
+                .with_session(id);
         }
         if waited_out {
             subprocess::kill_process_group(&mut child);
@@ -356,6 +391,7 @@ fn run_piped(
         ok,
         truncated: false,
         background: None,
+        session: None,
         image: None,
         tasks: None,
         context,
@@ -464,7 +500,9 @@ fn run_tty(
             // a call — in the model's text only; the cell's state row says it
             // for the user.
             let context = format!("{report}\n{}", pty::report::continued_note(&task.id));
-            ToolOutcome::ok(report).with_context(context)
+            ToolOutcome::ok(report)
+                .with_context(context)
+                .with_session(task.id.clone())
         }
     };
     if let Some(observed) = io.end_wait() {
@@ -1091,5 +1129,33 @@ pub fn run_session_tool(
     match parsed {
         Ok(call) => run_session(call, cancel, background, origin, call_id, on_output),
         Err(err) => arg_error(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_pure_sleep_counts_as_a_poll() {
+        for yes in [
+            "sleep 3",
+            "sleep 0.5",
+            "  sleep 20 ;  ",
+            "sleep 2s",
+            "sleep 1m",
+        ] {
+            assert!(is_bare_sleep(yes), "{yes:?}");
+        }
+        for no in [
+            "sleep 2 && curl http://x",
+            "sleep 2; curl http://x",
+            "ls && sleep 1",
+            "sleep",
+            "sleeping 3",
+            "echo sleep 3",
+        ] {
+            assert!(!is_bare_sleep(no), "{no:?}");
+        }
     }
 }

@@ -1516,3 +1516,96 @@ fn a_round_whose_connection_drops_mid_thought_restarts_without_settling_it() {
         ]
     );
 }
+
+#[test]
+fn a_call_that_leaves_a_session_promotes_the_bash_companions() {
+    // The companions are deferred, so a bash call that timed out left the model
+    // with only `bash` — and its next move was `bash "sleep 20"` against a
+    // session it could have waited on with `bashwait`. Seeing the session marker
+    // is what makes the next request offer them.
+    let loaded = Mutex::new(Vec::new());
+    let outcome = zeroth_tools::ToolOutcome::ok("running").with_session("bxingbsud");
+    promote_session_companions(&outcome, &loaded);
+    let names = loaded.lock().expect("the list").clone();
+    for companion in ["bashsend", "bashwait", "bashkill", "bashlist"] {
+        assert!(
+            names.iter().any(|n| n == companion),
+            "{companion}: {names:?}"
+        );
+    }
+}
+
+#[test]
+fn a_backgrounded_launch_promotes_them_too() {
+    let loaded = Mutex::new(Vec::new());
+    let outcome = zeroth_tools::ToolOutcome::backgrounded("bxingbsud", "started");
+    promote_session_companions(&outcome, &loaded);
+    assert!(
+        loaded
+            .lock()
+            .expect("the list")
+            .iter()
+            .any(|n| n == "bashwait"),
+        "a backgrounded launch needs the same companions"
+    );
+}
+
+#[test]
+fn an_ordinary_call_promotes_nothing() {
+    // A `read` or a finished `bash` must not quietly grow the tool set: that is
+    // the whole reason the companions are deferred.
+    let loaded = Mutex::new(Vec::new());
+    promote_session_companions(&zeroth_tools::ToolOutcome::ok("done"), &loaded);
+    assert!(loaded.lock().expect("the list").is_empty());
+}
+
+#[test]
+fn promoting_twice_does_not_duplicate() {
+    let loaded = Mutex::new(Vec::new());
+    let outcome = zeroth_tools::ToolOutcome::ok("running").with_session("s1");
+    promote_session_companions(&outcome, &loaded);
+    promote_session_companions(&outcome, &loaded);
+    assert_eq!(loaded.lock().expect("the list").len(), 4);
+}
+
+#[test]
+fn promoted_companions_land_in_the_next_tools_array() {
+    // End to end through the two pieces the loop actually uses: the deferred
+    // split, then the rebuild. A session outcome promotes the four companions,
+    // and the next request's tool list is core + those four — which is what
+    // lets the model call bashwait instead of sleeping.
+    let all = zeroth_tools::tool_specs();
+    let (core, deferred) = zeroth_tools::partition_initial_specs(all);
+    let initially: Vec<String> = core
+        .iter()
+        .filter_map(|spec| spec.pointer("/function/name")?.as_str())
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        !initially.contains(&"bashwait".to_string()),
+        "the companions are deferred to begin with: {initially:?}"
+    );
+
+    let loaded = Mutex::new(Vec::new());
+    promote_session_companions(
+        &zeroth_tools::ToolOutcome::ok("running").with_session("s1"),
+        &loaded,
+    );
+    let loaded = loaded.into_inner().expect("the list");
+    let offered: Vec<String> = core
+        .iter()
+        .chain(loaded.iter().filter_map(|name| {
+            deferred.iter().find(|spec| {
+                spec.pointer("/function/name")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(name.as_str())
+            })
+        }))
+        .filter_map(|spec| spec.pointer("/function/name")?.as_str())
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        offered.contains(&"bashwait".to_string()),
+        "the promoted companion must be offered next round: {offered:?}"
+    );
+}

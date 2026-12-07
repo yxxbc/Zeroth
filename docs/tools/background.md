@@ -46,6 +46,16 @@ REPL 无限堆积。
 
 ## 模型的四个工具
 
+**它们会自己出现。** 这四个是延迟工具，初始请求里没有；一旦某次 `bash` 把命令留在了
+运行中（`ToolOutcome.session`）或要求了后台启动（`background`），agent 循环就把它们
+提升进下一请求的工具表。没有这一步，模型读到的提示写着"用 bashwait"，而它手里的
+工具表里根本没有这个名字——实测的下一个动作就是 `bash "sleep 20"` 硬等。
+（`promote_session_companions`，`crates/zeroth-kernel/src/backend.rs`。）
+
+纯 `sleep N` 会被**拒绝**：它花掉一整个工具回合却什么也问不到，而且多个会话在跑时
+它连在等谁都说不清。拒绝文本会列出运行中的会话 id，指明 `bashwait`。包在真实工作
+里的 sleep（`sleep 2 && curl …`）不受影响。
+
 配套工具是延迟加载的（`tool_search` 之后才出现），因为大部分回合用不到：
 
 | 工具 | 作用 |

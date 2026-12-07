@@ -752,6 +752,36 @@ fn chat_message<U: Into<AttachmentUrl>>(
     ChatMessage::with_parts(role, parts)
 }
 
+/// 一次调用把命令留在了运行中时，把这组伴随工具提升为下一请求可用。
+///
+/// 为什么必需：`bashsend`/`bashwait`/`bashkill`/`bashlist` 都是延迟工具，初始
+/// 工具集里没有它们。所以一条 `bash` 超时变成会话之后，模型手里**只有 `bash`**，
+/// 而它读到的提示说的是"用 bashwait"——一个它此刻叫不出来的名字。它的下一个动作
+/// 于是变成 `bash "sleep 20"` 硬等（实测：一条 `sleep 20; echo ok` 的会话被反复
+/// 轮询，而不是用 `bashwait`）。
+///
+/// 判据是 [`ToolOutcome`] 上的两个标记：`session`（调用结束时发现命令还在跑）与
+/// `background`（调用开始就要求后台）。两者都意味着"必须用伴随工具继续操作它"。
+fn promote_session_companions(
+    outcome: &zeroth_tools::ToolOutcome,
+    loaded_deferred: &Mutex<Vec<String>>,
+) {
+    if outcome.session.is_none() && outcome.background.is_none() {
+        return;
+    }
+    const COMPANIONS: [&str; 4] = ["bashsend", "bashwait", "bashkill", "bashlist"];
+    if let Ok(mut loaded) = loaded_deferred.lock() {
+        for name in COMPANIONS {
+            if !loaded
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(name))
+            {
+                loaded.push(name.to_string());
+            }
+        }
+    }
+}
+
 /// 按 `loaded_deferred` 重建下一轮的 client：核心工具始终在，加载过的
 /// 延迟工具在后续请求里追加自己的完整 schema。工具集小是主上下文
 /// 可控的关键。
@@ -936,12 +966,17 @@ impl ReplySource for LlmBackend {
             let parallel_execute = |call: &zeroth_tools::ToolCallRequest,
                                     on_output: &mut dyn FnMut(crate::exec::ToolProgress<'_>)|
              -> zeroth_tools::ToolOutcome {
-                crate::secret_exec::run_with_secrets(
+                let outcome = crate::secret_exec::run_with_secrets(
                     secrets.as_ref(),
                     call,
                     on_output,
                     |call, on_output| executor.execute(call, &cancel, on_output),
-                )
+                );
+                // The parallel seam is the one a batch of ordinary calls takes;
+                // a `bash` there can outlive its call just like a serial one,
+                // and the companions must be offered the same way.
+                promote_session_companions(&outcome, &loaded_deferred);
+                outcome
             };
             // 分类器的动作日志由循环按模型顺序在工作线程启动之前写入 ——
             // 绝不由工作线程在领取时写入（那个顺序是调度，不是请求）。
@@ -1104,7 +1139,11 @@ impl ReplySource for LlmBackend {
                                 (_, Some(sink), zeroth_tools::WAKEUP_TOOL_NAME) => {
                                     zeroth_tools::run_wakeup(sink, &call.arguments)
                                 }
-                                _ => executor.execute(call, &cancel, on_output),
+                                _ => {
+                                    let outcome = executor.execute(call, &cancel, on_output);
+                                    promote_session_companions(&outcome, &loaded_deferred);
+                                    outcome
+                                }
                             }
                         },
                     )

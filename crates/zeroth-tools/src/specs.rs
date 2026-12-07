@@ -889,17 +889,15 @@ pub(crate) fn bash_spec() -> Value {
          still running then goes on as a session — answer it with bashsend, \
          wait on it with bashwait, stop it with bashkill.\n\
          - Prefer `read`/`grep`/`glob` over shell `cat`/`grep`/`find`.\n\
-         - If a command creates files or directories, verify the parent \
-         directory first.\n\
-         - Do not use `sleep` to poll; use a check command (e.g. `gh run \
-         view`).\n\
-         - Run destructive git commands/commits only when explicitly asked.\n\
+         - Creating a file? Check its parent directory exists first.\n\
+         - Never wait with `sleep` (a bare sleep is refused): `bashwait` on the \
+         session returns the moment there is output or it exits.\n\
+         - Destructive git commands and commits only when asked.\n\
          - Prefer a non-interactive flag (`-y`, `--yes`) when a command has \
          one.\n\
          - `wait: 0` starts a long-running command — a dev server, a watch \
          build — in the background; you are notified when it exits.\n\
-         - Long output keeps its start and end, and names a file holding all \
-         of it.",
+         - Long output keeps its start and end, and names a file with all of it.",
         json!({
             "type": "object",
             "properties": {

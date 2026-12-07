@@ -36,6 +36,14 @@ pub struct ToolOutcome {
     /// 保留两份文本（`app::ToolCall::context_output`）。普通结果一律为 `None`，
     /// 其显示内容**就是**模型读到的内容。
     pub context: Option<String>,
+    /// 调用**把命令留在了运行中**时为 `Some(session_id)`：`wait` 到了而命令还在
+    /// 跑（`bash` 的终端/管道执行器都是），或者 Ctrl+B 把它接管走。与
+    /// `background` 的区别是"谁决定的"：`background` 是**调用开始时**就决定的
+    /// 后台启动，`session` 是**调用结束时**发现它还没完。两者的共同后果是模型
+    /// 必须用 `bashwait`/`bashsend`/`bashkill` 才能继续操作它，agent 循环因此
+    /// 在见到任一个时把这组伴随工具提升为可用——否则模型手里只有 `bash`，
+    /// 就会用 `sleep` 硬等（`docs/tools/background.md`）。
+    pub session: Option<String>,
     /// 命令在调用期间退出时的退出码——rollout 的 `tool` 行把它记录为
     /// `exit_code`（`docs/state/rollout-records.md`）。执行器知道就设置：管道
     /// 执行器、终端执行器、看到退出的 session 调用。其他结果一律为 `None`。
@@ -54,6 +62,7 @@ impl ToolOutcome {
             ok: true,
             truncated: false,
             background: None,
+            session: None,
             image: None,
             tasks: None,
             context: None,
@@ -71,6 +80,7 @@ impl ToolOutcome {
             ok: false,
             truncated: false,
             background: None,
+            session: None,
             image: None,
             tasks: None,
             context: None,
@@ -88,6 +98,7 @@ impl ToolOutcome {
             ok: true,
             truncated: false,
             background: Some(id.into()),
+            session: None,
             image: None,
             tasks: None,
             context: None,
@@ -107,6 +118,14 @@ impl ToolOutcome {
     #[must_use]
     pub fn with_image(mut self, url: impl Into<zeroth_model::types::AttachmentUrl>) -> Self {
         self.image = Some(url.into());
+        self
+    }
+
+    /// 标记"这次调用把命令留在了运行中"，并记下它的会话 id
+    /// （`session` 字段文档）。
+    #[must_use]
+    pub fn with_session(mut self, id: impl Into<String>) -> Self {
+        self.session = Some(id.into());
         self
     }
 
