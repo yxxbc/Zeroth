@@ -1228,13 +1228,19 @@ fn a_tall_tool_queue_yields_to_the_composer_too() {
         want > height,
         "the batch really does want more rows than the terminal has: {want}"
     );
+    // 活单元格不套用 `PREVIEW_MAX_ROWS`：一个调用的单元自带表头、折角与提示，
+    // 按头部裁掉会连 `⎿ Writing … lines` 一起裁掉（`write_preview_memory` 钉住
+    // 过）。放不下的行交给 `view_flow` 冻结进回滚区，而不是被丢掉。
     let preview = fitted_preview_rows(&state, width, height);
-    assert_eq!(
-        preview, PREVIEW_MAX_ROWS,
-        "the batch previews up to the ceiling, not past it"
+    assert!(
+        preview > PREVIEW_MAX_ROWS,
+        "a live batch is not cut to the text ceiling: {preview}"
     );
-    // 真实管线交给区域的行数是 `live_height`，不是整个终端——其余行是已
-    // 提交的对话。
+    assert!(
+        preview < want,
+        "but the screen still bounds it: {preview} < {want}"
+    );
+    // 真实管线交给区域的行数是 `live_height`；批次确实会占满小终端。
     let region = live_height(
         &state.editor.input,
         width,
@@ -1248,9 +1254,9 @@ fn a_tall_tool_queue_yields_to_the_composer_too() {
         footer_rows(&state, 0),
         0,
     );
-    assert!(
-        region < height,
-        "history stays visible: {region} of {height}"
+    assert_eq!(
+        region, height,
+        "the batch legitimately fills a 24-row screen"
     );
     let [_, _, input, _, _] = live_layout(
         Rect::new(0, 0, width, region),

@@ -876,7 +876,7 @@ pub(super) fn strip_content_preview_rows(app: &App, width: u16, term_height: u16
 /// call, a live agent group, or an open thinking phase — rather than a
 /// streaming reply's frontier. What [`strip_content_preview_rows`] branches
 /// on; mirrors [`preview_rows`]' own branch order.
-fn strip_preview_is_live_cells(app: &App) -> bool {
+pub(super) fn strip_preview_is_live_cells(app: &App) -> bool {
     if let Some(run) = app.viewed_agent() {
         return !run.tool_queue.is_empty()
             || run.drafts().previews().next().is_some()
@@ -986,10 +986,13 @@ fn render_strip_above(
     // gives way, which is the same order `preview_budget` enforces in the
     // composer's region. Without it a tall forming table clipped the status
     // line off the bottom of its own strip.
-    let preview_n = fit_preview_rows(
-        strip.height,
-        preview_rows(app, strip.width),
-        strip_other_rows(app, strip.width),
+    let preview_n = super::layout::cap_preview(
+        app,
+        fit_preview_rows(
+            strip.height,
+            preview_rows(app, strip.width),
+            strip_other_rows(app, strip.width),
+        ),
     );
     debug_assert_eq!(
         usize::from(preview_n),

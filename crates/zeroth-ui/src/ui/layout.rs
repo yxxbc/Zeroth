@@ -110,14 +110,15 @@ pub fn preview_rows(app: &App, width: u16) -> u16 {
 /// 旧实现只扣输入框、状态和页脚，把余量全给表格，于是表格中途打开 `/` 调色板
 /// 会需要终端放不下的行，把输入框挤出屏幕。
 ///
-/// 余量本身也以 `PREVIEW_MAX_ROWS` 封顶，因此实时区在长流式回合里不会吃掉
-/// 整屏：屏幕顶部始终留着已提交的对话，滚轮可回看。
+/// 可任意长的尾部（流式回复、成形表格）另以 `PREVIEW_MAX_ROWS` 封顶，因此实时区
+/// 在长流式回合里不会吃掉整屏：屏幕顶部始终留着已提交的对话，滚轮可回看。
+/// 活单元格不封顶，理由见 `cap_preview`。
 ///
 /// `height` 是实时区域可用行数：边界层传屏幕高度，渲染内部传 `area.height`，
 /// 二者构造一致。
 #[must_use]
 pub fn preview_budget(app: &App, width: u16, height: u16) -> u16 {
-    preview_room(height, rows_outside_preview(app, width))
+    cap_preview(app, preview_room(height, rows_outside_preview(app, width)))
 }
 
 /// 预览槽之外实时区域还欠的行：状态行、挂起行与间隔、排队消息、toast、输入框
@@ -190,15 +191,23 @@ impl RowLedger {
 /// 终端再高也只借出 [`PREVIEW_MAX_ROWS`] 行，其余留给对话。
 pub const PREVIEW_MAX_ROWS: u16 = 10;
 
-/// 付清 `other` 后留给预览槽的行数（含槽自身尾部间隔），并以
-/// [`PREVIEW_MAX_ROWS`] 封顶。
-const fn preview_room(height: u16, other: u16) -> u16 {
-    let room = height.saturating_sub(other.saturating_add(GAP_ROWS));
-    if room < PREVIEW_MAX_ROWS {
-        room
+/// 预览槽的封顶只针对**可任意长的尾部**——流式回复与成形中的表格。
+///
+/// 活单元格（运行中的工具调用、并行批次、思考块、agent 组）不封顶：一个单元
+/// 自带表头、折角行与提示行，它的高度本来就有界；按 [`PREVIEW_MAX_ROWS`] 从
+/// 头部裁掉会把 `⎿ Writing 5000 lines…` 这样的状态行一起裁掉，反而让用户看不
+/// 出文件还在写（集成测试 `write_preview_memory` 钉住这一点）。
+pub(super) fn cap_preview(app: &App, rows: u16) -> u16 {
+    if super::live::strip_preview_is_live_cells(app) {
+        rows
     } else {
-        PREVIEW_MAX_ROWS
+        rows.min(PREVIEW_MAX_ROWS)
     }
+}
+
+/// 付清 `other` 后留给预览槽的行数（含槽自身尾部间隔）。
+const fn preview_room(height: u16, other: u16) -> u16 {
+    height.saturating_sub(other.saturating_add(GAP_ROWS))
 }
 
 /// 把 `want` 压进 [`preview_room`]。`render_strip_above` 用它处理 [`view_split`]
@@ -251,10 +260,13 @@ pub fn fitted_preview_rows(app: &App, width: u16, height: u16) -> u16 {
 /// 使用已采集的计数执行 [`fitted_preview_rows`]，让 `live_rows` 每帧只付一次
 /// 采集成本。
 fn fitted_preview_for(app: &App, width: u16, height: u16, ledger: &RowLedger) -> u16 {
-    fit_preview_rows(
-        height,
-        preview_rows(app, width),
-        ledger.outside_preview(app, width),
+    cap_preview(
+        app,
+        fit_preview_rows(
+            height,
+            preview_rows(app, width),
+            ledger.outside_preview(app, width),
+        ),
     )
 }
 
