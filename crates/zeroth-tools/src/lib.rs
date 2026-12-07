@@ -52,7 +52,7 @@ pub use file::{
     format_read, image_attachment_note, is_file_tool, is_image_path,
 };
 pub use outcome::ToolOutcome;
-pub use output::{TOOL_OUTPUT_MAX_BYTES, format_exec_output, truncate_output};
+pub use output::{TOOL_OUTPUT_MAX_BYTES, TOOL_ROW_MAX_CHARS, format_exec_output, truncate_output};
 pub use specs::{
     AGENT_TOOL_NAME, ASK_TOOL_DISPLAY, ASK_TOOL_NAME, GLOB_TOOL, GREP_TOOL, SHOW_IMAGE_DISPLAY,
     SHOW_IMAGE_TOOL, TOOL_NAMES, WAKEUP_TOOL_NAME, agent_companion_specs, allowed_specs, ask_spec,

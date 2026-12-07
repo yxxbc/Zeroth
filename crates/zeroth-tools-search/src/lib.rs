@@ -47,8 +47,9 @@ pub fn resolve_search_root(raw: Option<&str>, work_dir: &Path) -> std::path::Pat
 /// 300 是量出来的：本仓库最长的命中行是 `experiments/` 下一份 20 KB 的
 /// minified JSONL。不限长时，四条这样的行就把 64 KB 的预算吃光，后面的真命中
 /// 全被丢掉——模型看到的是一屏噪音加省略号。`rg` 自己的 `--max-columns` 解决
-/// 的是同一件事。
-pub const MAX_ROW_CHARS: usize = 300;
+/// 的是同一件事。数值由 [`zeroth_tools::TOOL_ROW_MAX_CHARS`] 定义，工具描述也
+/// 引用同一个数。
+pub const MAX_ROW_CHARS: usize = zeroth_tools::TOOL_ROW_MAX_CHARS;
 
 /// 把一条命中行裁到 [`MAX_ROW_CHARS`] 个字符（按字符边界，不切坏 UTF-8）。
 #[must_use]

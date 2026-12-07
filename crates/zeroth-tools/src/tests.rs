@@ -2391,3 +2391,55 @@ fn partition_initial_specs_and_search_deferred_specs() {
     let all_deferred = search_deferred_specs(&deferred, "*");
     assert_eq!(all_deferred.len(), deferred.len());
 }
+
+/// 找一条工具定义的描述文本。
+fn description_of(name: &str) -> String {
+    tool_specs()
+        .into_iter()
+        .find(|spec| spec["function"]["name"] == name)
+        .unwrap_or_else(|| panic!("no spec named {name}"))
+        .pointer("/function/description")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[test]
+fn the_search_descriptions_match_what_the_tools_do() {
+    // A tool's description IS its instructions: the model decides how to use it
+    // from these bytes. When the search backend gained .gitignore handling and
+    // row clipping, the old text still said "in-process", and a model trusting
+    // it would fetch whole minified lines by widening the pattern instead of
+    // reading the file. Each claim below is pinned to the behaviour it names, so
+    // changing one without the other fails here rather than in a transcript.
+    let grep = description_of("grep");
+    assert!(
+        grep.contains(".gitignore"),
+        "grep must say it honours .gitignore: {grep}"
+    );
+    for skipped in ["target", "node_modules", ".venv", "__pycache__"] {
+        assert!(
+            grep.contains(skipped),
+            "grep must name the skipped {skipped}: {grep}"
+        );
+    }
+    let clipped = TOOL_ROW_MAX_CHARS;
+    assert!(
+        grep.contains(&clipped.to_string()),
+        "grep must state its row clip ({clipped} chars): {grep}"
+    );
+    assert!(
+        !grep.contains("in-process"),
+        "grep no longer runs in-process; the description says it does: {grep}"
+    );
+
+    let glob = description_of("glob");
+    assert!(
+        glob.contains(".gitignore"),
+        "glob must say it honours .gitignore: {glob}"
+    );
+    assert!(
+        !glob.contains("in-process"),
+        "glob no longer runs in-process; the description says it does: {glob}"
+    );
+}

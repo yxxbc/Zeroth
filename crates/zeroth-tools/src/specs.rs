@@ -293,11 +293,14 @@ pub const ASK_TOOL_DISPLAY: &str = "AskUserQuestion";
 pub(crate) fn grep_spec() -> Value {
     function_spec(
         GREP_TOOL,
-        "Search file contents by regex. Honours .gitignore and skips target/, \
-         node_modules/, .venv/ and __pycache__/, so you do not need to exclude \
-         build output yourself. Each returned line is clipped to 300 characters \
-         (long minified lines end in '…'); Read the file when you need one in \
-         full. Stops at the limit and says so. Prefer this over bash grep.",
+        &format!(
+            "Search file contents by regex. Honours .gitignore and skips target/, \
+             node_modules/, .venv/ and __pycache__/, so you do not need to exclude \
+             build output yourself. Each returned line is clipped to {} characters \
+             (long minified lines end in '…'); Read the file when you need one in \
+             full. Stops at the limit and says so. Prefer this over bash grep.",
+            crate::TOOL_ROW_MAX_CHARS
+        ),
         json!({
             "type": "object",
             "additionalProperties": false,
