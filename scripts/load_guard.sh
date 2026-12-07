@@ -17,6 +17,9 @@
 #     偏忙：放行但打印警告（说明别再加并行）；< 0.35 才算凉下来，可以开始。
 #   * 热降频 —— macOS 的 `pmset -g therm` 若报出 `CPU_Speed_Limit < 100`，说明
 #     系统已经在降频自保：无论负载数字是多少都等。
+#   * 内存压力 —— macOS 的 `kern.memorystatus_vm_pressure_level` 到 2（警告）
+#     就等：此时一次完整编译会把系统推入换页，冒烟相位的计时断言会开始无缘无
+#     故地红（这不是产品 bug）。1 是正常，4 是危急。
 #
 # 等待不是死循环里的 sleep：每次重测负载/温度，最多 `--budget` 秒，然后如实
 # 返回 1，让调用方决定是报错还是跳过。
@@ -70,6 +73,13 @@ load1() {
 }
 
 # 热降频：macOS 报 `CPU_Speed_Limit = 80`；没有该字段（或不是 macOS）视为 100。
+# 内存压力等级：1 正常、2 警告、4 危急；没有这个 sysctl（Linux）视为 1。
+memory_pressure() {
+	local level
+	level="$(sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null)"
+	printf '%s' "${level:-1}"
+}
+
 speed_limit() {
 	command -v pmset >/dev/null 2>&1 || {
 		printf '100'
@@ -102,10 +112,12 @@ EOF
 	[ -n "${load:-}" ] || load=0
 	pct="$(per_core "$load" "$n")"
 	limit="$(speed_limit)"
+	pressure="$(memory_pressure)"
 
 	hot=0
 	awk -v p="$pct" -v m="$MAX_LOAD" 'BEGIN{ exit !(p > m) }' && hot=1
 	[ "$limit" -lt 100 ] 2>/dev/null && hot=2
+	[ "${pressure:-1}" -ge 2 ] 2>/dev/null && hot=3
 
 	if [ "$hot" = 0 ]; then
 		awk -v p="$pct" -v c="$COOL_LOAD" 'BEGIN{ exit !(p > c) }' &&
@@ -114,7 +126,9 @@ EOF
 		exit 0
 	fi
 
-	if [ "$hot" = 2 ]; then
+	if [ "$hot" = 3 ]; then
+		say "内存压力 ${pressure}（警告及以上），等它回到 1 再开重活"
+	elif [ "$hot" = 2 ]; then
 		say "系统已在降频自保（CPU_Speed_Limit=${limit}%），等它退下去"
 	else
 		say "每核负载 ${pct}（${load}/${n} 核）超过 ${MAX_LOAD}，等降到 ${COOL_LOAD} 以下"
