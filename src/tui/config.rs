@@ -455,7 +455,9 @@ fn save_permissions(path: Option<&Path>, change: impl FnOnce(&mut PermissionsFil
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(path, file.to_json());
+    // 0600: the allowlist says which commands run unasked, which is worth
+    // keeping to the owner (recorder::write_private owns that mode).
+    let _ = super::recorder::write_private(path, file.to_json().as_bytes());
 }
 
 /// `{config_home}/trust.json`: what the user has allowed to execute

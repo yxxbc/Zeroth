@@ -105,9 +105,11 @@ pub(crate) struct SessionRecorder {
     generation: u64,
 }
 
-/// Write a session file only the owner can read (0600 on Unix): rollouts
-/// contain the conversation, tool output and paths.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Write a file only the owner can read (0600 on Unix): rollouts contain the
+/// conversation, tool output and paths, and `permissions.json` contains the
+/// command allowlist. One helper for both, so a new private file cannot forget
+/// the mode.
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
