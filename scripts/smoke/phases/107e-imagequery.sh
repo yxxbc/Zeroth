@@ -197,13 +197,16 @@ play() {
 		python3 -I "$PLAYER" --transcript "$SMOKE_TMP/$name.bytes" --verdict "$SMOKE_TMP/$name.verdict" \
 		${harness[@]+"${harness[@]}"} -- "$BIN_ABS" --resume 10710715)
 }
-play herdr --graphics ok --xtversion libghostty &
-play silent &
-play wezterm --graphics ok --xtversion "WezTerm 20240203-110809-5046fc22" &
-play tmux --graphics ok --xtversion libghostty -- TMUX=/tmp/tmux-0/default,1,0 &
-play typed --graphics ok --xtversion libghostty --type-ahead "hello from before" &
-play mute --graphics ok --xtversion libghostty --mute-cursor --lifetime 4 &
-wait
+# One at a time. Six debug binaries on a two-core runner starved the first and
+# fourth (`asked=''`: no startup query inside the 3 s window), and the job went
+# red twice on commits whose phase passed locally — the same one-observation
+# mistake as treating a slow build as a product bug.
+play herdr --graphics ok --xtversion libghostty
+play silent
+play wezterm --graphics ok --xtversion "WezTerm 20240203-110809-5046fc22"
+play tmux --graphics ok --xtversion libghostty -- TMUX=/tmp/tmux-0/default,1,0
+play typed --graphics ok --xtversion libghostty --type-ahead "hello from before"
+play mute --graphics ok --xtversion libghostty --mute-cursor --lifetime 4
 
 field_of() { sed -n "s/^$2=//p" "$SMOKE_TMP/$1.verdict" 2>/dev/null; }
 # BSD wc pads its count; strip whitespace so numbers compare on either OS.
