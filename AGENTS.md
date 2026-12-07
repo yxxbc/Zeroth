@@ -104,8 +104,18 @@ cargo clippy -p <crate> --all-targets --target x86_64-unknown-linux-gnu -- -D wa
    `smoke_finish` 拿它和 0 比较。用 `status="$(pane …)"` 之类捕获会把一个文本
    塞进去，于是运行时冒 `integer expected`——而且只在文本非空时炸。
 2. **`pane_has` 的 capture 选项后面必须跟 `--`。** `pane_has "$s" -S -40 -F x`
-   会把 `-S -40` 当成 grep 的参数，grep 报 `invalid option -- S`、退出非零，
-   断言就静默变成"没有匹配"。lib.sh 现在会拒绝这种写法。
+   会把 `-S -40` 当成 grep 的参数。**这时候两台机器行为相反，最要命**：
+   - Linux 的 GNU grep 拒绝 `-S`（`invalid option -- 'S'`，退出 2），断言静默
+     变成"没有匹配"；
+   - macOS 的 BSD grep 2.6.0 **静默忽略未知选项**——`grep -Z` 也照样跑——而
+     `-40` 被当成"上下文 40 行"，于是本地一切正常。
+
+   所以这类 bug 只会在 CI 里出现，本地复现不了。`lib.sh` 现在不依赖 grep 的
+   报错，自己拒绝 `-S`：这是平台无关的那道闸。
+
+   顺带一个同类陷阱：`-S` 在 **ripgrep** 里是 `--smart-case`，不是错误。同一个
+   flag 在三个工具里三种含义（报错 / 忽略 / 有语义），所以 grep 选项只写在
+   `--` 之后。
 3. **等待用 `wait_*`，不要 `sleep`。** 首帧、选择器、回合结束都有对应 helper；
    固定 `sleep` 在 CI runner 上一定太短。`SMOKE_STARTUP_WAIT`（默认 30s）是
    `launch` 等的首帧上限，不是延迟。

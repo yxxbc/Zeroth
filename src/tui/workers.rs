@@ -1,25 +1,23 @@
-//! The loop's off-thread workers: three jobs that must not run on the event
-//! loop, each on a short-lived `std::thread` reporting back over a channel the
-//! `select!` polls.
+//! Work the event loop hands to short-lived threads and then forgets about.
 //!
-//! They exist for one reason: every one of them blocks for long enough to be
-//! *seen*. A clipboard image's PNG encode, a `/v1/models` round trip, and a
-//! walk of the working directory all take tens to hundreds of milliseconds —
-//! inline, that freezes the spinner and swallows keystrokes. Off-thread, the
-//! loop keeps animating and the result arrives as just another event.
+//! Anything that could stall for a visible moment belongs here rather than in
+//! the loop body: encoding a pasted clipboard image, listing a provider's
+//! models over the network, or walking a large working tree each cost enough
+//! milliseconds that running them inline would stop the spinner and lose
+//! keystrokes. Once moved off-thread the loop carries on drawing, and the
+//! answer comes back through a channel the `select!` already watches.
 //!
-//! - [`spawn_file_search_worker`] — the `@` picker's walk + rank
-//!   (`docs/input/file-search.md`), fed by [`dispatch_file_search`].
-//! - [`spawn_image_paste`] — one Ctrl+V clipboard read (`docs/input/image-paste.md`).
-//! - [`spawn_model_fetch`] — one provider's model list, for the `/model`
-//!   picker and the startup capability probe (`docs/providers/llm.md`).
-//! - [`spawn_open`] — one `file://` / URL target through the desktop's opener
-//!   (`docs/ui/links.md` *Opening a link*) — off-thread because the opener
-//!   chain **waits** for each candidate, and inline it would freeze the loop for
-//!   as long as the desktop took to launch the file manager.
+//! The jobs below cover the `@` picker's directory walk and ranking
+//! ([`spawn_file_search_worker`], driven by [`dispatch_file_search`]), one
+//! clipboard read per Ctrl+V ([`spawn_image_paste`]), a provider's model list
+//! for `/model` and the startup probe ([`spawn_model_fetch`]), and opening a
+//! `file://` or web target through the desktop
+//! ([`spawn_open`]) — the opener chain waits on each candidate, so doing that
+//! inline would have frozen the loop for as long as the desktop took to start
+//! the file manager.
 //!
-//! **Invariant 1:** a worker only ever *sends*. None of them reads stdin, so
-//! the `EventStream` stays the single stdin reader.
+//! Workers are senders only. None of them touches stdin, which leaves the
+//! `EventStream` as the one reader of the terminal.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -33,49 +31,50 @@ use zeroth::stream::CancelToken;
 
 use super::Session;
 
-/// A finished `/model` fetch from one provider: its human label (for a failure
-/// note) and either the provider's models or a one-line error. The picker
-/// fetches every configured provider in parallel and merges these as they land.
-/// Carried on the model-fetch worker's channel. See `docs/providers/llm.md`.
+/// One provider's finished model lookup: the label shown to the user if the
+/// lookup failed, and either the models or a single-line error. Every
+/// configured provider is fetched at once and the picker merges the replies
+/// as they arrive. See `docs/providers/llm.md`.
 pub(crate) type ModelFetch = (String, Result<Vec<ModelEntry>, String>);
 
-/// What the `/login` workers report back: a local server's connection test
-/// sends one message, its verdict (`docs/providers/local-models.md`).
+/// Messages the `/login` page receives from its background threads.
 #[derive(Debug)]
 pub(crate) enum DeviceEvent {
-    /// A local server's connection test finished: the test it answers (the
-    /// page drops an answer to one it moved on from) and what it found.
+    /// A local endpoint was tested. `test` identifies the request so a late
+    /// reply to an abandoned test can be ignored.
     Tested {
-        /// The address and token tried.
+        /// The address/token pair that was tried.
         test: ServerTest,
-        /// The listing's outcome, worded for the page.
+        /// The outcome, already phrased for display.
         verdict: llm::local::Verdict,
     },
 }
 
-/// Test a local server's connection on a worker thread: list its models the
-/// way `/model` will (`llm::models::fetch_models`, over `cfg`), and report
-/// the verdict — unless `cancel` tripped meanwhile (Esc stopped the test, or
-/// the page went away), when nothing is sent. `name` and `label` are what
-/// the verdict's sentences call the server. See `docs/providers/local-models.md`.
+/// List a local endpoint's models on a worker thread, exactly as `/model`
+/// would, and send back the verdict from `llm::local::verdict`. If `cancel`
+/// fired while the request was in flight — Esc on the page, or the page
+/// closed — no message is produced. `name` and `label` are the identifiers
+/// the verdict text refers to. See `docs/providers/local-models.md`.
 pub(crate) fn spawn_server_test(
-    cfg: ModelConfig,
+    config: ModelConfig,
     name: String,
     label: String,
     test: ServerTest,
-    cancel: CancelToken,
+    stop: CancelToken,
     tx: tokio::sync::mpsc::UnboundedSender<DeviceEvent>,
 ) {
     std::thread::spawn(move || {
-        let listed = llm::models::fetch_models(&cfg, &cancel);
-        if cancel.is_cancelled() {
+        let outcome = llm::models::fetch_models(&config, &stop);
+        if stop.is_cancelled() {
             return;
         }
-        let verdict = llm::local::verdict(&name, &label, &listed);
+        let verdict = llm::local::verdict(&name, &label, &outcome);
         let _ = tx.send(DeviceEvent::Tested { test, verdict });
     });
 }
 
+/// Check the release channel in the background, forwarding only the version
+/// string when a newer release exists. The loop records it itself.
 pub(crate) fn spawn_update_check(
     repo: String,
     version: String,
@@ -92,7 +91,8 @@ pub(crate) fn spawn_update_check(
     });
 }
 
-/// 在后台线程为当前会话生成简短标题并追加写入 rollout 文件末尾。
+/// Summarize a new session on a helper thread and append the result to its
+/// rollout file, telling the loop only after the write succeeded.
 pub(crate) fn spawn_session_title(
     cfg: ModelConfig,
     path: PathBuf,
@@ -102,20 +102,24 @@ pub(crate) fn spawn_session_title(
 ) {
     std::thread::spawn(move || {
         let cancel = CancelToken::new();
-        let Some(title) =
+        let Some(headline) =
             zeroth::session::summarize_session_title(&cfg, &user_text, &assistant_text, &cancel)
         else {
             return;
         };
         let stamp = super::host::utc_stamp();
-        if zeroth::session::append_session_title(&path, &title, &stamp).is_ok() {
-            let _ = tx.send(super::conversation::WorkerEvent::SessionTitle { path, title });
+        if zeroth::session::append_session_title(&path, &headline, &stamp).is_ok() {
+            let _ = tx.send(super::conversation::WorkerEvent::SessionTitle {
+                path,
+                title: headline,
+            });
         }
     });
 }
 
-/// 串行后台补全还没有 `title` 记录的历史会话（每次只读文件头 64 KiB + 间隔 50ms，
-/// 防止大量历史同时触发限流或磁盘峰值）。
+/// Fill in titles for old sessions one at a time. Each pass reads at most the
+/// first 64 KiB of a file and then waits 50 ms, so a long history neither
+/// hammers the provider nor causes a burst of disk reads.
 pub(crate) fn spawn_backfill_titles(
     cfg: ModelConfig,
     paths: Vec<PathBuf>,
@@ -137,162 +141,149 @@ pub(crate) fn spawn_backfill_titles(
             let Some((_, items)) = zeroth::session::parse_session(&head) else {
                 continue;
             };
-            let Some((user_text, assistant_text)) = zeroth::session::first_turn_texts(&items)
-            else {
+            let Some((question, answer)) = zeroth::session::first_turn_texts(&items) else {
                 continue;
             };
-            let Some(title) = zeroth::session::summarize_session_title(
-                &cfg,
-                &user_text,
-                &assistant_text,
-                &cancel,
-            ) else {
+            let generated =
+                zeroth::session::summarize_session_title(&cfg, &question, &answer, &cancel);
+            let Some(headline) = generated else {
                 if cancel.is_cancelled() {
                     break;
                 }
                 continue;
             };
             let stamp = super::host::utc_stamp();
-            if zeroth::session::append_session_title(&path, &title, &stamp).is_ok() {
-                let _ = tx.send(super::conversation::WorkerEvent::SessionTitle { path, title });
+            if zeroth::session::append_session_title(&path, &headline, &stamp).is_ok() {
+                let _ = tx.send(super::conversation::WorkerEvent::SessionTitle {
+                    path,
+                    title: headline,
+                });
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
     });
 }
 
-/// Max entries the `@` picker's worker indexes — bounds each walk's
-/// memory/time, and so how many matches the picker can ever hold, since
-/// every match goes back . A walk
-/// that reaches it says so, and the band's count owns up to it.
+/// Upper bound on entries indexed for the `@` picker. It limits both the walk
+/// and the number of matches the picker can show; a walk that hits the limit
+/// reports that fact so the count can be labelled honestly.
 const FILE_INDEX_CAP: usize = 10_000;
-/// Directory names the walk skips, on top of every hidden (dotfile) entry.
+/// Extra directory names to skip, besides every dot-prefixed entry.
 const FILE_WALK_DENYLIST: &[&str] = &["target", "node_modules"];
 
-/// A file-search result for the `@` picker: the `query` it answers (for the
-/// staleness guard in `App::set_file_matches`), **every** match the walk
-/// found for it, ranked — what the picker scrolls through and counts — and
-/// whether that walk stopped at its cap.
+/// The answer of one file-search job: the query it belongs to (so the picker
+/// can discard a reply for an older query), the complete ranked list of hits,
+/// and whether the underlying walk was cut off at its cap.
 pub(crate) struct FileSearchResult {
     query: String,
     matches: Vec<FileMatch>,
     truncated: bool,
 }
 
-/// What one walk of the workspace found: the relative paths, and whether it
-/// stopped at its cap with entries left unlisted.
+/// The raw output of a workspace walk: relative paths and a flag saying the
+/// cap prevented some entries from being listed.
 struct Walk {
     paths: Vec<String>,
     truncated: bool,
 }
 
-/// Walk `root` breadth-first collecting up to `cap` relative paths, skipping
-/// hidden entries (dotfiles — so `.git` too) and [`FILE_WALK_DENYLIST`]
-/// directories; directories are listed with a trailing `/`. A walk is
-/// `truncated` only when an entry it would have listed is left out: it reads
-/// on past the cap until it meets one, so a tree that exactly fills the cap is
-/// complete. Breadth-first, so a cut drops the deepest entries. Dependency-free
-/// (the agreed design — no `.gitignore` parsing). See `docs/input/file-search.md`.
+/// Walk `root` breadth-first, gathering at most `cap` entries. Dotfiles and
+/// the names in [`FILE_WALK_DENYLIST`] are skipped; directories are recorded
+/// with a trailing `/`. The `truncated` flag means an entry that would have
+/// been listed was passed over, so a tree that fills the cap exactly is still
+/// complete. Breadth-first order means truncation removes the deepest entries
+/// first. No `.gitignore` parsing: the agreed design is dependency-free. See
+/// `docs/input/file-search.md`.
 ///
-/// Each path is built **once**, as its folder's path plus its name joined by
-/// `/`: one allocation per entry beside the name `read_dir` hands back, where
-/// a full path, a copy relative to the root and a copy with the folder's `/`
-/// appended each used to be allocated and thrown away. Joining by hand is
-/// also what keeps a name's own `\` — an ordinary character on Linux and
-/// macOS — rather than rewriting it into a separator. A folder's entries are
-/// gathered before any is listed, never more than the cap has room for (the
-/// one more that proves the walk short is noticed, not kept), so a huge last
-/// folder costs no more than the cap allows.
+/// Paths are assembled once, from the folder prefix plus the entry name, with
+/// a `/` between them and after a directory name. This costs one allocation
+/// per entry, whereas building an absolute path and then shortening it would
+/// allocate several times. Building the string by hand also preserves a
+/// backslash that is genuinely part of a file name on Linux and macOS. Each
+/// folder's entries are collected before any is emitted, and never beyond the
+/// room the cap leaves, so one enormous folder cannot overshoot the limit.
 fn walk_files(root: &Path, cap: usize) -> Walk {
-    let mut paths: Vec<String> = Vec::new();
-    // The folders still to read, each as the index of its own entry in
-    // `paths` — its path from the root, closing `/` included — or `None` for
-    // the root, so an entry's path is that text followed by its name.
-    let mut queue: VecDeque<Option<usize>> = VecDeque::from([None]);
-    // One folder's listable entries, gathered before any is listed: each
-    // one's path from the root and whether it is a folder.
-    let mut found: Vec<(String, bool)> = Vec::new();
-    while let Some(dir) = queue.pop_front() {
-        let folder = dir.map_or("", |i| paths[i].as_str());
-        let Ok(entries) = std::fs::read_dir(root.join(folder)) else {
+    let mut listed: Vec<String> = Vec::new();
+    // Pending folders are held as their already-listed relative prefix
+    // (ending in `/`); the root is the empty prefix.
+    let mut pending: VecDeque<String> = VecDeque::new();
+    pending.push_back(String::new());
+    // Scratch list for one folder: relative path, and whether it is a folder.
+    let mut batch: Vec<(String, bool)> = Vec::new();
+    while let Some(prefix) = pending.pop_front() {
+        let Ok(reader) = std::fs::read_dir(root.join(&prefix)) else {
             continue;
         };
-        let mut more = false;
-        for entry in entries.flatten() {
-            let name = entry.file_name();
+        let mut overflowed = false;
+        for item in reader.flatten() {
+            let name = item.file_name();
             let name = name.to_string_lossy();
             if name.starts_with('.') || FILE_WALK_DENYLIST.contains(&name.as_ref()) {
                 continue;
             }
-            if paths.len() + found.len() == cap {
-                more = true;
+            if listed.len() + batch.len() >= cap {
+                overflowed = true;
                 break;
             }
-            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-            let mut path = String::with_capacity(folder.len() + name.len() + 1);
-            path.push_str(folder);
-            path.push_str(&name);
+            let is_dir = item.file_type().is_ok_and(|kind| kind.is_dir());
+            let mut rel = String::with_capacity(prefix.len() + name.len() + 1);
+            rel.push_str(&prefix);
+            rel.push_str(&name);
             if is_dir {
-                path.push('/');
+                rel.push('/');
             }
-            found.push((path, is_dir));
+            batch.push((rel, is_dir));
         }
-        // In listing order, so the walk as a whole reads like a bare `@`'s
-        // list (`file_search::sibling_order`) and that list's sort finds
-        // nothing to move. Only a folder's own entries are compared here, by
-        // their names alone.
-        let start = folder.len();
-        found.sort_by(|(a, a_dir), (b, b_dir)| {
+        // Sort within the folder so the whole breadth-first result matches
+        // what a bare `@` shows (`file_search::sibling_order`); comparing only
+        // each entry's own name keeps the prefix out of the sort.
+        batch.sort_by(|(a, a_dir), (b, b_dir)| {
             sibling_order(
-                own_name(a, start, *a_dir),
+                name_tail(a, &prefix, *a_dir),
                 *a_dir,
-                own_name(b, start, *b_dir),
+                name_tail(b, &prefix, *b_dir),
                 *b_dir,
             )
         });
-        for (path, is_dir) in found.drain(..) {
+        for (rel, is_dir) in batch.drain(..) {
             if is_dir {
-                queue.push_back(Some(paths.len()));
+                pending.push_back(rel.clone());
             }
-            paths.push(path);
+            listed.push(rel);
         }
-        if more {
+        if overflowed {
             return Walk {
-                paths,
+                paths: listed,
                 truncated: true,
             };
         }
     }
     Walk {
-        paths,
+        paths: listed,
         truncated: false,
     }
 }
 
-/// An entry's own name inside a walked `path` whose folder's part is the
-/// first `start` bytes — a folder's closing `/` left off, as
-/// `FileMatch::name` leaves it off, so the walk's sort and the listing's
-/// compare the same text.
-fn own_name(path: &str, start: usize, is_dir: bool) -> &str {
-    let own = &path[start..];
+/// The name portion of a walked `path`, given the `prefix` of its containing
+/// folder. A trailing `/` is dropped for directories, matching how
+/// `FileMatch::name` presents them, so both sorts compare identical text.
+fn name_tail<'a>(path: &'a str, prefix: &str, is_dir: bool) -> &'a str {
+    let tail = &path[prefix.len()..];
     if is_dir {
-        own.strip_suffix('/').unwrap_or(own)
+        tail.strip_suffix('/').unwrap_or(tail)
     } else {
-        own
+        tail
     }
 }
 
-/// Spawn the `@` file-search worker: a background thread that, for each query —
-/// coalescing any that queued while it worked (the debounce) — walks `root`
-/// **afresh** and ranks the result ([`rank_files`]), sending a
-/// [`FileSearchResult`] back with every match in it, not just the first
-/// screenful: the picker scrolls through and counts them all, five rows at a
-/// time (`docs/input/file-search.md`). The walk is per-query (bounded by
-/// [`FILE_INDEX_CAP`]) rather than cached at startup, so a file the agent just
-/// created — or anything else new on disk — appears in the picker immediately;
-/// gets the same freshness by starting a new walk per `@`-token session.
-/// Exits when the request channel closes (app exit).
-/// It only *sends* on the tokio channel; it never reads stdin (invariant 1).
+/// Start the `@` picker's search thread. It receives queries on a blocking
+/// channel, discards all but the newest queued query (the debounce), and for
+/// each one walks `root` from scratch and ranks the result with
+/// [`rank_files`]. Every match is returned, since the picker scrolls and
+/// counts the whole list. Walking per query rather than caching at startup
+/// means freshly created files show up immediately; the walk is still bounded
+/// by [`FILE_INDEX_CAP`]. The thread ends when the request side closes at app
+/// exit. It never reads stdin (invariant 1).
 pub(crate) fn spawn_file_search_worker(
     root: PathBuf,
     req_rx: std::sync::mpsc::Receiver<String>,
@@ -300,73 +291,72 @@ pub(crate) fn spawn_file_search_worker(
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
         while let Ok(mut query) = req_rx.recv() {
-            // Coalesce: if the user kept typing, only serve the newest query.
+            // Keep only the latest query if the user typed while we worked.
             while let Ok(newer) = req_rx.try_recv() {
                 query = newer;
             }
-            // Walk fresh every time — a startup-cached list went stale the
-            // moment the agent (or anyone) created a file, so `@` in a fresh
-            // dir only ever showed the boot-time contents. The walk's list
-            // moves into the ranking, so its paths are never copied, and
-            // every match comes back.
-            let walk = walk_files(&root, FILE_INDEX_CAP);
-            let matches = rank_files(&query, walk.paths);
+            let Walk { paths, truncated } = walk_files(&root, FILE_INDEX_CAP);
+            let matches = rank_files(&query, paths);
             let result = FileSearchResult {
-                query,
+                truncated,
                 matches,
-                truncated: walk.truncated,
+                query,
             };
             if res_tx
                 .send(super::conversation::WorkerEvent::FileMatches(result))
                 .is_err()
             {
-                break; // the loop is gone
+                break; // the loop has gone away
             }
         }
     })
 }
 
-/// Dispatch a file search when the active `@token` query changes —
-/// `StartFileSearch` on every token change. `last` is the boundary's record of
-/// the query last sent, so an unchanged query (or a non-edit key) sends nothing.
+/// If the active `@token` has a different query than `last`, send it to the
+/// search thread and remember it. Repeated calls for an unchanged query, or a
+/// key that performs no edit, therefore do nothing.
 pub(crate) fn dispatch_file_search(
     app: &App,
     req_tx: &std::sync::mpsc::Sender<String>,
     last: &mut Option<String>,
 ) {
-    let query = app.file_search_query();
-    if query.as_deref() != last.as_deref() {
-        if let Some(q) = &query {
+    match app.file_search_query() {
+        Some(q) if last.as_deref() != Some(q.as_str()) => {
             let _ = req_tx.send(q.clone());
+            *last = Some(q);
         }
-        *last = query;
+        None => *last = None,
+        Some(_) => {}
     }
 }
 
-/// Run one Ctrl+V clipboard read ([`clipboard::read_clipboard_image`]) on a
-/// short-lived background thread, delivering the result on the loop's image
-/// channel (`select!` branch 5). Detached: at quit a straggler finishes
-/// writing a temp file harmlessly (like the shell pipe readers); it only
-/// *sends* — never a stdin reader (invariant 1). Each Ctrl+V spawns its own
-/// worker, so a double-press attaches two placeholders in completion order —
-/// what synchronous handler does too, minus the UI freeze.
+/// Perform one clipboard image read on its own thread and post the outcome to
+/// the image channel polled by `select!`. The thread is detached: if the app
+/// quits first, it merely finishes writing a temporary file (the same is true
+/// of shell pipe readers), and it never reads stdin (invariant 1). Each Ctrl+V
+/// starts a fresh worker, so a double press yields two placeholders in
+/// completion order — the synchronous behaviour, without the freeze.
 pub(crate) fn spawn_image_paste(
     dir: PathBuf,
     tx: tokio::sync::mpsc::UnboundedSender<super::conversation::WorkerEvent>,
 ) {
     std::thread::spawn(move || {
-        // The receiver only closes at shutdown — a failed send just means
-        // there is nothing left to attach to.
+        // The receiver lives until shutdown, so a failed send only means the
+        // image no longer has anywhere to go.
         let _ = tx.send(super::conversation::WorkerEvent::ImagePaste(
             clipboard::read_clipboard_image(&dir),
         ));
     });
 }
 
-/// Fetch one provider's `/models` list on a background thread (the image-paste
-/// pattern), sending the labelled result to the loop. One of these is spawned
-/// per configured provider so they fetch in parallel; a cancelled fetch (the
-/// picker closed) is dropped. See `docs/providers/llm.md`.
+/// Fetch one provider's model list on a background thread. One worker runs per
+/// configured provider, so the requests overlap; a lookup cancelled while in
+/// flight (the picker closed) is dropped. A provider block's static catalog
+/// wins for the ids it names — DeepSeek's endpoint omits reasoning, vision and
+/// context details — while ids not in the catalog remain visible. If the
+/// network listing fails but a static catalog exists, the catalog is still
+/// delivered because it came from the file, not the server. See
+/// `docs/providers/llm.md`.
 pub(crate) fn spawn_model_fetch(
     label: String,
     cfg: Option<ModelConfig>,
@@ -377,46 +367,40 @@ pub(crate) fn spawn_model_fetch(
     std::thread::spawn(move || {
         let result: Result<Vec<ModelEntry>, String> = match cfg {
             Some(cfg) => match llm::models::fetch_models(&cfg, &cancel) {
-                // A provider block's static catalog is the authoritative row
-                // for the ids it names (DeepSeek's `/models` carries none of
-                // its reasoning/vision/window facts); an extra id the catalog
-                // does not name still shows (`docs/research/deepseek-adaptation.md`).
                 Ok(listed) => Ok(llm::models::merge_static(listed, statics)),
-                // A listing the server refuses still shows a static catalog:
-                // those rows came from the file, not the network.
                 Err(_) if !statics.is_empty() => Ok(statics),
-                Err(e) => Err(e.to_string()),
+                Err(error) => Err(error.to_string()),
             },
             None => Err(zeroth::i18n::tui::no_provider_configured().to_string()),
         };
-        // Don't deliver a result the picker no longer wants.
+        // A result nobody is waiting for any more is not delivered.
         if !cancel.is_cancelled() {
             let _ = tx.send((label, result));
         }
     });
 }
 
-/// Read one subscription's usage on a background thread (the `/model` fetch's
-/// pattern), sending the result — tagged with the page's `round` and the
-/// provider it read — to the loop. One of these runs per signed-in
-/// subscription, so they read in parallel; a cancelled read (the page closed,
-/// a newer round began) sends nothing. See `docs/providers/usage.md`.
+/// Hand a link or local path to the desktop's opener on a helper thread. Only
+/// failures come back; the loop turns them into a one-line notice.
 pub(crate) fn spawn_open(
     target: zeroth::open::Target,
     opener: Option<PathBuf>,
     tx: tokio::sync::mpsc::UnboundedSender<super::conversation::WorkerEvent>,
 ) {
     std::thread::spawn(move || {
-        if let Err(error) = zeroth::open::launch(&target, opener.as_deref()) {
-            // 本地文件缺失/没有打开程序这两种最常见的失败由 `OpenError` 给出
-            // 本地化的一句话；打开程序自身的 stderr 原样保留（那是它的原文）。
-            let _ = tx.send(super::conversation::WorkerEvent::OpenFailed(error.reason()));
+        if let Err(failure) = zeroth::open::launch(&target, opener.as_deref()) {
+            // `OpenError::reason` localizes the two common cases (missing file,
+            // no handler); anything the opener printed on stderr is passed
+            // through untouched.
+            let _ = tx.send(super::conversation::WorkerEvent::OpenFailed(
+                failure.reason(),
+            ));
         }
     });
 }
 
 impl Session<'_> {
-    /// Dispatch a coalesced one-shot background worker result.
+    /// Route a finished background job to its handler.
     pub(crate) fn on_worker_event(
         &mut self,
         event: super::conversation::WorkerEvent,
@@ -429,8 +413,8 @@ impl Session<'_> {
             }
             super::conversation::WorkerEvent::OpenFailed(reason) => {
                 self.toast(zeroth::i18n::open_failed(&reason), ToastKind::Error);
-                // `toast` only arms the *expiry* frame; the frame that paints
-                // the row is the caller's (every other worker does the same).
+                // `toast` schedules the expiry tick; the caller still owns the
+                // frame that paints the row, as with every other worker.
                 self.frame.schedule_frame();
             }
             super::conversation::WorkerEvent::SessionTitle { path, title } => {
@@ -441,9 +425,9 @@ impl Session<'_> {
         }
         Ok(())
     }
-    /// A file-search result from the worker: feed it into the open `@` picker
-    /// (stale results — the token moved on — are dropped by `set_file_matches`),
-    /// then repaint. See `docs/input/file-search.md`.
+
+    /// Take a search result into the active `@` picker. A result for a query
+    /// that has since changed is ignored by `set_file_matches`; then repaint.
     pub(crate) fn on_file_matches(&mut self, result: FileSearchResult) {
         self.conversation
             .app
@@ -451,17 +435,17 @@ impl Session<'_> {
         self.frame.schedule_frame();
     }
 
-    /// A finished Ctrl+V clipboard read: attach the temp image to the composer, or
-    /// surface the red failure notice. Committing is view-gated (invariant 4) —
-    /// the result may arrive with an overlay up, where the notice is recorded only
-    /// and the return repaints it from history. See `docs/input/image-paste.md`.
+    /// Accept a finished clipboard read: either attach the image to the
+    /// composer or report the failure. The error path is gated on whether
+    /// committing is allowed (invariant 4); with an overlay up it is recorded
+    /// as history and painted on return. See `docs/input/image-paste.md`.
     pub(crate) fn on_image_paste(&mut self, result: Result<PathBuf, String>) {
         match result {
             Ok(path) => {
                 self.conversation.app.attach_image(path);
-                // A known non-vision model can't see the paste: warn at once with
-                // a toast — the attachment still rides the request as a text note
-                // the model reads, so it can tell the user too (docs/tools/tools.md).
+                // A model known not to accept images is warned about right
+                // away, though the attachment still travels as a text note so
+                // the model can mention it too (docs/tools/tools.md).
                 if self.conversation.models.is_blind() {
                     let model = self.conversation.models.active_model().to_string();
                     self.toast(
@@ -479,29 +463,26 @@ impl Session<'_> {
                 }
             }
         }
-        // The inserted placeholder may sit in an `@token` — re-derive the picker
-        // like any other composer edit.
+        // The new placeholder may sit inside an `@token`, so re-evaluate the
+        // picker as for any other composer edit.
         self.conversation.dispatch_file_search();
         self.frame.schedule_frame();
     }
 }
 
-/// The pixel size of the image at `path`, read from its header — no full
-/// decode, so a 12-megapixel screenshot costs a few hundred bytes of I/O.
+/// Read an image's dimensions from its header only, avoiding a full decode —
+/// a 12-megapixel screenshot costs a few hundred bytes of I/O.
 pub(crate) fn image_dimensions(path: &std::path::Path) -> Option<(u32, u32)> {
-    image::ImageReader::open(path)
+    let reader = image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
-        .ok()?
-        .into_dimensions()
-        .ok()
+        .ok()?;
+    reader.into_dimensions().ok()
 }
 
 impl super::conversation::Conversation {
-    /// Kick off a file search when the active `@token` query changed —
-    /// `StartFileSearch` on every token change. The last query sent is the
-    /// boundary's own record, so an unchanged query (or a non-edit key) sends
-    /// nothing.
+    /// Send a file search if the active `@token` query changed, using the last
+    /// query this conversation sent as the comparison point.
     pub(crate) fn dispatch_file_search(&mut self) {
         dispatch_file_search(&self.app, &self.file_req_tx, &mut self.last_file_query);
     }
@@ -511,18 +492,26 @@ impl super::conversation::Conversation {
 mod tests {
     use super::walk_files;
 
-    /// A temp tree of four listable entries — two files at the top, a
-    /// directory holding a third — beside a hidden file and a denylisted
-    /// directory the walk never lists.
+    /// A temporary tree holding two top-level files and a directory with one
+    /// more, plus a hidden file and a denylisted directory. Only the first
+    /// four entries are ever visible to the walk.
     fn tree() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let root = dir.path();
-        for file in ["a.txt", "b.txt", ".hidden"] {
-            std::fs::write(root.join(file), "").expect("a file");
-        }
-        for sub in ["sub", "target"] {
-            std::fs::create_dir(root.join(sub)).expect("a dir");
-            std::fs::write(root.join(sub).join("inner.txt"), "").expect("a file");
+        for (path, is_dir) in [
+            ("a.txt", false),
+            ("b.txt", false),
+            (".hidden", false),
+            ("sub", true),
+            ("sub/inner.txt", false),
+            ("target", true),
+            ("target/inner.txt", false),
+        ] {
+            let full = dir.path().join(path);
+            if is_dir {
+                std::fs::create_dir(full).expect("a dir");
+            } else {
+                std::fs::write(full, "").expect("a file");
+            }
         }
         dir
     }
@@ -531,36 +520,35 @@ mod tests {
     fn the_walk_lists_the_workspace_and_says_it_saw_all_of_it() {
         let dir = tree();
         let walk = walk_files(dir.path(), 100);
-        let mut paths = walk.paths.clone();
+        assert!(!walk.truncated, "nothing was left out");
+        let mut paths = walk.paths;
         paths.sort();
         assert_eq!(paths, ["a.txt", "b.txt", "sub/", "sub/inner.txt"]);
-        assert!(!walk.truncated, "nothing was left out");
     }
 
     #[test]
     fn the_walk_says_when_its_cap_left_entries_unlisted() {
-        // The picker counts what the walk found, so a walk cut short by its
-        // cap must say so — or the count would claim the whole workspace.
+        // The picker's count is only honest if a capped walk says so.
         let dir = tree();
         let exact = walk_files(dir.path(), 4);
-        assert_eq!(exact.paths.len(), 4);
         assert!(!exact.truncated, "a cap the tree exactly fills cut nothing");
+        assert_eq!(exact.paths.len(), 4);
         let short = walk_files(dir.path(), 3);
-        assert_eq!(short.paths.len(), 3);
         assert!(short.truncated, "a fourth entry went unlisted");
+        assert_eq!(short.paths.len(), 3);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_backslash_in_a_name_stays_part_of_the_name() {
-        // On Linux and macOS `\` is an ordinary character in a file name, so
-        // `a\b.txt` is one file at the top — listed as `a/b.txt`, it would
-        // show under a folder `a` that does not exist, and Enter would
-        // insert a path that names nothing.
+        // On macOS and Linux a backslash is a normal file-name character:
+        // rewriting `a\b.txt` as `a/b.txt` would invent a folder and make Enter
+        // insert a path that points nowhere.
         let dir = tempfile::tempdir().expect("a temp dir");
+        let folder = dir.path().join("x\\y");
+        std::fs::create_dir(&folder).expect("a dir");
+        std::fs::write(folder.join("z.txt"), "").expect("a file");
         std::fs::write(dir.path().join("a\\b.txt"), "").expect("a file");
-        std::fs::create_dir(dir.path().join("x\\y")).expect("a dir");
-        std::fs::write(dir.path().join("x\\y").join("z.txt"), "").expect("a file");
         let mut paths = walk_files(dir.path(), 100).paths;
         paths.sort();
         assert_eq!(paths, ["a\\b.txt", "x\\y/", "x\\y/z.txt"]);
@@ -568,13 +556,13 @@ mod tests {
 
     #[test]
     fn the_walk_reads_each_folder_into_listing_order() {
-        // Each folder's entries are sorted as they are read — folders first,
-        // names without regard to case — so the breadth-first walk comes out
-        // in exactly the order a bare `@` lists, whatever order the
-        // filesystem returned them in, and the listing's own sort finds
-        // nothing to move.
+        // Sorting each folder as it is read (directories first, names
+        // case-insensitively) makes the breadth-first output identical to a
+        // bare `@` listing, whatever order the filesystem reported.
         let dir = tempfile::tempdir().expect("a temp dir");
         let root = dir.path();
+        // Parents first: `create_dir` is not recursive, so `c` must exist before
+        // `c/X` can be made.
         for folder in ["c", "B", "Z", "c/X"] {
             std::fs::create_dir(root.join(folder)).expect("a dir");
         }
