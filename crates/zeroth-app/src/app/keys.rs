@@ -851,6 +851,16 @@ impl App {
         // Full-screen mode walks into the session bar first; the inline
         // footer is only used where there is no bar (docs/ui/workspace.md).
         if self.fullscreen {
+            // With no agent tabs the bar holds one item, `● main · N shells`,
+            // and that count is the only thing on it to act on: ↓ lights it and
+            // Enter opens the manager. Without this the manager would be
+            // unreachable from the keyboard in the one screen mode the program
+            // ships. Checked before the bar, because focusing a bar with
+            // nothing to switch to would claim the press and do nothing.
+            if self.sessions().is_empty() && self.background_focusable() {
+                self.background_focus = true;
+                return true;
+            }
             if self.editor.input.is_empty() && !self.shell_mode && self.session_tabs_available() {
                 self.focus_session_bar();
                 return true;
