@@ -115,12 +115,10 @@ expect_has "$hint_frame" -F "(ctrl+b to run in background)" "the running ! comma
 expect_has "$cell_frame" -F "Running in the background (↓ to manage)" "Ctrl+B did not resolve the cell as backgrounded"
 expect_has "$cell_frame" -F "· 1 shell" "the footer never counted the running background shell"
 
-# ↓ must only focus the count. In the one screen mode the program ships the
-# count lives on the session bar (docs/ui/redesign.md §1.11), so the whole bar
-# row still reads `● main · 1 shell` while the count wears the accent fill, and
-# the status row beneath it is untouched — the manager is nowhere on screen yet.
-expect_has "$focus_frame" -F "● main · 1 shell" "↓ did not keep the bar row (● main · 1 shell) while highlighting the shell count"
-expect_has "$focus_frame" -E 'dummy_model_name · .*manual' "↓ disturbed the status row beneath the bar"
+# ↓ must only focus the count: the whole footer row still reads
+# model · cwd · 1 shell, the count sits on the cyan background, and the
+# manager's list is nowhere on screen.
+expect_has "$focus_frame" -E 'dummy_model_name · .* · 1 shell' "↓ did not keep the whole footer row (model · cwd · 1 shell) while highlighting the indicator"
 expect_lacks "$focus_frame" -F "1 active shell" "↓ opened the manager band outright (it must light the footer indicator and wait for Enter)"
 expect_has "$focus_ansi" '48;2;127;233;245' "the focused shell indicator is not painted on the cyan background"
 

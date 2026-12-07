@@ -109,8 +109,11 @@ cargo clippy -p <crate> --all-targets --target x86_64-unknown-linux-gnu -- -D wa
 3. **等待用 `wait_*`，不要 `sleep`。** 首帧、选择器、回合结束都有对应 helper；
    固定 `sleep` 在 CI runner 上一定太短。`SMOKE_STARTUP_WAIT`（默认 30s）是
    `launch` 等的首帧上限，不是延迟。
-4. **全屏下没有 scrollback。** 一切都在备用屏上，`capture-pane -S` 拿不到
-   覆盖层下面的东西；要断言覆盖层下发生的事，先关掉覆盖层再断言。
+4. **套件现在跑在 inline 上，这是刻意的。** 程序默认是全屏（AGENTS §0.2），
+   但本节这套 164 个相位是围绕 inline 的终端 scrollback 写的：`capture-pane -S`
+   能读到已提交的历史。全屏模式下没有终端 scrollback（备用屏），同一批断言会
+   大面积失败——那是"删掉 inline"这一刀要连带迁移的工作，不是 flaky。在迁移
+   完成前，`CFG_ENV` 保留 `ZEROTH_TUI=inline`，别单独删它。
 5. **`launch -c` 的 cwd 决定路径怎么显示。** 断言 footer 尾部（`· N shells`、
    上下文条）的相位必须跑在 `work_dir` 里，否则深路径会把那一段挤出 40 列。
 

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# smoke: tags=serial
 # Phase 78 — skills are RE-WALKED every turn
 
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"

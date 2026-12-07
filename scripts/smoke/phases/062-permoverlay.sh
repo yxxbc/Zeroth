@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# smoke: tags=serial
 # Phase 62 — a permission request that arrives UNDER the Ctrl+O overlay, answered after the
 
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"

@@ -296,11 +296,7 @@ wait_for 5 "$SESS144" -F "stub-model · ~/ctx" || fail "Esc did not close the re
 # prompt, project doc, listings) each take one visible cell from free space;
 # previously the conversation paid for all of them and ended up cells short.
 submit "$SESS144" "a long answer please"
-# The page is an overlay over the whole screen in the one mode the program
-# ships, so the turn's summary is not on screen to wait for: the settle signal
-# is the status line clearing. The summary itself is asserted after Esc.
-turn_over() { ! pane_has "$SESS144" -F "esc to interrupt"; }
-poll 30 turn_over || fail "the long answer from the stub never settled"
+wait_summaries 30 "$SESS144" 3 -S -2000 >/dev/null || fail "the long answer from the stub never settled"
 
 submit "$SESS144" "/context"
 long_page="$(wait_pane 5 "$SESS144" -F "Since launch")" || fail "/context did not reopen after the long answer"
@@ -317,8 +313,7 @@ if [ -z "$got_cells" ] || [ "$got_cells" -lt $((want_cells - 1)) ] || [ "$got_ce
 fi
 
 keys "$SESS144" Escape
-closed_long="$(wait_pane 5 "$SESS144" -F "stub-model · ~/ctx")" || fail "Esc did not close the page after the long answer"
-expect_has "$closed_long" -E "^$SUMMARY_RE" "the long answer left no settled summary in the conversation"
+wait_for 5 "$SESS144" -F "stub-model · ~/ctx" || fail "Esc did not close the page after the long answer"
 
 # The last request described the conversation that /clear deletes; the
 # session's spend must survive.
@@ -347,8 +342,7 @@ expect_has "$mid" -F "esc to interrupt" "the running turn's status line is not a
 mid_tokens="$(legend_tokens "$mid" "Messages")"
 expect_ne "${mid_tokens:-}" "" "the mid-turn page has no Messages count"
 
-under_page_over() { ! pane_has "$SESS144D" -F "esc to interrupt"; }
-poll 20 under_page_over || fail "the dummy's turn never settled under the page"
+wait_summaries 20 "$SESS144D" 1 -S -200 >/dev/null || fail "the dummy's turn never settled under the page"
 settled_page="$(wait_pane 5 "$SESS144D" -F "Context usage")" || fail "the page closed itself when the turn ended"
 dump "the page after the turn settled" "$settled_page"
 settled_tokens="$(legend_tokens "$settled_page" "Messages")"
