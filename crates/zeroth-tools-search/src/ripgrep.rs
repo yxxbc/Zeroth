@@ -229,6 +229,7 @@ pub fn grep(
     literal: bool,
     case_insensitive: bool,
     include_ignored: bool,
+    context: usize,
     cancel: &CancelToken,
 ) -> Option<Vec<String>> {
     let mut args = vec![
@@ -244,11 +245,21 @@ pub fn grep(
     if case_insensitive {
         args.push("--ignore-case".to_string());
     }
+    if context > 0 {
+        // Context rows use a `-` field separator by default (`file-12-text`),
+        // which would break the `rel:line:text` shape every caller expects. Pin
+        // both separators to `:` so one file's rows stay uniform.
+        args.push(format!("--context={context}"));
+        args.push("--field-match-separator=:".to_string());
+        args.push("--field-context-separator=:".to_string());
+    }
     // `--` 之后才是模式：模型写的模式以 `-` 开头也不会被当成参数。
     args.push("--".to_string());
     args.push(pattern.to_string());
     let run = run(root, &args, include_ignored, cancel)?;
-    Some(run.lines)
+    // With context, rg separates non-contiguous groups with a `--` line; it is
+    // punctuation, not a match, and the callers count rows.
+    Some(run.lines.into_iter().filter(|line| line != "--").collect())
 }
 
 #[cfg(test)]
@@ -290,8 +301,16 @@ mod tests {
             return;
         }
         let dir = fixture();
-        let rows =
-            grep(dir.path(), "hit", true, false, false, &CancelToken::new()).expect("rg ran");
+        let rows = grep(
+            dir.path(),
+            "hit",
+            true,
+            false,
+            false,
+            0,
+            &CancelToken::new(),
+        )
+        .expect("rg ran");
         let joined = rows.join("\n");
         assert!(joined.contains("src/a.rs:1:"), "{joined}");
         assert!(joined.contains("fat.jsonl:1:"), "{joined}");
@@ -305,8 +324,16 @@ mod tests {
         }
         let dir = fixture();
         std::fs::write(dir.path().join("lit.txt"), "a.b\naxb\n").expect("lit");
-        let rows =
-            grep(dir.path(), "a.b", true, false, false, &CancelToken::new()).expect("rg ran");
+        let rows = grep(
+            dir.path(),
+            "a.b",
+            true,
+            false,
+            false,
+            0,
+            &CancelToken::new(),
+        )
+        .expect("rg ran");
         let joined = rows.join("\n");
         assert!(joined.contains("lit.txt:1:a.b"), "{joined}");
         assert!(
@@ -324,7 +351,7 @@ mod tests {
         let cancel = CancelToken::new();
         cancel.cancel();
         assert!(
-            grep(dir.path(), "hit", true, false, false, &cancel).is_none(),
+            grep(dir.path(), "hit", true, false, false, 0, &cancel).is_none(),
             "a cancellation must fall through, not stream a result"
         );
     }
@@ -336,7 +363,7 @@ mod tests {
         }
         let dir = fixture();
         // rg exits 2 on a bad pattern; the native path reports it to the model.
-        assert!(grep(dir.path(), "(", false, false, false, &CancelToken::new()).is_none());
+        assert!(grep(dir.path(), "(", false, false, false, 0, &CancelToken::new()).is_none());
     }
 
     #[test]
@@ -355,7 +382,8 @@ mod tests {
         assert!(found.iter().any(|f| f == ".hidden/secret.rs"), "{found:?}");
         assert!(!found.iter().any(|f| f.starts_with(".git/")), "{found:?}");
 
-        let rows = grep(dir.path(), "hit", true, false, true, &CancelToken::new()).expect("rg ran");
+        let rows =
+            grep(dir.path(), "hit", true, false, true, 0, &CancelToken::new()).expect("rg ran");
         let joined = rows.join("\n");
         assert!(joined.contains("build/gen.js:1:"), "{joined}");
         assert!(joined.contains(".hidden/secret.rs:1:"), "{joined}");

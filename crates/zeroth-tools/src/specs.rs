@@ -313,6 +313,7 @@ pub(crate) fn grep_spec() -> Value {
                 "glob": { "type": "string", "description": "Optional filename/path glob filter (e.g. \"*.rs\")." },
                 "case_insensitive": { "type": "boolean", "description": "Case-insensitive regex matching." },
                 "limit": { "type": "integer", "description": "Max matching lines to return (default 100)." },
+                "context": { "type": "integer", "description": "Lines of context before and after each match (0-5, default 0). Use 2-3 when you need to see what surrounds a hit without a second read." },
                 "include_ignored": { "type": "boolean", "description": "Include .gitignore-ignored and hidden files (still skips .git/)." }
             }
         }),

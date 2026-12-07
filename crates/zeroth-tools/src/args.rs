@@ -18,6 +18,12 @@ pub struct GrepArgs {
     pub case_insensitive: Option<bool>,
     #[serde(default)]
     pub limit: Option<usize>,
+    /// 每条命中前后各带几行（`-A`/`-B` 的并集，从 0 到 5）。
+    ///
+    /// 只有命中行时，读的人必须再 `read` 一次才知道上下文——一次工具往返换
+    /// 一句话。带上下文能把"这一行属于哪个函数、前后发生了什么"一次说清。
+    #[serde(default)]
+    pub context: Option<usize>,
     /// 是否包含被 `.gitignore` 忽略及隐藏的文件（仍跳过 `.git/`）。
     #[serde(default, deserialize_with = "lenient::flag")]
     pub include_ignored: bool,

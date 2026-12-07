@@ -256,6 +256,7 @@ pub fn run_grep(arguments: &str, work_dir: &Path, cancel: &CancelToken) -> ToolO
         return ToolOutcome::error(format!("search path does not exist: {}", root.display()));
     }
     let limit = args.limit.unwrap_or(100).clamp(1, 500);
+    let context = args.context.unwrap_or(0).min(5);
     let glob_filter = args.glob.as_deref();
     // `rg` first (see the module docs). Its output is the same
     // `rel:line:text` shape, so the same finisher applies.
@@ -265,6 +266,7 @@ pub fn run_grep(arguments: &str, work_dir: &Path, cancel: &CancelToken) -> ToolO
         plain_literal,
         case_insensitive,
         args.include_ignored,
+        context,
         cancel,
     ) {
         if cancel.is_cancelled() {
@@ -331,15 +333,29 @@ pub fn run_grep(arguments: &str, work_dir: &Path, cancel: &CancelToken) -> ToolO
                     if !file_has_hit {
                         continue;
                     }
-                    let mut file_hits = Vec::new();
-                    for (line_idx, line) in text.lines().enumerate() {
+                    // Collect the matching line numbers, then widen each by
+                    // `context` rows (overlaps merged) so one result carries the
+                    // surrounding code instead of sending the reader back for it.
+                    let lines: Vec<&str> = text.lines().collect();
+                    let mut wanted: Vec<usize> = Vec::new();
+                    for (line_idx, line) in lines.iter().enumerate() {
                         let matched = match &re {
                             None => line.contains(pattern_lit),
                             Some(re) => re.is_match(line),
                         };
                         if matched {
-                            file_hits.push(format!("{rel}:{}:{line}", line_idx + 1));
+                            let lo = line_idx.saturating_sub(context);
+                            let hi = (line_idx + context).min(lines.len().saturating_sub(1));
+                            for at in lo..=hi {
+                                wanted.push(at);
+                            }
                         }
+                    }
+                    wanted.sort_unstable();
+                    wanted.dedup();
+                    let mut file_hits: Vec<String> = Vec::with_capacity(wanted.len());
+                    for at in wanted {
+                        file_hits.push(format!("{rel}:{}:{}", at + 1, lines[at]));
                     }
                     if !file_hits.is_empty() {
                         found_hits.fetch_add(file_hits.len(), std::sync::atomic::Ordering::Relaxed);
@@ -550,5 +566,48 @@ mod tests {
         assert!(full_grep.ok);
         assert!(full_grep.output.contains("ignored/extra.rs:1:"));
         assert!(full_grep.output.contains(".hidden/cfg.rs:1:"));
+    }
+
+    #[test]
+    fn context_widens_each_hit_and_merges_overlaps() {
+        // One match should carry its neighbours, and two matches whose windows
+        // overlap must not repeat the shared rows.
+        let dir = TempDir::new("ctx");
+        fs::write(
+            dir.0.join("a.txt"),
+            "one\ntwo\nNEEDLE\nfour\nfive\nsix\nNEEDLE\nseven\n",
+        )
+        .unwrap();
+        let cancel = CancelToken::new();
+
+        let bare = run_grep(r#"{"pattern":"NEEDLE"}"#, &dir.0, &cancel);
+        assert_eq!(bare.output.lines().count(), 2, "{}", bare.output);
+
+        let wide = run_grep(r#"{"pattern":"NEEDLE","context":1}"#, &dir.0, &cancel);
+        let lines: Vec<&str> = wide.output.lines().collect();
+        // NEEDLE at rows 3 and 7, one either side: 2,3,4 and 6,7,8 — six rows,
+        // in file order.
+        assert_eq!(lines.len(), 6, "{}", wide.output);
+        assert!(wide.output.contains("two"), "{}", wide.output);
+        assert!(wide.output.contains("six"), "{}", wide.output);
+
+        // Overlapping windows must not repeat the row they share: matches at 3
+        // and 5 with one line of context both want row 4.
+        let dir = TempDir::new("ctxoverlap");
+        fs::write(dir.0.join("b.txt"), "one\ntwo\nNEEDLE\nfour\nNEEDLE\nsix\n").unwrap();
+        let wide = run_grep(r#"{"pattern":"NEEDLE","context":1}"#, &dir.0, &cancel);
+        let rows: Vec<&str> = wide.output.lines().collect();
+        assert_eq!(
+            rows.len(),
+            5,
+            "2,3,4,5,6 exactly once each: {}",
+            wide.output
+        );
+        assert_eq!(
+            rows.iter().filter(|l| l.ends_with(":four")).count(),
+            1,
+            "the shared row must appear once: {}",
+            wide.output
+        );
     }
 }
