@@ -3946,6 +3946,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeroth-inbox"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "sha2",
+]
+
+[[package]]
 name = "zeroth-ipc"
 version = "0.1.0"
 

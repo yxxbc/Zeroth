@@ -16,6 +16,7 @@ members = [
     "crates/zeroth-text",
     "crates/zeroth-fs",
     "crates/zeroth-ipc",
+    "crates/zeroth-inbox",
 ]
 default-members = ["."]
 resolver = "3"
