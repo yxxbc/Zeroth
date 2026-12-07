@@ -101,7 +101,8 @@ impl SecretValue {
 
 impl fmt::Debug for SecretValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("SecretValue(<redacted>)")
+        f.write_str("SecretValue(")?;
+        f.write_str("<redacted>)")
     }
 }
 
@@ -161,9 +162,9 @@ impl SecretError {
     /// 问题是否出在名字字段——表单据此移动焦点。
     #[must_use]
     pub fn is_about_name(&self) -> bool {
-        matches!(
+        !matches!(
             self,
-            Self::NameEmpty | Self::NameTooLong | Self::NameInvalid | Self::NameTaken(_)
+            Self::ValueEmpty | Self::ValueTooShort | Self::NotFound(_)
         )
     }
 }
@@ -171,18 +172,18 @@ impl SecretError {
 impl fmt::Display for SecretError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NameEmpty => f.write_str("Enter a name."),
-            Self::NameTooLong => write!(f, "Names are at most {MAX_SECRET_NAME_LEN} characters."),
-            Self::NameInvalid => {
-                f.write_str("Names use A-Z, 0-9 and _, and don't start with a digit.")
-            }
-            Self::NameTaken(name) => write!(f, "{} already exists.", placeholder(name)),
-            Self::ValueEmpty => f.write_str("Enter a value."),
+            Self::NotFound(name) => write!(f, "{} no longer exists.", placeholder(name)),
             Self::ValueTooShort => write!(
                 f,
                 "Values need at least {MIN_SECRET_VALUE_CHARS} characters."
             ),
-            Self::NotFound(name) => write!(f, "{} no longer exists.", placeholder(name)),
+            Self::ValueEmpty => f.write_str("Enter a value."),
+            Self::NameTaken(name) => write!(f, "{} already exists.", placeholder(name)),
+            Self::NameInvalid => {
+                f.write_str("Names use A-Z, 0-9 and _, and don't start with a digit.")
+            }
+            Self::NameTooLong => write!(f, "Names are at most {MAX_SECRET_NAME_LEN} characters."),
+            Self::NameEmpty => f.write_str("Enter a name."),
         }
     }
 }
@@ -199,9 +200,9 @@ pub fn placeholder(name: &str) -> String {
 #[must_use]
 pub fn normalize_name_char(c: char) -> Option<char> {
     match c {
-        'a'..='z' => Some(c.to_ascii_uppercase()),
-        'A'..='Z' | '0'..='9' | '_' => Some(c),
         ' ' | '-' | '.' => Some('_'),
+        'A'..='Z' | '0'..='9' | '_' => Some(c),
+        'a'..='z' => Some(c.to_ascii_uppercase()),
         _ => None,
     }
 }
@@ -269,10 +270,13 @@ pub fn validate_draft(draft: &SecretDraft, names: &[String]) -> Result<(), Secre
     if taken {
         return Err(SecretError::NameTaken(draft.name.clone()));
     }
-    match (&draft.value, editing) {
-        (Some(value), _) => validate_value(value.expose()),
-        (None, None) => Err(SecretError::ValueEmpty),
-        (None, Some(_)) => Ok(()),
+    if let Some(value) = &draft.value {
+        return validate_value(value.expose());
+    }
+    if editing.is_some() {
+        Ok(())
+    } else {
+        Err(SecretError::ValueEmpty)
     }
 }
 
@@ -502,36 +506,31 @@ impl SecretStore {
     /// [`SecretError::NotFound`]。
     pub fn apply(&mut self, draft: &SecretDraft) -> Result<String, SecretError> {
         validate_draft(draft, &self.names())?;
-        let value = draft
+        let replacement = draft
             .value
             .as_ref()
-            .map(|value| SecretValue::new(value.expose().trim()));
-        let context = draft.context.trim().to_string();
-        match &draft.original {
-            None => {
-                let Some(value) = value else {
-                    return Err(SecretError::ValueEmpty);
-                };
-                self.secrets.push(Secret {
-                    name: draft.name.clone(),
-                    value,
-                    context,
-                });
+            .map(|raw| SecretValue::new(raw.expose().trim()));
+        let note = draft.context.trim().to_owned();
+        if let Some(original) = &draft.original {
+            let stored = self
+                .secrets
+                .iter_mut()
+                .find(|entry| entry.name == *original)
+                .ok_or_else(|| SecretError::NotFound(original.clone()))?;
+            stored.name.clone_from(&draft.name);
+            if let Some(fresh) = replacement {
+                stored.value = fresh;
             }
-            Some(original) => {
-                let Some(secret) = self
-                    .secrets
-                    .iter_mut()
-                    .find(|secret| secret.name == *original)
-                else {
-                    return Err(SecretError::NotFound(original.clone()));
-                };
-                secret.name.clone_from(&draft.name);
-                if let Some(value) = value {
-                    secret.value = value;
-                }
-                secret.context = context;
-            }
+            stored.context = note;
+        } else {
+            let Some(fresh) = replacement else {
+                return Err(SecretError::ValueEmpty);
+            };
+            self.secrets.push(Secret {
+                context: note,
+                value: fresh,
+                name: draft.name.clone(),
+            });
         }
         Ok(draft.name.clone())
     }
@@ -551,41 +550,39 @@ impl SecretStore {
         if self.secrets.is_empty() || !text.contains(PLACEHOLDER_OPEN) {
             return Cow::Borrowed(text);
         }
-        let mut out: Option<String> = None;
-        let mut copied = 0;
+        let mut rebuilt: Option<String> = None;
+        let mut written = 0;
         for found in placeholders(text) {
             let Some(secret) = self.lookup(found.name) else {
                 continue;
             };
-            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
-            buf.push_str(&text[copied..found.start]);
+            let buf = rebuilt.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[written..found.start]);
             buf.push_str(secret.value.expose());
-            copied = found.end;
+            written = found.end;
         }
-        match out {
-            None => Cow::Borrowed(text),
-            Some(mut buf) => {
-                buf.push_str(&text[copied..]);
-                Cow::Owned(buf)
-            }
-        }
+        let Some(mut buf) = rebuilt else {
+            return Cow::Borrowed(text);
+        };
+        buf.push_str(&text[written..]);
+        Cow::Owned(buf)
     }
 
     /// `text` 里没有任何已存机密能应答的 `<secret:NAME>` 名字——各一次、按
     /// 原文、按出现顺序。什么都没存就没什么可查。
     #[must_use]
     pub fn unknown_placeholders(&self, text: &str) -> Vec<String> {
-        let mut unknown: Vec<String> = Vec::new();
-        if self.secrets.is_empty() || !text.contains(PLACEHOLDER_OPEN) {
-            return unknown;
+        if self.is_empty() || !text.contains(PLACEHOLDER_OPEN) {
+            return Vec::new();
         }
+        let mut absent: Vec<String> = Vec::new();
         for found in placeholders(text) {
-            let known = self.lookup(found.name).is_some();
-            if !known && !unknown.iter().any(|name| name == found.name) {
-                unknown.push(found.name.to_string());
+            let unseen = !absent.iter().any(|seen| seen == found.name);
+            if self.lookup(found.name).is_none() && unseen {
+                absent.push(found.name.to_string());
             }
         }
-        unknown
+        absent
     }
 
     /// 一次调用点名了 `unknown` 里的占位符时，代替运行所给的说明：它写了
@@ -595,14 +592,13 @@ impl SecretStore {
     pub fn unknown_refusal(&self, unknown: &[String]) -> String {
         let written = join_placeholders(unknown.iter().map(String::as_str));
         let stored = join_placeholders(self.secrets.iter().map(|secret| secret.name.as_str()));
-        let verdict = if unknown.len() == 1 {
-            "is not a stored secret"
-        } else {
-            "are not stored secrets"
+        let verdict = match unknown.len() {
+            1 => "is not a stored secret",
+            _ => "are not stored secrets",
         };
-        format!(
-            "Not run: {written} {verdict}. Stored: {stored}. The user adds secrets with /secrets."
-        )
+        let mut message = format!("Not run: {written} {verdict}. Stored: {stored}.");
+        message.push_str(" The user adds secrets with /secrets.");
+        message
     }
 
     /// 一次调用的 `texts` 里若有未存的机密名——跨全部文本、每个名字一次——
@@ -618,11 +614,7 @@ impl SecretStore {
                 }
             }
         }
-        if unknown.is_empty() {
-            None
-        } else {
-            Some(self.unknown_refusal(&unknown))
-        }
+        (!unknown.is_empty()).then(|| self.unknown_refusal(&unknown))
     }
 
     /// [`expand`](Self::expand)，但会拒绝指向不存在机密的占位符
@@ -632,10 +624,10 @@ impl SecretStore {
     /// # Errors
     /// `text` 点名了未存的机密时的拒绝说明。
     pub fn expand_checked<'a>(&self, text: &'a str) -> Result<Cow<'a, str>, String> {
-        match self.refusal_for([text]) {
-            Some(refusal) => Err(refusal),
-            None => Ok(self.expand(text)),
+        if let Some(refusal) = self.refusal_for([text]) {
+            return Err(refusal);
         }
+        Ok(self.expand(text))
     }
 
     /// 把每一处精确出现的已存值换成它的占位符。同一位置能匹配多个值时长的
@@ -656,26 +648,29 @@ impl SecretStore {
     #[must_use]
     pub fn redact_message<'a>(&self, text: &'a str) -> RedactedMessage<'a> {
         let mut masked = Vec::new();
-        if self.secrets.is_empty() {
+        if self.is_empty() {
             return RedactedMessage {
-                text: Cow::Borrowed(text),
                 masked,
+                text: Cow::Borrowed(text),
             };
         }
-        let mut out = String::with_capacity(text.len());
-        let mut copied = 0;
+        let mut rebuilt = String::with_capacity(text.len());
+        let mut written = 0;
         for found in placeholders(text).filter(|found| self.lookup(found.name).is_some()) {
-            self.push_redacted(&mut out, &text[copied..found.start], &mut masked);
-            out.push_str(&text[found.start..found.end]);
-            copied = found.end;
+            self.push_redacted(&mut rebuilt, &text[written..found.start], &mut masked);
+            rebuilt.push_str(&text[found.start..found.end]);
+            written = found.end;
         }
-        self.push_redacted(&mut out, &text[copied..], &mut masked);
-        let text = if masked.is_empty() {
+        self.push_redacted(&mut rebuilt, &text[written..], &mut masked);
+        let redacted = if masked.is_empty() {
             Cow::Borrowed(text)
         } else {
-            Cow::Owned(out)
+            Cow::Owned(rebuilt)
         };
-        RedactedMessage { text, masked }
+        RedactedMessage {
+            text: redacted,
+            masked,
+        }
     }
 
     /// 把 `text` 脱敏后追加到 `out`，并在 `masked` 里记下值被替换的机密。

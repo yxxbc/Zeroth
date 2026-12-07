@@ -256,60 +256,69 @@ mod tests {
         ToolCallSpec::function(id, name, args)
     }
 
-    /// 已发送的请求：并行两个 `read`，ID 由提供方生成。
+    /// 已发出的一轮：并行两个 `read`，调用 ID 来自提供方。
     fn prior_request() -> Vec<ChatMessage> {
-        vec![
+        let mut sent = vec![
             ChatMessage::system("stable system"),
             ChatMessage::user("inspect the source"),
-            ChatMessage::assistant_tool_calls(
-                "Reading both files.",
-                vec![
-                    call("provider_A", "read", r#"{"path":"a.rs"}"#),
-                    call("provider_B", "read", r#"{"path":"b.rs"}"#),
-                ],
-            ),
-            ChatMessage::tool_result("provider_A", "source A"),
-            ChatMessage::tool_result("provider_B", "source B"),
-        ]
+        ];
+        sent.push(ChatMessage::assistant_tool_calls(
+            "Reading both files.",
+            [
+                call("provider_A", "read", r#"{"path":"a.rs"}"#),
+                call("provider_B", "read", r#"{"path":"b.rs"}"#),
+            ]
+            .to_vec(),
+        ));
+        sent.push(ChatMessage::tool_result("provider_A", "source A"));
+        sent.push(ChatMessage::tool_result("provider_B", "source B"));
+        sent
     }
 
-    /// 由展示历史重建出的同一段前缀：ID 是应用自己生成的，批次被拆开。
-    fn replayed_request() -> Vec<ChatMessage> {
+    fn recorded_message(
+        role: zeroth_model::types::Role,
+        text: &str,
+    ) -> zeroth_model::types::HistoryItem {
+        use zeroth_model::types::{HistoryItem, Message};
+        HistoryItem::Message(Message {
+            images: Vec::new(),
+            timestamp: String::new(),
+            text: text.into(),
+            role,
+        })
+    }
+
+    fn recorded_read(path: &str, output: &str) -> zeroth_model::types::HistoryItem {
         use zeroth_model::tools::{ToolCall, ToolStatus};
-        use zeroth_model::types::{HistoryItem, Message, Role};
-        let message = |role, text: &str| {
-            HistoryItem::Message(Message {
-                role,
-                text: text.into(),
-                timestamp: String::new(),
-                images: Vec::new(),
-            })
-        };
-        let tool = |path: &str, output: &str| {
-            HistoryItem::Tool(ToolCall {
-                name: "Read".into(),
-                args: path.into(),
-                status: ToolStatus::Ok,
-                output: output.into(),
-                timestamp: String::new(),
-                shell: false,
-                truncated: false,
-                context_output: None,
-                arguments: Some(format!(r#"{{"path":"{path}"}}"#)),
-                approval_note: None,
-                batch: Some(0),
-                call_id: None,
-                position: None,
-                run: crate::stream::ToolRun::default(),
-            })
-        };
+        use zeroth_model::types::HistoryItem;
+        HistoryItem::Tool(ToolCall {
+            arguments: Some(format!(r#"{{"path":"{path}"}}"#)),
+            output: output.into(),
+            args: path.into(),
+            name: "Read".into(),
+            position: None,
+            run: crate::stream::ToolRun::default(),
+            batch: Some(0),
+            call_id: None,
+            approval_note: None,
+            context_output: None,
+            truncated: false,
+            shell: false,
+            timestamp: String::new(),
+            status: ToolStatus::Ok,
+        })
+    }
+
+    /// 展示历史重建出的同一段前缀：调用 ID 由应用生成，并行批次被拆成单条。
+    fn replayed_request() -> Vec<ChatMessage> {
+        use zeroth_model::types::Role;
         let history = vec![
-            message(Role::User, "inspect the source"),
-            message(Role::Assistant, "Reading both files."),
-            tool("a.rs", "source A"),
-            tool("b.rs", "source B"),
-            message(Role::Assistant, "Both files are fine."),
-            message(Role::User, "now run the checks"),
+            recorded_message(Role::User, "inspect the source"),
+            recorded_message(Role::Assistant, "Reading both files."),
+            recorded_read("a.rs", "source A"),
+            recorded_read("b.rs", "source B"),
+            recorded_message(Role::Assistant, "Both files are fine."),
+            recorded_message(Role::User, "now run the checks"),
         ];
         crate::backend::build_messages(
             Some("stable system"),
@@ -319,14 +328,13 @@ mod tests {
         )
     }
 
-    /// 给 assistant 消息挂一份 provider 推理状态。
     fn with_reasoning(message: &mut ChatMessage, text: &str) {
         use zeroth_providers::wire::{ReasoningReplay, ReasoningRoute, ReasoningRouteKey};
         message.provider_reasoning = Some(ProviderReasoning {
             route: ReasoningRoute::Responses(ReasoningRouteKey {
-                provider: "p".into(),
-                api_base: "b".into(),
                 model: "m".into(),
+                api_base: "b".into(),
+                provider: "p".into(),
             }),
             replay: ReasoningReplay::Text(text.into()),
         });
@@ -334,20 +342,20 @@ mod tests {
 
     #[test]
     fn next_human_turn_strips_the_previous_rounds_provider_reasoning() {
-        // 跨人类提问轮次恢复前缀时，保留工具调用 ID 与批次结构，但剥离上一轮的
-        // provider reasoning，防止历史草稿本线性累积诱导后续过度思考。
+        // 跨人类轮次恢复时保留工具 ID 与批次结构，但清掉上一轮的推理状态，
+        // 免得草稿本越滚越长、诱导越来越长的思考。
         let mut prior = prior_request();
-        let assistant = prior
+        let batch = prior
             .iter_mut()
             .find(|message| !message.tool_calls.is_empty())
             .expect("the batch has an assistant");
-        with_reasoning(assistant, "plan");
-        let mut next = replayed_request();
-        let mut history = WireHistory::default();
-        history.remember(&prior);
-        history.restore(&mut next);
+        with_reasoning(batch, "plan");
+        let mut rebuilt = replayed_request();
+        let mut cache = WireHistory::default();
+        cache.remember(&prior);
+        cache.restore(&mut rebuilt);
         assert!(
-            next[..prior.len()]
+            rebuilt[..prior.len()]
                 .iter()
                 .all(|message| message.provider_reasoning.is_none()),
             "跨轮前缀应剥离上一轮的推理状态"
@@ -357,133 +365,121 @@ mod tests {
     #[test]
     fn next_human_turn_keeps_original_ids_and_parallel_batch_bytes() {
         let prior = prior_request();
-        let mut next = replayed_request();
-        assert_ne!(&next[..prior.len()], prior.as_slice());
-        let mut history = WireHistory::default();
-        history.remember(&prior);
-        history.restore(&mut next);
-        assert_eq!(&next[..prior.len()], prior.as_slice());
+        let mut rebuilt = replayed_request();
+        let prefix = prior.len();
+        assert_ne!(prior.as_slice(), &rebuilt[..prefix]);
+        let mut cache = WireHistory::default();
+        cache.remember(&prior);
+        cache.restore(&mut rebuilt);
+        assert_eq!(prior.as_slice(), &rebuilt[..prefix]);
         assert_eq!(
-            next[prior.len()].content,
-            MessageContent::Text("Both files are fine.".into())
+            MessageContent::Text("Both files are fine.".into()),
+            rebuilt[prefix].content
         );
         assert_eq!(
-            next.last().unwrap().content,
-            MessageContent::Text("now run the checks".into())
+            MessageContent::Text("now run the checks".into()),
+            rebuilt.last().unwrap().content
         );
     }
 
     #[test]
     fn opening_hook_notes_keep_the_exact_prefix_after_history_merges_user_messages() {
-        use zeroth_model::types::{HistoryItem, HookNote, Message, Role};
-        // hook 记录在历史里是独立的 user 消息，但拼装上下文时被合并成一条；只要
-        // 合并后的文本一致，前缀依旧可以复用。
+        use zeroth_model::types::{HistoryItem, HookNote, Role};
+        // hook 在历史里各是一条 user 消息，拼上下文时却被并成一条；只要合并后
+        // 的文本一致，前缀仍然能复用。
         let prior = vec![
-            ChatMessage::system("stable system"),
-            ChatMessage::user("inspect the source"),
-            ChatMessage::user("session hook context"),
             ChatMessage::user("prompt hook context"),
+            ChatMessage::user("session hook context"),
+            ChatMessage::user("inspect the source"),
+            ChatMessage::system("stable system"),
         ];
-        let message = |role, text: &str| {
-            HistoryItem::Message(Message {
-                role,
-                text: text.into(),
-                timestamp: String::new(),
-                images: Vec::new(),
-            })
+        let prior = {
+            let mut ordered = prior;
+            ordered.reverse();
+            ordered
         };
         let hook = |text: &str| {
             HistoryItem::HookNote(HookNote {
-                label: "hook".into(),
-                text: text.into(),
                 report: None,
+                text: text.into(),
+                label: "hook".into(),
                 timestamp: String::new(),
             })
         };
         let context = crate::context::context_messages(&[
-            message(Role::User, "inspect the source"),
+            recorded_message(Role::User, "inspect the source"),
             hook("session hook context"),
             hook("prompt hook context"),
-            message(Role::Assistant, "Looks good."),
-            message(Role::User, "run the checks"),
+            recorded_message(Role::Assistant, "Looks good."),
+            recorded_message(Role::User, "run the checks"),
         ]);
         assert_eq!(
-            context[0].text,
-            "inspect the source\n\nsession hook context\n\nprompt hook context"
+            "inspect the source\n\nsession hook context\n\nprompt hook context",
+            context[0].text
         );
-        let mut next = crate::backend::build_messages(
+        let mut rebuilt = crate::backend::build_messages(
             Some("stable system"),
             "run the checks",
             &context,
             |_| None::<String>,
         );
-        let suffix = next[2..].to_vec();
-        let mut history = WireHistory::default();
-        history.remember(&prior);
-        history.restore(&mut next);
-        assert_eq!(&next[..prior.len()], prior.as_slice());
-        assert_eq!(&next[prior.len()..], suffix.as_slice());
+        let tail = rebuilt[2..].to_vec();
+        let mut cache = WireHistory::default();
+        cache.remember(&prior);
+        cache.restore(&mut rebuilt);
+        assert_eq!(prior.as_slice(), &rebuilt[..prior.len()]);
+        assert_eq!(tail.as_slice(), &rebuilt[prior.len()..]);
     }
 
     #[test]
     fn merged_plain_runs_never_restore_a_partial_message_or_tool_batch() {
-        // 两条消息被合并成一条后，前缀既不能只截到合并结果的一部分……
-        let previous = vec![ChatMessage::user("prompt"), ChatMessage::user("hook")];
-        let current = vec![ChatMessage::user("prompt\n\nhook\n\nnew instruction")];
-        assert_eq!(shared_prefix(&previous, &current), None);
-        // ……也不能把带调用的 assistant 文本单独拿出来匹配。
-        let previous = vec![ChatMessage::new("assistant", "intro\n\nreading")];
-        let current = vec![
+        // 两条消息合并之后，前缀不能只截到合并结果的一半……
+        let recorded = [ChatMessage::user("prompt"), ChatMessage::user("hook")];
+        let rebuilt = [ChatMessage::user("prompt\n\nhook\n\nnew instruction")];
+        assert_eq!(None, shared_prefix(&recorded, &rebuilt));
+        // ……也不能单独匹配带调用的 assistant 文本，把调用留在前缀之外。
+        let recorded = [ChatMessage::new("assistant", "intro\n\nreading")];
+        let rebuilt = [
             ChatMessage::new("assistant", "intro"),
             ChatMessage::assistant_tool_calls("reading", vec![call("id", "read", "{}")]),
             ChatMessage::tool_result("id", "source"),
         ];
-        assert_eq!(shared_prefix(&previous, &current), None);
+        assert_eq!(None, shared_prefix(&recorded, &rebuilt));
+    }
+
+    /// 调用之前的一段文本，加上它的单个结果。
+    fn read_round(before_calls: &str, id: &str) -> [ChatMessage; 2] {
+        [
+            ChatMessage::assistant_tool_calls(
+                before_calls,
+                vec![call(id, "read", r#"{"path":"a.rs"}"#)],
+            ),
+            ChatMessage::tool_result(id, "source A"),
+        ]
     }
 
     #[test]
     fn newline_only_assistant_text_before_calls_matches_the_recorded_empty_one() {
-        // 在 Responses 和 Messages 两条 wire 上，模型若在调用前只吐了 `\n\n`，
-        // 回传时它仍是这一轮的内容；而应用不会为纯空白片段记录 assistant 消息
-        // （`App::flush_streaming_segment` 会丢掉它），回放里就是空内容。同一轮、
-        // 同一段对话，仍然应该复用提供方那一份。
-        let previous = vec![
-            ChatMessage::system("stable"),
-            ChatMessage::user("inspect"),
-            ChatMessage::assistant_tool_calls(
-                "\n\n",
-                vec![call("provider_A", "read", r#"{"path":"a.rs"}"#)],
-            ),
-            ChatMessage::tool_result("provider_A", "source A"),
-        ];
-        let mut current = vec![
-            ChatMessage::system("stable"),
-            ChatMessage::user("inspect"),
-            ChatMessage::assistant_tool_calls(
-                "",
-                vec![call("call_0", "read", r#"{"path":"a.rs"}"#)],
-            ),
-            ChatMessage::tool_result("call_0", "source A"),
-            ChatMessage::new("assistant", "done"),
-            ChatMessage::user("next"),
-        ];
-        assert_eq!(shared_prefix(&previous, &current), Some(4));
-        let mut history = WireHistory::default();
-        history.remember(&previous);
-        history.restore(&mut current);
-        assert_eq!(&current[..4], previous.as_slice());
-        assert_eq!(current[4].content, MessageContent::Text("done".into()));
-        // 调用之前说过话就是内容：回放里丢了这些话，就是另一段对话，绝不匹配。
-        let spoken = vec![
-            ChatMessage::system("stable"),
-            ChatMessage::user("inspect"),
-            ChatMessage::assistant_tool_calls(
-                "Reading.",
-                vec![call("provider_A", "read", r#"{"path":"a.rs"}"#)],
-            ),
-            ChatMessage::tool_result("provider_A", "source A"),
-        ];
-        assert_eq!(shared_prefix(&spoken, &current), None);
+        // 模型在调用前只吐了 `\n\n`：Responses / Messages 两条 wire 都会把它原样
+        // 带回来，而应用不为纯空白片段记录 assistant 消息
+        // （`App::flush_streaming_segment` 会丢掉），回放就是空的。同一轮仍应
+        // 复用提供方那份。
+        let mut previous = vec![ChatMessage::system("stable"), ChatMessage::user("inspect")];
+        previous.extend(read_round("\n\n", "provider_A"));
+        let mut current = vec![ChatMessage::system("stable"), ChatMessage::user("inspect")];
+        current.extend(read_round("", "call_0"));
+        current.push(ChatMessage::new("assistant", "done"));
+        current.push(ChatMessage::user("next"));
+        assert_eq!(Some(4), shared_prefix(&previous, &current));
+        let mut cache = WireHistory::default();
+        cache.remember(&previous);
+        cache.restore(&mut current);
+        assert_eq!(previous.as_slice(), &current[..4]);
+        assert_eq!(MessageContent::Text("done".into()), current[4].content);
+        // 调用之前说过话，那些字就是内容；回放丢掉了它们就是另一段对话。
+        let mut spoken = vec![ChatMessage::system("stable"), ChatMessage::user("inspect")];
+        spoken.extend(read_round("Reading.", "provider_A"));
+        assert_eq!(None, shared_prefix(&spoken, &current));
     }
 
     #[test]
@@ -500,117 +496,111 @@ mod tests {
             ChatMessage::assistant_tool_calls("", vec![call("call_1", "bash", "{}")]),
             ChatMessage::tool_result("call_1", "stopped"),
         ];
-        let mut history = WireHistory::default();
-        history.remember(&previous);
-        let expected = current.clone();
-        history.restore(&mut current);
-        assert_eq!(current, expected);
+        let mut cache = WireHistory::default();
+        cache.remember(&previous);
+        let untouched = current.clone();
+        cache.restore(&mut current);
+        assert_eq!(untouched, current);
         current[3].tool_calls[0].id = "call_2".into();
         current[4].tool_call_id = Some("call_2".into());
-        assert_eq!(shared_prefix(&previous, &current), Some(3));
+        assert_eq!(Some(3), shared_prefix(&previous, &current));
     }
 
     #[test]
     fn changed_reordered_or_truncated_context_never_restores_old_content() {
         let prior = prior_request();
         let original = replayed_request();
-        // 先逐项改动保留前缀里的每个位置：系统提示、用户提示，以及批次的两个结果
-        // （批次之后的回复属于后缀，允许不同）。
-        let mut cases: Vec<Vec<ChatMessage>> = [0, 1, 3, 4]
-            .into_iter()
-            .map(|index| {
-                let mut changed = original.clone();
-                changed[index].content = MessageContent::Text("changed".into());
-                changed
-            })
-            .collect();
-        let mut changed_arguments = original.clone();
-        changed_arguments[2].tool_calls[0].function.arguments = r#"{"path":"new.rs"}"#.into();
-        cases.push(changed_arguments);
-        // 截断、换成另一段对话、打乱顺序，同样都不允许复用。
+        // 保留前缀里的每个位置（系统提示、用户提示、批次的两个结果）都改一遍；
+        // 批次之后的回复属于后缀，允许不同。
+        let mut cases: Vec<Vec<ChatMessage>> = Vec::new();
+        for index in [4, 0, 3, 1] {
+            let mut variant = original.clone();
+            variant[index].content = MessageContent::Text("changed".into());
+            cases.push(variant);
+        }
+        let mut arguments_changed = original.clone();
+        arguments_changed[2].tool_calls[0].function.arguments = r#"{"path":"new.rs"}"#.into();
+        cases.push(arguments_changed);
+        // 截断、换对话、乱序，也都不许复用。
         cases.push(original[..4].to_vec());
         cases.push(vec![ChatMessage::user("fresh conversation")]);
-        let mut reordered = original.clone();
-        reordered[2..6].rotate_left(2);
-        cases.push(reordered);
-        for mut current in cases {
-            let expected = current.clone();
-            let mut history = WireHistory::default();
-            history.remember(&prior);
-            history.restore(&mut current);
-            assert_eq!(current, expected);
-            assert!(history.messages.is_empty());
+        let mut shuffled = original.clone();
+        shuffled[2..6].rotate_left(2);
+        cases.push(shuffled);
+        for mut candidate in cases {
+            let derived = candidate.clone();
+            let mut cache = WireHistory::default();
+            cache.remember(&prior);
+            cache.restore(&mut candidate);
+            assert_eq!(derived, candidate);
+            assert!(cache.messages.is_empty());
         }
     }
 
     #[test]
     fn incomplete_duplicate_or_unmatched_tool_results_fail_closed() {
         let prior = prior_request();
-        // 结果缺失、ID 重复、ID 对不上：三种残缺批次都必须整体拒绝。
-        let truncated = prior[..4].to_vec();
-        let duplicate = {
-            let mut current = prior.clone();
-            current[4].tool_call_id = Some("provider_A".into());
-            current
-        };
-        let unknown = {
-            let mut current = prior.clone();
-            current[4].tool_call_id = Some("unknown".into());
-            current
-        };
-        for current in [truncated, duplicate, unknown] {
-            assert_eq!(shared_prefix(&prior, &current), None);
+        // 缺结果、ID 重复、ID 不认识：三种残缺批次都必须整批拒绝。
+        let missing = prior[..4].to_vec();
+        let mut duplicate = prior.clone();
+        duplicate[4].tool_call_id = Some("provider_A".into());
+        let mut unknown = prior.clone();
+        unknown[4].tool_call_id = Some("unknown".into());
+        for damaged in [missing, duplicate, unknown] {
+            assert_eq!(None, shared_prefix(&prior, &damaged));
         }
     }
 
     #[test]
     fn matching_prefix_cannot_cut_a_parallel_batch_in_half() {
-        // 旧前缀少了一个调用，就不能只匹配到批次中间。
-        let mut prior = prior_request();
-        prior[2].tool_calls.truncate(1);
-        prior.truncate(4);
-        assert_eq!(shared_prefix(&prior, &prior_request()), None);
+        // 旧前缀缺了一个调用，匹配只能停在批次之前。
+        let mut shortened = prior_request();
+        shortened[2].tool_calls.truncate(1);
+        shortened.truncate(4);
+        assert_eq!(None, shared_prefix(&shortened, &prior_request()));
     }
 
     #[test]
     fn repeated_human_turns_keep_the_entire_growing_tool_prefix_stable() {
         let mut sent = vec![ChatMessage::system("stable"), ChatMessage::user("turn 0")];
         let mut replay = sent.clone();
-        let mut history = WireHistory::default();
-        // 64 轮、每轮 16 个并行调用；每次回放的 ID 都不同，正如 App 为人类轮次
+        let mut cache = WireHistory::default();
+        // 64 轮、每轮 16 个并行调用；每次回放都换一套 ID，就像 App 为人类轮次
         // 重建整段历史时那样。
-        for turn in 0..64 {
-            let calls: Vec<_> = (0..16)
-                .map(|index| {
+        for turn in 0..64u64 {
+            let calls: Vec<ToolCallSpec> = (0..16u64)
+                .map(|offset| {
                     call(
-                        &format!("wire-{turn}-{index}"),
+                        &format!("wire-{turn}-{offset}"),
                         "read",
-                        &format!(r#"{{"path":"{turn}/{index}.rs"}}"#),
+                        &format!(r#"{{"path":"{turn}/{offset}.rs"}}"#),
                     )
                 })
                 .collect();
             sent.push(ChatMessage::assistant_tool_calls("", calls.clone()));
-            for (index, call) in calls.into_iter().enumerate() {
-                let output = format!("source for {turn}/{index}");
-                sent.push(ChatMessage::tool_result(&call.id, &output));
-                let id = format!("call_{}", turn * 16 + index);
-                replay.push(ChatMessage::assistant_tool_calls(
-                    "",
-                    vec![self::call(&id, "read", &call.function.arguments)],
-                ));
-                replay.push(ChatMessage::tool_result(id, output));
+            for (offset, spec) in calls.iter().enumerate() {
+                let payload = format!("source for {turn}/{offset}");
+                sent.push(ChatMessage::tool_result(&spec.id, &payload));
+                let synthetic = format!("call_{}", turn * 16 + offset as u64);
+                replay.extend([
+                    ChatMessage::assistant_tool_calls(
+                        "",
+                        vec![call(&synthetic, "read", &spec.function.arguments)],
+                    ),
+                    ChatMessage::tool_result(synthetic, payload),
+                ]);
             }
-            history.remember(&sent);
-            let suffix = [
+            cache.remember(&sent);
+            let tail = [
                 ChatMessage::new("assistant", format!("done {turn}")),
                 ChatMessage::user(format!("turn {}", turn + 1)),
             ];
-            replay.extend(suffix.clone());
+            replay.extend(tail.clone());
             let mut next = replay.clone();
-            history.restore(&mut next);
-            assert_eq!(&next[..sent.len()], sent.as_slice(), "turn {turn}");
-            sent.extend(suffix);
-            assert_eq!(next, sent);
+            cache.restore(&mut next);
+            assert_eq!(sent.as_slice(), &next[..sent.len()], "turn {turn}");
+            sent.extend(tail);
+            assert_eq!(sent, next);
         }
     }
 
@@ -622,14 +612,14 @@ mod tests {
         let mut current = replayed_request();
         current[2].tool_calls[0].function.name = "tasklist".into();
         current[2].tool_calls[0].function.arguments = "{}".into();
-        assert_eq!(shared_prefix(&previous, &current), Some(5));
-        // 代理启动可能按执行顺序而非模型顺序记录，重建出的默认参数也可能变化。
-        // 这两者都不构成回放不同上下文的许可。
+        assert_eq!(Some(5), shared_prefix(&previous, &current));
+        // 代理启动可能按执行顺序记录，重建出的默认参数也可能变；两者都不是
+        // 回放另一段上下文的许可。
         current[2..6].rotate_left(2);
-        assert_eq!(shared_prefix(&previous, &current), None);
+        assert_eq!(None, shared_prefix(&previous, &current));
         current[2..6].rotate_left(2);
         current[2].tool_calls[0].function.arguments = "{ }".into();
-        assert_eq!(shared_prefix(&previous, &current), None);
+        assert_eq!(None, shared_prefix(&previous, &current));
     }
 
     #[test]
@@ -639,10 +629,10 @@ mod tests {
             "user",
             vec![ContentPart::image(url.clone())],
         )];
-        let mut history = WireHistory::default();
-        history.remember(&prior);
-        // 保留的是同一个共享句柄，而不是又拷了一份编码。
-        let MessageContent::Parts(parts) = &history.messages[0].content else {
+        let mut cache = WireHistory::default();
+        cache.remember(&prior);
+        // 留下的必须是同一个共享句柄，不能又拷一份编码。
+        let MessageContent::Parts(parts) = &cache.messages[0].content else {
             panic!()
         };
         let ContentPart::ImageUrl { image_url } = &parts[0] else {
@@ -652,38 +642,39 @@ mod tests {
             &url,
             &image_url.url
         ));
-        // 图片换了，前缀就失效。
-        let mut current = vec![ChatMessage::with_parts(
+        // 图换了，前缀就作废。
+        let mut rebuilt = vec![ChatMessage::with_parts(
             "user",
             vec![ContentPart::image("data:image/png;base64,new")],
         )];
-        let expected = current.clone();
-        history.restore(&mut current);
-        assert_eq!(current, expected);
+        let untouched = rebuilt.clone();
+        cache.restore(&mut rebuilt);
+        assert_eq!(untouched, rebuilt);
     }
 
     #[test]
     fn retained_request_has_a_memory_bound() {
-        let mut history = WireHistory::default();
-        history.remember(&prior_request());
-        assert!(!history.messages.is_empty());
-        history.remember(&[ChatMessage::user("x".repeat(MAX_RETAINED_BYTES + 1))]);
-        assert!(history.messages.is_empty());
+        let mut cache = WireHistory::default();
+        cache.remember(&prior_request());
+        assert!(!cache.messages.is_empty());
+        let oversized = ChatMessage::user("x".repeat(MAX_RETAINED_BYTES + 1));
+        cache.remember(&[oversized]);
+        assert!(cache.messages.is_empty());
     }
 
     #[test]
     fn retained_tool_arguments_charge_their_spare_capacity() {
-        // 短字符串也可能挂着一块超预算的缓冲：按容量计费，不按长度。
+        // 短字符串也可能背着一块超预算的缓冲：按容量计，不按长度。
         let mut arguments = String::with_capacity(MAX_RETAINED_BYTES + 1);
         arguments.push_str("{}");
         let request = vec![ChatMessage::assistant_tool_calls(
             "",
             vec![ToolCallSpec::function("call_1", "write", arguments)],
         )];
-        let mut history = WireHistory::default();
-        history.remember(&request);
+        let mut cache = WireHistory::default();
+        cache.remember(&request);
         assert!(
-            history.messages.is_empty(),
+            cache.messages.is_empty(),
             "sharing a short JSON string must not retain an over-budget buffer"
         );
     }

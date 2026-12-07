@@ -11,5 +11,8 @@ zeroth-model = { path = "../zeroth-model" }
 zeroth-tools = { path = "../zeroth-tools" }
 regex = { version = "1", default-features = false, features = ["std", "unicode"] }
 
+[dev-dependencies]
+tempfile = "3"
+
 [lints]
 workspace = true

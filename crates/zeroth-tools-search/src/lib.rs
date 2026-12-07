@@ -1,14 +1,27 @@
-//! The `glob` and `grep` tools: native search over the working directory.
+//! The `glob` and `grep` tools.
 //!
-//! Both walk the tree themselves — no `find`, no `grep` subprocess — so the
-//! result is the same on every platform, the cancel token is honoured between
-//! files, and the byte cap is the schema crate's one rule.
+//! Two backends, one result shape. When `rg` is on `PATH` it does the walking
+//! and the matching ([`ripgrep`]), because it reads `.gitignore` and skips
+//! build output — on this repository that is 918 files instead of 2,489, and
+//! 1.8 KB of hits instead of 482 KB. Without it, the native walker here does
+//! the same job: no external dependency, the cancel token honoured between
+//! files, and the byte cap the schema crate sets.
+//!
+//! Both paths then pass through [`clip_row`], which is the bug this module used
+//! to have: one minified 20 KB JSONL line could eat the whole 64 KB budget and
+//! silently push every useful hit out of the result.
 
 use std::path::Path;
 
 use zeroth_model::cancel::CancelToken;
 use zeroth_tools::TOOL_OUTPUT_MAX_BYTES;
 use zeroth_tools::ToolOutcome;
+
+mod ripgrep;
+
+/// 搜索是否走 `rg`（PATH 里有它、且没有 `ZEROTH_SEARCH=native`）。给测试与
+/// 诊断用；`/status` 之后可以把它显示出来。
+pub use ripgrep::available as ripgrep_available;
 
 /// A one-tool argument-parse error → a model-facing failure outcome.
 pub fn arg_error(err: String) -> ToolOutcome {
@@ -27,6 +40,62 @@ pub fn resolve_search_root(raw: Option<&str>, work_dir: &Path) -> std::path::Pat
         }
         None => work_dir.to_path_buf(),
     }
+}
+
+/// 一条命中最多保留这么多字符，超出部分折成一个 `…`。
+///
+/// 300 是量出来的：本仓库最长的命中行是 `experiments/` 下一份 20 KB 的
+/// minified JSONL。不限长时，四条这样的行就把 64 KB 的预算吃光，后面的真命中
+/// 全被丢掉——模型看到的是一屏噪音加省略号。`rg` 自己的 `--max-columns` 解决
+/// 的是同一件事。
+pub const MAX_ROW_CHARS: usize = 300;
+
+/// 把一条命中行裁到 [`MAX_ROW_CHARS`] 个字符（按字符边界，不切坏 UTF-8）。
+#[must_use]
+pub fn clip_row(row: &str) -> String {
+    if row.chars().count() <= MAX_ROW_CHARS {
+        return row.to_owned();
+    }
+    let mut clipped: String = row.chars().take(MAX_ROW_CHARS).collect();
+    clipped.push('…');
+    clipped
+}
+
+/// 两条后端共用的收尾：按 `glob` 过滤、逐行裁剪、套上条数和字节上限。
+///
+/// `rows` 是 `rel:line:text` 形状的原始命中，顺序即输出顺序。
+fn collapse(rows: Vec<String>, glob: Option<&str>, limit: usize) -> ToolOutcome {
+    let mut kept: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    let mut bytes = 0usize;
+    for row in rows {
+        if let Some(pattern) = glob {
+            let rel = row.split(':').next().unwrap_or("");
+            let name = rel.rsplit('/').next().unwrap_or(rel);
+            if !(glob_match(pattern, rel) || glob_match(pattern, name)) {
+                continue;
+            }
+        }
+        total += 1;
+        if kept.len() < limit && bytes < TOOL_OUTPUT_MAX_BYTES {
+            let clipped = clip_row(&row);
+            bytes += clipped.len() + 1;
+            kept.push(clipped);
+        }
+    }
+    if kept.is_empty() {
+        return ToolOutcome::ok("(no matches)");
+    }
+    let truncated = total > kept.len();
+    if truncated {
+        kept.push(format!(
+            "… ({total} total matches, showing first {})",
+            kept.len()
+        ));
+    }
+    let (output, byte_trunc) =
+        zeroth_tools::truncate_output(kept.join("\n"), TOOL_OUTPUT_MAX_BYTES);
+    ToolOutcome::ok(output).with_truncated(truncated || byte_trunc)
 }
 
 /// 支持 `*`、`**` 与 `?` 的轻量级路径通配匹配器（按 `/` 分段）。
@@ -125,15 +194,22 @@ pub fn run_glob(arguments: &str, work_dir: &Path, cancel: &CancelToken) -> ToolO
         return ToolOutcome::error(format!("search path does not exist: {}", root.display()));
     }
     let limit = args.limit.unwrap_or(200).clamp(1, 2_000);
-    let mut files = Vec::new();
-    walk_files(&root, &root, cancel, &mut files, 50_000);
+    // `rg --files` first: it reads `.gitignore`, so the list is the user's own
+    // idea of what the project contains. The native walker is the fallback.
+    let relatives: Vec<String> = match ripgrep::files(&root, 50_000, cancel) {
+        Some(found) => found,
+        None => {
+            let mut files = Vec::new();
+            walk_files(&root, &root, cancel, &mut files, 50_000);
+            files.into_iter().map(|(rel, _)| rel).collect()
+        }
+    };
     if cancel.is_cancelled() {
         return ToolOutcome::error("Interrupted by user");
     }
-    let mut matches: Vec<String> = files
+    let mut matches: Vec<String> = relatives
         .into_iter()
-        .filter(|(rel, _)| glob_match(&args.pattern, rel))
-        .map(|(rel, _)| rel)
+        .filter(|rel| glob_match(&args.pattern, rel))
         .collect();
     matches.sort();
     let total = matches.len();
@@ -179,12 +255,26 @@ pub fn run_grep(arguments: &str, work_dir: &Path, cancel: &CancelToken) -> ToolO
         return ToolOutcome::error(format!("search path does not exist: {}", root.display()));
     }
     let limit = args.limit.unwrap_or(100).clamp(1, 500);
+    let glob_filter = args.glob.as_deref();
+    // `rg` first (see the module docs). Its output is the same
+    // `rel:line:text` shape, so the same finisher applies.
+    if let Some(rows) = ripgrep::grep(
+        &root,
+        &args.pattern,
+        plain_literal,
+        case_insensitive,
+        cancel,
+    ) {
+        if cancel.is_cancelled() {
+            return ToolOutcome::error("Interrupted by user");
+        }
+        return collapse(rows, glob_filter, limit);
+    }
     let mut files = Vec::new();
     walk_files(&root, &root, cancel, &mut files, 50_000);
     if cancel.is_cancelled() {
         return ToolOutcome::error("Interrupted by user");
     }
-    let glob_filter = args.glob.as_deref();
     let filtered: Vec<(String, std::path::PathBuf)> = files
         .into_iter()
         .filter(|(rel, path)| {
@@ -262,32 +352,11 @@ pub fn run_grep(arguments: &str, work_dir: &Path, cancel: &CancelToken) -> ToolO
     }
     let mut matched_files: Vec<(usize, Vec<String>)> = per_worker.into_iter().flatten().collect();
     matched_files.sort_by_key(|(idx, _)| *idx);
-    let mut hits = Vec::new();
-    let mut total_hits = 0usize;
-    let mut total_bytes = 0usize;
-    for (_, file_hits) in matched_files {
-        for row in file_hits {
-            total_hits += 1;
-            if hits.len() < limit && total_bytes < TOOL_OUTPUT_MAX_BYTES {
-                total_bytes += row.len() + 1;
-                hits.push(row);
-            }
-        }
-    }
-    if hits.is_empty() {
-        return ToolOutcome::ok("(no matches)");
-    }
-    let truncated = total_hits > hits.len();
-    if truncated {
-        hits.push(format!(
-            "… ({} total matches, showing first {})",
-            total_hits,
-            hits.len()
-        ));
-    }
-    let (output, byte_trunc) =
-        zeroth_tools::truncate_output(hits.join("\n"), TOOL_OUTPUT_MAX_BYTES);
-    ToolOutcome::ok(output).with_truncated(truncated || byte_trunc)
+    let rows: Vec<String> = matched_files
+        .into_iter()
+        .flat_map(|(_, file_hits)| file_hits)
+        .collect();
+    collapse(rows, glob_filter, limit)
 }
 
 pub const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;

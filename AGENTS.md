@@ -75,6 +75,12 @@ ZEROTH_LOAD_MAX=0.6 scripts/load_guard.sh   # 临时收紧
 **改完代码要验证时**：先 `load_guard.sh`，再跑 `cargo test -p <crate>`，再
 `smoke.sh -j 2 <phase>`；三者之间各留一次 `--check`。
 
+**搜索结果的大小也是要量的**。`grep`/`glob` 优先走 `rg`（PATH 里有就用），
+没有则回退到原生 walker；两条路都必须遵守：逐行裁到 300 字符、遵守
+`.gitignore`、跳过 `target/node_modules/.venv/__pycache__`。实测（本仓库）：
+`tool_search` 走 rg 是 15 行 / 1.8 KB，旧的原生路径是 100 行 / 482 KB——后者
+会被四条 20 KB 的 minified JSON 行吃光预算，真命中被挤掉。
+
 **Linux 专属代码**（`#[cfg(target_os = "linux")]`，绝大部分是 pty）在 mac 上
 `cargo clippy` 根本看不到。改完那类文件补一次：
 

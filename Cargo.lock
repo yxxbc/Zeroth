@@ -4122,6 +4122,7 @@ name = "zeroth-tools-search"
 version = "0.1.0"
 dependencies = [
  "regex",
+ "tempfile",
  "zeroth-model",
  "zeroth-tools",
 ]

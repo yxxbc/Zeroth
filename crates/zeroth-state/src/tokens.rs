@@ -19,6 +19,8 @@
 //! **[`Calibration`]** 从前一种里学比例，**[`ContextMeter`]** 管后一种：上下文
 //! 表读 provider 对上一次请求的计数，再加上“此后变化的部分”按学到的比例折算。
 
+use std::cmp::Ordering;
+
 /// 权重一律以**千分之一 token** 为单位累加：词尾的四分之一 token 和零碎的分数
 /// 先加起来，最后再一次性四舍五入，免得每一小段各舍一次、误差层层放大。
 const UNIT: u64 = 1000;
@@ -107,14 +109,18 @@ enum Kind {
 impl Kind {
     /// 这个类别的字符能不能构成一个词。
     const fn joins_word(self) -> bool {
-        matches!(
+        // 词只由各种“字母”组成；这里反向列出不参与构词的类别，将来新增的字母
+        // 类别默认就会并进词里。
+        !matches!(
             self,
-            Self::Lower
-                | Self::Upper
-                | Self::Accent
-                | Self::Cyrillic
-                | Self::Alphabet
-                | Self::Abugida
+            Self::Cjk
+                | Self::Digit
+                | Self::Space
+                | Self::Break
+                | Self::Punct
+                | Self::Emoji
+                | Self::Joiner
+                | Self::Control
         )
     }
 }
@@ -173,20 +179,20 @@ fn kind_of(c: char) -> Kind {
                 Kind::Abugida
             }
         }
-        0x1100..=0x11FF
-        | 0x2E80..=0x2FDF
-        | 0x3000..=0x303F
+        0x4E00..=0x9FFF
+        | 0xF900..=0xFAFF
+        | 0x3400..=0x4DBF
+        | 0x20000..=0x3FFFF
         | 0x3040..=0x30FF
         | 0x3100..=0x31FF
         | 0x3200..=0x33FF
-        | 0x3400..=0x4DBF
-        | 0x4E00..=0x9FFF
-        | 0xA960..=0xA97F
-        | 0xAC00..=0xD7FF
-        | 0xF900..=0xFAFF
+        | 0x2E80..=0x2FDF
+        | 0x3000..=0x303F
         | 0xFE30..=0xFE4F
         | 0xFF00..=0xFFEF
-        | 0x20000..=0x3FFFF => Kind::Cjk,
+        | 0xAC00..=0xD7FF
+        | 0x1100..=0x11FF
+        | 0xA960..=0xA97F => Kind::Cjk,
         0x2600..=0x27BF | 0x2B00..=0x2BFF | 0x1F000.. => Kind::Emoji,
         _ if c.is_whitespace() => Kind::Space,
         _ if c.is_alphabetic() => Kind::Abugida,
@@ -265,10 +271,10 @@ impl Cursor<'_> {
         while let Some(&byte) = bytes.get(end) {
             // base64 字母表按“小写 / 大写 / 数字 / 符号”分组，组号变化算一次翻转。
             let group = match byte {
+                b'+' | b'/' | b'=' | b'_' | b'-' => 0,
                 b'a'..=b'z' => 1,
                 b'A'..=b'Z' => 2,
                 b'0'..=b'9' => 4,
-                b'+' | b'/' | b'=' | b'_' | b'-' => 0,
                 _ => break,
             };
             if group != 0 {
@@ -527,18 +533,18 @@ impl Calibration {
 pub struct ContextMeter {
     /// 读数的出发点：一个计数，以及同一份上下文的估算。首次报告或重设基准之前
     /// 是 `None`。
-    base: Option<Count>,
+    base: Option<Anchor>,
     /// 上一份报告，以及当时上下文里有几张图片——下一份报告拿它来学。首次报告
     /// 之前与切换模型之后是 `None`。
-    last: Option<(Count, usize)>,
+    last: Option<(Anchor, usize)>,
     calibration: Calibration,
 }
 
 /// 同一份上下文的两个尺寸：数出来的（provider 数的，或从计数继承的）与估算的。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Count {
-    tokens: u64,
-    estimate: u64,
+struct Anchor {
+    counted: u64,
+    estimated: u64,
 }
 
 impl ContextMeter {
@@ -548,17 +554,19 @@ impl ContextMeter {
     /// 它成为新基准，并拿它与上一份报告的差去教校准——除非两份之间图片数变了，
     /// 因为图片按一个固定速率估算，而 provider 并不这么做。
     pub fn measured(&mut self, tokens: u64, estimate: u64, images: usize) {
-        if let Some((previous, previous_images)) = self.last
-            && previous_images == images
-            && tokens > previous.tokens
-            && estimate > previous.estimate
-        {
+        let comparable = self.last.is_some_and(|(previous, previous_images)| {
+            previous_images == images && tokens > previous.counted && estimate > previous.estimated
+        });
+        if let Some((previous, _)) = self.last.filter(|_| comparable) {
             self.calibration
-                .learn(tokens - previous.tokens, estimate - previous.estimate);
+                .learn(tokens - previous.counted, estimate - previous.estimated);
         }
-        let count = Count { tokens, estimate };
-        self.last = Some((count, images));
-        self.base = Some(count);
+        let anchor = Anchor {
+            counted: tokens,
+            estimated: estimate,
+        };
+        self.last = Some((anchor, images));
+        self.base = Some(anchor);
     }
 
     /// 一份估算为 `estimate` 的上下文现在有多大：基准，加上此后变化按比例折算的
@@ -568,28 +576,31 @@ impl ContextMeter {
         let Some(base) = self.base else {
             return self.calibration.correct(estimate);
         };
-        if estimate >= base.estimate {
-            let growth = self.calibration.correct(estimate - base.estimate);
-            base.tokens.saturating_add(growth)
-        } else {
-            let shrink = self.calibration.correct(base.estimate - estimate);
-            base.tokens.saturating_sub(shrink)
+        match estimate.cmp(&base.estimated) {
+            Ordering::Greater | Ordering::Equal => {
+                let growth = self.calibration.correct(estimate - base.estimated);
+                base.counted.saturating_add(growth)
+            }
+            Ordering::Less => {
+                let shrink = self.calibration.correct(base.estimated - estimate);
+                base.counted.saturating_sub(shrink)
+            }
         }
     }
 
     /// 在基准测得的上下文之后又加入 `added` 个估算 token 时的大小。
     #[must_use]
     pub fn reading_after(&self, added: u64) -> u64 {
-        let base = self.base.map_or(0, |base| base.tokens);
-        base.saturating_add(self.calibration.correct(added))
+        let counted = self.base.map_or(0, |base| base.counted);
+        counted.saturating_add(self.calibration.correct(added))
     }
 
     /// 历史在基准之下变动了（回退、压缩、续接会话）：把按新估算算出的读数当作
     /// 新基准，此后加入的文本就加在它上面。
     pub fn rebase(&mut self, estimate: u64) {
-        self.base = Some(Count {
-            tokens: self.reading(estimate),
-            estimate,
+        self.base = Some(Anchor {
+            estimated: estimate,
+            counted: self.reading(estimate),
         });
     }
 
@@ -613,102 +624,104 @@ mod tests {
 
     #[test]
     fn empty_text_is_zero_tokens() {
-        assert_eq!(estimate(""), 0);
+        assert_eq!(0, estimate(""));
     }
 
     #[test]
     fn any_other_text_is_at_least_one_token() {
-        for text in [" ", "\n", "a", "\t\t", "😀", ".", "\u{0}"] {
-            assert!(estimate(text) >= 1, "{text:?}");
+        for sample in [" ", "\n", "a", "\t\t", "😀", ".", "\u{0}"] {
+            assert!(estimate(sample) >= 1, "{sample:?}");
         }
     }
 
     #[test]
     fn common_words_are_a_token_each() {
-        assert_eq!(estimate("hello world"), 2);
-        assert_eq!(estimate("The quick brown fox jumps over the lazy dog."), 10);
+        let expected = [
+            ("hello world", 2),
+            ("The quick brown fox jumps over the lazy dog.", 10),
+        ];
+        for (sentence, tokens) in expected {
+            assert_eq!(tokens, estimate(sentence), "{sentence}");
+        }
     }
 
     #[test]
     fn a_space_rides_the_word_after_it() {
-        assert_eq!(estimate(" world"), estimate("world"));
+        let bare = estimate("world");
+        assert_eq!(bare, estimate(" world"));
     }
 
     #[test]
     fn word_sized_pieces_add_up_to_the_whole() {
         // 流的实时计数是把每块估算加起来，而 provider 正是按 token 大小的块推
         // 流：这些块加起来必须等于整段文本的估算，而不是每块各舍一次。
-        let pieces = [
+        let stream = [
             "The", " quick", " brown", " fox", " jumps", " over", " the", " lazy", " dog",
         ];
-        let whole: String = pieces.concat();
-        let summed: usize = pieces.iter().map(|piece| estimate(piece)).sum();
-        assert_eq!(summed, estimate(&whole));
+        let total: usize = stream.iter().copied().map(estimate).sum();
+        let joined = stream.concat();
+        assert_eq!(estimate(&joined), total);
     }
 
     #[test]
     fn long_words_cost_more_than_short_ones() {
-        assert!(estimate("internationalization") > estimate("nation"));
-        assert!(estimate("internationalization") >= 4);
+        let (short, long) = (estimate("nation"), estimate("internationalization"));
+        assert!(long > short);
+        assert!(long >= 4);
     }
 
     #[test]
     fn identifiers_split_where_their_case_changes() {
-        assert_eq!(estimate("hashmap"), 1);
-        assert_eq!(estimate("HashMap"), 2);
-        // 词前面跟一个缩写：最后一个大写字母带起下一个词。
-        assert_eq!(estimate("HTMLParser"), 2);
+        for (identifier, tokens) in [("hashmap", 1), ("HashMap", 2), ("HTMLParser", 2)] {
+            assert_eq!(tokens, estimate(identifier), "{identifier}");
+        }
     }
 
     #[test]
     fn numbers_are_a_token_per_three_digits() {
-        assert_eq!(estimate("1234567"), 3);
-        assert_eq!(estimate("2026"), 2);
+        assert_eq!([3, 2], [estimate("1234567"), estimate("2026")]);
     }
 
     #[test]
     fn the_space_before_a_number_is_a_token_of_its_own() {
         // BPE 预分词器从不把空格和后面的数字并起来。
-        assert!(estimate("page 3") > estimate("page3"));
+        let together = estimate("page3");
+        assert!(estimate("page 3") > together);
     }
 
     #[test]
     fn indentation_and_line_breaks_cost_a_token_a_run() {
         let flat = estimate("fn main() {}");
         let indented = estimate("fn main() {\n        body();\n}\n");
-        assert!(indented > flat);
+        assert!(flat < indented);
         // 八个空格的缩进和四个一样贵：一串就是一块。
-        assert_eq!(estimate("x\n        y"), estimate("x\n    y"));
+        assert_eq!(estimate("x\n    y"), estimate("x\n        y"));
     }
 
     #[test]
     fn cjk_text_is_close_to_a_token_a_character() {
-        let text = "人工智能正在改变软件开发的方式";
-        let chars = text.chars().count();
-        let tokens = estimate(text);
-        assert!(
-            tokens * 10 >= chars * 7 && tokens <= chars,
-            "{tokens} for {chars}"
-        );
+        let han = "人工智能正在改变软件开发的方式";
+        let (characters, tokens) = (han.chars().count(), estimate(han));
+        let within_range = tokens * 10 >= characters * 7 && tokens <= characters;
+        assert!(within_range, "{tokens} for {characters}");
     }
 
     #[test]
     fn a_random_base64_run_is_denser_than_words() {
         let blob = "aGVsbG8gd29ybGQgdGhpcyBpcyBiYXNlNjQgZGF0YQ==";
+        let packed = estimate(blob);
         // 大约 1.5 个字符一个 token，而同长度的散文只要几个词。
-        assert!(
-            estimate(blob) * 3 >= blob.len() * 2 - 3,
-            "{}",
-            estimate(blob)
-        );
-        assert!(estimate("an ordinary sentence of the same length.") < estimate(blob) / 2);
+        assert!(packed * 3 >= blob.len() * 2 - 3, "{packed}");
+        let prose = estimate("an ordinary sentence of the same length.");
+        assert!(prose < packed / 2);
     }
 
     #[test]
     fn a_path_or_identifier_is_not_mistaken_for_a_blob() {
         // 读起来像词的长串 base64 字母，仍然是词。
-        assert!(estimate("/home/user/Projects2024/zeroth/src") < 15);
-        assert!(estimate("unwrap_or_default_for_every_value") < 15);
+        let cheap = |text: &str| estimate(text) < 15;
+        assert!(cheap("/home/user/Projects2024/zeroth/src"));
+        assert!(cheap("unwrap_or_default_for_every_value"));
     }
 
     #[test]
@@ -718,20 +731,22 @@ mod tests {
         let arabic = estimate("لذلك نحتاج إلى طريقة سريعة لتقدير عدد");
         assert!(cyrillic < 20, "{cyrillic}");
         assert!(arabic > 10, "{arabic}");
-        assert!(estimate("ข") >= 1 && estimate("नमस्ते") >= 2);
+        let others = [estimate("ข"), estimate("नमस्ते")];
+        assert!(others[0] >= 1 && others[1] >= 2);
     }
 
     #[test]
     fn emoji_cost_more_than_letters() {
         assert!(estimate("🎉🎊🥳") >= 5);
         // 零宽连接起来的一家人是好几个图形连在一起。
-        assert!(estimate("👨\u{200D}👩\u{200D}👧") > estimate("👨"));
+        let (family, single) = (estimate("👨\u{200D}👩\u{200D}👧"), estimate("👨"));
+        assert!(family > single);
     }
 
     #[test]
     fn every_kind_of_text_estimates_without_panicking() {
         // 非 ASCII 数字曾经让随机串检测原地打转：它读到零长度的一段，永远不前进。
-        for text in [
+        let hostile = [
             "٣٤٥",
             "²³¹ ½",
             "abc٣def",
@@ -744,15 +759,19 @@ mod tests {
             "\u{7F}\u{1}\u{2}",
             "a\u{2028}b\u{2029}c\u{85}d",
             "ﾃｽﾄ　ＡＢＣ",
-        ] {
-            let _ = estimate(text);
+        ];
+        // Every one of them must return, never panic, and never read zero /
+        // a wild number: the estimate runs on whatever the model sent.
+        for text in hostile {
+            assert!(estimate(text) > 0, "{text:?}");
         }
     }
 
     #[test]
     fn the_estimate_is_deterministic() {
-        let text = "def main():\n    print('hi')";
-        assert_eq!(estimate(text), estimate(text));
+        let snippet = "def main():\n    print('hi')";
+        let (first, second) = (estimate(snippet), estimate(snippet));
+        assert_eq!(first, second);
     }
 
     /// 一份拟合样本。
@@ -972,173 +991,187 @@ mod tests {
 
     #[test]
     fn an_unlearned_calibration_corrects_nothing() {
-        let calibration = Calibration::default();
-        assert_eq!(calibration.ratio_permille(), 1000);
-        assert_eq!(calibration.correct(1234), 1234);
+        let never_taught = Calibration::default();
+        assert_eq!(
+            (never_taught.ratio_permille(), never_taught.correct(1234)),
+            (1000, 1234)
+        );
     }
 
     #[test]
     fn a_provider_denser_than_the_estimate_scales_estimates_up() {
-        let mut calibration = Calibration::default();
-        calibration.learn(1_200, 1_000);
-        assert_eq!(calibration.ratio_permille(), 1_200);
-        assert_eq!(calibration.correct(1_000), 1_200);
-        assert_eq!(calibration.correct(10), 12);
+        let mut learned = Calibration::default();
+        learned.learn(1_200, 1_000);
+        assert_eq!(
+            [
+                learned.ratio_permille(),
+                learned.correct(1_000),
+                learned.correct(10)
+            ],
+            [1_200, 1_200, 12]
+        );
     }
 
     #[test]
     fn a_change_too_small_to_measure_teaches_nothing() {
         // 几百 token 上下，正是对话模板给每条消息加的框架还没淹没内容的地方
         // （`docs/architecture/token-estimate.md`）。
-        let mut calibration = Calibration::default();
-        calibration.learn(300, 100);
-        assert_eq!(calibration.ratio_permille(), 1000);
+        let mut learned = Calibration::default();
+        learned.learn(300, 100);
+        assert_eq!(1000, learned.ratio_permille());
     }
 
     #[test]
     fn a_change_no_tokenizer_explains_teaches_nothing() {
         // 估算的十倍是工具集刚连上或者进来一张图，不是更密的分词器。
-        let mut calibration = Calibration::default();
-        calibration.learn(10_000, 1_000);
-        calibration.learn(100, 1_000);
-        assert_eq!(calibration.ratio_permille(), 1000);
+        let mut learned = Calibration::default();
+        for report in [(10_000, 1_000), (100, 1_000)] {
+            learned.learn(report.0, report.1);
+        }
+        assert_eq!(1000, learned.ratio_permille());
     }
 
     #[test]
     fn the_ratio_is_held_to_what_a_tokenizer_can_differ_by() {
-        let mut calibration = Calibration::default();
-        calibration.learn(2_400, 1_000);
-        assert_eq!(calibration.ratio_permille(), 2_000);
-        let mut calibration = Calibration::default();
-        calibration.learn(450, 1_000);
-        assert_eq!(calibration.ratio_permille(), 500);
+        for (provider, estimated, expected) in [(2_400, 1_000, 2_000), (450, 1_000, 500)] {
+            let mut learned = Calibration::default();
+            learned.learn(provider, estimated);
+            assert_eq!(expected, learned.ratio_permille(), "{provider}/{estimated}");
+        }
     }
 
     #[test]
     fn the_ratio_follows_what_the_session_is_doing_now() {
         // 新样本压过老样本：从散文转到分词器更密语言之后，很快按新的量。
-        let mut calibration = Calibration::default();
-        for _ in 0..20 {
-            calibration.learn(10_000, 10_000);
-        }
-        for _ in 0..20 {
-            calibration.learn(15_000, 10_000);
-        }
-        assert!(calibration.ratio_permille() >= 1_450, "{calibration:?}");
+        let mut learned = Calibration::default();
+        (0..20).for_each(|_| learned.learn(10_000, 10_000));
+        (0..20).for_each(|_| learned.learn(15_000, 10_000));
+        assert!(learned.ratio_permille() >= 1_450, "{learned:?}");
     }
 
     #[test]
     fn a_meter_with_no_frame_reads_the_estimate() {
-        assert_eq!(ContextMeter::default().reading(500), 500);
+        assert_eq!(500, ContextMeter::default().reading(500));
     }
 
     #[test]
     fn a_frame_reads_exactly_what_the_provider_counted() {
-        let mut meter = ContextMeter::default();
-        meter.measured(5_000, 4_000, 0);
-        assert_eq!(meter.reading(4_000), 5_000);
+        let mut gauge = ContextMeter::default();
+        gauge.measured(5_000, 4_000, 0);
+        assert_eq!(5_000, gauge.reading(4_000));
     }
 
     #[test]
     fn what_joins_after_a_frame_is_added_at_its_estimate() {
-        let mut meter = ContextMeter::default();
-        meter.measured(5_000, 4_000, 0);
-        assert_eq!(meter.reading_after(100), 5_100);
-        assert_eq!(meter.reading(4_100), 5_100);
+        let mut gauge = ContextMeter::default();
+        gauge.measured(5_000, 4_000, 0);
+        assert_eq!(
+            [gauge.reading_after(100), gauge.reading(4_100)],
+            [5_100, 5_100]
+        );
     }
 
     #[test]
     fn a_shrink_takes_its_estimate_away_and_keeps_what_the_estimate_never_saw() {
         // provider 计数里有 5k 是估算看不见的——工具 schema、模板框架——压缩或
         // 回退之后它仍然跟着下一次请求走。
-        let mut meter = ContextMeter::default();
-        meter.measured(15_000, 10_000, 0);
-        assert_eq!(meter.reading(2_000), 7_000);
+        let mut gauge = ContextMeter::default();
+        gauge.measured(15_000, 10_000, 0);
+        assert_eq!(7_000, gauge.reading(2_000));
     }
 
     #[test]
     fn a_reading_never_goes_below_zero() {
-        let mut meter = ContextMeter::default();
-        meter.measured(1_000, 5_000, 0);
-        assert_eq!(meter.reading(100), 0);
+        let mut gauge = ContextMeter::default();
+        gauge.measured(1_000, 5_000, 0);
+        assert_eq!(0, gauge.reading(100));
     }
 
     #[test]
     fn consecutive_frames_teach_the_meter_its_providers_ratio() {
-        let mut meter = ContextMeter::default();
-        meter.measured(5_000, 4_000, 0);
-        meter.measured(6_200, 5_000, 0);
-        assert_eq!(meter.calibration().ratio_permille(), 1_200);
-        assert_eq!(meter.reading_after(1_000), 7_400);
+        let mut gauge = ContextMeter::default();
+        gauge.measured(5_000, 4_000, 0);
+        gauge.measured(6_200, 5_000, 0);
+        let after_more = gauge.reading_after(1_000);
+        assert_eq!(1_200, gauge.calibration().ratio_permille());
+        assert_eq!(7_400, after_more);
     }
 
     #[test]
     fn a_frame_carrying_a_new_picture_teaches_nothing() {
         // 图片按一个固定速率估算，而 provider 不这么做；它随那份报告一起进来的
         // 变化量测到的是图，不是文本。
-        let mut meter = ContextMeter::default();
-        meter.measured(5_000, 4_000, 0);
-        meter.measured(6_500, 5_000, 1);
-        assert_eq!(meter.calibration().ratio_permille(), 1000);
-        assert_eq!(meter.reading_after(1_000), 7_500);
+        let mut gauge = ContextMeter::default();
+        gauge.measured(5_000, 4_000, 0);
+        gauge.measured(6_500, 5_000, 1);
+        assert_eq!(1000, gauge.calibration().ratio_permille());
+        assert_eq!(7_500, gauge.reading_after(1_000));
     }
 
     #[test]
     fn a_model_switch_forgets_the_ratio_and_learns_nothing_across_it() {
-        let mut meter = ContextMeter::default();
-        meter.measured(5_000, 4_000, 0);
-        meter.measured(6_200, 5_000, 0);
-        meter.model_changed();
-        assert_eq!(meter.calibration().ratio_permille(), 1000);
+        let mut gauge = ContextMeter::default();
+        gauge.measured(5_000, 4_000, 0);
+        gauge.measured(6_200, 5_000, 0);
+        gauge.model_changed();
+        assert_eq!(1000, gauge.calibration().ratio_permille());
         assert_eq!(
-            meter.reading_after(1_000),
             7_200,
+            gauge.reading_after(1_000),
             "读数仍旧从上一个计数接着走"
         );
         // 新模型用另一套分词器数同一段对话：它的第一份报告对上一份不构成样本。
-        meter.measured(9_000, 5_500, 0);
-        assert_eq!(meter.calibration().ratio_permille(), 1000);
+        gauge.measured(9_000, 5_500, 0);
+        assert_eq!(1000, gauge.calibration().ratio_permille());
     }
 
     #[test]
     fn a_rebase_reads_on_from_where_the_history_moved_to() {
-        let mut meter = ContextMeter::default();
-        meter.measured(15_000, 10_000, 0);
-        meter.rebase(2_000);
-        assert_eq!(meter.reading(2_000), 7_000);
-        assert_eq!(meter.reading_after(500), 7_500);
+        let mut gauge = ContextMeter::default();
+        gauge.measured(15_000, 10_000, 0);
+        gauge.rebase(2_000);
+        let (current, extended) = (gauge.reading(2_000), gauge.reading_after(500));
+        assert_eq!(7_000, current);
+        assert_eq!(7_500, extended);
     }
 
     #[test]
     fn learning_compares_frames_whatever_was_rebased_between_them() {
         // 两份报告之间的一次回退移动的是基准，不是“上一份计数”的记录：下一份
         // 报告仍然拿它之后的变化去学。
-        let mut meter = ContextMeter::default();
-        meter.measured(5_000, 4_000, 0);
-        meter.rebase(3_000);
-        meter.measured(5_600, 4_500, 0);
-        assert_eq!(meter.calibration().ratio_permille(), 1_200);
+        let mut gauge = ContextMeter::default();
+        gauge.measured(5_000, 4_000, 0);
+        gauge.rebase(3_000);
+        gauge.measured(5_600, 4_500, 0);
+        assert_eq!(1_200, gauge.calibration().ratio_permille());
+    }
+
+    /// 一条固定线性同余序列，只用来把测试输入搅乱。
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) as usize
+        }
     }
 
     #[test]
     fn arbitrary_text_never_panics_and_never_reads_zero() {
-        // 一条固定 LCG 在混合了扫描器区分的每一种类别的字母表上走：ASCII、空白、
-        // 符号、变音符、CJK、其他文字、带连接符和调制符的 emoji、孤立组合符。
+        // 字母表里混着扫描器区分的每一种类别：ASCII、空白、符号、变音符、CJK、
+        // 其他文字、带连接符和调制符的 emoji、孤立组合符。
         let alphabet: Vec<char> = "abcXYZ019 \t\n\r'\"!?.,;:-_/\\()[]{}<>=+*&%$#@^~|`\
              éüßñÉ日本語中文한국어русскийΩπλعربيहिन्दीไทย😀🦀👍🏽👨\u{200d}👩✨─═│\u{301}\u{fe0f}"
             .chars()
             .collect();
-        let mut state: u64 = 0x243F_6A88_85A3_08D3;
-        let mut next = move || {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            (state >> 33) as usize
-        };
+        let mut rng = Lcg(0x243F_6A88_85A3_08D3);
         for _ in 0..500 {
-            let len = 1 + next() % 120;
+            let len = 1 + rng.next() % 120;
             let text: String = (0..len)
-                .map(|_| alphabet[next() % alphabet.len()])
+                .map(|_| alphabet[rng.next() % alphabet.len()])
                 .collect();
             assert!(estimate(&text) >= 1, "{text:?}");
         }

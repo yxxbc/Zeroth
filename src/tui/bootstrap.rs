@@ -1,25 +1,27 @@
-//! Assembling a [`Session`] before the first frame, and taking it apart at the
-//! end.
+//! Startup assembly and teardown for the terminal session.
 //!
-//! [`Session::bootstrap`] is one long sequence on purpose: the order is part of
-//! the behaviour. The permission gate is seeded before the backend is built (so
-//! the backend attaches a gate that already knows this project's rules), the
-//! banner is committed before the startup directive's transcript, and the
-//! `/resume` picker opens last so it covers a screen that already has its first
-//! frame scheduled.
+//! Each step in [`Session::bootstrap`] depends on the one before it, so the
+//! sequence reads as a single narrative rather than a set of independent
+//! builders. In particular: permissions are loaded first, because the backend
+//! must be constructed around a gate that already knows this project's rules;
+//! the banner goes into scrollback before any restored transcript; and the
+//! `/resume` overlay is opened at the very end so it covers a screen whose
+//! first repaint has already been requested.
 //!
-//! Two things it deliberately does **not** do: create the `EventStream` before
-//! the viewport's cursor query (invariant 1 — `main.rs` has already run `init`,
-//! and this is still the only reader), and fail. Every store here degrades
-//! instead: no config home means no persistence, a checkpoint store that won't
-//! initialize yields no checkpoints, a session that can't be recorded is simply
-//! not recorded. The TUI always starts.
+//! Two things are intentionally absent from the startup path. The
+//! `EventStream` is not constructed until after `main` has synchronously
+//! asked the terminal for the cursor location (invariant 1), and no store
+//! failure is fatal: a missing config home just means nothing is persisted, a
+//! checkpoint store that cannot initialize simply offers no checkpoints, and a
+//! conversation that cannot be written is run without a rollout. The terminal
+//! UI opens regardless.
 //!
-//! [`Session::shutdown`] is the mirror image, and its rule is *bounded*: stop
-//! the backend without joining it (the interrupt-lag freeze), give a `!` shell
-//! runner a short window to reap its child so a reparented process can't outlive
-//! the TUI, kill every background shell and subagent, hand the herdr pane back
-//! (`docs/architecture/herdr.md`), and hand back the session id for the exit hint.
+//! [`Session::shutdown`] unwinds in the opposite direction, with a hard time
+//! bound. The backend is cancelled but never joined; a local `!` shell runner
+//! gets a brief chance to reap its child; background shells and subagents are
+//! killed; and the herdr pane is released last
+//! (`docs/architecture/herdr.md`) before the session id goes back to `main`
+//! for the exit hint.
 
 use std::collections::HashMap;
 use std::io;
@@ -50,14 +52,15 @@ use super::workers::{ModelFetch, spawn_file_search_worker};
 use super::{Session, StatusClocks, config, host};
 
 impl<'t> Session<'t> {
-    /// Build the session — both ends of every channel included — then paint the
-    /// first frame.
+    /// Assemble a session, wiring both directions of every channel, then draw
+    /// the opening frame.
     ///
-    /// `startup` is the CLI's `--continue`/`--resume` directive (`docs/cli/cli.md`),
-    /// applied before that frame — a `Load` restores the code state, installs
-    /// the transcript and adopts the file for further recording; a `Picker`
-    /// boots straight into the `/resume` overlay — plus the `[PROMPT]`, which
-    /// is submitted as the first turn once the frame is scheduled.
+    /// The `startup` argument is whatever `--continue`/`--resume` asked for
+    /// (`docs/cli/cli.md`); it takes effect before that frame. A `Load` puts
+    /// the saved code state back, installs the saved transcript and makes the
+    /// file the recorder's target; `Picker` starts directly in the `/resume`
+    /// overlay. Any `[PROMPT]` rides along and is submitted as the first turn
+    /// once the frame has been requested.
     pub(crate) fn bootstrap(
         term: &'t mut InlineViewport,
         startup: Startup,
@@ -70,90 +73,85 @@ impl<'t> Session<'t> {
             print,
             fullscreen: _,
         } = startup;
-        // A headless run (docs/cli/headless.md): the same session, with nothing
-        // shown and nobody to ask. Its prompt is the headless loop's to
-        // submit; what it changes here is what a screen alone needs.
+        // Headless runs (`docs/cli/headless.md`) use the same session object
+        // but show nothing and have nobody to answer prompts. The headless
+        // loop owns prompt submission; here the flag only suppresses the
+        // pieces that exist for a screen.
         let headless = print.is_some();
         let headless_verbose = print.as_ref().is_some_and(|options| options.verbose);
         let round_budget =
             print.map(|options| zeroth::llm::agent::RoundBudget::new(options.max_turns));
-        // The pre-fork home's model config and sign-ins move into `~/.zeroth`
-        // once, before anything reads the config home. The old directory is
-        // left untouched, so the previous app keeps working
-        // (docs/providers/llm.md).
-        // Backend → loop (the streamed reply). A tokio channel so the loop can
-        // `select!` on it; the backend thread sends without touching the runtime.
+        // Replies travel from the backend thread to the loop over this tokio
+        // sender, which lets the loop `select!`; the sender is safe to use off
+        // the runtime.
         let (tx, reply_rx) = tokio::sync::mpsc::unbounded_channel::<StreamEvent>();
-        // The frame requester + its scheduler task, and the scheduler's draw-tick
-        // channel (scheduler → loop).
+        // Frame requests go to a scheduler task; the scheduler's draw ticks
+        // come back to the loop over its own channel.
         let (frame, frame_rx) = frame::channel();
         let (draw_tx, draw_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         tokio::spawn(frame::run_scheduler(frame_rx, draw_tx));
 
         let _t_early = super::timing::TimingGuard::new("startup.early");
         let mut app = App::new();
-        // Which viewport is painting decides whether the conversation-scroll
-        // keys are claimed (docs/ui/full-screen.md); the inline default leaves
-        // them to the composer.
+        // The viewport decides whether scroll keys belong to the conversation
+        // or stay with the composer (`docs/ui/full-screen.md`).
         app.set_fullscreen(term.fullscreen());
-        // Inject the wall-clock here at the I/O boundary so the pure library never
-        // sees a clock. Recorded items are stamped with the local time; the stamp
-        // is shown only in the Ctrl+O transcript (see docs/ui/timestamps.md).
+        // Time enters the pure core only through this injection. Items are
+        // stamped with local time, displayed in the Ctrl+O transcript
+        // (`docs/ui/timestamps.md`).
         app.set_clock(host::local_timestamp);
-        // The persistent input history (docs/input/history-persistence.md): load the
-        // JSONL file and seed `App::input_history` before the first paint, so ↑/↓
-        // recall and Ctrl+R search span past sessions. New submissions are
-        // appended per loop iteration (`take_unpersisted_inputs`).
+        // Persistent recall (`docs/input/history-persistence.md`): the JSONL
+        // history is read before the first paint, so arrow keys and Ctrl+R can
+        // reach earlier sessions. Fresh submissions are appended once per loop
+        // iteration via `take_unpersisted_inputs`.
         let hist_store = InputHistoryStore::new();
-        // A headless prompt is no recall entry (docs/cli/headless.md), so its
-        // session has none to seed either.
+        // A headless prompt is not recall material, so a headless session
+        // starts with no history either (`docs/cli/headless.md`).
         let _t = super::timing::TimingGuard::new("startup.history");
         if !headless {
             app.seed_input_history(hist_store.load());
         }
         drop(_t);
-        // The working directory keys every per-directory file below
-        // (docs/state/per-directory-state.md) — the two looks here, the `/model`
-        // selection and `/settings` knobs further down, the permission rules.
+        // Everything stored per directory below is keyed by this path
+        // (`docs/state/per-directory-state.md`): the two look choices, the
+        // `/model` selection, `/settings`, and permission rules.
         let cwd = host.map_or_else(
             || std::env::current_dir().unwrap_or_default(),
             |host| host.cwd.clone(),
         );
         let project = host.map_or_else(|| cwd.display().to_string(), |host| host.project.clone());
-        // The directory the **tools** run in — `/cd`'s handle
-        // (`docs/state/change-directory.md`). Seeded with the project the
-        // session launched in; the event loop moves it, and every executor,
-        // shell registry and the `!` runner read it at each call, so a move
-        // needs no rebuild. The project facts above (permissions, checkpoints,
-        // rollout, skills) stay keyed to the launch directory.
+        // The directory tools execute in, which `/cd` changes
+        // (`docs/state/change-directory.md`). It starts at the launch
+        // directory. Executors, the shell registry and the `!` runner read it
+        // per call, so changing it does not rebuild anything; permissions,
+        // checkpoints, the rollout and skills remain tied to the launch
+        // directory.
         let work_dir = zeroth::workdir::WorkDir::new(cwd.clone());
         drop(_t_early);
-        // The banner mascot (docs/ui/mascot.md): this directory's saved `/mascot`
-        // choice — or, launched in for the first time, the last choice made
-        // anywhere, pinned as this directory's own right here — seeded before
-        // the first frame commits the header so the banner draws it from
-        // launch. An absent or corrupt file keeps the default.
-        // A headless run draws no banner and no spinner, so it pins neither
-        // look for the directory.
-        // The status spinner style (docs/ui/spinner.md): the directory's saved
-        // `/spinner` choice, seeded the same way so the first turn's status
-        // line wears it.
+        // The banner mascot (`docs/ui/mascot.md`): the directory's saved
+        // `/mascot` choice, or — on the first launch here — the last choice
+        // used anywhere, now pinned to this directory. Seeded before the
+        // header is committed so the very first frame draws it; a missing or
+        // broken file keeps the built-in default. Headless runs draw no banner
+        // or spinner and therefore pin nothing.
+        // The spinner style (`docs/ui/spinner.md`) is adopted the same way, so
+        // the first turn's status line already has this directory's look.
         if !headless
             && let Some(spinner) =
                 config::adopt_look::<Spinner>(config::spinner_json_path().as_deref(), &project)
         {
             app.set_spinner(spinner);
         }
-        // The colour theme (docs/ui/theme.md): the saved `/theme` choice, seeded
-        // — and made the palette every renderer reads — before the banner is
-        // built, so the first frame already wears it. An absent or corrupt
-        // file keeps the default.
+        // The palette (`docs/ui/theme.md`) is next, before the banner is built:
+        // the saved `/theme` choice is loaded, and activating it here makes it
+        // the palette every renderer consults. Missing or corrupt means the
+        // default theme.
         if let Some(theme) = config::load_theme(config::theme_json_path().as_deref()) {
             app.set_theme(theme);
         }
         zeroth::ui::activate_theme(app.theme());
-        // An explicit markdown code theme outlives the chrome theme
-        // (`/settings` *Markdown Catppuccin*).
+        // A markdown code palette chosen in `/settings` is independent of the
+        // chrome theme (*Markdown Catppuccin*), so apply it after the theme.
         zeroth::ui::set_code_theme(
             app.settings()
                 .markdown_catppuccin
@@ -198,35 +196,33 @@ impl<'t> Session<'t> {
             zeroth::images::set_payload_cache_dir(config::prepare_image_cache(&image_tmp));
         });
 
-        // The background-shell registry (docs/tools/background.md): processes launched
-        // by the model's `run_in_background` bash calls (or moved back with
-        // Ctrl+B) report on their own channel — a dedicated `select!` source,
-        // because they outlive turns and the reply channel is swapped on every
-        // interrupt/`/clear`. Interim output tees to per-task files under the temp
-        // dir so the model can `read` progress mid-run.
+        // The background-shell registry (`docs/tools/background.md`). Shells
+        // started by the model's `run_in_background`, or promoted by Ctrl+B,
+        // get their own `select!` source: they survive turns, and the reply
+        // channel is replaced on every interrupt or `/clear`. Live output is
+        // also tee'd into per-task files under the temp tree, letting the model
+        // peek at a long command while it runs.
         let (bg_tx, bg_rx) = tokio::sync::mpsc::unbounded_channel::<BgEvent>();
         let (wakeup_tx, wakeup_rx) =
             tokio::sync::mpsc::unbounded_channel::<zeroth::llm::tools::WakeupRequest>();
-        // The interim files sit in the session's own temp tree —
-        // `{tmp}/zeroth-{uid}/{session}/tasks/{id}.output`, beside the
-        // image cache (the pure `scratchpad::tasks_dir` over the
-        // root resolved above; the uid/session injected at the boundary).
-        // Short deliberately: the model reads these paths back out of every
-        // background launch text.
+        // Those task files live beside the image cache in the session's temp
+        // tree: `{tmp}/zeroth-{uid}/{session}/tasks/{id}.output`, built by the
+        // pure `scratchpad::tasks_dir` over the root resolved above. Keep the
+        // path short — the model echoes it in every background launch.
         //
-        // Every shell child (model `bash`, `run_in_background`, the `!` shell)
-        // spawns detached from the controlling terminal (`subprocess::tiers` — the
-        // `setsid` binary, else our own binary re-execed in the mode `main`
-        // installed), so a `sudo` password prompt errors at once instead of
-        // writing over the TUI. The helper path is resolved ONCE here — it stays
-        // valid even if a `cargo build` replaces the file mid-session (and the
-        // setsid tier doesn't need it at all); a failed `current_exe` (None) just
-        // shortens the chain. The registry carries it to all three spawn sites.
-        // The user's secrets (docs/state/secrets.md), loaded before anything that
-        // runs a tool: the shell registry carries the handle to the executor,
-        // the `!` runner and every backend build, so a command's output is
-        // redacted from the first call. A file that won't parse is a red
-        // toast below and an empty store — never a silent one.
+        // Every shell child — the model's `bash`, background launches, and the
+        // `!` runner — is detached from the controlling terminal through
+        // `subprocess::tiers` (the `setsid` binary when available, otherwise
+        // this executable re-run in the mode `main` installed). A `sudo`
+        // password prompt therefore fails immediately rather than painting
+        // over the TUI. Resolve the helper path once, here: it stays valid
+        // even if a rebuild replaces the binary, the setsid tier ignores it,
+        // and a failed `current_exe` merely shortens the chain.
+        // User secrets (`docs/state/secrets.md`) come before anything that can
+        // run a tool. One handle serves the shell registry, the executor, the
+        // `!` runner and every backend build, so redaction is in force from
+        // the first command. An unparsable file yields an empty store plus the
+        // red toast raised below; it never degrades silently.
         let _t = super::timing::TimingGuard::new("startup.secrets");
         let (secrets, secrets_error) = match host {
             Some(host) => (host.secrets.clone(), host.secrets_error.clone()),
@@ -241,89 +237,88 @@ impl<'t> Session<'t> {
         let secrets = zeroth::secrets::SecretRegistry::new(secrets);
         drop(_t);
 
-        // The subagent registry (docs/agents/agent-tool.md): the model's `agent` tool
-        // launches run their own loops on their own threads, reporting on a
-        // dedicated channel — because agents outlive turns exactly like
-        // background shells.
+        // The subagent registry (`docs/agents/agent-tool.md`): the model's
+        // `agent` tool runs each child loop on its own thread, so agents are
+        // another long-lived `select!` source, like background shells.
         let (agent_tx, agent_rx) = tokio::sync::mpsc::unbounded_channel();
         let _t_reg = super::timing::TimingGuard::new("startup.registries");
         let agent_registry = AgentRegistry::new(agent_tx);
-        // …built first, because the background registry reaches it: a
-        // subagent's shell reports to that agent's own queue, which is where
-        // the agent's call into the ended session claims its exit
-        // (docs/tools/bash-tools.md *One notice per exit*).
+        // The agent registry is built first because the background registry
+        // points back at it: a shell owned by a subagent reports on that
+        // agent's queue, and the agent's own call claims the exit there
+        // (`docs/tools/bash-tools.md`, *One notice per exit*).
         let registry = BackgroundRegistry::new(bg_tx, scratchpad::tasks_dir(&session_tmp))
             .with_detach_helper(std::env::current_exe().ok())
             .with_secrets(secrets.clone())
             .with_routed_notes(std::sync::Arc::new(agent_registry.clone()))
             .with_work_dir(work_dir.clone());
 
-        // The tool-permission gate (docs/state/permissions.md), seeded with this
-        // project's saved rules BEFORE the backend is built below — every
-        // `write`/`edit`/`bash` call, the main turn's and its subagents', raises
-        // the inline prompt and blocks its own thread on the answer.
+        // The tool-permission gate (`docs/state/permissions.md`) is seeded
+        // with this project's stored rules *before* the backend exists below.
+        // That way every `write`/`edit`/`bash` call — from the main turn or
+        // any subagent — raises an inline prompt and blocks its own thread
+        // until answered.
         let _t = super::timing::TimingGuard::new("startup.permissions");
         let permissions = PermissionStore::open(&cwd, permission_mode);
         if let Some(gate) = permissions.gate() {
-            // The path jail: a `write`/`edit` outside the project and the
-            // project asks even in auto/edit mode (`docs/state/permissions.md`).
+            // A write or edit that leaves the project still asks, even in
+            // auto or edit mode (`docs/state/permissions.md`).
             gate.set_workspace(Some(cwd.clone()));
-            // Nobody can answer a prompt in a headless run: what would ask
-            // is refused instead, and the model is told (docs/cli/headless.md).
+            // No one can answer in a headless run, so anything that would ask
+            // is refused and the model is told (`docs/cli/headless.md`).
             if headless {
                 gate.set_unattended();
             }
         }
 
         drop(_t);
-        // The ask gate (docs/tools/ask.md): the `AskUserQuestion` modal's answers
-        // post here, waking the blocked tool thread. Always built — asking is
-        // not a permission, so it doesn't follow ZEROTH_PERMISSIONS.
+        // The ask gate (`docs/tools/ask.md`): answers to the `AskUserQuestion`
+        // modal are posted here to wake the waiting tool thread. It exists in
+        // every session — asking is not a permission, so it ignores
+        // ZEROTH_PERMISSIONS.
         let ask = zeroth::ask::AskGate::new();
 
-        // The shared task list (docs/tools/task-tools.md): the executor mutates it
-        // on the tool thread, the loop reads and — on a rewind — replaces it.
+        // The shared task list (`docs/tools/task-tools.md`): the executor
+        // mutates it on the tool thread; the loop reads it, and replaces it
+        // when a rewind happens.
         let task_registry = zeroth::tasks::TaskRegistry::new();
         drop(_t_reg);
 
-        // The web tools' rules and cooldown table (`docs/tools/web-search.md`):
-        // built once per session, so a source that reported a spent quota
-        // stays resting across a `/model` switch. A configuration that cannot
-        // work refuses the whole set and the two tools are offered to nobody —
-        // better than a search that fails every time it is called. A single
-        // bad block is an issue and costs only itself.
+        // Web-tool rules and the cooldown table (`docs/tools/web-search.md`):
+        // one instance per session, so a source that said its quota was spent
+        // stays asleep even across `/model`. Rules that cannot work disable
+        // the pair entirely; a lone bad block costs only itself.
         let _t = super::timing::TimingGuard::new("startup.web");
         let (web_search, web_issue) = match zeroth::web::load_session_rules(config_home.as_deref())
         {
             Ok((rules, issues)) => {
-                // A single bad block is reported and costs only itself; the
-                // first is enough for the toast, the `report_skill_errors`
-                // rule one feature over.
+                // One malformed block is reported and discarded on its own;
+                // the first is enough for the toast, following the same rule
+                // as `report_skill_errors` below.
                 let issue = issues.first().map(ToString::to_string);
                 (
                     Some(std::sync::Arc::new(zeroth::web::walk::Search::new(rules))),
                     issue,
                 )
             }
-            // A configuration that cannot work refuses the whole set: the
-            // two tools are then offered to nobody (the spec is attached
-            // only when this is `Some`), which is better than a search
-            // that fails on every call.
+            // A configuration that cannot work withdraws the whole set: the
+            // tools are attached only when this is `Some`, and offering
+            // nothing beats a search that fails on every call.
             Err(error) => (None, Some(error.to_string())),
         };
         drop(_t);
-        // The skills on disk (docs/tools/skills.md): a `<root>/<name>/SKILL.md` walk
-        // over the project's and the user's roots, done once here so the
-        // listing and the tool set are settled before the backend is built.
-        // A `SKILL.md` that will not parse is collected, not thrown — one bad
-        // skill must not cost a session the rest — and becomes the startup
+        // Skills found on disk (`docs/tools/skills.md`): a walk of the
+        // project and user roots for `<root>/<name>/SKILL.md`, done once so
+        // both the listing and the tool set are final before the backend
+        // starts. A malformed `SKILL.md` is collected rather than fatal — one
+        // bad skill must not remove the others — and reported in the startup
         // toast below.
-        // The built-in skills are synced into the personal root first, so this
-        // very walk finds them — a skill that appeared only on the *second*
-        // launch would be missing from exactly the session that just installed
-        // the app. The sync overwrites its own files, retires built-ins this
-        // binary no longer ships, and never touches the user's own skills; it
-        // is skipped entirely when ZEROTH_SKILLS_DIR replaced the roots.
+        // Built-ins are synced into the personal root first so this very walk
+        // sees them; otherwise a skill would only appear on the *second*
+        // launch after installing the app. The sync rewrites its own files,
+        // drops built-ins this binary no longer ships, never touches the
+        // user's skills, and is skipped when ZEROTH_SKILLS_DIR replaces the
+        // roots.
         let _t = super::timing::TimingGuard::new("startup.skills");
         let (found_skills, skill_errors) = match host {
             Some(host) => (host.skills.clone(), host.skill_errors.clone()),
@@ -341,9 +336,9 @@ impl<'t> Session<'t> {
         };
 
         let skill_registry = zeroth::skills::SkillRegistry::new(found_skills);
-        // …and this project's saved on/off choices from `skills.json`, applied
-        // BEFORE the backend is built so a session that starts with its last
-        // skill turned off is never offered the tool (`docs/tools/skills.md`).
+        // This project's saved on/off choices from `skills.json`, applied
+        // BEFORE the backend exists: a session that begins with a skill off
+        // must never be offered its tool (`docs/tools/skills.md`).
         skill_registry.set_disabled(match host {
             Some(host) => host.skills_disabled.clone(),
             None => config::load_skills_file(config::skills_json_path().as_deref())
@@ -351,13 +346,13 @@ impl<'t> Session<'t> {
         });
 
         drop(_t);
-        // The subagent definitions on disk (docs/agents/subagents.md): the built-in
-        // `general-purpose`/`explore` seeded into the user root the first
-        // time — so the defaults are editable files rather than a `match` in
-        // the binary — then the walk over the project's and the user's roots.
-        // Done here, before the backend, so a launch and the `<system-
-        // reminder>` listing agree from the first turn. A file that will not
-        // parse is collected, not thrown, and becomes the startup toast.
+        // Subagent definitions on disk (`docs/agents/subagents.md`): seed the
+        // built-in `general-purpose`/`explore` into the user root on first
+        // run, so the defaults are editable files instead of a `match` in the
+        // binary, then walk the project and user roots. Doing it before the
+        // backend keeps a launch and its `<system-reminder>` listing in
+        // agreement from turn one. Parse failures are collected and reported
+        // by the startup toast.
         let _t = super::timing::TimingGuard::new("startup.agents");
         let (found_agents, agent_errors) = match host {
             Some(host) => (host.agents.clone(), host.agent_errors.clone()),
@@ -379,14 +374,14 @@ impl<'t> Session<'t> {
         let subagents = zeroth::subagents::SubagentRegistry::new(found_agents);
         drop(_t);
 
-        // What the startup review decides over (docs/state/config-review.md): the
-        // user's lifecycle hooks (`~/.zeroth/hooks.json`, or
+        // Inputs to the startup review (`docs/state/config-review.md`): the
+        // user's lifecycle hooks (`~/.zeroth/hooks.json` or
         // `ZEROTH_HOOKS_FILE`), the project's `.zeroth` layer
-        // (docs/state/project-config.md) and trust.json — each read once, here,
-        // BEFORE the hooks setup, which runs only
-        // what the user trusts. A malformed hooks.json is deliberately loud —
-        // the startup toast below rather than a silent "no hooks", which is
-        // how a user comes to trust a guard that isn't there.
+        // (`docs/state/project-config.md`), and trust.json. Each is read once
+        // here, BEFORE the hooks setup, which executes only what the user
+        // trusts. A malformed hooks.json is intentionally noisy — the startup
+        // toast, not a silent "no hooks" that would make someone rely on a
+        // guard that is not running.
         let (user_hooks, hooks_error) = match host {
             Some(host) => (host.hooks.clone(), host.hooks_error.clone()),
             None => {
