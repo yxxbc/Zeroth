@@ -3951,6 +3951,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "sha2",
+ "zeroth-text",
 ]
 
 [[package]]

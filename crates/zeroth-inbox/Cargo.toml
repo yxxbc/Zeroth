@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 sha2 = "0.10"
+zeroth-text = { path = "../zeroth-text" }
 
 [lints]
 workspace = true

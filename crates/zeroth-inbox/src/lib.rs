@@ -14,6 +14,10 @@
 
 use serde::{Deserialize, Serialize};
 
+mod mention;
+
+pub use self::mention::{mentions, wants_task};
+
 /// Which issue a task came from. The pair is the identity GitHub itself uses
 /// for the same issue inside one repository.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
