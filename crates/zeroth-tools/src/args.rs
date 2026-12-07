@@ -309,6 +309,9 @@ pub struct ReadArgs {
     pub offset: Option<usize>,
     #[serde(default, deserialize_with = "lenient::count_usize")]
     pub limit: Option<usize>,
+    /// 只给骨架：每个定义一行、带行号，不给正文（`outline` 模块）。
+    #[serde(default, deserialize_with = "lenient::flag")]
+    pub outline: bool,
 }
 
 /// 解析后的 `write` 参数。

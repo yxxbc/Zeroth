@@ -1051,7 +1051,11 @@ pub(crate) fn read_spec() -> Value {
          numbers — up to 2000 lines by default; use `offset`/`limit` to page \
          through a large file. An image file (png/jpg/jpeg/gif/webp) is \
          attached to the conversation so you can see it (`offset`/`limit` \
-         are ignored for images).",
+         are ignored for images).\n\
+         - `outline: true` returns only the definitions (fn/struct/impl/class/…), \
+         one per line with its line number — the cheap way to learn a large \
+         file's shape; read the interesting range afterwards.\n\
+         - Locate before reading: grep for the symbol first, then read that slice.",
         json!({
             "type": "object",
             "properties": {
@@ -1067,6 +1071,10 @@ pub(crate) fn read_spec() -> Value {
                 "limit": {
                     "type": "number",
                     "description": "Maximum number of lines to read."
+                },
+                "outline": {
+                    "type": "boolean",
+                    "description": "Return the file's outline — one line per definition with its line number — instead of its text."
                 }
             },
             "required": ["path"],

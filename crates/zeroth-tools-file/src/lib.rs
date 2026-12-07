@@ -9,6 +9,9 @@ use std::path::Path;
 use zeroth_tools::ToolOutcome;
 use zeroth_tools::{EditArgs, ReadArgs, ShowImageArgs, TOOL_OUTPUT_MAX_BYTES, WriteArgs};
 
+pub mod outline;
+pub use outline::outline;
+
 /// `read`: an image file (`zeroth_tools::is_image_path`) is returned visually — see
 /// [`read_image`]; a text file returns `cat -n`-style numbered lines,
 /// byte-capped. On a model whose `/v1/models` record said "no image input"
@@ -81,6 +84,17 @@ pub fn run_read_in(
             Err(err) => return ToolOutcome::error(format!("could not read {}: {err}", args.path)),
         };
         return read_image(&args.path, &bytes);
+    }
+    // `outline: true` — the file's definitions, one line each, instead of its
+    // text. The cheap way to learn a large file's shape before reading it.
+    if args.outline {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) => return ToolOutcome::error(format!("could not read {}: {err}", args.path)),
+        };
+        let out = outline(&text, args.limit.unwrap_or(400).clamp(1, 2_000));
+        let (output, truncated) = zeroth_tools::truncate_output(out, TOOL_OUTPUT_MAX_BYTES);
+        return ToolOutcome::ok(output).with_truncated(truncated);
     }
     read_text_window(path, &args.path, args.offset, args.limit)
 }
