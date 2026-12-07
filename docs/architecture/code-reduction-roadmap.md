@@ -28,6 +28,24 @@
 
 ### 第一刀：彻底清零 `Inline` 历史包袱（零功能损失）
 
+> **2026-12-07 实测修正：这一刀不是“零功能损失”，也不是小步。** 我按这份计划
+> 直接把程序切到全屏（`main.rs` 不再认 `ZEROTH_TUI=inline`），结果是套件里
+> **70 个相位一起失败**，全部因为同一个原因：它们是围绕**终端自己的 scrollback**
+> 写的，而备用屏没有 scrollback，`capture-pane -S` 读不到已提交的历史。已回滚。
+>
+> 所以这一刀的前置条件是**先迁移相位**，顺序应当是：
+>
+> 1. 让相位不再依赖 `-S` 的历史：断言改为在覆盖层关闭后读当前屏，或改用
+>    `wait_*` 等状态。实测 164 个相位里 **107 个**把 `-S` 传给了 pane 读取
+>    （`grep -lE '(pane|pane_has|capture-pane|wait_[a-z]+)[^|]*-S ' scripts/smoke/phases/*.sh`）——
+>    也就是说三分之二的套件要动。
+> 2. 每迁移一批，用 `scripts/smoke.sh -j 2 <相位…>` 跑那批（`-j 2`，见
+>    AGENTS §0.4）；全绿之前不碰 `main.rs`。
+> 3. 相位全部迁完，再删 `InlineViewport` 与 CLI 分支；这时“零功能损失”才成立。
+>
+> 另一条更便宜的路：把 `-S` 的用法集中到一个 helper，让它在全屏下退化成一个
+> 有限的“当前屏 + 已重绘历史”窗口——但那是另一篇设计。
+
 `AGENTS.md` 已明确规定程序只有全屏模式，`--inline`、`ZEROTH_TUI=inline`、`ScreenMode::Inline`、`Viewport::Inline` 和 `InlineViewport` 的 inline 分支都是待删除历史，但当前仍大量残留：
 
 1. **清理 `src/term.rs`（1,527 行）**：移除 `InlineViewport` 中围绕内容锚定、scrollback 提交（`insert_before` / `commit_above` / `reflow`）的状态机，只保留备用屏幕整帧差分绘制与 overlay。

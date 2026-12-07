@@ -18,10 +18,13 @@ use zeroth_model::types::count_tokens;
 /// 足够容纳整页的终端尺寸。
 const TALL: u16 = 200;
 
+/// 一条窗口条分配用例：各类尺寸、总格数、富余位置、期望分配。
+type AllotCase = (Vec<u64>, usize, Option<usize>, Vec<usize>);
+
 fn make_tool(name: &str, size: usize) -> ToolDefinition {
     ToolDefinition {
-        name: name.to_string(),
         schema: "x".repeat(size),
+        name: name.to_string(),
     }
 }
 
@@ -64,6 +67,25 @@ fn sheet_rows(subject: &App, width: u16) -> Vec<String> {
 
 fn contains_text(rendered: &[String], needle: &str) -> bool {
     rendered.iter().any(|t| t.contains(needle))
+}
+
+/// 副标题里百分比数字的颜色。
+fn share_tint(subject: &App, height: u16) -> Option<Color> {
+    let sheet = context_usage_lines(subject, 100, height);
+    sheet[2]
+        .spans
+        .iter()
+        .find(|s| s.content.ends_with('%'))
+        .and_then(|s| s.style.fg)
+}
+
+/// `line` 中绘成 `glyph` 的格数；给了 `tint` 就只数那个颜色。
+fn bar_cells(line: &Line, glyph: char, tint: Option<Color>) -> usize {
+    line.spans
+        .iter()
+        .filter(|s| tint.is_none_or(|wanted| s.style.fg == Some(wanted)))
+        .map(|s| s.content.chars().filter(|&c| c == glyph).count())
+        .sum()
 }
 
 /// 该页中 `category` 的 token 数。
@@ -119,16 +141,27 @@ fn record_usage(subject: &mut App, usage: TokenUsage) {
     subject.apply_usage(&usage);
 }
 
+/// 基准请求的用量：38.1k 进、1.2k 出，其中 83% 命中缓存。
+fn cached_request() -> TokenUsage {
+    TokenUsage {
+        input: 38_100,
+        output: 1_200,
+        cached: 31_600,
+        cache_write: 2_100,
+        ..TokenUsage::default()
+    }
+}
+
 // ===== 外框 =====
 
 #[test]
-fn closed_builds_nothing() {
+fn a_closed_page_builds_nothing() {
     assert!(context_usage_lines(&with_session(), 80, TALL).is_empty());
     assert_eq!(context_usage_height(&with_session(), 80, 200), None);
 }
 
 #[test]
-fn the_page_is_framed_with_its_title_subtitle_bar_legend_usage_and_hint() {
+fn the_full_page_wears_its_frame_and_every_section() {
     let subject = open_ui();
     let rendered = sheet_rows(&subject, 100);
     assert!(
@@ -153,9 +186,9 @@ fn the_page_is_framed_with_its_title_subtitle_bar_legend_usage_and_hint() {
         &format!("dummy_model_name · ≈{total} of 200k tokens ("),
         "System prompt",
         "System tools",
-        "Messages",
-        "Free space",
         "Auto-compact",
+        "Free space",
+        "Messages",
         "Last request",
         "no usage reported yet",
         "↑↓ select  ctrl+d raw context  esc close",
@@ -178,30 +211,29 @@ fn the_frame_hugs_its_content_at_every_width_and_height() {
     // 也绝不被空行贴住。
     let mut subject = open_ui();
     let rows = subject.context_usage_rows();
+    let is_rule = |text: Option<&String>| text.is_some_and(|t| t.starts_with('─'));
+    let is_blank = |text: Option<&String>| text.is_some_and(String::is_empty);
     for width in [40u16, 60, 80, 120] {
         for row in [rows[0], rows[rows.len() - 1]] {
             highlight_row(&mut subject, row);
             for height in 1..=40u16 {
                 let what = format!("width {width} height {height} {row:?}");
                 let sheet = context_usage_lines(&subject, width, height);
-                let rendered: Vec<String> = sheet
+                let flat: Vec<String> = sheet
                     .iter()
                     .map(|line| plain(line).trim_end().to_string())
                     .collect();
-                let rule =
-                    |flat_text: Option<&String>| flat_text.is_some_and(|t| t.starts_with('─'));
-                if rule(rendered.first()) && rule(rendered.last()) {
+                if is_rule(flat.first()) && is_rule(flat.last()) {
                     assert_frame_hugs_content(&what, &sheet);
                     continue;
                 }
-                let blank = |flat_text: Option<&String>| flat_text.is_some_and(String::is_empty);
                 assert!(
-                    !(rule(rendered.first()) && blank(rendered.get(1))),
-                    "{what}: a blank row hugs the top rule: {rendered:#?}"
+                    !(is_rule(flat.first()) && is_blank(flat.get(1))),
+                    "{what}: a blank row hugs the top rule: {flat:#?}"
                 );
                 assert!(
-                    !(rule(rendered.last()) && blank(rendered.iter().rev().nth(1))),
-                    "{what}: a blank row hugs the bottom rule: {rendered:#?}"
+                    !(is_rule(flat.last()) && is_blank(flat.iter().rev().nth(1))),
+                    "{what}: a blank row hugs the bottom rule: {flat:#?}"
                 );
             }
         }
@@ -211,16 +243,7 @@ fn the_frame_hugs_its_content_at_every_width_and_height() {
 #[test]
 fn no_page_is_wider_than_the_terminal() {
     let mut subject = open_ui();
-    record_usage(
-        &mut subject,
-        TokenUsage {
-            input: 38_100,
-            output: 1_200,
-            cached: 31_600,
-            cache_write: 2_100,
-            reasoning: 0,
-        },
-    );
+    record_usage(&mut subject, cached_request());
     let rows = subject.context_usage_rows();
     for width in (2u16..12).chain((12..=130).step_by(3)) {
         for row in &rows {
@@ -242,30 +265,33 @@ fn no_page_is_wider_than_the_terminal() {
 
 #[test]
 fn allot_cells_shares_the_cells_by_size_and_never_loses_one() {
-    assert_eq!(allot_cells(&[50, 50], 10, None), [5, 5]);
-    assert_eq!(allot_cells(&[30, 60, 10], 20, None), [6, 12, 2]);
-    // 每个尺寸各得自己的占比（各 10 格里的 3.3，四舍五入）；剩下的那格
-    // 有富余时归富余，否则归最长的一段——并列时取靠后的。
-    assert_eq!(allot_cells(&[1, 1, 1], 10, Some(1)), [3, 4, 3]);
-    assert_eq!(allot_cells(&[1, 1, 1], 10, None), [3, 3, 4]);
-    // 只要不为零就分到一格，由最长的一段让出。
-    assert_eq!(allot_cells(&[1, 999], 10, None), [1, 9]);
-    assert_eq!(allot_cells(&[0, 10, 0], 5, None), [0, 5, 0]);
-    // 尺寸比格子多：谁都不保证有格，四舍五入多出的部分从最长一段扣回——
-    // 并列时取靠后的。
-    assert_eq!(allot_cells(&[1, 1, 1], 2, None), [1, 1, 0]);
+    let cases: [AllotCase; 9] = [
+        (vec![50, 50], 10, None, vec![5, 5]),
+        (vec![30, 60, 10], 20, None, vec![6, 12, 2]),
+        // 每个尺寸各得自己的占比（各 10 格里的 3.3，四舍五入）；剩下的那格
+        // 有富余时归富余，否则归最长的一段——并列时取靠后的。
+        (vec![1, 1, 1], 10, Some(1), vec![3, 4, 3]),
+        (vec![1, 1, 1], 10, None, vec![3, 3, 4]),
+        // 只要不为零就分到一格，由最长的一段让出。
+        (vec![1, 999], 10, None, vec![1, 9]),
+        (vec![0, 10, 0], 5, None, vec![0, 5, 0]),
+        // 尺寸比格子多：谁都不保证有格，四舍五入多出的部分从最长一段扣回——
+        // 并列时取靠后的。
+        (vec![1, 1, 1], 2, None, vec![1, 1, 0]),
+        (vec![0, 0], 5, Some(0), vec![0, 0]),
+        (vec![3, 7], 0, Some(1), vec![0, 0]),
+    ];
+    for (sizes, cells, slack, want) in cases {
+        assert_eq!(allot_cells(&sizes, cells, slack), want, "{sizes:?}");
+    }
     assert_eq!(allot_cells(&[], 5, None), Vec::<usize>::new());
-    assert_eq!(allot_cells(&[0, 0], 5, Some(0)), [0, 0]);
-    assert_eq!(allot_cells(&[3, 7], 0, Some(1)), [0, 0]);
-    for (sizes, cells) in [
-        (
-            vec![161u64, 11_900, 1_100, 433, 21_200, 143_600, 20_000],
-            76,
-        ),
-        (vec![5, 5, 5, 5, 5, 5, 5, 5], 7),
+    let spreads: [(Vec<u64>, usize); 4] = [
+        (vec![161, 11_900, 1_100, 433, 21_200, 143_600, 20_000], 76),
+        (vec![5; 8], 7),
         (vec![1, 1_000_000], 3),
-        (vec![1, 1, 1, 1, 1, 1, 1, 1, 1, 1], 3),
-    ] {
+        (vec![1; 10], 3),
+    ];
+    for (sizes, cells) in spreads {
         for slack in [None, Some(0), Some(sizes.len() - 2)] {
             assert_eq!(
                 allot_cells(&sizes, cells, slack).iter().sum::<usize>(),
@@ -282,13 +308,13 @@ fn a_run_is_its_own_share_however_many_slivers_sit_before_it() {
     // 可见格都出自空闲空间，对话因此保住其 75.1k token 应得的六格——从前
     // 它要自己为每条细缝买单，从第一条消息起只占一格，直到把它们全长大
     // 过去。
-    let window = 1_048_576u64;
-    let threshold = window * 9 / 10;
-    let slivers = [122u64, 3_200, 6_700, 404, 117, 102];
-    let messages = 75_100;
-    let used = slivers.iter().sum::<u64>() + messages;
+    const WINDOW: u64 = 1_048_576;
+    let threshold = WINDOW / 10 * 9;
+    let slivers: [u64; 6] = [122, 3_200, 6_700, 404, 117, 102];
+    let conversation = 75_100;
+    let used = slivers.iter().sum::<u64>() + conversation;
     let mut sizes = slivers.to_vec();
-    sizes.extend([messages, threshold - used, window - threshold]);
+    sizes.extend([conversation, threshold - used, WINDOW - threshold]);
     assert_eq!(
         allot_cells(&sizes, 80, Some(7)),
         [1, 1, 1, 1, 1, 1, 6, 60, 8]
@@ -325,29 +351,38 @@ fn a_run_never_shrinks_as_its_category_grows() {
     let threshold = window * 9 / 10;
     let slivers = [500u64, 4_000, 2_000, 600, 200, 200];
     let fixed: u64 = slivers.iter().sum();
-    let mut last = 0;
-    for messages in (0..=window - fixed).step_by(2_500) {
-        let used = fixed + messages;
+    let mut previous = 0;
+    let mut messages = 0;
+    while messages <= window - fixed {
+        let consumed = fixed + messages;
         let mut sizes = slivers.to_vec();
         sizes.extend([
             messages,
-            threshold.saturating_sub(used),
-            window - used.max(threshold),
+            threshold.saturating_sub(consumed),
+            window - consumed.max(threshold),
         ]);
-        let out = allot_cells(&sizes, 80, Some(7));
-        assert_eq!(out.iter().sum::<usize>(), 80, "{messages}: {out:?}");
-        assert!(out[6] >= last, "{messages}: the run shrank to {out:?}");
-        if out[7] > 1 {
+        let share = allot_cells(&sizes, 80, Some(7));
+        assert_eq!(share.iter().sum::<usize>(), 80, "{messages}: {share:?}");
+        assert!(
+            share[6] >= previous,
+            "{messages}: the run shrank to {share:?}"
+        );
+        if share[7] > 1 {
             let own = usize::try_from(messages).unwrap();
-            assert_eq!(out[6], fair_share(own, window, 80), "{messages}: {out:?}");
+            assert_eq!(
+                share[6],
+                fair_share(own, window, 80),
+                "{messages}: {share:?}"
+            );
         }
-        if used <= threshold {
-            assert_eq!(out[8], 8, "{messages}: the headroom moved: {out:?}");
+        if consumed <= threshold {
+            assert_eq!(share[8], 8, "{messages}: the headroom moved: {share:?}");
         }
-        last = out[6];
+        previous = share[6];
+        messages += 2_500;
     }
     assert_eq!(
-        last, 74,
+        previous, 74,
         "a full window is all conversation but the slivers"
     );
 }
@@ -359,15 +394,19 @@ fn every_category_has_its_own_colour_in_every_theme() {
     // 无法混合，两个混合类别都撞上了 secrets 的红色。
     for theme in zeroth_app::app::Theme::ALL {
         with_theme(theme, || {
-            let mut colours: Vec<(&str, Color)> = Category::ALL
+            let mut tints: Vec<(&str, Color)> = Category::ALL
                 .iter()
                 .map(|&category| (category.label(), context_usage_color(category)))
                 .collect();
-            colours.push(("Free space", context_usage_free_color()));
-            colours.push(("Auto-compact", context_usage_reserved_color()));
-            for (i, (a, colour_a)) in colours.iter().enumerate() {
-                for (b, colour_b) in &colours[i + 1..] {
-                    assert_ne!(colour_a, colour_b, "{theme:?}: {a} and {b} share a colour");
+            tints.push(("Free space", context_usage_free_color()));
+            tints.push(("Auto-compact", context_usage_reserved_color()));
+            for left in 0..tints.len() {
+                for (label, colour) in &tints[left + 1..] {
+                    assert_ne!(
+                        tints[left].1, *colour,
+                        "{theme:?}: {} and {label} share a colour",
+                        tints[left].0
+                    );
                 }
             }
         });
@@ -388,13 +427,13 @@ fn the_bar_stands_for_the_whole_window() {
     let subject = open_ui();
     let width = 100u16;
     let bar = bar_line(&subject, width);
-    let cells: Vec<&Span> = bar
+    let glyphs: Vec<&Span> = bar
         .spans
         .iter()
         .filter(|s| !s.content.trim().is_empty())
         .collect();
     let count = |glyph: char| -> usize {
-        cells
+        glyphs
             .iter()
             .map(|s| s.content.chars().filter(|&c| c == glyph).count())
             .sum()
@@ -415,29 +454,29 @@ fn the_bar_stands_for_the_whole_window() {
         "the headroom closes the bar: {flat_text:?}"
     );
     // 窗口容纳的每个类别至少有一格自己的颜色。
-    for slice in &subject
+    let slices = &subject
         .menus
         .context_usage
         .as_ref()
         .unwrap()
         .breakdown
-        .slices
-    {
+        .slices;
+    for slice in slices {
         assert!(
-            cells.iter().any(|s| s.content.contains('█')
+            glyphs.iter().any(|s| s.content.contains('█')
                 && s.style.fg == Some(context_usage_color(slice.category))),
             "{:?} is on the bar",
             slice.category
         );
     }
     assert!(
-        cells
+        glyphs
             .iter()
             .filter(|s| s.content.contains('░'))
             .all(|s| s.style.fg == Some(context_usage_free_color()))
     );
     assert!(
-        cells
+        glyphs
             .iter()
             .filter(|s| s.content.contains('╱'))
             .all(|s| s.style.fg == Some(context_usage_reserved_color()))
@@ -457,14 +496,14 @@ fn every_run_on_the_bar_is_its_own_share_of_the_window() {
     let width = 100u16;
     let cells = width as usize - 4;
     let bar = bar_line(&subject, width);
-    for slice in &subject
+    let slices = &subject
         .menus
         .context_usage
         .as_ref()
         .unwrap()
         .breakdown
-        .slices
-    {
+        .slices;
+    for slice in slices {
         assert_eq!(
             cells_in(&bar, context_usage_color(slice.category), '█'),
             fair_share(slice.tokens, window, cells),
@@ -477,19 +516,13 @@ fn every_run_on_the_bar_is_its_own_share_of_the_window() {
     // 斜线顶空同样按自身占比——最后十分之一——空闲空间则取其余留下的部分。
     let reserved = cells_in(&bar, context_usage_reserved_color(), '╱');
     assert_eq!(reserved, 10);
-    let used: usize = subject
-        .menus
-        .context_usage
-        .as_ref()
-        .unwrap()
-        .breakdown
-        .slices
+    let consumed: usize = slices
         .iter()
         .map(|slice| cells_in(&bar, context_usage_color(slice.category), '█'))
         .sum();
     assert_eq!(
         cells_in(&bar, context_usage_free_color(), '░'),
-        cells - used - reserved
+        cells - consumed - reserved
     );
 }
 
@@ -501,7 +534,7 @@ fn the_conversations_run_grows_as_the_conversation_does() {
     let mut subject = app_with_window(Some(window));
     let width = 100u16;
     let cells = width as usize - 4;
-    let mut last = 0;
+    let mut previous = 0;
     for _ in 0..12 {
         subject.record_user_message(&bulky_message());
         subject.refresh_context_usage();
@@ -515,11 +548,11 @@ fn the_conversations_run_grows_as_the_conversation_does() {
             plain(&bar)
         );
         assert!(
-            run > last,
-            "the run grew with the conversation: {last} → {run}"
+            run > previous,
+            "the run grew with the conversation: {previous} → {run}"
         );
         assert_eq!(cells_in(&bar, context_usage_reserved_color(), '╱'), 10);
-        last = run;
+        previous = run;
     }
 }
 
@@ -540,13 +573,11 @@ fn a_window_past_the_threshold_fills_the_hatched_cells() {
     let reserved = bar.chars().filter(|&c| c == '╱').count();
     assert!(reserved <= 2, "the headroom is nearly used up: {bar:?}");
     assert_eq!(bar.chars().filter(|&c| c == '░').count(), 0, "{bar:?}");
-    let subtitle = &context_usage_lines(&subject, 100, TALL)[2];
-    let share = subtitle
-        .spans
-        .iter()
-        .find(|s| s.content.ends_with('%'))
-        .expect("the share");
-    assert_eq!(share.style.fg, Some(context_usage_full_color()));
+    assert_eq!(
+        share_tint(&subject, TALL),
+        Some(context_usage_full_color()),
+        "the subtitle share turns red"
+    );
 }
 
 #[test]
@@ -566,13 +597,7 @@ fn the_share_turns_amber_then_red_as_the_window_fills() {
     ] {
         let mut subject = app_with_window(Some(window));
         subject.refresh_context_usage();
-        let subtitle = &context_usage_lines(&subject, 100, TALL)[2];
-        let share = subtitle
-            .spans
-            .iter()
-            .find(|s| s.content.ends_with('%'))
-            .expect("the share");
-        assert_eq!(share.style.fg, Some(expect), "window {window}");
+        assert_eq!(share_tint(&subject, TALL), Some(expect), "window {window}");
     }
 }
 
@@ -584,18 +609,20 @@ fn each_legend_row_is_a_swatch_label_tokens_and_share_in_columns() {
     let painted = context_usage_lines(&subject, 60, TALL);
     let rendered: Vec<String> = painted.iter().map(plain).collect();
     let rows = subject.context_usage_rows();
-    let mut ends = std::collections::HashSet::new();
+    let mut right_edges = std::collections::HashSet::new();
     for row in &rows {
-        let label = match row {
-            ContextUsageRow::Slice(category) => category.label(),
-            ContextUsageRow::Free => "Free space",
-            ContextUsageRow::AutoCompact => "Auto-compact",
+        let label = if let ContextUsageRow::Slice(category) = row {
+            category.label()
+        } else if *row == ContextUsageRow::Free {
+            "Free space"
+        } else {
+            "Auto-compact"
         };
         let at = rendered
             .iter()
             .position(|t| t.contains(label) && t.trim_end().ends_with('%'))
             .unwrap_or_else(|| panic!("{label} has a legend row: {rendered:?}"));
-        ends.insert(crate::ui::wrap::cols(rendered[at].trim_end()));
+        right_edges.insert(crate::ui::wrap::cols(rendered[at].trim_end()));
         let swatch = match row {
             ContextUsageRow::Slice(_) => "■",
             ContextUsageRow::Free => "□",
@@ -614,7 +641,7 @@ fn each_legend_row_is_a_swatch_label_tokens_and_share_in_columns() {
         assert_eq!(span.style.fg, Some(tint), "{label}'s swatch colour");
     }
     assert_eq!(
-        ends.len(),
+        right_edges.len(),
         1,
         "the share column is right-aligned: {rendered:?}"
     );
@@ -693,9 +720,9 @@ fn a_long_detail_folds_its_tail_into_one_row() {
         .iter()
         .find(|t| t.contains("… 2 more"))
         .unwrap_or_else(|| panic!("the fold row: {rendered:?}"));
-    let rest = count_tokens(&"x".repeat(900)) + count_tokens(&"x".repeat(800));
+    let folded_total = count_tokens(&"x".repeat(900)) + count_tokens(&"x".repeat(800));
     assert!(
-        more.contains(&format_token_count(rest)),
+        more.contains(&format_token_count(folded_total)),
         "the fold carries the folded parts' sum: {more:?}"
     );
     for shown in ["bash", "read", "edit", "write", "agent"] {
@@ -787,16 +814,7 @@ fn an_unknown_window_shares_the_total() {
 #[test]
 fn the_usage_rows_report_the_providers_numbers() {
     let mut subject = open_ui();
-    record_usage(
-        &mut subject,
-        TokenUsage {
-            input: 38_100,
-            output: 1_200,
-            cached: 31_600,
-            cache_write: 2_100,
-            reasoning: 0,
-        },
-    );
+    record_usage(&mut subject, cached_request());
     let painted = context_usage_lines(&subject, 100, TALL);
     let rendered: Vec<String> = painted.iter().map(plain).collect();
     for expect in [
@@ -815,17 +833,8 @@ fn the_usage_rows_report_the_providers_numbers() {
         .iter()
         .find(|l| plain(l).contains("Cache hit"))
         .expect("the meter row");
-    let filled: usize = meter
-        .spans
-        .iter()
-        .filter(|s| s.style.fg == Some(context_usage_meter_color()))
-        .map(|s| s.content.chars().filter(|&c| c == '█').count())
-        .sum();
-    let empty: usize = meter
-        .spans
-        .iter()
-        .map(|s| s.content.chars().filter(|&c| c == '░').count())
-        .sum();
+    let filled = bar_cells(meter, '█', Some(context_usage_meter_color()));
+    let empty = bar_cells(meter, '░', None);
     assert!(filled > 0 && empty > 0, "{:?}", plain(meter));
     let share = filled as f64 / (filled + empty) as f64;
     assert!((share - 0.83).abs() < 0.07, "{share}: {:?}", plain(meter));
@@ -848,11 +857,11 @@ fn a_cache_share_short_of_whole_never_reads_as_all_or_none() {
         );
         let rendered = sheet_rows(&subject, 100);
         let row = |rendered: &[String], label: &str| -> String {
-            rendered
+            let at = rendered
                 .iter()
-                .find(|t| t.contains(label))
-                .unwrap_or_else(|| panic!("the {label} row: {rendered:#?}"))
-                .clone()
+                .position(|t| t.contains(label))
+                .unwrap_or_else(|| panic!("the {label} row: {rendered:#?}"));
+            rendered[at].clone()
         };
         let meter = row(&rendered, "Cache hit");
         assert!(
@@ -894,9 +903,9 @@ fn inside_an_agent_view_the_usage_rows_are_the_agents() {
     subject.apply_agent_event(
         "a1",
         &zeroth_model::events::StreamEvent::Usage(TokenUsage {
-            input: 5_000,
-            output: 100,
             cached: 2_500,
+            output: 100,
+            input: 5_000,
             ..TokenUsage::default()
         }),
     );
@@ -911,10 +920,10 @@ fn inside_an_agent_view_the_usage_rows_are_the_agents() {
 /// 一个子代理，供代理视图测试使用。
 fn single_agent_specs() -> Vec<zeroth_model::events::AgentSpec> {
     vec![zeroth_model::events::AgentSpec {
+        prompt: "What is here?".to_string(),
         id: "a1".to_string(),
         description: "Look around".to_string(),
         agent_type: zeroth_model::tool_names::GENERAL_PURPOSE.to_string(),
-        prompt: "What is here?".to_string(),
         background: false,
         call_id: None,
         arguments: None,
@@ -926,18 +935,10 @@ fn single_agent_specs() -> Vec<zeroth_model::events::AgentSpec> {
 #[test]
 fn a_short_terminal_sheds_rows_and_keeps_the_title_the_highlight_and_the_hint() {
     let mut subject = open_ui();
-    record_usage(
-        &mut subject,
-        TokenUsage {
-            input: 38_100,
-            output: 1_200,
-            cached: 31_600,
-            ..TokenUsage::default()
-        },
-    );
+    record_usage(&mut subject, cached_request());
     let whole = context_usage_lines(&subject, 60, TALL).len() as u16;
     let mut last = whole;
-    let mut shed = Vec::new();
+    let mut dropped = Vec::new();
     for height in (1..=whole).rev() {
         let sheet: Vec<String> = context_usage_lines(&subject, 60, height)
             .iter()
@@ -986,23 +987,14 @@ fn a_short_terminal_sheds_rows_and_keeps_the_title_the_highlight_and_the_hint() 
             ("the hint", "↑↓ select"),
             ("the highlighted row", "System tools"),
         ] {
-            if !contains_text(&sheet, needle) && !shed.contains(&what) {
-                shed.push(what);
+            if !contains_text(&sheet, needle) && !dropped.contains(&what) {
+                dropped.push(what);
             }
         }
     }
     assert_eq!(
-        shed,
-        [
-            "the detail",
-            "since launch",
-            "the meter",
-            "the model",
-            "the last request",
-            "the whole legend",
-            "the hint",
-            "the highlighted row",
-        ],
+        dropped.join("|"),
+        "the detail|since launch|the meter|the model|the last request|the whole legend|the hint|the highlighted row",
         "what yields first"
     );
 }
@@ -1135,19 +1127,19 @@ fn a_short_page_keeps_the_fill_on_one_header_row() {
             contains_text(&rendered, "Context usage") && !rendered.iter().any(|t| t.contains('░'))
         })
         .expect("a page with a title and no bar");
-    let title = one_row
+    let title_row = one_row
         .iter()
         .find(|line| plain(line).contains("Context usage"))
         .expect("the title row");
+    let title_text = plain(title_row);
     assert!(
-        plain(title).contains("of 200k tokens ("),
-        "the fill rides the title row: {:?}",
-        plain(title)
+        title_text.contains("of 200k tokens ("),
+        "the fill rides the title row: {title_text:?}"
     );
     assert!(
         !one_row
             .iter()
-            .any(|line| plain(line).contains("dummy_model_name")),
+            .any(|l| plain(l).contains("dummy_model_name")),
         "the subtitle row is gone"
     );
 }
@@ -1155,20 +1147,13 @@ fn a_short_page_keeps_the_fill_on_one_header_row() {
 #[test]
 fn a_narrow_ledger_row_drops_its_cache_clause_whole() {
     let mut subject = open_ui();
-    record_usage(
-        &mut subject,
-        TokenUsage {
-            input: 38_100,
-            output: 1_200,
-            cached: 31_600,
-            ..TokenUsage::default()
-        },
-    );
+    record_usage(&mut subject, cached_request());
     let rendered = sheet_rows(&subject, 60);
-    let ledger = rendered
+    let at = rendered
         .iter()
-        .find(|t| t.contains("Since launch"))
+        .position(|t| t.contains("Since launch"))
         .expect("the ledger row");
+    let ledger = &rendered[at];
     assert!(
         ledger.ends_with("1.2k out"),
         "the clause that did not fit is left out, never cut: {ledger:?}"

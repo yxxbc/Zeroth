@@ -13,44 +13,52 @@ use crate::ui::theme::{
 use crate::ui::tool::tool_full_lines;
 use crate::ui::wrap::cols;
 
+/// 把字面量行拼成表格源的行列表。
+fn listed(rows: &[&str]) -> Vec<String> {
+    rows.iter().map(|r| r.to_string()).collect()
+}
+
+/// 把助手消息在 `width` 列下渲染成纯文字行。
+fn assistant_rows(md: &str, width: u16) -> Vec<String> {
+    message_lines(Role::Assistant, md, width)
+        .iter()
+        .map(plain)
+        .collect()
+}
+
 #[test]
 fn draws_a_bordered_grid() {
-    let source: Vec<String> = ["| Name | Type |", "|------|------|", "| Alpha | X |"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    let table = listed(&["| Name | Type |", "|------|------|", "| Alpha | X |"]);
+    let grid = rendered_rows(&table_content_rows(&table, 80));
     assert_eq!(
-        rendered_rows(&table_content_rows(&source, 80)),
-        vec![
+        grid,
+        listed(&[
             "┌───────┬──────┐",
             "│ Name  │ Type │",
             "├───────┼──────┤",
             "│ Alpha │ X    │",
             "└───────┴──────┘",
-        ]
+        ])
     );
 }
 
 #[test]
 fn header_cells_center_unless_told_otherwise() {
     // 的样子：表头格在列内**居中**，数据格左对齐。
-    let source: Vec<String> = [
+    let table = listed(&[
         "| Check | Result |",
         "|-------|--------|",
         "| cargo fmt | ok |",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
+    ]);
     assert_eq!(
-        rendered_rows(&table_content_rows(&source, 80)),
-        vec![
+        rendered_rows(&table_content_rows(&table, 80)),
+        listed(&[
             "┌───────────┬────────┐",
             "│   Check   │ Result │",
             "├───────────┼────────┤",
             "│ cargo fmt │ ok     │",
             "└───────────┴────────┘",
-        ]
+        ])
     );
 }
 
@@ -58,14 +66,11 @@ fn header_cells_center_unless_told_otherwise() {
 fn header_keeps_a_declared_alignment() {
     // 居中只是**默认**（`Alignment::None`）。作者在分隔行里写明对齐
     // （`:--`/`:-:`/`--:`）时以作者为准。
-    let source: Vec<String> = ["| head | x |", "| :--- | ---: |", "| a longer cell | y |"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    let painted = rendered_rows(&table_content_rows(&source, 80));
+    let table = listed(&["| head | x |", "| :--- | ---: |", "| a longer cell | y |"]);
+    let grid = rendered_rows(&table_content_rows(&table, 80));
     assert_eq!(
-        painted[1], "│ head          │ x │",
-        "an explicit `:---` keeps the header left: {painted:#?}"
+        grid[1], "│ head          │ x │",
+        "an explicit `:---` keeps the header left: {grid:#?}"
     );
 }
 
@@ -73,18 +78,18 @@ fn header_keeps_a_declared_alignment() {
 fn a_short_cell_centers_against_a_wrapped_one() {
     // 让一行的字段**垂直**居中：旁边有折成多行的单元格时，
     // 单行单元格坐在中间，两者才读作同一条记录。
-    let fields = vec![
+    let cells = vec![
         table_cell_segments("one two three", Style::default()),
         table_cell_segments("x", Style::default()),
     ];
-    let painted = table_row_lines(
-        &fields,
+    let rows = table_row_lines(
+        &cells,
         &[5, 3],
         &[markdown::Alignment::None, markdown::Alignment::None],
     );
     assert_eq!(
-        rendered_rows(&painted),
-        vec!["│ one   │     │", "│ two   │ x   │", "│ three │     │"]
+        rendered_rows(&rows),
+        listed(&["│ one   │     │", "│ two   │ x   │", "│ three │     │"])
     );
 }
 
@@ -99,11 +104,8 @@ fn the_assistant_table_centers_headers_and_short_cells() {
                 | `cargo clippy --all-targets -- -D warnings` | ✅ pass (exit 0) |\n\
                 | `cargo test` | ✅ all tests pass, 0 failures (23 live-API tests \
                 skipped — need `OPENROUTER_API_KEY` / `A0_VENICE_API_KEY`) |";
-    let painted: Vec<String> = message_lines(Role::Assistant, md, 80)
-        .iter()
-        .map(plain)
-        .collect();
-    let header = painted
+    let grid = assistant_rows(md, 80);
+    let header = grid
         .iter()
         .find(|r| r.contains("Check") && r.contains("Result"))
         .expect("a header row");
@@ -111,55 +113,46 @@ fn the_assistant_table_centers_headers_and_short_cells() {
         header.starts_with("● │   ") || header.starts_with("  │   "),
         "the header cell is centred, not flush left: {header:?}"
     );
-    assert!(
-        painted
-            .iter()
-            .any(|r| r.contains("--all-targets") && r.contains("✅ pass (exit 0)")),
-        "the one-line Result cell sits on the middle row of its neighbour: {painted:#?}"
-    );
-    assert!(
-        painted
-            .iter()
-            .any(|r| r.contains("cargo test") && r.contains("skipped — need")),
-        "`cargo test` sits on the middle row of its Result cell: {painted:#?}"
-    );
+    for (left, right) in [
+        ("--all-targets", "✅ pass (exit 0)"),
+        ("cargo test", "skipped — need"),
+    ] {
+        assert!(
+            grid.iter().any(|r| r.contains(left) && r.contains(right)),
+            "{left:?} and {right:?} share the middle row: {grid:#?}"
+        );
+    }
 }
 
 #[test]
 fn columns_follow_the_delimiter_colons() {
     // 分隔行的冒号给出左、右、中对齐。
-    let source: Vec<String> = ["| a | b | c |", "| :-- | --: | :-: |", "| x | yy | zzz |"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    let table = listed(&["| a | b | c |", "| :-- | --: | :-: |", "| x | yy | zzz |"]);
     assert_eq!(
-        rendered_rows(&table_content_rows(&source, 80)),
-        vec![
+        rendered_rows(&table_content_rows(&table, 80)),
+        listed(&[
             "┌───┬────┬─────┐",
             "│ a │  b │  c  │",
             "├───┼────┼─────┤",
             "│ x │ yy │ zzz │",
             "└───┴────┴─────┘",
-        ]
+        ])
     );
 }
 
 #[test]
 fn short_rows_pad_and_extra_cells_drop() {
     // 字段比表头少的数据行用空白补齐；多出来的丢弃。
-    let source: Vec<String> = ["| a | b |", "|---|---|", "| x |"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    let table = listed(&["| a | b |", "|---|---|", "| x |"]);
     assert_eq!(
-        rendered_rows(&table_content_rows(&source, 80)),
-        vec![
+        rendered_rows(&table_content_rows(&table, 80)),
+        listed(&[
             "┌───┬───┐",
             "│ a │ b │",
             "├───┼───┤",
             "│ x │   │",
             "└───┴───┘",
-        ]
+        ])
     );
 }
 
@@ -167,20 +160,17 @@ fn short_rows_pad_and_extra_cells_drop() {
 fn cell_markup_is_parsed_not_literal() {
     // 回归（报告过的 bug）：表格单元格里的 `` `code` `` 与 `**bold**` 要像
     // 散文一样内联解析——不能把记号原样印出来——表头格同样适用。
-    let source: Vec<String> = ["| Name  | When |", "|-------|------|", "| `a.db` | **X** |"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    let painted = table_content_rows(&source, 80);
+    let table = listed(&["| Name  | When |", "|-------|------|", "| `a.db` | **X** |"]);
+    let painted = table_content_rows(&table, 80);
     assert_eq!(
         rendered_rows(&painted),
-        vec![
+        listed(&[
             "┌──────┬──────┐",
             "│ Name │ When │",
             "├──────┼──────┤",
             "│ a.db │ X    │",
             "└──────┴──────┘",
-        ]
+        ])
     );
     // 代码格是青色、粗体格带 BOLD，任何格的文字里都不出现原始记号。
     let pieces: Vec<(String, Modifier, Option<Color>)> = painted
@@ -188,16 +178,21 @@ fn cell_markup_is_parsed_not_literal() {
         .flat_map(|r| r.iter())
         .map(|s| (s.content.to_string(), s.style.add_modifier, s.style.fg))
         .collect();
-    assert!(
-        pieces
-            .iter()
-            .any(|(t, _, fg)| t == "a.db" && *fg == Some(inline_code_color())),
+    let code_cell = pieces
+        .iter()
+        .find(|(text, _, _)| text == "a.db")
+        .expect("the code cell");
+    assert_eq!(
+        code_cell.2,
+        Some(inline_code_color()),
         "inline code cell is cyan: {pieces:?}"
     );
+    let bold_cell = pieces
+        .iter()
+        .find(|(text, _, _)| text == "X")
+        .expect("the bold cell");
     assert!(
-        pieces
-            .iter()
-            .any(|(t, m, _)| t == "X" && m.contains(Modifier::BOLD)),
+        bold_cell.1.contains(Modifier::BOLD),
         "bold cell carries BOLD: {pieces:?}"
     );
     let flattened: String = pieces.iter().map(|(t, _, _)| t.as_str()).collect();
@@ -211,21 +206,13 @@ fn cell_markup_is_parsed_not_literal() {
 fn a_rule_sits_between_every_row() {
     // 的网格样子（用户的参照）：每条数据行都带框，相邻行之间也
     // 有一条 `├──┼──┤`，不只是表头下面。
-    let source: Vec<String> = ["| a | b |", "|---|---|", "| 1 | 2 |", "| 3 | 4 |"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    let table = listed(&["| a | b |", "|---|---|", "| 1 | 2 |", "| 3 | 4 |"]);
     assert_eq!(
-        rendered_rows(&table_content_rows(&source, 80)),
-        vec![
-            "┌───┬───┐",
-            "│ a │ b │",
-            "├───┼───┤",
-            "│ 1 │ 2 │",
-            "├───┼───┤",
-            "│ 3 │ 4 │",
-            "└───┴───┘",
-        ]
+        rendered_rows(&table_content_rows(&table, 80)),
+        "┌───┬───┐\n│ a │ b │\n├───┼───┤\n│ 1 │ 2 │\n├───┼───┤\n│ 3 │ 4 │\n└───┴───┘"
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
     );
 }
 
@@ -234,10 +221,10 @@ fn surplus_goes_where_the_demand_is() {
     // 报告截图里的形状：第 1 列的自然宽度由最长的键（`system.type`）决定，
     // 而不是题头的 `key`。宽度按**所有**行定，该列因此有 15 格宽（11 加
     // 两侧空格），而 `value`/`stack` 从第 19 列起。
-    let w = allocate_column_widths(&[40, 104], &[13, 18], 78);
-    assert_eq!(w, vec![23, 48]);
+    let widths = allocate_column_widths(&[40, 104], &[13, 18], 78);
+    assert_eq!(widths, vec![23, 48]);
     assert_eq!(
-        w.iter().sum::<usize>(),
+        widths.iter().sum::<usize>(),
         71,
         "columns fill the content width"
     );
@@ -260,17 +247,20 @@ fn the_widest_levels_when_no_floor_fits() {
     // 连按词可折的底线都溢出预算时，必须有记号硬断：削**最宽**的列，
     // 不是按比例缩所有列，于是短单元格（`Packets` 表头、`facebook.com`）
     // 尽量久地保住自然宽度。
-    let w = allocate_column_widths(&[8, 20], &[8, 20], 20);
+    let widths = allocate_column_widths(&[8, 20], &[8, 20], 20);
     assert_eq!(
-        w.iter().sum::<usize>(),
+        widths.iter().sum::<usize>(),
         13,
         "columns fill the content width"
     );
     assert!(
-        w[1] > w[0],
-        "the wider natural column keeps more room: {w:?}"
+        widths[1] > widths[0],
+        "the wider natural column keeps more room: {widths:?}"
     );
-    assert!(w.iter().all(|&c| c >= TABLE_MIN_COL), "floored: {w:?}");
+    assert!(
+        widths.iter().all(|&c| c >= TABLE_MIN_COL),
+        "floored: {widths:?}"
+    );
 }
 
 #[test]
@@ -282,41 +272,39 @@ fn a_narrow_table_keeps_short_cells_whole() {
                 | google.com | 2404:6800:4017:809::200e | 10/10 | 0% | 86.8 / 89.8 / 96.4 ms |\n\
                 | facebook.com | 2a03:2880:f372:1:face:b00c:0:25de | 10/10 | 0% | 15.0 / 16.4 / 17.9 ms |\n\
                 | x.com | 162.159.140.229 | 10/10 | 0% | 14.4 / 15.5 / 16.2 ms |";
-    let painted: Vec<String> = message_lines(Role::Assistant, md, 87)
-        .iter()
-        .map(plain)
-        .collect();
-    assert!(
-        painted.iter().any(|r| r.contains(" facebook.com ")),
-        "a short host cell never breaks mid-word: {painted:#?}"
-    );
-    assert!(
-        painted.iter().any(|r| r.contains(" Packets ")),
-        "a short header never breaks mid-word: {painted:#?}"
-    );
+    let grid = assistant_rows(md, 87);
+    for cell in [" facebook.com ", " Packets "] {
+        assert!(
+            grid.iter().any(|r| r.contains(cell)),
+            "{cell:?} never breaks mid-word: {grid:#?}"
+        );
+    }
 }
 
 #[test]
 fn cells_wrap_instead_of_truncating() {
     // 比列宽的单元格**折行**成多个绘制行（超宽记号按字素硬断），而不是用
     // `…` 截断——的适配规则。
-    let fields = vec![table_cell_segments("世界世界", Style::default())]; // 8 cols
-    let painted = table_row_lines(&fields, &[5], &[markdown::Alignment::None]);
-    let md = rendered_rows(&painted);
+    let cells = vec![table_cell_segments("世界世界", Style::default())]; // 8 cols
+    let rows = table_row_lines(&cells, &[5], &[markdown::Alignment::None]);
+    let grid = rendered_rows(&rows);
     assert!(
-        painted.len() >= 2,
-        "a too-wide cell wraps into >1 row: {md:?}"
+        rows.len() >= 2,
+        "a too-wide cell wraps into >1 row: {grid:?}"
     );
     assert!(
-        !md.join("").contains('…'),
-        "fields wrap, never truncate: {md:?}"
+        !grid.join("").contains('…'),
+        "fields wrap, never truncate: {grid:?}"
     );
-    let kept: String = md
+    let kept: String = grid
         .iter()
         .flat_map(|r| r.chars())
         .filter(|c| matches!(c, '世' | '界'))
         .collect();
-    assert_eq!(kept, "世界世界", "no cell content lost to wrapping: {md:?}");
+    assert_eq!(
+        kept, "世界世界",
+        "no cell content lost to wrapping: {grid:?}"
+    );
 }
 
 #[test]
@@ -329,35 +317,28 @@ fn a_grid_that_fits_keeps_its_natural_widths() {
 fn a_narrow_table_grows_rows_not_ellipses() {
     // 报告里的修复（img1 → img2）：自然网格溢出时，短列保持自然宽度，
     // 空间让给内容多的列（按需求成比例），每列都不低于词宽下限。
-    let source: Vec<String> = [
+    let table = listed(&[
         "| Name | Email |",
         "|------|-------|",
         "| John Doe | john.doe@example.com |",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
-    let md = rendered_rows(&table_content_rows(&source, 28));
+    ]);
+    let grid = rendered_rows(&table_content_rows(&table, 28));
     assert!(
-        !md.join("").contains('…'),
-        "fields wrap, never truncate: {md:?}"
+        !grid.join("").contains('…'),
+        "fields wrap, never truncate: {grid:?}"
     );
-    let mid = md.iter().position(|r| r.starts_with('├')).unwrap();
-    let bot = md.iter().position(|r| r.starts_with('└')).unwrap();
-    let data = &md[mid + 1..bot];
-    assert!(data.len() >= 2, "the data row wraps across rows: {md:?}");
+    let header_rule = grid.iter().position(|r| r.starts_with('├')).unwrap();
+    let bottom_rule = grid.iter().position(|r| r.starts_with('└')).unwrap();
+    let data = &grid[header_rule + 1..bottom_rule];
+    assert!(data.len() >= 2, "the data row wraps across rows: {grid:?}");
     // 邮箱列的内容在折行后完整保留——在空格处折，绝不在词中硬断。
     let email: String = data
         .iter()
-        .map(|r| {
-            r.split('│')
-                .nth(2)
-                .map_or(String::new(), |c| c.trim().to_string())
-        })
+        .filter_map(|r| r.split('│').nth(2).map(|c| c.trim().to_string()))
         .collect();
     assert_eq!(
         email, "john.doe@example.com",
-        "wrapped cell content is preserved: {md:?}"
+        "wrapped cell content is preserved: {grid:?}"
     );
 }
 
@@ -368,26 +349,27 @@ fn a_very_narrow_table_becomes_key_value_records() {
     let table = "| Name | Email | Role |\n|------|-------|------|\n\
                  | Alice Johnson | alice@example.com | Administrator |\n\
                  | Bob Smith | bob@example.com | Editor |";
-    let source = message_lines(Role::Assistant, table, 24);
-    let md: Vec<String> = source
+    let grid: Vec<String> = message_lines(Role::Assistant, table, 24)
         .iter()
         .map(|l| plain(l).trim_end().to_string())
         .collect();
-    let flattened = md.join("\n");
+    let flattened = grid.join("\n");
     // 记录模式没有网格盒线。
-    assert!(
-        !flattened.contains('│') && !flattened.contains('┌') && !flattened.contains('┐'),
-        "records mode has no grid borders: {md:?}"
-    );
+    for box_glyph in ['│', '┌', '┐'] {
+        assert!(
+            !flattened.contains(box_glyph),
+            "records mode has no {box_glyph:?} border: {grid:?}"
+        );
+    }
     // 每个列标签都作为字段名出现（每条记录一次）。
     for label in ["Name", "Email", "Role"] {
         assert!(
-            md.iter().any(|r| r.contains(label)),
-            "label {label}: {md:?}"
+            grid.iter().any(|r| r.contains(label)),
+            "label {label}: {grid:?}"
         );
     }
     // 什么都不截断；即使取值折行，内容也完整保留。
-    assert!(!flattened.contains('…'), "records never truncate: {md:?}");
+    assert!(!flattened.contains('…'), "records never truncate: {grid:?}");
     let squished: String = flattened.split_whitespace().collect();
     for needle in [
         "alice@example.com",
@@ -397,17 +379,15 @@ fn a_very_narrow_table_becomes_key_value_records() {
     ] {
         assert!(
             squished.contains(needle),
-            "content preserved: {needle} in {md:?}"
+            "content preserved: {needle} in {grid:?}"
         );
     }
     // 两条记录之间由 `─` 横线分隔（绘制行带着项目符号的缩进）。
-    assert!(
-        md.iter().any(|r| {
-            let t = r.trim();
-            !t.is_empty() && t.chars().all(|c| c == '─')
-        }),
-        "a separator rule between records: {md:?}"
-    );
+    let has_rule = grid.iter().any(|r| {
+        let t = r.trim();
+        !t.is_empty() && t.chars().all(|c| c == '─')
+    });
+    assert!(has_rule, "a separator rule between records: {grid:?}");
 }
 
 #[test]
@@ -427,16 +407,15 @@ fn a_record_block_is_colon_key_value() {
 fn the_record_separator_caps_its_width() {
     // 记录之间的 `─` 横线封顶在 `TABLE_RECORD_SEPARATOR_WIDTH`，而不是铺满
     // 内容宽度（非常宽的内容下更清爽）。
-    let wide: String = table_record_separator(80)
-        .iter()
-        .map(|s| s.content.to_string())
-        .collect();
-    assert_eq!(cols(&wide), TABLE_RECORD_SEPARATOR_WIDTH);
-    let narrow: String = table_record_separator(15)
-        .iter()
-        .map(|s| s.content.to_string())
-        .collect();
-    assert_eq!(cols(&narrow), 15);
+    let width_of = |limit: usize| -> usize {
+        let rule: String = table_record_separator(limit)
+            .iter()
+            .map(|s| s.content.to_string())
+            .collect();
+        cols(&rule)
+    };
+    assert_eq!(width_of(80), TABLE_RECORD_SEPARATOR_WIDTH);
+    assert_eq!(width_of(15), 15);
 }
 
 #[test]
@@ -458,17 +437,17 @@ fn a_moderately_narrow_table_stays_a_grid() {
 #[test]
 fn records_only_when_narrow_and_cramped() {
     let header = "| Name | Email | Role |";
-    let painted = vec!["| Alice Johnson | alice@example.com | Administrator |".to_string()];
+    let row = vec!["| Alice Johnson | alice@example.com | Administrator |".to_string()];
     // 宽终端 → 可扫读的网格，而不是记录。
-    let wide = table_column_widths(header, &painted, 3, 80);
+    let wide = table_column_widths(header, &row, 3, 80);
     assert!(
-        !table_should_use_records(header, &painted, &wide),
+        !table_should_use_records(header, &row, &wide),
         "wide stays a grid"
     );
     // 极窄 → 列被饿死、字段折得很高 → 记录。
-    let narrow = table_column_widths(header, &painted, 3, 24);
+    let cramped = table_column_widths(header, &row, 3, 24);
     assert!(
-        table_should_use_records(header, &painted, &narrow),
+        table_should_use_records(header, &row, &cramped),
         "narrow flips to records"
     );
     // 判断看**每一行**，而不只是第一行：某行里有挤窄的单元格就足以翻成记录。
@@ -476,16 +455,16 @@ fn records_only_when_narrow_and_cramped() {
         "| a | b | c |".to_string(),
         "| Alice Johnson | alice@example.com | Administrator |".to_string(),
     ];
-    let later_w = table_column_widths(header, &later, 3, 24);
+    let later_widths = table_column_widths(header, &later, 3, 24);
     assert!(
-        table_should_use_records(header, &later, &later_w),
+        table_should_use_records(header, &later, &later_widths),
         "a cramped later row flips to records"
     );
     // 单列表格只是一个列表——永远不进记录模式。
-    let one = vec!["| a very long value that wraps a lot here |".to_string()];
-    let one_col = table_column_widths("| X |", &one, 1, 12);
+    let single = vec!["| a very long value that wraps a lot here |".to_string()];
+    let single_widths = table_column_widths("| X |", &single, 1, 12);
     assert!(
-        !table_should_use_records("| X |", &one, &one_col),
+        !table_should_use_records("| X |", &single, &single_widths),
         "single-column never records"
     );
 }
@@ -520,21 +499,13 @@ fn an_assistant_message_renders_a_table() {
     // 回复中的表格：首行带项目符号，网格缩进在它下方；随后的散文是最后
     // 一行。
     let md = "Here:\n\n| Name | Type |\n|------|------|\n| Alpha | String |";
-    let painted: Vec<String> = message_lines(Role::Assistant, md, 40)
-        .iter()
-        .map(plain)
-        .collect();
+    let painted = assistant_rows(md, 40);
     assert_eq!(
         painted,
-        vec![
-            "● Here:",
-            "  ",
-            "  ┌───────┬────────┐",
-            "  │ Name  │  Type  │",
-            "  ├───────┼────────┤",
-            "  │ Alpha │ String │",
-            "  └───────┴────────┘",
-        ]
+        "● Here:\n  \n  ┌───────┬────────┐\n  │ Name  │  Type  │\n  ├───────┼────────┤\n  │ Alpha │ String │\n  └───────┴────────┘"
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
     );
 }
 
@@ -553,22 +524,13 @@ fn columns_are_sized_from_every_row() {
                 | **Condition** | Clear sky (WMO code 0) |\n\
                 | **Day/Night** | Night |\n\n\
                 Data from Open-Meteo.";
-    let painted: Vec<String> = message_lines(Role::Assistant, md, 80)
-        .iter()
-        .map(plain)
-        .collect();
-    assert!(
-        painted
-            .iter()
-            .any(|r| r.contains("│ Temperature │ 20.2 °C")),
-        "columns fit every row, not just the first: {painted:#?}"
-    );
-    assert!(
-        painted
-            .iter()
-            .any(|r| r.contains("│ 10.1 km/h from NNE (28°)")),
-        "the widest cell sits on one line: {painted:#?}"
-    );
+    let grid = assistant_rows(md, 80);
+    for needle in ["│ Temperature │ 20.2 °C", "│ 10.1 km/h from NNE (28°)"] {
+        assert!(
+            grid.iter().any(|r| r.contains(needle)),
+            "{needle:?} fits on one line: {grid:#?}"
+        );
+    }
 }
 
 #[test]
@@ -584,41 +546,31 @@ fn the_content_heavy_column_gets_the_room() {
                 | `cargo test` | ✅ all tests pass, 0 failures (23 live-API tests \
                 skipped — need `OPENROUTER_API_KEY` / `A0_VENICE_API_KEY`) |\n\
                 | tmux | ✅ installed — tmux 3.6b (`/usr/bin/tmux`) |";
-    let painted: Vec<String> = message_lines(Role::Assistant, md, 80)
-        .iter()
-        .map(plain)
-        .collect();
-    let w = column_span_widths(&painted);
+    let grid = assistant_rows(md, 80);
+    let widths = column_span_widths(&grid);
     assert!(
-        w[1] > w[0],
-        "the content-heavy column gets the room: {w:?} in {painted:#?}"
+        widths[1] > widths[0],
+        "the content-heavy column gets the room: {widths:?} in {grid:#?}"
     );
-    assert!(
-        painted.iter().any(|r| r.contains("│ cargo fmt --check ")),
-        "a short cell still sits on one line: {painted:#?}"
-    );
-    assert!(
-        painted
-            .iter()
-            .any(|r| r.contains("0 failures (23 live-API")),
-        "the wide value keeps a scannable run per row: {painted:#?}"
-    );
+    for needle in ["│ cargo fmt --check ", "0 failures (23 live-API"] {
+        assert!(
+            grid.iter().any(|r| r.contains(needle)),
+            "{needle:?} keeps its row scannable: {grid:#?}"
+        );
+    }
 }
 
 #[test]
 fn mixed_emoji_clusters_render_one_width() {
     // 每个绘制行——边框与内容一样——字符格数都相同。
-    let source: Vec<String> = [
+    let table = listed(&[
         "| Status | Name | Note |",
         "| --- | --- | --- |",
         "| ✅ | build | emoji cell |",
         "| ⚠\u{FE0F} | lint 🔥 | mixed 👍🏽 emoji |",
         "| 👨\u{200D}👩\u{200D}👧\u{200D}👦 | family | ZWJ cluster |",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
-    let painted = table_content_rows(&source, 60);
+    ]);
+    let painted = table_content_rows(&table, 60);
     assert!(painted.len() > 5, "a full grid renders: {painted:?}");
     let widths: Vec<usize> = painted
         .iter()
@@ -640,23 +592,19 @@ fn emoji_rows_end_on_one_column() {
                 | test | ❌ 3 failures |\n\
                 | docs | 世界 ok |";
     for width in [24u16, 40, 60, 80, 120] {
-        let painted: Vec<String> = message_lines(Role::Assistant, md, width)
+        let grid = assistant_rows(md, width);
+        assert!(
+            grid.iter().any(|r| r.contains('│')),
+            "a grid at width {width}: {grid:#?}"
+        );
+        let widths: Vec<usize> = grid
             .iter()
-            .map(plain)
-            .collect();
-        let grid: Vec<&String> = painted.iter().filter(|r| r.contains('│')).collect();
-        assert!(!grid.is_empty(), "a grid at width {width}: {painted:#?}");
-        let widths: Vec<usize> = painted
-            .iter()
-            .filter(|r| {
-                let t = r.trim_start();
-                t.starts_with('│') || t.starts_with('┌') || t.starts_with('├') || t.starts_with('└')
-            })
+            .filter(|r| matches!(r.trim_start().chars().next(), Some('│' | '┌' | '├' | '└')))
             .map(|r| cols(r.trim_end()))
             .collect();
         assert!(
             widths.windows(2).all(|p| p[0] == p[1]),
-            "every grid row is the same width at {width}: {widths:?} in {painted:#?}"
+            "every grid row is the same width at {width}: {widths:?} in {grid:#?}"
         );
         assert!(
             widths[0] <= width as usize,
@@ -680,30 +628,23 @@ fn hard_wrapped_rows_are_joined() {
                 15.0 / 16.4 / 17.9 ms |\n\
                 | **x.com** | 162.159.140.229 | 10/10 | 0% | 14.4 / 15.5 / 16.2 ms |\n\n\
                 done";
-    let painted: Vec<String> = message_lines(Role::Assistant, md, 120)
-        .iter()
-        .map(plain)
-        .collect();
+    let grid = assistant_rows(md, 120);
     assert!(
-        painted.iter().any(|r| r.contains("86.8 / 89.8 / 96.4 ms")),
-        "google's split RTT cell is rejoined: {painted:#?}"
+        grid.iter().any(|r| r.contains("86.8 / 89.8 / 96.4 ms")),
+        "google's split RTT cell is rejoined: {grid:#?}"
     );
     assert!(
-        painted
-            .iter()
-            .any(|r| r.contains("│ 15.0 / 16.4 / 17.9 ms")),
-        "facebook's wrapped last cell lands in the RTT column: {painted:#?}"
+        grid.iter().any(|r| r.contains("│ 15.0 / 16.4 / 17.9 ms")),
+        "facebook's wrapped last cell lands in the RTT column: {grid:#?}"
     );
     assert!(
-        !painted
-            .iter()
-            .any(|r| r.trim_start().starts_with("│ 96.4 ms")),
-        "no phantom row from a wrapped fragment: {painted:#?}"
+        !grid.iter().any(|r| r.trim_start().starts_with("│ 96.4 ms")),
+        "no phantom row from a wrapped fragment: {grid:#?}"
     );
     assert_eq!(
-        painted.iter().filter(|r| r.contains('├')).count(),
+        grid.iter().filter(|r| r.contains('├')).count(),
         3,
-        "three data painted → header rule + two inter-row rules: {painted:#?}"
+        "three data painted → header rule + two inter-row rules: {grid:#?}"
     );
 }
 
@@ -807,23 +748,16 @@ fn a_rejected_cell_shows_instructions_not_model_text() {
     // 后台化单元格的镜像情形：这里**显示**的是模型可见的启动命令，直到
     // 后端自己报告数据……
     let tool = ToolCall {
-        name: "Write".to_string(),
-        args: "hello.py".to_string(),
-        status: ToolStatus::Failed,
-        output: "User rejected write to hello.py\nInstructions: just print it instead".to_string(),
-        timestamp: String::new(),
-        shell: false,
-        truncated: false,
         context_output: Some(
             "The user doesn't want to proceed with this tool use. STOP what you are doing."
                 .to_string(),
         ),
-        arguments: None,
-        approval_note: None,
-        batch: None,
-        call_id: None,
-        position: None,
-        run: zeroth_model::events::ToolRun::default(),
+        ..tool(
+            "Write",
+            "hello.py",
+            ToolStatus::Failed,
+            "User rejected write to hello.py\nInstructions: just print it instead",
+        )
     };
     for source in [
         tool_lines(&tool, 80, &PathDisplay::VERBATIM),
@@ -858,24 +792,12 @@ fn a_rejected_cell_shows_instructions_not_model_text() {
 fn a_backgrounded_cell_shows_the_fixed_row() {
     // 存下来的输出是模型可见的启动消息——单元格（内联）与预览显示的正是
     // 它，从不显示 agent 的文本。
-    let tool = ToolCall {
-        name: "Bash".to_string(),
-        args: "ping -c 50 google.com".to_string(),
-        status: ToolStatus::Backgrounded,
-        output:
-            "Command running in the background. Output is streaming to /tmp/a0/s1/bash_1.output."
-                .to_string(),
-        timestamp: String::new(),
-        shell: false,
-        truncated: false,
-        context_output: None,
-        arguments: None,
-        approval_note: None,
-        batch: None,
-        call_id: None,
-        position: None,
-        run: zeroth_model::events::ToolRun::default(),
-    };
+    let tool = tool(
+        "Bash",
+        "ping -c 50 google.com",
+        ToolStatus::Backgrounded,
+        "Command running in the background. Output is streaming to /tmp/a0/s1/bash_1.output.",
+    );
     for source in [
         tool_lines(&tool, 60, &PathDisplay::VERBATIM),
         tool_full_lines(&tool, 60, &PathDisplay::VERBATIM),
@@ -904,20 +826,13 @@ fn a_backgrounded_cell_shows_the_fixed_row() {
 #[test]
 fn a_backgrounded_shell_cell_has_no_header() {
     let tool = ToolCall {
-        name: "ping x.com".to_string(),
-        args: String::new(),
-        status: ToolStatus::Backgrounded,
-        output: "[moved to background; the final output will follow when it completes]".to_string(),
-        timestamp: String::new(),
         shell: true,
-        truncated: false,
-        context_output: None,
-        arguments: None,
-        approval_note: None,
-        batch: None,
-        call_id: None,
-        position: None,
-        run: zeroth_model::events::ToolRun::default(),
+        ..tool(
+            "ping x.com",
+            "",
+            ToolStatus::Backgrounded,
+            "[moved to background; the final output will follow when it completes]",
+        )
     };
     let texts: Vec<String> = tool_lines(&tool, 60, &PathDisplay::VERBATIM)
         .iter()
@@ -947,9 +862,8 @@ fn column_span_widths(painted: &[String]) -> Vec<usize> {
         .iter()
         .find_map(|r| r.find('┌').map(|i| &r[i..]))
         .expect("a grid top border");
-    top.trim()
-        .trim_start_matches('┌')
-        .trim_end_matches('┐')
+    let inside = top.trim().trim_start_matches('┌').trim_end_matches('┐');
+    inside
         .split('┬')
         .map(|seg| cols(seg).saturating_sub(2))
         .collect()

@@ -2,27 +2,80 @@
 
 use super::*;
 
+/// 批量渲染的纯文字行。
+fn batch_plain(full: &str, width: u16) -> Vec<String> {
+    batch_with(full, width, plain)
+}
+
+/// 把批量渲染的每一行交给 `each` 处理。
+fn batch_with<T>(full: &str, width: u16, each: impl Fn(&Line) -> T) -> Vec<T> {
+    message_lines(Role::Assistant, full, width)
+        .iter()
+        .map(each)
+        .collect()
+}
+
+/// 逐字符送入整条消息，再用 `finish` 收尾；返回每次 `commit` 绘制出的行。
+fn feed<T>(stream: &mut StreamRender, full: &str, width: u16, each: impl Fn(&Line) -> T) -> Vec<T> {
+    let mut out = Vec::new();
+    for end in 1..=full.len() {
+        if full.is_char_boundary(end) {
+            out.extend(stream.commit(&full[..end], width).iter().map(&each));
+        }
+    }
+    out.extend(stream.finish(full, width).iter().map(each));
+    out
+}
+
+/// 一个 head 在条带里的纯文字行。
+fn strip_plain(stream: &mut StreamRender, head: &str, width: u16) -> Vec<String> {
+    stream
+        .preview(head, width, usize::MAX)
+        .iter()
+        .map(plain)
+        .collect()
+}
+
+/// 带文字与前景色的样式行。
+fn styled_two(line: &Line) -> Vec<(String, Option<Color>)> {
+    line.spans
+        .iter()
+        .map(|s| (s.content.to_string(), s.style.fg))
+        .collect()
+}
+
+/// 带文字、前景色与修饰符的样式行。
+fn styled_three(line: &Line) -> Vec<(String, Option<Color>, Modifier)> {
+    line.spans
+        .iter()
+        .map(|s| (s.content.to_string(), s.style.fg, s.style.add_modifier))
+        .collect()
+}
+
 #[test]
 fn a_render_reports_whether_the_reply_reached_scrollback() {
     // 撤回一条消息时要交代的事（`docs/providers/offline.md` 的 *A connection lost
     // mid-message*）：已稳定的行必须重建离开；还停在第一行的消息只存在于条带里。
-    let mut render = StreamRender::new();
-    assert!(!render.has_committed());
-    assert!(render.commit("Half a li", 80).is_empty());
+    let mut stream = StreamRender::new();
+    assert!(!stream.has_committed(), "a fresh render owns nothing");
     assert!(
-        !render.has_committed(),
-        "the line still growing is withheld"
+        stream.commit("Half a li", 80).is_empty(),
+        "the tail stays put"
     );
-    assert!(!render.commit("Half a line.\nAnd mo", 80).is_empty());
     assert!(
-        render.has_committed(),
-        "the finished line went to scrollback"
+        !stream.has_committed(),
+        "the strip still owns the growing line"
     );
-    render.reset();
     assert!(
-        !render.has_committed(),
-        "a reset starts the next message clean"
+        !stream.commit("Half a line.\nAnd mo", 80).is_empty(),
+        "the completed line is released"
     );
+    assert!(
+        stream.has_committed(),
+        "the finished line lives in scrollback"
+    );
+    stream.reset();
+    assert!(!stream.has_committed(), "reset readies the next message");
 }
 
 #[test]
@@ -32,11 +85,11 @@ fn wrapped_code_and_heading_links_never_split_a_target() {
         "0123456789abcdef".repeat(4)
     );
     for full in [
-        format!("Dashboard:\n`{url}`\nDone."),
-        format!("```rust\nlet url = \"{url}\";\n```\nDone."),
-        format!("```python\nrequests.get('{url}').json()\n```\nDone."),
-        format!("    {url}\nDone."),
         format!("## Dashboard {url}\nDone."),
+        format!("Dashboard:\n`{url}`\nDone."),
+        format!("    {url}\nDone."),
+        format!("```python\nrequests.get('{url}').json()\n```\nDone."),
+        format!("```rust\nlet url = \"{url}\";\n```\nDone."),
     ] {
         for width in [8, 26, 80] {
             let mut render = StreamRender::new();
@@ -82,15 +135,15 @@ fn wrapped_code_and_heading_links_never_split_a_target() {
 fn an_indented_url_target_holds_when_code_grows() {
     let full = format!("    https://example.test/?token={}! next", "a".repeat(40));
     let width = 26;
-    let expected = message_lines(Role::Assistant, &full, width);
-    let mut render = StreamRender::new();
-    let mut settled = Vec::new();
+    let batch = message_lines(Role::Assistant, &full, width);
+    let mut stream = StreamRender::new();
+    let mut done = Vec::new();
     for end in 1..=full.len() {
-        settled.extend(render.commit(&full[..end], width));
-        assert_eq!(settled, expected[..settled.len()], "at {:?}", &full[..end]);
+        done.extend(stream.commit(&full[..end], width));
+        assert_eq!(done, batch[..done.len()], "at {:?}", &full[..end]);
     }
-    settled.extend(render.finish(&full, width));
-    assert_eq!(settled, expected);
+    done.extend(stream.finish(&full, width));
+    assert_eq!(done, batch);
 }
 
 #[test]
@@ -108,12 +161,12 @@ fn a_growing_url_repaints_whole_targets() {
         Paragraph::new(painted).render(buffer.area, &mut buffer);
         buffer
     };
-    let previous = paint(&short);
-    let next = paint(&full);
-    let updates = previous.diff(&next);
+    let before = paint(&short);
+    let after = paint(&full);
+    let updates = before.diff(&after);
     for x in 2..width {
-        let old_cell = &previous[(x, 0)];
-        let new_cell = &next[(x, 0)];
+        let old_cell = &before[(x, 0)];
+        let new_cell = &after[(x, 0)];
         assert_eq!(old_cell.symbol(), new_cell.symbol(), "unchanged URL head");
         assert_ne!(old_cell.underline_color, new_cell.underline_color);
         assert!(
@@ -138,29 +191,22 @@ fn a_table_previews_while_forming_and_commits_whole() {
     // 整张网格在闭合时按所有行定宽一次性提交。
     let full = "here:\n| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | a wider cell |\n| 5 | 6 |\ndone";
     let width = 40;
-    let batch: Vec<String> = message_lines(Role::Assistant, full, width)
-        .iter()
-        .map(plain)
-        .collect();
-    let mut render = StreamRender::new();
-    let mut settled: Vec<String> = Vec::new();
-    let mut previewed_forming_grid = false;
+    let batch = batch_plain(full, width);
+    let mut stream = StreamRender::new();
+    let mut done: Vec<String> = Vec::new();
+    let mut saw_forming_grid = false;
     for end in 1..=full.len() {
         if !full.is_char_boundary(end) {
             continue;
         }
         let head = &full[..end];
-        settled.extend(render.commit(head, width).iter().map(plain));
-        let tail: Vec<String> = render
-            .preview(head, width, usize::MAX)
-            .iter()
-            .map(plain)
-            .collect();
+        done.extend(stream.commit(head, width).iter().map(plain));
+        let tail = strip_plain(&mut stream, head, width);
         // 回滚缓冲里绝不出现打开表格的碎片。
         if !head.contains("done") {
             assert!(
-                !settled.iter().any(|r| r.contains('│')),
-                "no table row commits before the close: {settled:?}"
+                !done.iter().any(|r| r.contains('│')),
+                "no table row commits before the close: {done:?}"
             );
         }
         // 表格进行中，条带显示整张成形的网格——边框、表头与截至目前的行
@@ -171,15 +217,12 @@ fn a_table_previews_while_forming_and_commits_whole() {
                     && tail.iter().any(|r| r.contains("a wider cell")),
                 "the forming grid previews whole: {tail:?}"
             );
-            previewed_forming_grid = true;
+            saw_forming_grid = true;
         }
         // 完全可见性：表格打开时，回滚缓冲加条带能重建该 head 的批量渲染。
         if opens_a_table(head) {
-            let batch_prefix: Vec<String> = message_lines(Role::Assistant, head, width)
-                .iter()
-                .map(plain)
-                .collect();
-            let mut visible = settled.clone();
+            let batch_prefix = batch_plain(head, width);
+            let mut visible = done.clone();
             visible.extend(tail);
             assert_eq!(
                 visible, batch_prefix,
@@ -187,13 +230,13 @@ fn a_table_previews_while_forming_and_commits_whole() {
             );
         }
     }
-    settled.extend(render.finish(full, width).iter().map(plain));
-    assert_eq!(settled, batch, "the whole grid commits at the close");
-    assert!(previewed_forming_grid);
+    done.extend(stream.finish(full, width).iter().map(plain));
+    assert_eq!(done, batch, "the whole grid commits at the close");
+    assert!(saw_forming_grid);
     // 而闭合把列宽定给了**最宽**的那一行，不是第一行。
     assert!(
-        settled.iter().any(|r| r.contains("│ a wider cell │")),
-        "columns fit the widest row: {settled:?}"
+        done.iter().any(|r| r.contains("│ a wider cell │")),
+        "columns fit the widest row: {done:?}"
     );
 }
 
@@ -203,12 +246,12 @@ fn a_table_is_withheld_until_it_closes() {
     // 与批量渲染完全一致。
     let width = 40;
     let open = "| a | b |\n|---|---|\n| 1 | 2 |"; // header + delim + a row, unclosed
-    let mut render = StreamRender::new();
+    let mut stream = StreamRender::new();
     assert!(
-        render.commit(open, width).is_empty(),
+        stream.commit(open, width).is_empty(),
         "an open table commits nothing to scrollback"
     );
-    let flushed = render.finish(open, width);
+    let flushed = stream.finish(open, width);
     assert_eq!(
         flushed,
         message_lines(Role::Assistant, open, width),
@@ -223,27 +266,11 @@ fn streamed_code_never_recolours_settled_rows() {
     // 与最终渲染。
     let full = "```py\nsome_really_long_function_name_here()\n```";
     let width = 22; // content_width 20 → the long name wraps
-    let styled = |l: &Line| -> Vec<(String, Option<Color>)> {
-        l.spans
-            .iter()
-            .map(|s| (s.content.to_string(), s.style.fg))
-            .collect()
-    };
-    let expected: Vec<Vec<(String, Option<Color>)>> = message_lines(Role::Assistant, full, width)
-        .iter()
-        .map(styled)
-        .collect();
+    let expected = batch_with(full, width, styled_two);
 
     // 逐字符流式送入，让某次提交边界落在标识符中间。
-    let mut render = StreamRender::new();
-    let mut got: Vec<Vec<(String, Option<Color>)>> = Vec::new();
-    for end in 1..=full.len() {
-        if !full.is_char_boundary(end) {
-            continue;
-        }
-        got.extend(render.commit(&full[..end], width).iter().map(styled));
-    }
-    got.extend(render.finish(full, width).iter().map(styled));
+    let mut stream = StreamRender::new();
+    let got = feed(&mut stream, full, width, styled_two);
 
     assert_eq!(got, expected, "a settled code row must never recolour");
 }
@@ -255,19 +282,16 @@ fn incremental_commits_rebuild_a_fenced_reply() {
     // resize/Ctrl+O 重绘不一致。
     let full = "Here is code:\n```python\ndef f():\n    return 1\n\n    x = 2\n```\nDone.";
     let width = 24;
-    let expected: Vec<String> = message_lines(Role::Assistant, full, width)
-        .iter()
-        .map(plain)
-        .collect();
+    let expected = batch_plain(full, width);
 
-    let mut render = StreamRender::new();
+    let mut stream = StreamRender::new();
     let mut got: Vec<String> = Vec::new();
     let mut acc = String::new();
     for chunk in zeroth_model::demo::chunks(full) {
         acc.push_str(&chunk);
-        got.extend(render.commit(&acc, width).iter().map(plain));
+        got.extend(stream.commit(&acc, width).iter().map(plain));
     }
-    got.extend(render.finish(&acc, width).iter().map(plain));
+    got.extend(stream.finish(&acc, width).iter().map(plain));
 
     assert_eq!(got, expected, "fed commits reconstruct the code message");
 }
@@ -281,12 +305,6 @@ fn incremental_commits_rebuild_a_fenced_reply() {
 /// 一行。这是防止不可变回滚缓冲被破坏的守卫：增量渲染绝不能与批量渲染分叉。
 #[test]
 fn every_prefix_matches_the_batch_render() {
-    let styled = |l: &Line| -> Vec<(String, Option<Color>, Modifier)> {
-        l.spans
-            .iter()
-            .map(|s| (s.content.to_string(), s.style.fg, s.style.add_modifier))
-            .collect()
-    };
     let corpus = [
         // 会折行多次的散文。
         "the quick brown fox jumps over the lazy dog and keeps on running along",
@@ -447,14 +465,10 @@ fn every_prefix_matches_the_batch_render() {
         // 也纳入病态窄宽（内容宽 1–2），此时半截围栏记号会折成 ≥2 行——不变量
         // 在彼处同样成立（`markdown::is_partial_fence`），不只是可用宽度。
         for width in [3u16, 4, 5, 10, 16, 24, 40] {
-            let expected: Vec<Vec<(String, Option<Color>, Modifier)>> =
-                message_lines(Role::Assistant, full, width)
-                    .iter()
-                    .map(styled)
-                    .collect();
+            let expected = batch_with(full, width, styled_three);
 
-            let mut render = StreamRender::new();
-            let mut settled: Vec<Vec<(String, Option<Color>, Modifier)>> = Vec::new();
+            let mut stream = StreamRender::new();
+            let mut done: Vec<Vec<(String, Option<Color>, Modifier)>> = Vec::new();
             for end in 1..=full.len() {
                 if !full.is_char_boundary(end) {
                     continue;
@@ -462,23 +476,19 @@ fn every_prefix_matches_the_batch_render() {
                 let head = &full[..end];
                 // 真实流式顺序：`commit` 在块到达时运行，绘制的 `tail` 在其后。
                 // (a)/(b) 提交的行延展最终渲染的稳定头部。
-                settled.extend(render.commit(head, width).iter().map(styled));
+                done.extend(stream.commit(head, width).iter().map(styled_three));
                 assert_eq!(
-                    settled[..],
-                    expected[..settled.len()],
+                    done[..],
+                    expected[..done.len()],
                     "a settled row diverged while streaming {full:?} (w={width})"
                 );
                 // (c) 尾部是本 head 批量渲染的**后缀**——表格外是最后一行，表格打开时是
                 // 整段未提交的尾巴（成形中的块）（`docs/ui/table-streaming.md`）。
-                let batch_prefix: Vec<Vec<(String, Option<Color>, Modifier)>> =
-                    message_lines(Role::Assistant, head, width)
-                        .iter()
-                        .map(styled)
-                        .collect();
-                let got_preview: Vec<Vec<(String, Option<Color>, Modifier)>> = render
+                let batch_prefix = batch_with(head, width, styled_three);
+                let got_preview: Vec<Vec<(String, Option<Color>, Modifier)>> = stream
                     .preview(head, width, usize::MAX)
                     .iter()
-                    .map(styled)
+                    .map(styled_three)
                     .collect();
                 // ……允许条带的空白填充行越过批量渲染末尾（`docs/ui/slow-stream.md`）。
                 let content = got_preview
@@ -498,14 +508,14 @@ fn every_prefix_matches_the_batch_render() {
                 // 不算内容，因此不计。
                 if opens_a_table(head) {
                     assert_eq!(
-                        settled.len() + content,
+                        done.len() + content,
                         batch_prefix.len(),
                         "open table: settled + tail must span the whole render at {head:?} (w={width})"
                     );
                 }
             }
-            settled.extend(render.finish(full, width).iter().map(styled));
-            assert_eq!(settled, expected, "reconstruct {full:?} (w={width})");
+            done.extend(stream.finish(full, width).iter().map(styled_three));
+            assert_eq!(done, expected, "reconstruct {full:?} (w={width})");
         }
     }
 }
@@ -517,19 +527,16 @@ fn incremental_commits_rebuild_the_whole_reply() {
     let full = "the quick brown fox jumps over the lazy dog and then \
                 some extra words to force several wrapped painted here";
     let width = 20;
-    let expected: Vec<String> = message_lines(Role::Assistant, full, width)
-        .iter()
-        .map(plain)
-        .collect();
+    let expected = batch_plain(full, width);
 
-    let mut render = StreamRender::new();
+    let mut stream = StreamRender::new();
     let mut got: Vec<String> = Vec::new();
     let mut acc = String::new();
     for chunk in zeroth_model::demo::chunks(full) {
         acc.push_str(&chunk);
-        got.extend(render.commit(&acc, width).iter().map(plain));
+        got.extend(stream.commit(&acc, width).iter().map(plain));
     }
-    got.extend(render.finish(&acc, width).iter().map(plain));
+    got.extend(stream.finish(&acc, width).iter().map(plain));
 
     assert_eq!(got, expected);
 }
@@ -542,47 +549,37 @@ fn incremental_commits_rebuild_the_whole_reply() {
 fn every_prefix_is_stable() {
     // 比较完整的带样式行（文字 + 每个 span 的 fg），扫描才能抓住重着色——
     // 例如代码标识符在调用 `(` 到达时才变蓝，而不只是文字变化。
-    let styled = |l: &Line| -> Vec<(String, Option<Color>)> {
-        l.spans
-            .iter()
-            .map(|s| (s.content.to_string(), s.style.fg))
-            .collect()
-    };
     for full in [
         "a short prose message that wraps a few times across the width here",
         "intro line\n```python\ndef long_function_name_here(x):\n    s = \"\"\"multi\n    line\"\"\"\n    return s\n```\nend",
     ] {
         let width = 18;
-        let expected: Vec<Vec<(String, Option<Color>)>> =
-            message_lines(Role::Assistant, full, width)
-                .iter()
-                .map(styled)
-                .collect();
+        let expected = batch_with(full, width, styled_two);
 
-        let mut render = StreamRender::new();
-        let mut settled: Vec<Vec<(String, Option<Color>)>> = Vec::new();
+        let mut stream = StreamRender::new();
+        let mut done: Vec<Vec<(String, Option<Color>)>> = Vec::new();
         for end in 1..full.len() {
             if !full.is_char_boundary(end) {
                 continue;
             }
-            settled.extend(render.commit(&full[..end], width).iter().map(styled));
+            done.extend(stream.commit(&full[..end], width).iter().map(styled_two));
             // 目前稳定的一切都必须是最终渲染的稳定前缀——绝不是之后会改文字或颜色的行。
             assert_eq!(
-                settled[..],
-                expected[..settled.len()],
+                done[..],
+                expected[..done.len()],
                 "a settled row changed while streaming {full:?}"
             );
         }
-        settled.extend(render.finish(full, width).iter().map(styled));
-        assert_eq!(settled, expected, "reconstruct {full:?}");
+        done.extend(stream.finish(full, width).iter().map(styled_two));
+        assert_eq!(done, expected, "reconstruct {full:?}");
     }
 }
 
 #[test]
 fn the_last_line_is_withheld() {
     // "hi there" 只占一行 → 尚无稳定内容。
-    let mut render = StreamRender::new();
-    assert!(render.commit("hi there", 80).is_empty());
+    let mut stream = StreamRender::new();
+    assert!(stream.commit("hi there", 80).is_empty());
 }
 
 #[test]
@@ -590,12 +587,6 @@ fn the_tail_never_shows_a_settled_row() {
     // 慢流重复行 bug 的回归：以换行结尾的块完成了一行，`commit` 不得在条带仍
     // 预览它时冲刷进回滚缓冲，否则该行显示两次（一次稳定、一次预览）直到下一块
     // 到达。按真实顺序（先 commit 再 tail）驱动每个 head，断言尾部绝不是已稳定行。
-    let styled = |l: &Line| -> Vec<(String, Option<Color>)> {
-        l.spans
-            .iter()
-            .map(|s| (s.content.to_string(), s.style.fg))
-            .collect()
-    };
     let width = 24;
     for full in [
         "first line here\nsecond line here\n\nthird paragraph line",
@@ -606,21 +597,21 @@ fn the_tail_never_shows_a_settled_row() {
         // 重复（`docs/ui/table-streaming.md`）。
         "here:\n| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\ndone\n",
     ] {
-        let mut render = StreamRender::new();
-        let mut settled: Vec<Vec<(String, Option<Color>)>> = Vec::new();
+        let mut stream = StreamRender::new();
+        let mut done: Vec<Vec<(String, Option<Color>)>> = Vec::new();
         for end in 1..=full.len() {
             if !full.is_char_boundary(end) {
                 continue;
             }
             let head = &full[..end];
-            settled.extend(render.commit(head, width).iter().map(styled));
-            for p in render.preview(head, width, usize::MAX) {
-                let p = styled(&p);
+            done.extend(stream.commit(head, width).iter().map(styled_two));
+            for line in stream.preview(head, width, usize::MAX) {
+                let row = styled_two(&line);
                 // 非空的尾部行不得已坐在回滚缓冲里。
-                if p.iter().any(|(t, _)| !t.trim().is_empty()) {
+                if row.iter().any(|(t, _)| !t.trim().is_empty()) {
                     assert!(
-                        !settled.contains(&p),
-                        "tail {p:?} duplicates a settled row streaming {full:?} at {head:?}"
+                        !done.contains(&row),
+                        "tail {row:?} duplicates a settled row streaming {full:?} at {head:?}"
                     );
                 }
             }
@@ -636,42 +627,29 @@ fn the_tail_is_the_unsettled_remainder() {
     // 在一条增长的代码消息上检验——两种算法分歧之处。
     let full = "Here:\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```";
     let width = 30;
-    let mut render = StreamRender::new();
-    let mut settled: Vec<String> = Vec::new();
+    let mut stream = StreamRender::new();
+    let mut stable: Vec<String> = Vec::new();
     for end in 1..=full.len() {
         if !full.is_char_boundary(end) {
             continue;
         }
         let acc = &full[..end];
-        settled.extend(render.commit(acc, width).iter().map(plain));
-        let got: Vec<String> = render
-            .preview(acc, width, usize::MAX)
-            .iter()
-            .map(plain)
-            .collect();
+        stable.extend(stream.commit(acc, width).iter().map(plain));
+        let got = strip_plain(&mut stream, acc, width);
 
-        let mut expected: Vec<String> = message_lines(Role::Assistant, acc, width)
-            .iter()
-            .map(plain)
-            .collect();
+        let mut expected = batch_plain(acc, width);
         // 此处不裁剪：`message_lines` 已丢弃围栏外的消息尾空行，并保留围栏内的——
         // 正是尾部遵循的规则。唯一通融是条带的空白填充，保留它才不会在两个记号
         // 之间收缩（`docs/ui/slow-stream.md`）。
-        expected.drain(..settled.len().min(expected.len()));
+        expected.drain(..stable.len().min(expected.len()));
         assert!(
             matches_up_to_padding(&got, &expected, |s| blank_text(s)),
             "tail mismatch at {acc:?}: {got:?} vs {expected:?}"
         );
     }
     // 推进尾部绝不扰动提交：两者合起来仍精确重建整条消息。
-    settled.extend(render.finish(full, width).iter().map(plain));
-    assert_eq!(
-        settled,
-        message_lines(Role::Assistant, full, width)
-            .iter()
-            .map(plain)
-            .collect::<Vec<_>>()
-    );
+    stable.extend(stream.finish(full, width).iter().map(plain));
+    assert_eq!(stable, batch_plain(full, width));
 }
 
 #[test]
@@ -679,23 +657,19 @@ fn a_width_change_rebuilds_the_strip() {
     // 流式中途改宽（resize）必须从头重建缓存——无残留行、无 panic——
     // 与边界的 `reset` 加重新提交一致。
     let text = "the quick brown fox jumps over the lazy dog";
-    let mut render = StreamRender::new();
-    let narrow = render.commit(text, 6);
+    let mut stream = StreamRender::new();
+    let narrow = stream.commit(text, 6);
     assert!(!narrow.is_empty(), "a narrow wrap commits several painted");
 
     // 更宽地重折：缓存重建；已稳定 + finish 仍等于新宽度下的整条消息。
-    let wide_commit = render.commit(text, 80);
-    let wide_finish = render.finish(text, 80);
+    let wide_commit = stream.commit(text, 80);
+    let wide_finish = stream.finish(text, 80);
     let got: Vec<String> = wide_commit
         .iter()
         .chain(wide_finish.iter())
         .map(plain)
         .collect();
-    let expected: Vec<String> = message_lines(Role::Assistant, text, 80)
-        .iter()
-        .map(plain)
-        .collect();
-    assert_eq!(got, expected, "rebuilt at the new width");
+    assert_eq!(got, batch_plain(text, 80), "rebuilt at the new width");
 }
 
 #[test]
@@ -704,15 +678,8 @@ fn a_trailing_paragraph_break_is_trimmed() {
     // 不得提交尾部空行——否则边界的单个间隔会叠成三个（报告过的 bug）。
     let full = "Building it.\n\n";
     let width = 80;
-    let mut render = StreamRender::new();
-    let mut got: Vec<String> = Vec::new();
-    for end in 1..=full.len() {
-        if !full.is_char_boundary(end) {
-            continue;
-        }
-        got.extend(render.commit(&full[..end], width).iter().map(plain));
-    }
-    got.extend(render.finish(full, width).iter().map(plain));
+    let mut stream = StreamRender::new();
+    let got = feed(&mut stream, full, width, plain);
     assert_eq!(
         got,
         vec!["● Building it.".to_string()],
@@ -726,17 +693,14 @@ fn an_open_line_repaints_its_settled_rows() {
     // 也已进入回滚缓冲，重绘必须重现它们。
     let width = 18;
     let before = "a long prose line that wraps into a good number of rows here";
-    let mut render = StreamRender::new();
-    let settled: Vec<String> = render.commit(before, width).iter().map(plain).collect();
-    assert!(
-        settled.len() > 1,
-        "several wrapped rows are stable: {settled:?}"
-    );
+    let mut stream = StreamRender::new();
+    let done: Vec<String> = stream.commit(before, width).iter().map(plain).collect();
+    assert!(done.len() > 1, "several wrapped rows are stable: {done:?}");
     let full = format!("{before} and more");
-    let tail: Vec<String> = repaint_tail(
+    let repainted: Vec<String> = repaint_tail(
         &[],
         Some(&full),
-        &mut render,
+        &mut stream,
         width,
         100,
         &PathDisplay::VERBATIM,
@@ -745,7 +709,7 @@ fn an_open_line_repaints_its_settled_rows() {
     .iter()
     .map(plain)
     .collect();
-    assert_eq!(tail, settled);
+    assert_eq!(repainted, done);
 }
 
 /// `head` 是否结束在**打开的** GFM 表格里——最后一个非空源行仍是表格行/
@@ -836,33 +800,26 @@ fn tail_and_scrollback_show_the_whole_reply() {
     // 一行代码画了两遍）。
     for (name, full) in SPLIT_CORPUS {
         for width in [20u16, 40, 80] {
-            let mut render = StreamRender::new();
-            let mut settled: Vec<String> = Vec::new();
+            let mut stream = StreamRender::new();
+            let mut stable: Vec<String> = Vec::new();
             for end in 1..=full.len() {
                 if !full.is_char_boundary(end) {
                     continue;
                 }
                 let head = &full[..end];
-                settled.extend(render.commit(head, width).iter().map(plain));
-                let tail: Vec<String> = render
-                    .preview(head, width, usize::MAX)
-                    .iter()
-                    .map(plain)
-                    .collect();
+                stable.extend(stream.commit(head, width).iter().map(plain));
+                let tail = strip_plain(&mut stream, head, width);
 
-                let mut want: Vec<String> = message_lines(Role::Assistant, head, width)
-                    .iter()
-                    .map(plain)
-                    .collect();
+                let mut want = batch_plain(head, width);
                 trim_trailing_blanks(&mut want);
-                let mut have = settled.clone();
+                let mut have = stable.clone();
                 have.extend(tail.iter().cloned());
                 trim_trailing_blanks(&mut have);
 
                 assert_eq!(
                     have, want,
                     "[{name}] width {width}: screen != message after {head:?}\n\
-                     settled: {settled:?}\npreview: {tail:?}"
+                     settled: {stable:?}\npreview: {tail:?}"
                 );
             }
         }
@@ -877,27 +834,20 @@ fn a_wrapped_code_line_previews_all_rows() {
     let full =
         "```rust\nfn very_long_function_name_with_a_really_long_signature(x: &str) -> String {";
     let width = 40;
-    let mut render = StreamRender::new();
-    let settled = render.commit(full, width);
+    let mut stream = StreamRender::new();
+    let settled = stream.commit(full, width);
     assert!(
         settled.is_empty(),
         "the open code line is withheld from scrollback: {settled:?}"
     );
-    let tail: Vec<String> = render
-        .preview(full, width, usize::MAX)
-        .iter()
-        .map(plain)
-        .collect();
+    let tail = strip_plain(&mut stream, full, width);
     assert!(
         tail.len() > 1,
         "every wrapped row of the withheld line previews, not just its last: {tail:?}"
     );
     assert_eq!(
         tail,
-        message_lines(Role::Assistant, full, width)
-            .iter()
-            .map(plain)
-            .collect::<Vec<_>>(),
+        batch_plain(full, width),
         "the strip shows the whole message while nothing has settled"
     );
 }
@@ -909,14 +859,10 @@ fn a_closing_fence_never_previews_a_settled_row() {
     // 每个围栏代码块都如此。
     let full = "```py\nx = 1\n```";
     let width = 40;
-    let mut render = StreamRender::new();
-    let settled: Vec<String> = render.commit(full, width).iter().map(plain).collect();
+    let mut stream = StreamRender::new();
+    let settled: Vec<String> = stream.commit(full, width).iter().map(plain).collect();
     assert_eq!(settled, vec!["● x = 1".to_string()]);
-    let tail: Vec<String> = render
-        .preview(full, width, usize::MAX)
-        .iter()
-        .map(plain)
-        .collect();
+    let tail = strip_plain(&mut stream, full, width);
     assert!(
         tail.iter().all(|row| row.trim().is_empty()),
         "nothing is left uncommitted, so the strip previews no content: {tail:?}"
@@ -938,12 +884,12 @@ fn the_strip_never_shrinks_between_tokens() {
         "## A table\n\n| Element | Rendered as | Streams as |\n|---------|-------------|------------|\n| Heading | bold text | one line |\n| Fence | code | held whole |\n\ndone",
     ] {
         for width in [20u16, 40, 80] {
-            let mut render = StreamRender::new();
+            let mut stream = StreamRender::new();
             let mut prev_rows = 0usize;
             for end in 1..=full.len() {
                 let head = &full[..end];
-                let committed_now = render.commit(head, width).len();
-                let rows = render.preview(head, width, usize::MAX).len();
+                let committed_now = stream.commit(head, width).len();
+                let rows = stream.preview(head, width, usize::MAX).len();
                 assert!(
                     rows + committed_now >= prev_rows,
                     "w={width}: the strip shrank from {prev_rows} to {rows} rows with \
@@ -963,36 +909,36 @@ fn a_fence_line_previews_one_blank_row() {
     // 再画尾），因为填充所依赖的地板是**上一次**尾部的高度，所以这里必须像
     // 记号之间那样在片段之间绘制条带。
     let width = 40;
-    let stream = |render: &mut StreamRender, text: &str| {
+    let drain = |stream: &mut StreamRender, text: &str| {
         let mut rows = Vec::new();
         for end in 1..=text.len() {
-            let _ = render.commit(&text[..end], width);
-            rows = render.preview(&text[..end], width, usize::MAX);
+            let _ = stream.commit(&text[..end], width);
+            rows = stream.preview(&text[..end], width, usize::MAX);
         }
         rows.iter().map(plain).collect::<Vec<_>>()
     };
-    let mut render = StreamRender::new();
-    let closed = stream(&mut render, "```py\nx = 1\n```\n");
+    let mut stream = StreamRender::new();
+    let closed = drain(&mut stream, "```py\nx = 1\n```\n");
     assert_eq!(
         closed,
         vec!["  ".to_string()],
         "the closing fence: one blank row"
     );
-    let mut render = StreamRender::new();
-    let opener = stream(&mut render, "Intro.\n\n```");
+    let mut stream = StreamRender::new();
+    let opener = drain(&mut stream, "Intro.\n\n```");
     assert_eq!(
         opener,
         vec!["  ".to_string(), "  ".to_string()],
         "the opener after a paragraph break: the break's blank row and the placeholder"
     );
     // ……而占位符是几何而不是内容：下一行占据它的位置，不叠在它下面。
-    let mut render = StreamRender::new();
-    let next = stream(&mut render, "```py\nx = 1\n```\nnext");
+    let mut stream = StreamRender::new();
+    let next = drain(&mut stream, "```py\nx = 1\n```\nnext");
     assert_eq!(next, vec!["  next".to_string()]);
     // 项目符号归位的情形不受影响：尚未稳定任何东西的消息预览自己的符号，
     // 而不是裸空行。
-    let mut render = StreamRender::new();
-    let first = stream(&mut render, "```py");
+    let mut stream = StreamRender::new();
+    let first = drain(&mut stream, "```py");
     assert_eq!(first, vec!["● ".to_string()]);
 }
 
@@ -1005,16 +951,16 @@ fn a_tall_unsettled_tail_follows_the_row_cap() {
     // `ui::stream_preview_max_rows` 正是边界所传的值。
     let full = format!("```py\nx = [{}]", "1234567890, ".repeat(60));
     let width = 30;
-    let mut render = StreamRender::new();
-    let settled = render.commit(&full, width);
+    let mut stream = StreamRender::new();
+    let settled = stream.commit(&full, width);
     assert!(settled.is_empty(), "the open code line is withheld whole");
-    let uncapped = render.preview(&full, width, usize::MAX);
+    let uncapped = stream.preview(&full, width, usize::MAX);
     assert!(
         uncapped.len() > 6,
         "the withheld line really does wrap tall: {}",
         uncapped.len()
     );
-    let capped: Vec<String> = render.preview(&full, width, 6).iter().map(plain).collect();
+    let capped: Vec<String> = stream.preview(&full, width, 6).iter().map(plain).collect();
     assert_eq!(capped.len(), 6, "the cap bounds the strip");
     assert_eq!(
         capped,
