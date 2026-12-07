@@ -110,8 +110,11 @@ pub fn preview_rows(app: &App, width: u16) -> u16 {
 /// 旧实现只扣输入框、状态和页脚，把余量全给表格，于是表格中途打开 `/` 调色板
 /// 会需要终端放不下的行，把输入框挤出屏幕。
 ///
+/// 余量本身也以 [`PREVIEW_MAX_ROWS`] 封顶，因此实时区在长流式回合里不会吃掉
+/// 整屏：屏幕顶部始终留着已提交的对话，滚轮可回看。
+///
 /// `height` 是实时区域可用行数：边界层传屏幕高度，渲染内部传 `area.height`，
-/// 二者构造一致 —— 未被钳制时区域恰等于各部分之和。
+/// 二者构造一致。
 #[must_use]
 pub fn preview_budget(app: &App, width: u16, height: u16) -> u16 {
     preview_room(height, rows_outside_preview(app, width))
@@ -178,9 +181,24 @@ impl RowLedger {
     }
 }
 
-/// 付清 `other` 后留给预览槽的行数（含槽自身尾部间隔）。
+/// 预览槽的绝对上限，与终端多高无关。
+///
+/// 预览是**正在成形的尾部**，不是阅读器：超过这个行数的内容，要么已经提交
+/// 进 scrollback，要么用 Ctrl+O / 工具结果页看全。没有这个上限，一次长流式
+/// 回合（成形的表格、大型并行批次）会把实时区撑满整屏——光标被钉在最底部，
+/// 上面的已提交历史一行不剩，滚轮回看也看不到任何东西（用户报告）。
+/// 终端再高也只借出 [`PREVIEW_MAX_ROWS`] 行，其余留给对话。
+pub const PREVIEW_MAX_ROWS: u16 = 10;
+
+/// 付清 `other` 后留给预览槽的行数（含槽自身尾部间隔），并以
+/// [`PREVIEW_MAX_ROWS`] 封顶。
 const fn preview_room(height: u16, other: u16) -> u16 {
-    height.saturating_sub(other.saturating_add(GAP_ROWS))
+    let room = height.saturating_sub(other.saturating_add(GAP_ROWS));
+    if room < PREVIEW_MAX_ROWS {
+        room
+    } else {
+        PREVIEW_MAX_ROWS
+    }
 }
 
 /// 把 `want` 压进 [`preview_room`]。`render_strip_above` 用它处理 [`view_split`]

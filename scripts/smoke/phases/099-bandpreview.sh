@@ -20,8 +20,13 @@ for band_key in "/" "?" "@s"; do
 	submit "$sid" "response again but now with table"
 
 	# The block must be genuinely taller than the region's slack: at 51
-	# columns the demo table's fifth record is well past that point.
-	if ! wait_for 25 "$sid" -F "Shell Command"; then
+	# columns each record renders as four stacked lines, and the preview slot
+	# is capped at `PREVIEW_MAX_ROWS` (10) so the whole terminal stays
+	# scrollable — the fifth record fills it. Wait for that record by name:
+	# an early one (`Shell Command`, record four) drops out of the tail as
+	# later records stream, and a late one (`Regex`) lands too close to the
+	# turn's end for the band to open mid-stream.
+	if ! wait_for 25 "$sid" -F "Name: JavaScript"; then
 		fail "the table demo never streamed past the region's slack"
 	fi
 

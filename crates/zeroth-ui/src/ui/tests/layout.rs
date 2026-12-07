@@ -6,7 +6,7 @@ use super::*;
 /// ——在这里钉死，构建器若增删一行，高度测试就会失败
 /// （`key_onboarding_lines`）。
 const LOGIN_KEY_ROWS: u16 = 7;
-use crate::ui::layout::live_layout;
+use crate::ui::layout::{PREVIEW_MAX_ROWS, live_layout};
 use crate::ui::theme::{
     GAP_ROWS, HOOKS_DETAIL_HINT, HOOKS_HINT, INPUT_CHROME_ROWS, LIVE_MIN_HEIGHT, MENU_MAX_ROWS,
     MODEL_INDENT, STATUS_GAP_ROWS, STATUS_ROWS,
@@ -143,14 +143,24 @@ fn preview_rows_reports_the_injected_stream_preview_height() {
 #[test]
 fn stream_preview_max_rows_leaves_room_for_the_chrome() {
     // 边界传给 `preview` 的上限：屏幕高度减去实时区其余应占的部分——
-    // 这里是预览自身的空行、状态行及其空行，以及输入框。
+    // 这里是预览自身的空行、状态行及其空行，以及输入框——并以
+    // `PREVIEW_MAX_ROWS` 封顶：高终端也不会把整屏借给预览，否则已提交的
+    // 历史与滚轮回看都没有位置。
     let mut state = App::new();
     state.begin_stream();
     state.push_chunk("hi");
     assert_eq!(
         stream_preview_max_rows(&state, 40, 24),
-        usize::from(24 - GAP_ROWS - STATUS_ROWS - STATUS_GAP_ROWS - LIVE_MIN_HEIGHT)
+        usize::from(PREVIEW_MAX_ROWS),
+        "a tall screen lends the preview no more than its ceiling"
     );
+    // 短屏仍按其余部分付清后的余量走，不因封顶而多要行。
+    let short = stream_preview_max_rows(&state, 40, 8);
+    assert!(
+        short < usize::from(PREVIEW_MAX_ROWS),
+        "short screen: {short}"
+    );
+    assert_eq!(short, usize::from(preview_budget(&state, 40, 8)));
     // 终端小到连外框都放不下时，预览什么都不画，而不是预留并不存在的行。
     assert_eq!(stream_preview_max_rows(&state, 40, 4), 0);
 }
@@ -1107,7 +1117,8 @@ fn the_preview_budget_pays_the_band_before_the_preview() {
     // 索要终端并不存在的行，输入框就被挤没了。预算应是区域付清其余每一行
     // 之后剩下的部分——调色板的行因此从中扣除。
     let mut state = table_app(30);
-    let (width, height) = (51, 24);
+    // 取一个低于封顶的终端，调色板的每一行才真的从预算里扣。
+    let (width, height) = (51, 15);
     let bare = preview_budget(&state, width, height);
     state.editor.input = TextArea::from_text("/");
     state.command_menu = Some(zeroth_app::app::CommandMenu::new(0));
@@ -1178,10 +1189,22 @@ fn a_forming_table_under_the_palette_keeps_the_composer() {
         "the strip took exactly the rows left over"
     );
     assert_eq!(
-        strip.height + input.height + band_area.height,
-        height,
-        "and the region fills the terminal"
+        preview, PREVIEW_MAX_ROWS,
+        "the tall table previews up to its ceiling, not the whole screen"
     );
+    let region_rows = strip.height + input.height + band_area.height + footer;
+    assert_eq!(region_rows, region, "the region's rows still add up");
+    assert!(
+        region < height,
+        "the live region stops short of the terminal: {region} of {height}"
+    );
+    assert!(
+        height - region >= 1,
+        "committed history keeps a viewport above it: {} rows",
+        height - region
+    );
+    // 调色板本身也占行，所以这里只剩一行历史；没有带时（见
+    // `the_preview_budget_pays_the_band_before_the_preview`）余量更大。
 }
 
 #[test]
@@ -1206,8 +1229,31 @@ fn a_tall_tool_queue_yields_to_the_composer_too() {
         "the batch really does want more rows than the terminal has: {want}"
     );
     let preview = fitted_preview_rows(&state, width, height);
+    assert_eq!(
+        preview, PREVIEW_MAX_ROWS,
+        "the batch previews up to the ceiling, not past it"
+    );
+    // 真实管线交给区域的行数是 `live_height`，不是整个终端——其余行是已
+    // 提交的对话。
+    let region = live_height(
+        &state.editor.input,
+        width,
+        height,
+        strip_has_status(&state),
+        preview,
+        0,
+        0,
+        0,
+        0,
+        footer_rows(&state, 0),
+        0,
+    );
+    assert!(
+        region < height,
+        "history stays visible: {region} of {height}"
+    );
     let [_, _, input, _, _] = live_layout(
-        Rect::new(0, 0, width, height),
+        Rect::new(0, 0, width, region),
         strip_has_status(&state),
         preview,
         0,
