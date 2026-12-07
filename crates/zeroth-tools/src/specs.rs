@@ -293,7 +293,11 @@ pub const ASK_TOOL_DISPLAY: &str = "AskUserQuestion";
 pub(crate) fn grep_spec() -> Value {
     function_spec(
         GREP_TOOL,
-        "Search file contents with a regex pattern in-process (faster than bash rg/grep and parallel-safe with read/glob).",
+        "Search file contents by regex. Honours .gitignore and skips target/, \
+         node_modules/, .venv/ and __pycache__/, so you do not need to exclude \
+         build output yourself. Each returned line is clipped to 300 characters \
+         (long minified lines end in '…'); Read the file when you need one in \
+         full. Stops at the limit and says so. Prefer this over bash grep.",
         json!({
             "type": "object",
             "additionalProperties": false,
@@ -312,7 +316,9 @@ pub(crate) fn grep_spec() -> Value {
 pub(crate) fn glob_spec() -> Value {
     function_spec(
         GLOB_TOOL,
-        "Find files matching a glob pattern in-process (faster than bash find/ls and parallel-safe with read/grep).",
+        "Find files by glob pattern. Honours .gitignore and skips target/, \
+         node_modules/, .venv/ and __pycache__/, so the list is what the project \
+         itself considers source. Prefer this over bash find/ls.",
         json!({
             "type": "object",
             "additionalProperties": false,
