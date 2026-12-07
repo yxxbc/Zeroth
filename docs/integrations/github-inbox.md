@@ -100,7 +100,8 @@ discovered ──(匹配 @代号)──> received ──(本机确认)──> co
 ## 七、实现顺序
 
 1. **存储与状态机**（纯逻辑，无网络）：`inbox.json` 的读写、哈希、状态迁移。
-   测试对应上面第 3、6 条。**已实现**：`crates/zeroth-inbox/src/{lib,tests}.rs`。
+   测试对应上面第 3、6 条。**已实现**：`crates/zeroth-inbox/src/{lib,tests}.rs`；
+   落盘在 `store.rs`（原子写、`0o600`、版本号；损坏的文件报错而不是当成空收件箱）。
 2. **解析**：`@代号` 的段落匹配 + PR 剔除 + 代码块/引用块跳过。测试对应第 1、2 条。
    **已实现**：`crates/zeroth-inbox/src/mention.rs`（`mentions` / `wants_task`；
    代码块、缩进代码、引用块、行内代码都跳过，边界按 token 判定）。

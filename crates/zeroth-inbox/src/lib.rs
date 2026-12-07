@@ -16,12 +16,14 @@ use serde::{Deserialize, Serialize};
 
 mod mention;
 mod poller;
+mod store;
 
 pub use self::mention::{mentions, wants_task};
 pub use self::poller::{
     DEFAULT_INTERVAL, Feed, FetchError, Issue, MAX_BACKOFF, Poller, Response, Transport,
     parse_issues,
 };
+pub use self::store::Store;
 
 /// Which issue a task came from. The pair is the identity GitHub itself uses
 /// for the same issue inside one repository.
