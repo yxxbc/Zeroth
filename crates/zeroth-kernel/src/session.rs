@@ -1535,8 +1535,16 @@ pub fn append_session_title(path: &Path, title: &str, stamp: &str) -> std::io::R
     if row.is_empty() {
         return Ok(());
     }
+    // ONE write, not `writeln!`: the recorder appends to the same rollout from
+    // the turn thread, and `write_fmt` can issue several `write` calls (the row,
+    // then the newline). With `O_APPEND` each call lands at end-of-file, so the
+    // recorder's line could slip between the row and its newline — producing a
+    // line with trailing characters that no reader can parse (caught by
+    // `tests/headless.rs`). A single `write_all` under `O_APPEND` is atomic.
     let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
-    writeln!(file, "{row}")?;
+    let mut bytes = row.into_bytes();
+    bytes.push(b'\n');
+    file.write_all(&bytes)?;
     Ok(())
 }
 

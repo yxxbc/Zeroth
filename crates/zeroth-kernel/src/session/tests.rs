@@ -1928,3 +1928,49 @@ fn extract_summary_details_counts_messages_and_builds_snippets() {
     assert!(!snippet[1].is_user);
     assert_eq!(snippet[2].text, "! cargo test");
 }
+
+#[test]
+fn a_title_append_never_lands_inside_another_writer_s_line() {
+    // 真实缺陷（`tests/headless.rs` 偶发）：标题由后台线程追加，recorder 同时
+    // 在回合线程追加。`writeln!` 会分两次 `write`（行、换行），`O_APPEND` 下
+    // 另一次写入可以正好落在两者之间，拼出一行"合法 JSON + 尾随垃圾"——读的
+    // 时候整行解析失败。现在每次追加是**一次** `write_all`，`O_APPEND` 保证
+    // 两次追加不会交错。
+    let dir = std::env::temp_dir().join(format!(
+        "zeroth-title-race-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("rollout.jsonl");
+    std::fs::write(&path, "").expect("empty rollout");
+
+    let writers: Vec<_> = (0..4)
+        .map(|thread| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                for i in 0..50 {
+                    super::append_session_title(
+                        &path,
+                        &format!("thread {thread} title {i}"),
+                        "2026-12-08T00:00:00Z",
+                    )
+                    .expect("append");
+                }
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.join().expect("writer thread");
+    }
+
+    let text = std::fs::read_to_string(&path).expect("read back");
+    for line in text.lines() {
+        serde_json::from_str::<serde_json::Value>(line)
+            .unwrap_or_else(|error| panic!("a torn line: {error} in {line:?}"));
+    }
+    assert_eq!(text.lines().count(), 200, "every append is one line");
+    std::fs::remove_dir_all(&dir).ok();
+}
