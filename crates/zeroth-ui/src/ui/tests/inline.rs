@@ -377,3 +377,71 @@ fn a_markdown_link_to_a_local_path_resolves_against_the_policy() {
         );
     }
 }
+
+#[test]
+fn a_style_change_inside_a_cjk_word_wraps_without_splitting_a_character() {
+    // 报告：折行时 panic，`end byte index 137 is not a char boundary`，
+    // 断在 '“' 里。词里样式一变切成两个片段，`split_atoms` 的游标却从原子
+    // 起点起算，片段末端被整体挪前，切片端点掉进多字节字符。
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    let segments = vec![
+        ("a".to_string(), Style::default()),
+        ("果“好”".to_string(), bold),
+    ];
+    for width in [1, 4, 80] {
+        let rows = wrap_inline(&segments, width);
+        let text: String = rows
+            .iter()
+            .flatten()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(text, "a果“好”", "宽 {width} 时字符不被切开");
+    }
+}
+
+#[test]
+fn styled_wrapping_never_panics_on_any_character_boundary() {
+    // 上面的回归只钉了一个具体字符串。这条是**属性**：任意样式切分、任意
+    // 文本（多字节、标点、宽字形）、任意宽度都不能 panic，拼回来还必须与
+    // 原文逐字相同——切片端点落在多字节字符中间就是 panic 的来源。
+    let styles = [
+        Style::default(),
+        Style::new().add_modifier(Modifier::BOLD),
+        Style::new().fg(ratatui::style::Color::Red),
+    ];
+    let texts = [
+        "a果“好”",
+        "如果第 1 点里还看到「两段折成一行」或者某段仍摊开着",
+        "引号“和”之间，逗号、句号。",
+        "한국어 텍스트입니다",
+        "日本語のテキストです。",
+        "emoji 👨‍👩‍👧‍👦 与 é",
+    ];
+    for text in texts {
+        for split in 0..text.chars().count() {
+            let at = text
+                .char_indices()
+                .nth(split)
+                .map_or(text.len(), |(idx, _)| idx);
+            for (lhs, rhs) in [(at, &text[at..]), (0, text)].iter().map(|(a, b)| (*a, *b)) {
+                let segments = vec![
+                    (text[..lhs].to_string(), styles[0]),
+                    (rhs.to_string(), styles[1]),
+                ];
+                for width in [1u16, 2, 3, 5, 8, 13, 21, 40] {
+                    let rows = wrap_inline(&segments, width);
+                    let joined: String = rows
+                        .iter()
+                        .flatten()
+                        .map(|span| span.content.as_ref())
+                        .collect::<String>()
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect();
+                    let expected: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+                    assert_eq!(joined, expected, "width {width} changed: {text:?}");
+                }
+            }
+        }
+    }
+}

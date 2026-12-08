@@ -384,7 +384,10 @@ fn split_atoms(word: &[(String, Style)]) -> Vec<Vec<(String, Style)>> {
     for slice in crate::ui::wrap::break_atoms(&text) {
         let end = at + slice.len();
         let mut atom: Vec<(String, Style)> = Vec::new();
-        let mut cursor = at;
+        // 游标是片段在整词里的绝对偏移，必须从 0 起算。从 `at` 起算会把每个
+        // 片段末端整体挪前 `at` 字节，切片端点落到多字节字符中间（报告：
+        // `end byte index 137 is not a char boundary`，断在 '“' 里）。
+        let mut cursor = 0usize;
         for (piece, style) in word {
             let piece_end = cursor + piece.len();
             if piece_end <= cursor {
