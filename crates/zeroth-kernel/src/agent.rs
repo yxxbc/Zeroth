@@ -1604,19 +1604,33 @@ fn tool_start_event(
 
 /// 发送给模型时始终完整保留的最近工具调用轮次数，避免短中程排查回看代码时被迫重读。
 const KEEP_RECENT_TOOL_ROUNDS: usize = 5;
+/// 再往前这么多轮仍保留头尾：它们是"刚才的工作"，细节还有用。
+const NEAR_TOOL_ROUNDS: usize = 20;
 /// 所有工具输出总字节数超过该预算时，才启动早期工具结果折叠。
+///
+/// 为什么按**体积**而不是按轮数：每次请求都要把整份上下文发上去，`cached`
+/// 只省模型侧的 prefill，**不省上传**。一次 2.8 MB 的请求在 2 Mbit/s 的上行上
+/// 就是 11 秒的"没有反应"——用户量到的 10 秒正是这个，不是 provider 慢
+/// （同一会话的用量记录里 99% 的输入命中缓存）。折叠把最老的输出降到几百字节，
+/// 上传量落到几百 KB。
 const TOTAL_TOOL_BYTES_BUDGET: usize = 48 * 1024;
-/// 超过该字节数的早期工具结果才会被折叠。
-const OLD_TOOL_PRUNE_THRESHOLD: usize = 4_096;
-/// 折叠早期工具结果时保留的头部字节数。
-const OLD_TOOL_HEAD_BYTES: usize = 512;
-/// 折叠早期工具结果时保留的尾部字节数。
-const OLD_TOOL_TAIL_BYTES: usize = 256;
+/// 折叠早期工具结果时保留的头部字节数（近层）。
+const NEAR_TOOL_HEAD_BYTES: usize = 512;
+/// 折叠早期工具结果时保留的尾部字节数（近层）。
+const NEAR_TOOL_TAIL_BYTES: usize = 256;
+/// 更老的层只留开头一点点：几十轮之前的输出几乎不再被直接引用。
+const FAR_TOOL_HEAD_BYTES: usize = 160;
+/// 更老的层不留尾巴——尾巴属于"刚才"。
+const FAR_TOOL_TAIL_BYTES: usize = 0;
 
 /// 对早期轮次中体积过大的工具输出做头尾折叠，仅用于本次请求视图，
 /// 不修改持久化与回放用的原始 `messages`。
+///
+/// 分层按**距末尾的轮数**取样，而不是按体积挑：折叠集合必须随上下文增长单调
+/// 扩张，否则同一个老条目有时折叠、有时不折叠，前缀缓存每次都要重算
+/// （`docs/providers/prompt-caching.md`）。最近 [`KEEP_RECENT_TOOL_ROUNDS`] 轮原样；
+/// 再往前到 [`NEAR_TOOL_ROUNDS`] 轮留头尾；更老的只留开头。
 fn prune_old_tool_results(messages: &[ChatMessage]) -> Option<Vec<ChatMessage>> {
-    // 先检查总工具输出体积，未超预算时不折叠任何历史输出。
     let total_tool_bytes: usize = messages
         .iter()
         .filter(|m| m.role == "tool")
@@ -1628,29 +1642,35 @@ fn prune_old_tool_results(messages: &[ChatMessage]) -> Option<Vec<ChatMessage>> 
     if total_tool_bytes <= TOTAL_TOOL_BYTES_BUDGET {
         return None;
     }
-    // 按带有 tool_calls 的 assistant 消息划分轮次，完整保留最近 N 轮内的所有并行工具结果。
     let round_starts: Vec<usize> = messages
         .iter()
         .enumerate()
         .filter(|(_, m)| m.role == "assistant" && !m.tool_calls.is_empty())
         .map(|(i, _)| i)
         .collect();
-    if round_starts.len() <= KEEP_RECENT_TOOL_ROUNDS {
+    let rounds = round_starts.len();
+    if rounds <= KEEP_RECENT_TOOL_ROUNDS {
         return None;
     }
-    let cutoff = round_starts[round_starts.len() - KEEP_RECENT_TOOL_ROUNDS];
+    let near_cutoff = round_starts[rounds.saturating_sub(NEAR_TOOL_ROUNDS)];
+    let keep_cutoff = round_starts[rounds - KEEP_RECENT_TOOL_ROUNDS];
     let mut cloned: Option<Vec<ChatMessage>> = None;
-    for (idx, msg) in messages[..cutoff].iter().enumerate() {
+    for (idx, msg) in messages[..keep_cutoff].iter().enumerate() {
         if msg.role != "tool" {
             continue;
         }
         let zeroth_providers::wire::MessageContent::Text(text) = &msg.content else {
             continue;
         };
-        if text.len() <= OLD_TOOL_PRUNE_THRESHOLD {
+        let (head, tail) = if idx < near_cutoff {
+            (FAR_TOOL_HEAD_BYTES, FAR_TOOL_TAIL_BYTES)
+        } else {
+            (NEAR_TOOL_HEAD_BYTES, NEAR_TOOL_TAIL_BYTES)
+        };
+        let folded = fold_tool_text(text, head, tail);
+        if folded.len() >= text.len() {
             continue;
         }
-        let folded = fold_tool_text(text);
         let list = cloned.get_or_insert_with(|| messages.to_vec());
         list[idx].content = zeroth_providers::wire::MessageContent::Text(folded);
     }
@@ -1658,12 +1678,12 @@ fn prune_old_tool_results(messages: &[ChatMessage]) -> Option<Vec<ChatMessage>> 
 }
 
 /// 按 UTF-8 字符边界截取工具文本的头尾，并在中间标明省略字节数。
-fn fold_tool_text(text: &str) -> String {
-    let mut head_end = OLD_TOOL_HEAD_BYTES.min(text.len());
+fn fold_tool_text(text: &str, head_bytes: usize, tail_bytes: usize) -> String {
+    let mut head_end = head_bytes.min(text.len());
     while head_end > 0 && !text.is_char_boundary(head_end) {
         head_end -= 1;
     }
-    let mut tail_start = text.len().saturating_sub(OLD_TOOL_TAIL_BYTES);
+    let mut tail_start = text.len().saturating_sub(tail_bytes);
     while tail_start < text.len() && !text.is_char_boundary(tail_start) {
         tail_start += 1;
     }

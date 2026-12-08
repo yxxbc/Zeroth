@@ -4282,3 +4282,57 @@ fn repeat_tracker_warns_on_duplicate_readonly_calls() {
     let note = tracker.record_and_note(&call);
     assert!(note.is_some(), "second identical Read should trigger note");
 }
+
+#[test]
+fn older_tool_outputs_are_folded_in_tiers_so_the_request_stays_small() {
+    // 用户报的 10 秒不是 provider 慢，是请求体大：整份上下文每回合都要上传，
+    // 而缓存只省 prefill、不省上传。老输出必须按"距末尾多少轮"分层折叠，
+    // 而且折叠结果随上下文增长**不变**（前缀缓存才对得上）。
+    fn text_of(msg: &ChatMessage) -> &str {
+        match &msg.content {
+            zeroth_providers::MessageContent::Text(s) => s.as_str(),
+            _ => panic!("expected text content"),
+        }
+    }
+    let body = "x".repeat(2_000);
+    let build = |rounds: usize| {
+        let mut msgs = vec![ChatMessage::user("start")];
+        for round in 0..rounds {
+            msgs.push(ChatMessage::assistant_tool_calls(
+                "",
+                vec![zeroth_providers::wire::ToolCallSpec::function(
+                    format!("c{round}"),
+                    "read",
+                    "{}",
+                )],
+            ));
+            msgs.push(ChatMessage::tool_result(format!("c{round}"), &body));
+        }
+        msgs
+    };
+    let tool_index = |round: usize| 2 + round * 2;
+    let msgs = build(30);
+    let pruned = super::prune_old_tool_results(&msgs).expect("the request is over budget");
+    // 最早的一层：只留开头。
+    assert!(
+        text_of(&pruned[tool_index(0)]).len() <= super::FAR_TOOL_HEAD_BYTES + 80,
+        "the oldest output keeps its head only: {}",
+        text_of(&pruned[tool_index(0)]).len()
+    );
+    // 近层（第 6–20 轮前）：头 + 尾。
+    assert!(
+        text_of(&pruned[tool_index(12)]).len()
+            <= super::NEAR_TOOL_HEAD_BYTES + super::NEAR_TOOL_TAIL_BYTES + 80
+    );
+    // 最近 5 轮原样。
+    assert_eq!(text_of(&pruned[tool_index(29)]), body);
+    assert_eq!(text_of(&pruned[tool_index(25)]), body);
+    // 单调：上下文再长一轮，同一个老条目的折叠文本逐字相同。
+    let grown = build(31);
+    let pruned_more = super::prune_old_tool_results(&grown).expect("still over budget");
+    assert_eq!(
+        text_of(&pruned_more[tool_index(3)]),
+        text_of(&pruned[tool_index(3)]),
+        "an old fold must not change as the context grows"
+    );
+}

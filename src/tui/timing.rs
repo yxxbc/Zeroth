@@ -65,6 +65,33 @@ pub(crate) fn record(label: &str, elapsed: Duration) {
     }
 }
 
+/// Append one line carrying a **value** (bytes, count) rather than a duration,
+/// under the same `ZEROTH_TIMING` switch as [`record`]. The request-size probe
+/// needs numbers a stopwatch cannot give: how many bytes this turn is about to
+/// upload.
+pub(crate) fn note(label: &str, value: u64) {
+    let Ok(target) = std::env::var("ZEROTH_TIMING") else {
+        return;
+    };
+    if target.is_empty() || target == "0" || target.eq_ignore_ascii_case("false") {
+        return;
+    }
+    let path = if target == "1" || target.eq_ignore_ascii_case("true") {
+        std::env::temp_dir().join("zeroth-timing.log")
+    } else {
+        std::path::PathBuf::from(target)
+    };
+    let line = format!("{} {label}: {value}\n", super::host::utc_stamp());
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = file.write_all(line.as_bytes());
+        let _ = file.flush();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
