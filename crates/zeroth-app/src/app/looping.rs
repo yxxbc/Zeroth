@@ -242,7 +242,7 @@ impl super::App {
     /// Recompute the strip's automation line (`docs/ui/schedule.md`).
     ///
     /// Called once a frame by the boundary with the time left on the armed
-    /// wakeup — the [`set_status_times`](App::set_status_times) pattern, so the
+    /// wakeup — the [`set_status_times`](super::App::set_status_times) pattern, so the
     /// countdown ticks without the UI holding a clock. It derives from
     /// `active_loop`/`active_goal` on every call and stores only the rendered
     /// view: there is never a second copy of the loop state to keep in step.
