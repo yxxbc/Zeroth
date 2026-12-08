@@ -296,7 +296,8 @@ pub fn strip_has_status(app: &App) -> bool {
 /// `live_layout` 和 `input_box`，只写一次，预留与绘制才不会矛盾。
 #[must_use]
 pub fn hang_rows(app: &App, width: u16) -> u16 {
-    super::tasks::task_rows(app, width)
+    super::schedule::schedule_rows(app, width)
+        .saturating_add(super::tasks::task_rows(app, width))
         .saturating_add(super::tips::tip_rows(app, width))
         .saturating_add(super::offline::offline_rows(app, width))
 }

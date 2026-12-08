@@ -852,6 +852,72 @@ pub fn status_shells_running(count: usize) -> String {
     }
 }
 
+// --- 自动化（定时唤醒 / 循环 / 目标） ---
+
+/// `/loop` 行首的标签。
+pub fn schedule_loop_tag() -> &'static str {
+    match lang() {
+        Lang::En => "loop",
+        Lang::Zh => "循环",
+    }
+}
+
+/// 单次唤醒（没有 `/loop`）行首的标签。
+pub fn schedule_wakeup_tag() -> &'static str {
+    match lang() {
+        Lang::En => "wakeup",
+        Lang::Zh => "唤醒",
+    }
+}
+
+/// `/goal` 行首的标签。
+pub fn schedule_goal_tag() -> &'static str {
+    match lang() {
+        Lang::En => "goal",
+        Lang::Zh => "目标",
+    }
+}
+
+/// 固定间隔的说明。
+pub fn schedule_every(interval: &str) -> String {
+    match lang() {
+        Lang::En => format!("every {interval}"),
+        Lang::Zh => format!("每 {interval}"),
+    }
+}
+
+/// 已武装的定时唤醒还剩多久。
+pub fn schedule_next_wakeup(remaining: &str) -> String {
+    match lang() {
+        Lang::En => format!("next wakeup in {remaining}"),
+        Lang::Zh => format!("下次唤醒 {remaining}"),
+    }
+}
+
+/// 循环在跑，但此刻没有武装的定时器（回合正在跑，或动态循环还没排下一次）。
+pub fn schedule_waiting() -> &'static str {
+    match lang() {
+        Lang::En => "waiting for the next wakeup",
+        Lang::Zh => "等待下次唤醒",
+    }
+}
+
+/// 循环/目标跑到第几轮。
+pub fn schedule_round(round: usize, cap: usize) -> String {
+    match lang() {
+        Lang::En => format!("round {round} of {cap}"),
+        Lang::Zh => format!("第 {round}/{cap} 轮"),
+    }
+}
+
+/// 定时唤醒里的取消提示：告诉用户谁能让它停下。
+pub fn schedule_cancel_hint() -> &'static str {
+    match lang() {
+        Lang::En => "the model stops it with schedule_wakeup stop=true",
+        Lang::Zh => "由模型用 schedule_wakeup stop=true 停止",
+    }
+}
+
 // --- 杂项提示 ---
 
 pub fn compacted_notice() -> &'static str {

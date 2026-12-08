@@ -580,6 +580,11 @@ pub(super) fn strip_lines(
     // (app, width) as `task_rows` — the checklist's half of `hang_rows` — so
     // the reserved rows and the painted ones agree by construction.
     let tasks = super::tasks::task_lines(app, width);
+    // The automation row: what a `/loop` or `/goal` is doing and when the next
+    // wakeup fires (`docs/ui/schedule.md`). It outlives the turn — the whole
+    // point is to be visible while the session sits idle waiting on the timer —
+    // so it renders in both branches below.
+    let schedule = super::schedule::schedule_lines(app, width);
     let has_status = strip_has_status(app);
     if has_status {
         // The live status line, just above the box while a turn is in flight
@@ -611,14 +616,18 @@ pub(super) fn strip_lines(
         // no wait, the tip, once the turn has run a few seconds
         // (docs/ui/tips.md).
         lines.extend(super::offline::status_offline_lines(app, width));
+        lines.extend(schedule);
         lines.extend(tasks);
         lines.extend(super::tips::status_tip_lines(app, width));
         lines.push(Line::default()); // STATUS_GAP_ROWS
-    } else if !tasks.is_empty() {
+    } else if !tasks.is_empty() || !schedule.is_empty() {
         // No status line to hang from (the turn is over, or a `!` shell run
         // owns the strip): the standalone block — its count line over the
         // rows — sits at the strip top instead, so a plan with work left
         // stays visible while the user reads and types (docs/tools/task-tools.md).
+        // The automation row joins it here: an armed wakeup is most useful to
+        // see exactly when nothing else is happening (`docs/ui/schedule.md`).
+        lines.extend(schedule);
         lines.extend(tasks);
         lines.push(Line::default());
     }

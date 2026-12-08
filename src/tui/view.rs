@@ -481,6 +481,13 @@ fn frame_history(app: &App, view: &mut ConversationView, width: u16) {
 /// 回合进行中时 live 状态多久重新布置下一次动画帧：驱动动词的 shimmer 扫动，并在无事件的暂停期间保持计时器前进。
 pub(crate) const STATUS_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(80);
 
+/// How often the automation row redraws while a wakeup is armed
+/// (`docs/ui/schedule.md`). The countdown is in whole seconds; waking twice a
+/// second keeps the step visually on time without a per-frame cost. Only armed
+/// sessions pay it — an idle session with no timer still sleeps.
+pub(crate) const SCHEDULE_FRAME_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(500);
+
 /// 清除重建（`/clear`、resize、历史回退）重新渲染到 scrollback 的行数上限。清除会丢弃终端自己的 scrollback，因此整个会话都从历史重建——这里设上限，使病态长的会话不会让一次 resize 变成无界写入。以相同方式限制其 resize reflow（每终端 1k–10k 行）；对于任何真实会话，10k 实际上就是“全部”。
 pub(crate) const RESIZE_REFLOW_MAX_ROWS: usize = 10_000;
 
@@ -1416,6 +1423,11 @@ impl Session<'_> {
         if self.conversation.app.wants_animation_frames() {
             self.frame.schedule_frame_in(STATUS_FRAME_INTERVAL);
         }
+        // 武装了定时唤醒时，倒计时每秒要走一格：否则等待期间屏幕完全静止，
+        // 用户看不出定时器还活着、还有多久（docs/ui/schedule.md）。
+        if self.conversation.loop_deadline.is_some() {
+            self.frame.schedule_frame_in(SCHEDULE_FRAME_INTERVAL);
+        }
         Ok(())
     }
 
@@ -1451,6 +1463,13 @@ impl super::conversation::Conversation {
         self.app.set_pulse(now);
         // 打开的 read/search 组的 `⎿` 行在同一时钟上逐步遍历其调用，每个值保持足够长的时间以便阅读（docs/ui/tool-groups.md *The hint row*）。
         self.app.advance_group_hint(now);
+        // 自动化行（`/loop` / `/goal`）的倒计时：边界每帧把"离下一次唤醒还有多久"
+        // 交出去，UI 不持有时钟（docs/ui/schedule.md）。没有武装的定时器就交 None
+        // ——模型可能在上一轮里刚刚取消，这里不替它保留一个假数字。
+        let remaining = self
+            .loop_deadline
+            .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
+        self.app.refresh_schedule_view(remaining);
     }
 }
 

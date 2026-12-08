@@ -72,6 +72,7 @@ mod permission_view;
 mod reasoning;
 mod resume_view;
 mod scene;
+mod schedule;
 mod scrollbar;
 mod search;
 mod secrets_view;

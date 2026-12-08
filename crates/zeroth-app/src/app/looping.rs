@@ -69,6 +69,63 @@ pub enum GoalCommand {
     Help,
 }
 
+/// What the strip shows about automation (`docs/ui/schedule.md`): the active
+/// `/loop` or `/goal`, and — when a timer is armed — how long until the next
+/// wakeup.
+///
+/// Pure data. The boundary stamps `remaining` once a frame, exactly the way
+/// [`super::App::set_status_times`] stamps the turn clock: the countdown ticks
+/// without the UI owning a clock, and a test can put any instant in it.
+///
+/// This exists because the frontend used to show **nothing**: a session could
+/// be armed for a wakeup in fifty minutes, or be cancelled, and the screen
+/// looked the same (reported). Automation the user cannot see is automation
+/// they cannot trust.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleStatus {
+    /// The `/loop` mode, when a loop is running.
+    pub loop_mode: Option<LoopMode>,
+    /// Rounds this loop has already run (1-based inside the prompt, shown as
+    /// "round {n} of the cap").
+    pub loop_rounds: usize,
+    /// The fixed interval, when the loop is `every N`.
+    pub loop_interval_secs: Option<u64>,
+    /// The `/goal` round, when a goal is running.
+    pub goal_round: Option<usize>,
+    /// Time until the armed wakeup; `None` when no timer is set (the turn is
+    /// running, or a dynamic loop has not asked for the next one yet).
+    pub remaining: Option<std::time::Duration>,
+}
+
+impl ScheduleStatus {
+    /// Build the display state from the live panels, or `None` when neither
+    /// automation is running.
+    #[must_use]
+    pub fn from_state(
+        loop_state: Option<&LoopState>,
+        goal: Option<&GoalState>,
+        remaining: Option<std::time::Duration>,
+    ) -> Option<Self> {
+        let loop_mode = loop_state.map(|state| state.mode);
+        // A bare wakeup — `schedule_wakeup` called outside `/loop` — is a real
+        // timer too: it must be visible, or the one-shot would be as invisible
+        // as the loop used to be.
+        if loop_mode.is_none() && goal.is_none() && remaining.is_none() {
+            return None;
+        }
+        Some(Self {
+            loop_mode,
+            loop_rounds: loop_state.map_or(0, |state| state.rounds),
+            loop_interval_secs: loop_state.and_then(|state| state.interval_secs),
+            goal_round: goal.map(|state| state.round),
+            // A goal's next round is not a timer: a goal never carries a
+            // countdown, so it can never show a frozen or invented one. A bare
+            // wakeup keeps its own.
+            remaining: if goal.is_some() { None } else { remaining },
+        })
+    }
+}
+
 /// Active `/goal` state tracked by [`super::App`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalState {
@@ -179,6 +236,30 @@ pub fn parse_interval_secs(token: &str) -> Option<u64> {
         _ => return None,
     };
     value.checked_mul(mult)
+}
+
+impl super::App {
+    /// Recompute the strip's automation line (`docs/ui/schedule.md`).
+    ///
+    /// Called once a frame by the boundary with the time left on the armed
+    /// wakeup — the [`set_status_times`](App::set_status_times) pattern, so the
+    /// countdown ticks without the UI holding a clock. It derives from
+    /// `active_loop`/`active_goal` on every call and stores only the rendered
+    /// view: there is never a second copy of the loop state to keep in step.
+    pub fn refresh_schedule_view(&mut self, remaining: Option<std::time::Duration>) {
+        let view = ScheduleStatus::from_state(
+            self.panels.active_loop.as_ref(),
+            self.panels.active_goal.as_ref(),
+            remaining,
+        );
+        self.panels.schedule = view;
+    }
+
+    /// The automation line's state, `None` when nothing is scheduled.
+    #[must_use]
+    pub const fn schedule(&self) -> Option<&ScheduleStatus> {
+        self.panels.schedule.as_ref()
+    }
 }
 
 #[cfg(test)]

@@ -27,6 +27,7 @@ mod hooks_menu;
 mod input_history;
 mod keys;
 mod login;
+mod looping;
 mod model_picker;
 mod permission;
 mod queue;

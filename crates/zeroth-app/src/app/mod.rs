@@ -98,7 +98,8 @@ pub mod pressure;
 
 pub use looping::{
     AUTONOMOUS_LOOP_PROMPT, GoalCommand, GoalState, LoopCommand, LoopMode, LoopState,
-    MAX_GOAL_ROUNDS, MAX_LOOP_ROUNDS, WAKEUP_MIN_SECS, parse_goal_command, parse_loop_command,
+    MAX_GOAL_ROUNDS, MAX_LOOP_ROUNDS, ScheduleStatus, WAKEUP_MIN_SECS, parse_goal_command,
+    parse_loop_command,
 };
 
 // Shared vocabulary: the model-side types the loop and the renderer both
