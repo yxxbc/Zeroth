@@ -52,6 +52,13 @@ Venice/Anthropic 形状的 `cache_read_input_tokens`（`crates/zeroth-model/src/
 实测（记录在 `cache.rs` 的模块注释里）：在 OpenRouter 的 Anthropic 路由上，带断点
 的第二个请求整段前缀从缓存读取，输入价格约为原来的十分之一。
 
+## 缓存省的不是上传
+
+无状态接口每次都要**把整份上下文发上去**，prompt cache 只省模型侧的 prefill。
+一次几十万 token 的会话，请求体可能有几 MB；在 2 Mbit/s 的上行上就是好几秒的
+"没反应"，与缓存命中率无关（实测命中 99% 仍然如此）。控制请求体积的办法见
+`docs/providers/request-size.md`（按轮次分层折叠老工具输出）。
+
 ## 一条容易踩的线
 
 标记只加在**为本次请求克隆出来的消息**上，不写回历史：缓存标记是请求属性，不是
