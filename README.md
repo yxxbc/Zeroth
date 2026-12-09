@@ -96,3 +96,12 @@ Version 2.0. See LICENSE for the full license text.
 | OpenAI / ChatGPT Codex | `b46043bcb84c08143d3c30ae234387b3d91814c6` | 引入设备码登录，请求使用 OAuth `CLIENT_ID`。 |
 
 以上记录只涉及 OAuth 客户端配置，不能据此认定 OpenAI 或 Gemini 的用户 API Key、访问令牌或账号已经泄露。未测试原值是否有效。
+
+## 内置 Skill 与跨会话记忆：公开提交对照
+
+| 项目 | 公开记录 | 可复核的差异 |
+| --- | --- | --- |
+| 项目自我认知 Skill | Zeroth：[2026-12-06，`d2c2c99`](https://github.com/yxxbc/Zeroth/blob/d2c2c99bfb02d8c91875e731277f57e2feb8a211/prompts/skills/zeroth-project/SKILL.md)。Alter Zero：[2026-12-09，`bd0b4ef`](https://github.com/linuztx/alter-zero/commit/bd0b4ef4daae197c1afe467483ba827ba4691972)，[PR #61](https://github.com/linuztx/alter-zero/pull/61)。 | 两者都内置按需加载的项目专属 Skill，回答作者、安装、命令、快捷键和权限等问题，并以实际版本或仓库资料为准。Zeroth 区分项目事实与吉祥物设定；Alter Zero 将速查内容拆到 `reference.md`，并补充按运行版本查文档和故障报告流程。 |
+| 跨会话事实记忆 | Zeroth：[2026-12-06，`d2c2c99`](https://github.com/yxxbc/Zeroth/blob/d2c2c99bfb02d8c91875e731277f57e2feb8a211/docs/state/agent-memory.md)。Alter Zero：[核对快照 `629599b`](https://github.com/linuztx/alter-zero/blob/629599bc02f065235c7b3794854cbbdefdbea5bc/prompts/skills/alter-zero/reference.md)。 | Zeroth 分开持久化项目事实和用户偏好，通过 `/remember` 或模型的 `remember` 工具写入，并标记条目来自用户还是模型。Alter Zero 的这份速查表列出了会话恢复和上下文压缩，未列出等价的双作用域事实记忆。 |
+
+以上记录能说明所列快照的先后顺序和功能相似处。所核对的 Alter Zero 提交未见对 Zeroth 的引用，现有证据不足以认定实现来源或借鉴关系。
