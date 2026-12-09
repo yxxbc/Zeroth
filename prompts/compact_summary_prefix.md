@@ -1,1 +1,0 @@
-A previous model worked on this problem and left a summary of its reasoning. The tool state it built is available to you, so continue from that point rather than repeating the work already done. Its summary follows:
