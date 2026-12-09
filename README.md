@@ -85,3 +85,14 @@ https://github.com/linuztx/alter-zero
 
 The Alter Zero portions are licensed under the Apache License,
 Version 2.0. See LICENSE for the full license text.
+
+## Alter Zero OAuth 提交记录
+
+核对仓库：`linuztx/alter-zero`。核对时的 `main`：`629599bc02f065235c7b3794854cbbdefdbea5bc`。下列记录只保留提交哈希，不转载凭据原值。
+
+| 登录方式 | 提交哈希 | 源码中核实到的内容 |
+| --- | --- | --- |
+| Google Antigravity（Gemini） | `357bce39d85219556bf7a8656af1e7021dd57f69` | 引入桌面 OAuth 登录，源码包含 `CLIENT_ID` 和 `CLIENT_SECRET` 常量；核对时的 `main` 仍保留。 |
+| OpenAI / ChatGPT Codex | `b46043bcb84c08143d3c30ae234387b3d91814c6` | 引入设备码登录，请求使用 OAuth `CLIENT_ID`。 |
+
+以上记录只涉及 OAuth 客户端配置，不能据此认定 OpenAI 或 Gemini 的用户 API Key、访问令牌或账号已经泄露。未测试原值是否有效。
