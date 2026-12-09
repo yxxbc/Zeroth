@@ -1,3 +1,40 @@
+# Zeroth
+
+## 许可证与上游署名
+
+Copyright 2026 BlackCat. 本项目采用 [Apache License 2.0](LICENSE)。
+
+Zeroth 的历史源码包含来自 [Alter Zero](https://github.com/linuztx/alter-zero) 的部分实现。Alter Zero 版权所有 **Copyright 2026 linuztx <linuztx@gmail.com>**，同样采用 Apache License 2.0。完整署名见本仓库 [NOTICE](NOTICE) 及 [Alter Zero 原始 NOTICE](https://github.com/linuztx/alter-zero/blob/b64c6caf8d1519f4e74e2309d2c9568d1913d08a/NOTICE)。历史版本中单独分发的第三方材料，以相应版本所附的通知为准。
+
+## 公开提交对照（仅供参考）
+
+下列记录按具体版本核对。**提交先后只能说明在所查公开记录中的出现顺序；功能相似不等于代码沿用或可证明的借鉴。** 未找到直接引用的地方不作来源判断。
+
+| 对照项 | 可复核的提交与结果 |
+| --- | --- |
+| **内置项目自我认知 Skill** | Zeroth [`d2c2c99`（12 月 6 日）](https://github.com/yxxbc/Zeroth/blob/d2c2c99bfb02d8c91875e731277f57e2feb8a211/prompts/skills/zeroth-project/SKILL.md) 已内置 `zeroth-project`；Alter Zero [`bd0b4ef`（12 月 9 日）](https://github.com/linuztx/alter-zero/commit/bd0b4ef4daae197c1afe467483ba827ba4691972) 新增 `alter-zero` Skill，由 [PR #61](https://github.com/linuztx/alter-zero/pull/61) 合入。两者都按需提供项目身份、命令、快捷键、权限和文档指引。Zeroth 区分项目事实与吉祥物设定；Alter Zero 单独提供 `reference.md`，并新增按运行版本查文档和故障报告流程。未找到直接引用。 |
+| **跨会话事实记忆** | Zeroth [`d2c2c99`](https://github.com/yxxbc/Zeroth/blob/d2c2c99bfb02d8c91875e731277f57e2feb8a211/docs/state/agent-memory.md) 显示项目与用户记忆分开存储、区分人和模型写入，并支持 `/remember`。Alter Zero [`629599b` 的命令速查](https://github.com/linuztx/alter-zero/blob/629599bc02f065235c7b3794854cbbdefdbea5bc/prompts/skills/alter-zero/reference.md) 记录的是会话恢复和压缩；未核实到等价的双作用域事实记忆。 |
+| **切换工作区时保留对话** | Zeroth [`7e49340`](https://github.com/yxxbc/Zeroth/commit/7e493405ffb0253b5d2b6cf9e070ebaebfcda99d) 记录 `/cd` 如何在原会话内切换已有目录、重算项目记忆边界；Alter Zero [`9315c58`](https://github.com/linuztx/alter-zero/commit/9315c5839badfd06ddb574c2bc16d8a9d1bbcc89) 引入 `/worktree`，使用独立 Git 工作树和新的会话记录承接对话。解决的问题部分重合，执行方式不同。 |
+| **单会话单写者（反例）** | Alter Zero [`57144ac`（12 月 6 日）](https://github.com/linuztx/alter-zero/commit/57144acde814ef331751da63fbba509eaff83277) 使用 OS 文件锁；Zeroth [`2c34a8f`（12 月 7 日）](https://github.com/yxxbc/Zeroth/commit/2c34a8f0f7192e53bbe385bcd8a54b026aaeb8ad) 使用带 PID 的占用标记。所查公开记录里 Alter Zero 较早，不能倒推其借鉴了 Zeroth。 |
+| **搜索与上下文体积（Zeroth 独立记录）** | Zeroth [`c9e63dd`](https://github.com/yxxbc/Zeroth/commit/c9e63dd0ba8532148abb54faf936ff72083b7a25) 引入文件概要读取，[`aae511a`](https://github.com/yxxbc/Zeroth/commit/aae511a61ba82499d51ef7b257b0c201fef8e770) 为检索加匹配行上下文，[`31f48ad`](https://github.com/yxxbc/Zeroth/commit/31f48adcd481bbb45044e5c63979926e2cf3bf1d) 按距离分级裁剪发送给模型的旧工具输出。这三项仅记录 Zeroth 的实现，未找到可支持反向沿用的证据。 |
+
+### 历史源码中可复核的重合
+
+对照 Alter Zero [`1e5cd0a`](https://github.com/linuztx/alter-zero/tree/1e5cd0afb03532159274605794e89973498fc60d) 和 Zeroth [`304fd1b`](https://github.com/yxxbc/Zeroth/tree/304fd1b445e0d583ea57e0f63912f60040ad445c)，去掉空行及各行首尾空白后，`providers.toml` 至少有一段连续 33 行相同，`tests/transcript_memory.rs` 至少有一段连续 13 行相同。这是历史文件的实际文本重合，和上面的功能对照不是同一类证据。
+
+Zeroth 在 [`304fd1b` 的历史审计](https://github.com/yxxbc/Zeroth/commit/304fd1b445e0d583ea57e0f63912f60040ad445c) 中报告 347 个文件、95,709 行重合。这是该提交采用其审计口径得到的历史数字，不代表当前分支或发行包。讨论见 [Issue #5](https://github.com/yxxbc/Zeroth/issues/5)。
+
+### OAuth 提交记录（脱敏）
+
+核对 Alter Zero 的 `main` 快照：`629599bc02f065235c7b3794854cbbdefdbea5bc`。只列提交哈希，不转载原值。
+
+- Google Antigravity（Gemini）：`357bce39d85219556bf7a8656af1e7021dd57f69`。引入桌面 OAuth 配置，包含 `CLIENT_ID` 和 `CLIENT_SECRET` 常量，核对时仍保留。
+- OpenAI / ChatGPT Codex：`b46043bcb84c08143d3c30ae234387b3d91814c6`。引入设备码登录，使用 OAuth `CLIENT_ID`。
+
+这些记录只涉及 OAuth 客户端配置，不构成用户 API Key、令牌或账号泄露的证据。未测试原值。
+
+## 原 README 说明
+
 Coming from the "best" project—one characterized by unusually high CPU idle times that defy physical limits—this individual also happens to be a stickler for legal compliance and documentation. 
 My AI agent, which operates entirely autonomously, was running without the necessary credentials; during its independent coding process, it even began to "hallucinate." I haven’t touched the repository for the past few days, 
 and I’ll admit—yes, there were indeed issues with it.
@@ -8,100 +45,3 @@ the world’s most handsome—person, who also happens to have a profound aversi
 
 best：
 pub const DEFAULT_ENDPOINT: &str = "https://alter-zero-telemetry.linuztx.workers.dev/v1/ping"
-
-Zeroth
-Copyright 2026 BlackCat
-
-This project is licensed under the Apache License, Version 2.0.
-See LICENSE for the full license text.
-
-Upstream attribution
---------------------
-
-Portions of the distributed source code are derived from Alter Zero.
-
-Alter Zero
-Copyright 2026 linuztx <linuztx@gmail.com>
-https://github.com/linuztx/alter-zero
-
-The Alter Zero portions are licensed under the Apache License,
-Version 2.0. See LICENSE for the full license text.
-
-
-Zeroth
-Copyright 2026 BlackCat
-
-This project is licensed under the Apache License, Version 2.0.
-See LICENSE for the full license text.
-
-Upstream attribution
---------------------
-
-Portions of the distributed source code are derived from Alter Zero.
-
-Alter Zero
-Copyright 2026 linuztx <linuztx@gmail.com>
-https://github.com/linuztx/alter-zero
-
-The Alter Zero portions are licensed under the Apache License,
-Version 2.0. See LICENSE for the full license text.
-
-
-
-
-Zeroth
-Copyright 2026 BlackCat
-
-This project is licensed under the Apache License, Version 2.0.
-See LICENSE for the full license text.
-
-Upstream attribution
---------------------
-
-Portions of the distributed source code are derived from Alter Zero.
-
-Alter Zero
-Copyright 2026 linuztx <linuztx@gmail.com>
-https://github.com/linuztx/alter-zero
-
-The Alter Zero portions are licensed under the Apache License,
-Version 2.0. See LICENSE for the full license text.
-
-
-Zeroth
-Copyright 2026 BlackCat
-
-This project is licensed under the Apache License, Version 2.0.
-See LICENSE for the full license text.
-
-Upstream attribution
---------------------
-
-Portions of the distributed source code are derived from Alter Zero.
-
-Alter Zero
-Copyright 2026 linuztx <linuztx@gmail.com>
-https://github.com/linuztx/alter-zero
-
-The Alter Zero portions are licensed under the Apache License,
-Version 2.0. See LICENSE for the full license text.
-
-## Alter Zero OAuth 提交记录
-
-核对仓库：`linuztx/alter-zero`。核对时的 `main`：`629599bc02f065235c7b3794854cbbdefdbea5bc`。下列记录只保留提交哈希，不转载凭据原值。
-
-| 登录方式 | 提交哈希 | 源码中核实到的内容 |
-| --- | --- | --- |
-| Google Antigravity（Gemini） | `357bce39d85219556bf7a8656af1e7021dd57f69` | 引入桌面 OAuth 登录，源码包含 `CLIENT_ID` 和 `CLIENT_SECRET` 常量；核对时的 `main` 仍保留。 |
-| OpenAI / ChatGPT Codex | `b46043bcb84c08143d3c30ae234387b3d91814c6` | 引入设备码登录，请求使用 OAuth `CLIENT_ID`。 |
-
-以上记录只涉及 OAuth 客户端配置，不能据此认定 OpenAI 或 Gemini 的用户 API Key、访问令牌或账号已经泄露。未测试原值是否有效。
-
-## 内置 Skill 与跨会话记忆：公开提交对照
-
-| 项目 | 公开记录 | 可复核的差异 |
-| --- | --- | --- |
-| 项目自我认知 Skill | Zeroth：[2026-12-06，`d2c2c99`](https://github.com/yxxbc/Zeroth/blob/d2c2c99bfb02d8c91875e731277f57e2feb8a211/prompts/skills/zeroth-project/SKILL.md)。Alter Zero：[2026-12-09，`bd0b4ef`](https://github.com/linuztx/alter-zero/commit/bd0b4ef4daae197c1afe467483ba827ba4691972)，[PR #61](https://github.com/linuztx/alter-zero/pull/61)。 | 两者都内置按需加载的项目专属 Skill，回答作者、安装、命令、快捷键和权限等问题，并以实际版本或仓库资料为准。Zeroth 区分项目事实与吉祥物设定；Alter Zero 将速查内容拆到 `reference.md`，并补充按运行版本查文档和故障报告流程。 |
-| 跨会话事实记忆 | Zeroth：[2026-12-06，`d2c2c99`](https://github.com/yxxbc/Zeroth/blob/d2c2c99bfb02d8c91875e731277f57e2feb8a211/docs/state/agent-memory.md)。Alter Zero：[核对快照 `629599b`](https://github.com/linuztx/alter-zero/blob/629599bc02f065235c7b3794854cbbdefdbea5bc/prompts/skills/alter-zero/reference.md)。 | Zeroth 分开持久化项目事实和用户偏好，通过 `/remember` 或模型的 `remember` 工具写入，并标记条目来自用户还是模型。Alter Zero 的这份速查表列出了会话恢复和上下文压缩，未列出等价的双作用域事实记忆。 |
-
-以上记录能说明所列快照的先后顺序和功能相似处。所核对的 Alter Zero 提交未见对 Zeroth 的引用，现有证据不足以认定实现来源或借鉴关系。
